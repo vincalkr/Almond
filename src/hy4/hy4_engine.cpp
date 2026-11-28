@@ -93,6 +93,7 @@ struct Hy4Engine::Impl {
     // --dfly: the drafter's weights (dfly.*), the trunk layers its layers read, and per such layer the attention mask
     // rows of the last 8 positions the trunk ran (column = position % 8), whose picks the drafter's context follows
     std::unique_ptr<GgufModel> dmodel;
+    std::unique_ptr<GgufModel> mmodel;   // --mtp-from: the file the MTP block (layer n_trunk) is read from
     std::vector<int64_t> dfly_tl;
     int64_t dfly_mask_tok = 120009;
     std::map<int64_t, ggml_tensor *> dmask;
@@ -314,6 +315,7 @@ struct Hy4Engine::Impl {
     std::vector<GgufModel *> sources() const {
         std::vector<GgufModel *> v{ model.get() };
         if (dmodel) v.push_back(dmodel.get());
+        if (mmodel) v.push_back(mmodel.get());
         return v;
     }
 
@@ -416,8 +418,9 @@ struct Hy4Engine::Impl {
         edev.assign((size_t) n_alloc, NG);
         if (n_alloc > n_trunk) {         // the MTP block's dense weights and caches on the last card, its experts in RAM
             uint64_t d = 0;
-            for (size_t s = 0; s < model->size(); ++s)
-                for (const auto & t : model->shard(s).tensors())
+            const GgufModel & mm = mmodel ? *mmodel : *model;
+            for (size_t s = 0; s < mm.size(); ++s)
+                for (const auto & t : mm.shard(s).tensors())
                     if (layer_of(t.name) == n_trunk && t.name.find("_exps") == std::string::npos) d += kept_bytes(t);
             budget[(size_t) NG - 1] -= (int64_t) (d + kv_layer);
         }
@@ -549,6 +552,7 @@ struct Hy4Engine::Impl {
                 if (n == "per_layer_token_embd.weight") continue;            // the Engram table: host gathers
                 const int l = layer_of(n);
                 if (l >= n_alloc) continue;                                 // the MTP block without --mtp
+                if (gm == mmodel.get() && l != n_trunk) continue;          // --mtp-from: only its MTP block
                 int d;
                 if (n == "token_embd.weight") d = NG;
                 else if (l < 0) d = dev[(size_t) n_trunk - 1];
@@ -1651,6 +1655,9 @@ struct Hy4Engine::Impl {
     int eng_fd = -1;
     bool eng_direct = false;
     uint64_t eng_off = 0;     // the table's first byte in its file
+    uint32_t eng_type = ty::F8_E4M3;   // the table's type: F8_E4M3 (AngelSlim) or a ggml type such as IQ4_NL (Xylolabs)
+    uint64_t eng_rb = 0;      // bytes of one row
+    ggml_to_float_t eng_tofl = nullptr;   // the ggml type's dequantizer (nullptr for F8_E4M3)
     uint8_t * eng_ram = nullptr;   // the whole table in RAM (--engram ram, or auto when it fits)
     size_t eng_ram_bytes = 0;
 
@@ -1738,7 +1745,15 @@ struct Hy4Engine::Impl {
         if (!tt) { err = "no Engram table"; return false; }
         const GgufFile & f = model->shard(which);
         eng_off = f.data_start() + tt->offset;
-        const uint64_t bytes = tt->elements();   // FP8 E4M3: one byte each (ggml has no size for type 43)
+        eng_type = tt->type;
+        if (eng_type == ty::F8_E4M3) {
+            eng_rb = (uint64_t) L.dim;           // FP8 E4M3: one byte each (ggml has no size for type 43)
+        } else if (eng_type < GGML_TYPE_COUNT && ggml_get_type_traits((enum ggml_type) eng_type)->to_float &&
+                   L.dim % ggml_blck_size((enum ggml_type) eng_type) == 0) {
+            eng_rb = ggml_row_size((enum ggml_type) eng_type, L.dim);
+            eng_tofl = ggml_get_type_traits((enum ggml_type) eng_type)->to_float;
+        } else { err = "Engram table: unsupported type " + std::to_string(eng_type); return false; }
+        const uint64_t bytes = eng_rb * (tt->elements() / (uint64_t) L.dim);
         // auto: the table goes to RAM when it fits next to the experts read from RAM, with 8 GiB to spare
         bool ram = o.engram == "ram";
         if (o.engram == "auto") {
@@ -1785,20 +1800,22 @@ struct Hy4Engine::Impl {
 
     /// Reads row `id` (dim bytes) into `out` as floats.
     bool read_row(int64_t id, int64_t dim, float * out, uint8_t * blk) {
+        auto decode_row = [&](const uint8_t * r) {
+            if (eng_tofl) eng_tofl(r, out, dim);
+            else for (int64_t j = 0; j < dim; ++j) out[j] = hy4_f8_e4m3_to_float(r[j]);
+        };
         if (eng_ram) {
-            const uint8_t * r = eng_ram + (uint64_t) id * (uint64_t) dim;
-            for (int64_t j = 0; j < dim; ++j) out[j] = hy4_f8_e4m3_to_float(r[j]);
+            decode_row(eng_ram + (uint64_t) id * eng_rb);
             return true;
         }
-        const uint64_t at = eng_off + (uint64_t) id * (uint64_t) dim;
-        uint64_t base = at, len = (uint64_t) dim;
+        const uint64_t at = eng_off + (uint64_t) id * eng_rb;
+        uint64_t base = at, len = eng_rb;
         if (eng_direct) {
             base = at & ~4095ull;
-            len = ((at + (uint64_t) dim + 4095) & ~4095ull) - base;
+            len = ((at + eng_rb + 4095) & ~4095ull) - base;
         }
         if (::pread(eng_fd, blk, len, (off_t) base) != (ssize_t) len) return false;
-        const uint8_t * r = blk + (at - base);
-        for (int64_t j = 0; j < dim; ++j) out[j] = hy4_f8_e4m3_to_float(r[j]);
+        decode_row(blk + (at - base));
         return true;
     }
 
@@ -2121,6 +2138,25 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
     catch (const std::exception & e) { err = e.what(); return false; }
     if (!(err = hy4_read_geometry(*P.model, P.G)).empty()) return false;
     P.L = hy4_engram_layout(P.G);
+    if (!o.mtp_from.empty() && o.mtp && P.G.n_nextn == 0) {
+        // --mtp-from: the main file has no MTP block; its geometry and tensors come from the other file, whose trunk
+        // must have the same shape (the per-layer arrays are checked against it, entry by entry)
+        try { P.mmodel = std::make_unique<GgufModel>(GgufModel::open(o.mtp_from)); }
+        catch (const std::exception & e) { err = e.what(); return false; }
+        Hy4Geometry M;
+        if (!(err = hy4_read_geometry(*P.mmodel, M)).empty()) { err = "--mtp-from: " + err; return false; }
+        if (M.n_nextn < 1 || M.n_layer - M.n_nextn != P.G.n_layer || M.n_embd != P.G.n_embd ||
+            M.n_vocab != P.G.n_vocab || M.n_expert != P.G.n_expert ||
+            !std::equal(P.G.head_count.begin(), P.G.head_count.end(), M.head_count.begin()) ||
+            !std::equal(P.G.swa_pattern.begin(), P.G.swa_pattern.end(), M.swa_pattern.begin()) ||
+            M.idx_types != P.G.idx_types) {
+            err = "--mtp-from: its trunk does not match the main file's"; return false;
+        }
+        P.G.n_layer = M.n_layer;
+        P.G.n_nextn = M.n_nextn;
+        P.G.head_count = M.head_count;
+        P.G.swa_pattern = M.swa_pattern;
+    }
     P.n_trunk = P.G.n_layer - P.G.n_nextn;
     P.n_alloc = P.n_trunk + (o.mtp && P.G.n_nextn > 0 ? 1 : 0);
     if (!o.down_requant.empty()) {

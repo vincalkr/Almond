@@ -1015,6 +1015,58 @@ reserve second (a few percent) - and the configurations ship 1400. The flat trac
 same question was answered by the real session instead (171,646 tokens read, no pool flush line), not by
 `HY4_VRAM_STATS`.
 
+## Xylolabs' Q4M-E4 against AngelSlim's IQ2_AH (2026-11-28)
+
+`Xylolabs/Hy4-flash-GGUF`, `Hy4-flash-Q4M-E4` (two parts, 133.5 GB, `local/fetch.sh hy4-q4m-e4`, in
+`models/hy4-q4m-e4/`): routed experts gate/up Q4_K, down Q4_K (21 layers) / Q6_K (20), the Engram table
+`per_layer_token_embd.weight` [96, 660,006,416] in IQ4_NL (33.2 GiB, against 59.0 GiB of FP8), attention, shared
+expert, routed latent projections, token embedding and `engram_kv` at Q8_0 (AngelSlim: BF16), `output` F16, the
+vectors F32. 1380 tensors against 1415: `block_count` 42 and no `nextn_predict_layers`, so no MTP block. The names and
+shapes of the common tensors match.
+
+What the engine needed (all opt-in; the IQ2_AH path is unchanged):
+
+- the Engram rows of any ggml type with a dequantizer (IQ4_NL: 54 bytes a row of 96), decoded with ggml's own
+  `to_float`; FP8 rows as before;
+- `nextn_predict_layers` may be missing (no draft layer);
+- `--mtp-from FILE`: with `--mtp` and a main file without an MTP block, layer 42 (`nextn.*` and its attention and
+  experts) is read from another Hy4 GGUF, here the IQ2_AH shard 1, after checking that its trunk has the same head
+  counts, sliding pattern and indexer layers. The Q8_0 / Q6_K / F16 weights needed nothing: the loader keeps a
+  non-BF16 type as it is.
+
+`local/hy4-q4m-e4-local.json` is `local/hy4-local.json` with the file and `--mtp-from`; the router does not list it.
+At 256K the placement puts the experts of 17 of 42 layers in VRAM (IQ2_AH: 27-28), 50.9 GiB of experts in RAM, and
+`--engram-place auto` still puts the 33.2 GiB table in RAM (108 GiB available).
+
+Measured with `local/hy4-q4m-e4-measure.sh` (cards 0 and 1, 12 threads, the configuration of record's flags,
+reserve 2000), the two files alternated; every run repeated gave the same numbers within 1-2%:
+
+| | IQ2_AH | Q4M-E4 |
+| --- | ---: | ---: |
+| perplexity, 16K of repo text (`local/hy4-text-ids.py 16384`), 2,048-token chunks | 33.27 | 34.28 |
+| the same, 8,192-token chunks (indexer active) | 43.28 | 47.89 |
+| KL of Q4M-E4 from IQ2_AH (top-64), top-1 agreement, 2,048 / 8,192 | | 0.551 / 0.627, 72.3% / 72.8% |
+| prompt, 16,384 tokens at 256K | 457 / 457 / 462 / 455 tok/s | 271 / 284 / 284 / 284 tok/s |
+| decode, 500 greedy tokens, MTP | 21.98 / 21.56 tok/s (1.79 / 1.75 a round) | 14.06 / 14.04 tok/s (1.77 / 1.77) |
+| decode, 500 greedy tokens, no MTP | 17.76 / 17.76 tok/s | 12.54 / 12.36 tok/s |
+
+What it says:
+
+- **Speed**: Q4M-E4 is slower everywhere - prompt -38%, decode -36% with MTP and -30% without - because its experts
+  are about twice the bytes and 10-11 fewer layers of them fit in VRAM. The borrowed MTP block drafts as well on it as
+  on its own file (1.77 tokens a round against 1.75-1.79).
+- **Quality**: not settled by what can run here. Perplexity on our text is higher for Q4M-E4 (+3% / +11%), but
+  Xylolabs' own table shows the same inversion against BF16 (WikiText-2 perplexity: BF16 27.97, IQ2_AH 26.65, Q4M-E4
+  28.87), so on this model perplexity does not rank closeness to the original weights. The KL between the two files,
+  0.55-0.63, is about what their KLs from BF16 (0.733 and 0.233) leave room for, and does not tell which one is
+  closer. Confirming Xylolabs' 0.233 against 0.733 needs a BF16 or Q8_0 reference run (229 GB for their Q8_0;
+  60 GB left on the data disk), which was not done. Their Q8_0 row at 0.145 says their absolute KLs have a high floor
+  (512-token chunks); the ordering is still what they measured, not us.
+
+Recommendation: keep `local/hy4-local.json` (IQ2_AH) the default. Q4M-E4 costs a third of the speed for a quality
+gain that is reported but not measured here; it stays available as `local/hy4-q4m-e4-local.json`. A reference run (a
+BF16 or Q8_0 file on a disk with room, `--ppl-save` then `--ppl-ref` for both) is what would decide it.
+
 ## What is not here
 
 Video: Almond's server takes no video input for any model, so the template's video markers are not reached. The CPU path's numbers above are from before the

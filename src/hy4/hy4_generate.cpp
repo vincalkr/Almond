@@ -146,6 +146,10 @@ int parse(int argc, char ** argv, Args & a) {
             if (++i >= argc) return 2;
             a.eo.ram_requant = argv[i];
         }
+        else if (!std::strcmp(s, "--mtp-from")) {
+            if (++i >= argc) return 2;
+            a.eo.mtp_from = argv[i];
+        }
         else if (!std::strcmp(s, "--dfly")) {
             if (++i >= argc) return false;
             a.eo.dfly = argv[i];

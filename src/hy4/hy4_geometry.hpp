@@ -148,10 +148,12 @@ inline std::string hy4_read_geometry(const GgufModel & model, Hy4Geometry & G) {
              { "expert_weights_norm", &G.weights_norm }, { "attention.indexer.head_count", &G.idx_heads },
              { "attention.indexer.key_length", &G.idx_dim }, { "attention.indexer.top_k", &G.idx_topk },
              { "attention.indexer.kpool", &G.idx_kpool }, { "attention.indexer.kpool_select_tail", &G.idx_tail },
-             { "nextn_predict_layers", &G.n_nextn }, { "ple.ngram_size", &G.ple_ngram },
+             { "ple.ngram_size", &G.ple_ngram },
              { "ple.heads_per_ngram", &G.ple_heads }, { "embedding_length_per_layer_input", &G.ple_dim },
              { "engram.pad_token_id", &G.engram_pad } })
         if (!(e = detail::i64(g, P + u.k, *u.v)).empty()) return e;
+    // a file without the MTP block (Xylolabs' quants, 2026-11-28) has no nextn_predict_layers key: no draft layer
+    if (g.get(P + "nextn_predict_layers") && !(e = detail::i64(g, P + "nextn_predict_layers", G.n_nextn)).empty()) return e;
     if (!(e = detail::f64(g, P + "expert_weights_scale", G.weights_scale)).empty()) return e;
     if (!(e = detail::f64(g, P + "attention.layer_norm_rms_epsilon", G.rms_eps)).empty()) return e;
     if (!(e = detail::f64(g, P + "hyper_connection.epsilon", G.hc_eps)).empty()) return e;
