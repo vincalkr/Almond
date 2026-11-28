@@ -1070,7 +1070,7 @@ BF16 or Q8_0 file on a disk with room, `--ppl-save` then `--ppl-ref` for both) i
 ### IQ3_M-E4, the same runs (2026-11-28)
 
 `Hy4-flash-IQ3_M-E4` (108 GB, `local/fetch.sh hy4-iq3m-e4`, `local/hy4-iq3m-e4-local.json`, router entry
-`hy4-flash-iq3m-e4`; Q4M-E4 deleted to make room), `BFILE=... bash local/hy4-q4m-e4-measure.sh`, alternated with
+`hy4-flash-iq3m-e4`; Q4M-E4 deleted to make room; IQ3_M-E4 deleted too after these runs, `local/fetch.sh hy4-iq3m-e4` brings it back), `BFILE=... bash local/hy4-q4m-e4-measure.sh`, alternated with
 IQ2_AH:
 
 | | IQ2_AH | IQ3_M-E4 |
