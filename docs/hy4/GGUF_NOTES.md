@@ -1088,6 +1088,30 @@ Q4M-E4's 0.233 and IQ2_AH's 0.733; their WikiText-2 perplexity 31.87 against BF1
 three). Without a BF16 reference this does not show which file is closer to the original weights, but nothing here
 supports switching: the default stays IQ2_AH.
 
+### peasantsmith's Maya-S, the same runs (2026-11-28)
+
+`Hy4-Flash-Maya-S-IQ2_S` (huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF, `Maya-S/`, two shards, 116.3 GB of which the
+FP8 Engram table is 63.4 GB; `local/fetch.sh hy4-maya-s`, `local/hy4-maya-s-local.json`, router entry `hy4-flash-maya-s`):
+attention Q6_K, `attn_k_b` Q8_0, routed experts IQ2_XXS in 23 layers and IQ3_XXS in 18, output Q6_K, token embedding
+Q8_0, Engram rows F8_E4M3 (the same layout as IQ2_AH's, different bytes), no MTP block (read from IQ2_AH's shard 1 with
+`--mtp-from`). `BFILE=models/hy4-maya-s/Hy4-Flash-Maya-S-IQ2_S-00001-of-00002.gguf bash local/hy4-q4m-e4-measure.sh`,
+alternated with IQ2_AH:
+
+| | IQ2_AH | Maya-S |
+| --- | ---: | ---: |
+| experts in VRAM at 256K | 27-28 of 42 layers | 35 |
+| perplexity, 16K of repo text, 2,048 / 8,192-token chunks | 33.26 / 43.35 | 29.39 / 38.51 |
+| KL from IQ2_AH, top-1 agreement, 2,048 / 8,192 | | 0.568 / 0.681, 71.6% / 70.9% |
+| prompt, 16,384 tokens at 256K | 455 / 480 / 464 / 480 tok/s | 548 / 553 / 560 / 559 tok/s |
+| decode, 500 greedy tokens, MTP | 21.41 / 21.52 tok/s (1.74 / 1.78 a round) | 25.72 / 24.87 tok/s (1.88 / 1.78) |
+| decode, no MTP | 17.64 / 17.48 tok/s | 18.99 / 19.39 tok/s |
+
+Speed: prompt +18%, decode +18% with MTP and +9% without (smaller experts, seven more layers of them in VRAM).
+Perplexity on our text is 11-12% lower at both chunk sizes. peasantsmith's own KL from BF16 for Maya-S is 0.072 (their
+text); the KL above is between the two quantizations only and does not say which is closer to BF16. Maya-S is the
+first file measured here that beats IQ2_AH on both speed and perplexity; it stays opt-in until it is checked on more
+than one document and in chat (the default is unchanged).
+
 ## What is not here
 
 Video: Almond's server takes no video input for any model, so the template's video markers are not reached. The CPU path's numbers above are from before the
