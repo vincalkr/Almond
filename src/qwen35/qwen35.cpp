@@ -1849,21 +1849,43 @@ struct Engine {
         int32_t next_p = 0;
         std::vector<float> ssm, conv, pend;
         uint64_t used = 0;
+        bool pin = false;   // in front of the first answer to a user's message (see save_ck)
     };
     static constexpr size_t kCkMax = 4;   // ~150 MB each
-    static constexpr int32_t kImStart = 248045;
+    static constexpr size_t kPinMax = 2;  // pinned ones among them (two conversations)
+    static constexpr int32_t kImStart = 248045, kUser = 846, kAssistant = 74455, kToolResponse = 248066;
     std::vector<Ckpt> cks;
     uint64_t ck_tick = 0;
     // after a trunk window (state in slot 0, the conv window's tail) and its MTP pairs
-    void save_ck(size_t n, int32_t np) {   // the first n cached tokens; np: the next text position after them
+    // pin: n is in front of the answer to a user's message (not a tool result).  The template keeps the thinking of
+    // the assistant turns after it while tool calls go on, and drops it all when the next user message comes: that
+    // prompt shares only up to here, after any number of tool rounds, so this one is evicted after the others.
+    void save_ck(size_t n, int32_t np, bool pin) {   // the first n cached tokens; np: the next text position after them
         for (Ckpt& c : cks)
-            if (c.key.size() == n && std::equal(c.key.begin(), c.key.end(), ckey.begin())) { c.used = ++ck_tick; return; }
+            if (c.key.size() == n && std::equal(c.key.begin(), c.key.end(), ckey.begin())) {
+                c.used = ++ck_tick;
+                c.pin = c.pin || pin;
+                return;
+            }
         const auto tp = Clock::now();
         const int C = m.hp.conv_ch();
         const size_t D = (size_t) m.hp.ssm_d();
         Ckpt* c;
         if (cks.size() < kCkMax) c = &cks.emplace_back();
-        else c = &*std::min_element(cks.begin(), cks.end(), [](const Ckpt& a, const Ckpt& b) { return a.used < b.used; });
+        else c = &*std::min_element(cks.begin(), cks.end(), [](const Ckpt& a, const Ckpt& b) {
+            return a.pin != b.pin ? !a.pin : a.used < b.used;   // the unpinned first, then the least recently used
+        });
+        if (pin) {   // at most kPinMax pinned: the oldest other one becomes an ordinary checkpoint
+            Ckpt* old = nullptr;
+            size_t np_ = 0;
+            for (Ckpt& o : cks)
+                if (&o != c && o.pin) {
+                    ++np_;
+                    if (!old || o.used < old->used) old = &o;
+                }
+            if (np_ >= kPinMax) old->pin = false;
+        }
+        c->pin = pin;
         c->tok.assign(cache.begin(), cache.begin() + n);
         c->key.assign(ckey.begin(), ckey.begin() + n);
         c->rp.assign(rp.begin(), rp.begin() + n * 3);
@@ -1976,6 +1998,14 @@ struct Engine {
         size_t ck_at = 0;
         for (size_t i = ids.size(); i-- > common + 1;)
             if (ids[i] == kImStart) { ck_at = i; break; }
+        // pinned when ck_at opens the assistant turn and the turn before it is a user's message, not a tool result
+        bool ck_pin = false;
+        if (ck_at > 0 && ck_at + 1 < ids.size() && ids[ck_at + 1] == kAssistant)
+            for (size_t j = ck_at; j-- > 0;)
+                if (ids[j] == kImStart) {
+                    ck_pin = j + 3 < ck_at && ids[j + 1] == kUser && ids[j + 3] != kToolResponse;
+                    break;
+                }
         size_t at = cache.size();
         const bool use_mtp = m.o.mtp > 0;
         if (use_mtp && at > 0 && mtp_ok && kept_prev > 0) {
@@ -2021,7 +2051,7 @@ struct Engine {
                 mtp_ok = true;
             }
             at += n;
-            if (at == ck_at || at == ids.size()) save_ck(at, next_p);
+            if (at == ck_at || at == ids.size()) save_ck(at, next_p, at == ck_at && ck_pin);
             if (report) {
                 const double ms = ms_since(t0);
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
