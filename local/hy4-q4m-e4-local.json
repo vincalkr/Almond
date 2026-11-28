@@ -27,7 +27,7 @@
   ],
   "cwd": ".",
   "tokenizer": "models/hy4-iq2ah/tokenizer",
-  "model_name": "hy4-flash",
+  "model_name": "hy4-flash-q4m-e4",
   "log": "local/serve-hy4-q4m-e4-engine.log",
   "port": 8150,
   "backend": "hip",
