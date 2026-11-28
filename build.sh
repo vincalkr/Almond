@@ -73,7 +73,7 @@ if [ -d models/inkling2-mini ] || [ -n "${INKLING:-}" ]; then
             git -C "$VI" fetch -q --depth 1 origin "$INKLING_COMMIT" && git -C "$VI" checkout -q FETCH_HEAD
     fi
     cmake -S "$VI" -B "$VI/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON -DLLAMA_CURL=OFF
-    cmake --build "$VI/build" -j "$JOBS" --target llama llama-perplexity llama-bench llama-mtmd-cli
+    cmake --build "$VI/build" -j "$JOBS" --target llama llama-perplexity llama-bench llama-mtmd-cli llama-quantize llama-imatrix
     g++ -O2 -std=c++17 -DALMOND_VERSION="\"inkling-$(git rev-parse --short HEAD)\"" -I"$VI/include" -I"$VI/ggml/include" \
         src/inkling/inkling_serve.cpp -L"$VI/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$PWD/$VI/build/bin" \
         -pthread -o build-inkling/almond-inkling

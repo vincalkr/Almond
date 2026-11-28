@@ -73,6 +73,10 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   BFCL graded without a judge, Arena-Hard with a judge model, KL divergence from logit dumps), Textual UI;
   `./almond-bench fetch` downloads the missing datasets into `local/bench/data` (`--update` newer revisions; a
   manifest keeps each one's revision and sha256; not committed), `run` works without the UI; docs/BENCH.md.
+- `./almond-quant`: per-layer quantization recipes (rules: tensor kinds x layer range -> type) made into a GGUF by
+  upstream llama.cpp's `llama-quantize` (`build-inkling/llama.cpp`), plan checked by its `--dry-run`, imatrix,
+  HF -> GGUF conversion; Textual UI, `plan` / `run` / `imatrix` / `convert` without it; recipes in
+  `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows (not `sensenova_loop`).
 - The model files live in `models/`, inside this folder (gitignored); `local/fetch.sh` downloads and prepares them,
   `./setup.sh` walks a new installation.
 

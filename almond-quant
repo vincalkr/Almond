@@ -1,0 +1,16 @@
+#!/bin/sh
+# almond-quant - per-layer quantization recipes made into GGUF files by llama-quantize (tools/quant/)
+#   ./almond-quant [SRC.gguf] [--recipe FILE]          the interface (Textual)
+#   ./almond-quant plan SRC.gguf RECIPE.json|preset:NAME   per-tensor types, size, bpw (checked by --dry-run)
+#   ./almond-quant run SRC.gguf RECIPE.json OUT.gguf       quantize
+#   ./almond-quant imatrix SRC.gguf CALIB.txt OUT.imatrix  importance matrix (llama-imatrix, on the GPU)
+#   ./almond-quant convert HF_DIR OUT.gguf [--outtype bf16]  safetensors -> GGUF
+R=$(cd "$(dirname "$0")" && pwd) || exit 1
+PY=${ALMOND_PY:-$R/.venv/bin/python}
+[ -x "$PY" ] || PY=python3
+case "$1" in
+    -h|--help) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    plan|run|imatrix|convert) exec "$PY" "$R/tools/quant/quant_core.py" "$@" ;;
+esac
+"$PY" -c "import textual" 2>/dev/null || { echo "almond-quant: the interface needs textual ($PY -m pip install textual)" >&2; exit 1; }
+exec "$PY" "$R/tools/quant/quant_ui.py" "$@"

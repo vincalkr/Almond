@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""almond-quant: Textual UI for per-layer quantization recipes (core in quant_core.py, the work by llama-quantize).
+
+  ./almond-quant [SRC.gguf] [--recipe local/quant/recipes/NAME.json]
+
+Left: the source model, the recipe (preset, base type, imatrix) and its rules - a rule gives tensor kinds and/or
+families (attn, ffn, experts, shared, token_embd, output) in a range of layers one type; later rules win.
+Right: Layers (one row per layer, one column per kind, the type each tensor gets: click a cell to start a rule from
+it), Tensors (every tensor: source type, result, size, which rule), Quantize (imatrix and the GGUF, with the log).
+The plan is checked by llama-quantize --dry-run on every change, so sizes and types are the ones it will write.
+docs/QUANT.md.
+"""
+import argparse
+import glob
+import os
+import sys
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import quant_core as qc  # noqa: E402
+
+from rich.text import Text  # noqa: E402
+from textual import work  # noqa: E402
+from textual.app import App, ComposeResult  # noqa: E402
+from textual.binding import Binding  # noqa: E402
+from textual.containers import Horizontal, Vertical, VerticalScroll  # noqa: E402
+from textual.widgets import (Button, DataTable, Footer, Header, Input, Label, ProgressBar, RichLog,  # noqa: E402
+                             Select, SelectionList, Static, TabbedContent, TabPane)
+
+GROUPS = ["attn", "ffn", "experts", "shared", "token_embd", "output", "other"]
+
+
+def type_color(t):
+    if t in ("F32", "F16", "BF16"):
+        return "#8a93b8"
+    try:
+        b = qc.bpw(t)
+    except KeyError:
+        return "#8a93b8"
+    return ("#ff5370" if b < 2.6 else "#ff9e64" if b < 3.6 else "#ffb454" if b < 4.6 else "#c3e88d" if b < 5.6
+            else "#4fd6be" if b < 7 else "#82aaff")
+
+
+def short(t):
+    return t.replace("IQ", "i").replace("_XXS", "xxs").replace("_XS", "xs").replace("_S", "s").replace("_M", "m") \
+        .replace("_NL", "nl").replace("_K", "k").replace("_0", "_0").lower()
+
+
+class QuantApp(App):
+    TITLE = "almond-quant"
+    CSS = """
+    Screen { background: #1a1c27; }
+    #side { width: 52; padding: 0 1; border-right: tall #3a3f58; }
+    #side Label { margin-top: 1; color: #9d8cff; text-style: bold; }
+    .row { height: 3; }
+    .row Button { width: 1fr; min-width: 6; }
+    .row Input { width: 1fr; }
+    #kinds { height: 10; }
+    #rules { height: 10; }
+    #info { color: #c0caf5; }
+    #sum { height: auto; padding: 0 1; border: round #3a3f58; margin: 0 1; }
+    #status { height: 1; padding: 0 1; color: #c3e88d; }
+    #log { height: 1fr; border: round #3a3f58; }
+    #qside { height: auto; padding: 0 1; }
+    #qside Label { color: #9d8cff; text-style: bold; margin-top: 1; }
+    DataTable { height: 1fr; }
+    """
+    BINDINGS = [Binding("q", "quit", "Quit"), Binding("ctrl+s", "save", "Save recipe"),
+                Binding("a", "add_rule", "Add rule"), Binding("delete", "del_rule", "Delete rule"),
+                Binding("ctrl+up", "move(-1)", "Rule up"), Binding("ctrl+down", "move(1)", "Rule down"),
+                Binding("g", "quantize", "Make the GGUF"), Binding("x", "stop", "Stop")]
+
+    def __init__(self, src, recipe):
+        super().__init__()
+        self.src0, self.recipe = src, recipe or qc.new_recipe()
+        self.model = None
+        self.plan, self.dry, self.dry_err = [], None, None
+        self.busy = False
+        self.stop_flag = threading.Event()
+        self.matrix_cols = []
+
+    # --- layout --------------------------------------------------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        types = [(t, t) for t in qc.TYPES]
+        yield Header()
+        with Horizontal():
+            with VerticalScroll(id="side"):
+                yield Label("Source model (F16/BF16/Q8_0 GGUF, first shard)")
+                with Horizontal(classes="row"):
+                    yield Input(self.src0 or "", placeholder="models/.../model.gguf", id="src")
+                    yield Button("Load", id="load")
+                yield Static("", id="info")
+                yield Label("Recipe")
+                with Horizontal(classes="row"):
+                    yield Select([(p, p) for p in qc.PRESETS], prompt="preset", id="preset")
+                    yield Button("Apply", id="apply")
+                with Horizontal(classes="row"):
+                    yield Select([], prompt="saved recipe", id="saved")
+                    yield Button("Open", id="open")
+                with Horizontal(classes="row"):
+                    yield Input(self.recipe.get("name", ""), placeholder="recipe name", id="rname")
+                    yield Button("Save", id="save")
+                yield Label("Base type (every tensor no rule names)")
+                yield Select(types, value=self.recipe["base"], allow_blank=False, id="base")
+                yield Label("imatrix (IQ1/IQ2 need one; every type gains)")
+                yield Input(self.recipe.get("imatrix", ""), placeholder="local/quant/NAME.imatrix", id="imatrix")
+                yield Label("Rule: kinds or families")
+                yield SelectionList(id="kinds")
+                yield Label("Layers (all, 0-3,40, first:2, last:4, every:4)")
+                yield Input("all", id="layers")
+                yield Label("Type")
+                yield Select(types + [("keep source type", qc.KEEP)], value="Q6_K", allow_blank=False, id="rtype")
+                with Horizontal(classes="row"):
+                    yield Button("Add", id="add", variant="success")
+                    yield Button("Replace", id="upd")
+                    yield Button("Delete", id="del", variant="error")
+                yield Label("Rules (later ones win)")
+                yield DataTable(id="rules", cursor_type="row")
+            with Vertical():
+                yield Static("", id="sum")
+                with TabbedContent():
+                    with TabPane("Layers", id="t-lay"):
+                        yield DataTable(id="matrix", zebra_stripes=True)
+                    with TabPane("Tensors", id="t-ten"):
+                        yield DataTable(id="tensors", cursor_type="row", zebra_stripes=True)
+                    with TabPane("Quantize", id="t-q"):
+                        with Vertical(id="qside"):
+                            yield Label("Output GGUF")
+                            yield Input(placeholder="models/NAME/NAME-custom.gguf", id="out")
+                            yield Label("Calibration text for the imatrix, GPU layers, chunks")
+                            with Horizontal(classes="row"):
+                                yield Input(placeholder="calibration .txt", id="calib")
+                                yield Input("99", id="ngl", type="integer")
+                                yield Input(placeholder="chunks (all)", id="chunks", type="integer")
+                            with Horizontal(classes="row"):
+                                yield Button("Compute imatrix", id="mkimat")
+                                yield Button("Make the GGUF (g)", id="go", variant="success")
+                                yield Button("Stop (x)", id="stop", variant="error", disabled=True)
+                            yield ProgressBar(id="prog", show_eta=True)
+                        yield RichLog(id="log", wrap=False, markup=False, max_lines=5000)
+                yield Static("", id="status")
+        yield Footer()
+
+    def on_mount(self):
+        self.query_one("#rules", DataTable).add_columns("#", "kinds", "layers", "type")
+        self.query_one("#tensors", DataTable).add_columns("tensor", "shape", "source", "result", "MiB", "by")
+        self.refresh_saved()
+        if self.src0:
+            self.load_model(self.src0)
+
+    def status(self, msg):
+        self.query_one("#status", Static).update(msg)
+
+    def log_line(self, line):
+        self.query_one("#log", RichLog).write(line)
+
+    # --- model ---------------------------------------------------------------------------------------------------
+    @work(thread=True, exclusive=True, group="load")
+    def load_model(self, path):
+        self.call_from_thread(self.status, f"reading {path} …")
+        try:
+            m = qc.Model(path)
+        except Exception as e:
+            self.call_from_thread(self.status, f"[red]cannot read {path}: {e}")
+            return
+
+        def apply():
+            self.model = m
+            src_types = {}
+            for t in m.tensors:
+                if t.quantizable:
+                    src_types[t.src_type] = src_types.get(t.src_type, 0) + t.n
+            main = ", ".join(f"{k} {v / 1e9:.2f}B" for k, v in sorted(src_types.items(), key=lambda x: -x[1]))
+            name = m.meta.get("general.name", "")
+            self.query_one("#info", Static).update(
+                f"{name}\n{m.arch}, {m.n_layers} layers, {m.n_params / 1e9:.2f} B params, "
+                f"{qc.human(m.src_bytes())}\nweights: {main}"
+                + ("\n[#ffb454]already quantized: requantizing loses more than starting from F16/BF16"
+                   if any(k not in ("F16", "BF16", "F32") for k in src_types) else ""))
+            groups = [g for g in GROUPS if any(qc.kind_group(k) == g for k in m.kinds)]
+            sl = self.query_one("#kinds", SelectionList)
+            sl.clear_options()
+            sl.add_options([(f"[{g}]", g) for g in groups] + [(k, k) for k in m.kinds])
+            out = self.query_one("#out", Input)
+            if not out.value:
+                base = os.path.basename(path).split("-0000")[0].removesuffix(".gguf")
+                out.value = os.path.join(os.path.dirname(path), f"{base}-{self.recipe.get('name') or 'custom'}.gguf")
+            self.build_matrix_columns()
+            self.update_plan()
+        self.call_from_thread(apply)
+
+    def build_matrix_columns(self):
+        mt = self.query_one("#matrix", DataTable)
+        mt.clear(columns=True)
+        m = self.model
+        layered = sorted({t.kind for t in m.tensors if t.quantizable and t.layer is not None},
+                         key=lambda k: (GROUPS.index(qc.kind_group(k)), k))
+        self.matrix_cols = layered
+        mt.add_column("layer", key="layer")
+        for k in layered:
+            mt.add_column(k.replace("ffn_", "f_").replace("attn_", "a_")[:12], key=k)
+
+    # --- recipe <-> widgets --------------------------------------------------------------------------------------
+    def refresh_saved(self):
+        files = sorted(glob.glob(os.path.join(qc.RECIPES, "*.json")))
+        self.query_one("#saved", Select).set_options([(os.path.basename(f)[:-5], f) for f in files])
+
+    def recipe_from_widgets(self):
+        self.recipe["base"] = self.query_one("#base", Select).value
+        self.recipe["imatrix"] = self.query_one("#imatrix", Input).value.strip()
+        self.recipe["name"] = self.query_one("#rname", Input).value.strip()
+
+    def widgets_from_recipe(self):
+        self.query_one("#base", Select).value = self.recipe["base"]
+        self.query_one("#imatrix", Input).value = self.recipe.get("imatrix", "")
+        self.query_one("#rname", Input).value = self.recipe.get("name", "")
+
+    def show_rules(self, select=None):
+        t = self.query_one("#rules", DataTable)
+        t.clear()
+        for i, r in enumerate(self.recipe["rules"]):
+            t.add_row(str(i + 1), ",".join(r.get("kinds") or ["*"]), r.get("layers") or "all",
+                      Text(r["type"], style=type_color(r["type"])), key=str(i))
+        if select is not None and self.recipe["rules"]:
+            t.move_cursor(row=max(0, min(select, len(self.recipe["rules"]) - 1)))
+
+    def rule_from_editor(self):
+        kinds = list(self.query_one("#kinds", SelectionList).selected)
+        layers = self.query_one("#layers", Input).value.strip() or "all"
+        if self.model:
+            try:
+                qc.parse_layers(layers, self.model.n_layers)
+            except ValueError:
+                self.status(f"[red]layers: cannot read '{layers}'")
+                return None
+        if not kinds:
+            self.status("[red]a rule needs at least one kind or family")
+            return None
+        return {"kinds": kinds, "layers": layers, "type": self.query_one("#rtype", Select).value}
+
+    def selected_rule(self):
+        t = self.query_one("#rules", DataTable)
+        if not self.recipe["rules"] or t.cursor_row is None or t.cursor_row < 0:
+            return None
+        return min(t.cursor_row, len(self.recipe["rules"]) - 1)
+
+    # --- events --------------------------------------------------------------------------------------------------
+    def on_button_pressed(self, ev):
+        b = ev.button.id
+        if b == "load":
+            self.load_model(self.query_one("#src", Input).value.strip())
+        elif b == "apply":
+            p = self.query_one("#preset", Select).value
+            if self.model and p != Select.BLANK:
+                im = self.recipe.get("imatrix", "")
+                self.recipe = qc.preset(p, self.model)
+                self.recipe["imatrix"] = im
+                self.widgets_from_recipe()
+                self.update_plan()
+        elif b == "open":
+            f = self.query_one("#saved", Select).value
+            if f != Select.BLANK:
+                self.recipe = qc.load_recipe(f)
+                self.widgets_from_recipe()
+                self.update_plan()
+        elif b == "save":
+            self.action_save()
+        elif b == "add":
+            self.action_add_rule()
+        elif b == "upd":
+            i, r = self.selected_rule(), self.rule_from_editor()
+            if i is not None and r:
+                self.recipe["rules"][i] = r
+                self.update_plan(select=i)
+        elif b == "del":
+            self.action_del_rule()
+        elif b == "mkimat":
+            self.make_imatrix()
+        elif b == "go":
+            self.action_quantize()
+        elif b == "stop":
+            self.action_stop()
+
+    def on_select_changed(self, ev):
+        if ev.select.id == "base" and self.model:
+            self.update_plan()
+
+    def on_input_submitted(self, ev):
+        if ev.input.id == "src":
+            self.load_model(ev.value.strip())
+        elif ev.input.id in ("imatrix", "rname"):
+            self.update_plan()
+
+    def on_data_table_row_highlighted(self, ev):
+        if ev.data_table.id != "rules" or ev.row_key is None:
+            return
+        i = int(ev.row_key.value)
+        if i >= len(self.recipe["rules"]):
+            return
+        r = self.recipe["rules"][i]
+        sl = self.query_one("#kinds", SelectionList)
+        sl.deselect_all()
+        for k in r.get("kinds") or []:
+            try:
+                sl.select(k)
+            except Exception:
+                pass
+        self.query_one("#layers", Input).value = r.get("layers") or "all"
+        self.query_one("#rtype", Select).value = r["type"]
+
+    def on_data_table_cell_selected(self, ev):
+        if ev.data_table.id != "matrix" or not self.model:
+            return
+        col = ev.cell_key.column_key.value
+        row = ev.cell_key.row_key.value
+        sl = self.query_one("#kinds", SelectionList)
+        sl.deselect_all()
+        if not row.isdigit():   # the embeddings/output row
+            col = "output" if ev.coordinate.column >= 2 or "token_embd" not in self.model.kinds else "token_embd"
+            if col in self.model.kinds:
+                sl.select(col)
+            self.status(f"rule editor set to {col}: pick a type and Add")
+            return
+        if col != "layer":
+            sl.select(col)
+        self.query_one("#layers", Input).value = row
+        self.status(f"rule editor set to {col} at layer {row}: pick a type and Add")
+
+    # --- actions -------------------------------------------------------------------------------------------------
+    def action_add_rule(self):
+        r = self.rule_from_editor()
+        if r:
+            self.recipe["rules"].append(r)
+            self.update_plan(select=len(self.recipe["rules"]) - 1)
+
+    def action_del_rule(self):
+        i = self.selected_rule()
+        if i is not None:
+            del self.recipe["rules"][i]
+            self.update_plan(select=i)
+
+    def action_move(self, d):
+        i = self.selected_rule()
+        if i is None or not 0 <= i + d < len(self.recipe["rules"]):
+            return
+        rs = self.recipe["rules"]
+        rs[i], rs[i + d] = rs[i + d], rs[i]
+        self.update_plan(select=i + d)
+
+    def action_save(self):
+        self.recipe_from_widgets()
+        name = self.recipe["name"] or "custom"
+        path = os.path.join(qc.RECIPES, f"{name}.json")
+        qc.save_recipe(self.recipe, path)
+        self.refresh_saved()
+        self.status(f"saved {os.path.relpath(path, qc.ROOT)}")
+
+    # --- the plan ------------------------------------------------------------------------------------------------
+    def update_plan(self, select=None):
+        if not self.model:
+            return
+        self.recipe_from_widgets()
+        self.show_rules(select)
+        self.plan = qc.resolve(self.model, self.recipe)
+        self.dry, self.dry_err = None, None
+        self.show_plan()
+        self.check_plan()
+
+    @work(thread=True, exclusive=True, group="dry")
+    def check_plan(self):
+        try:
+            d = qc.dry_run(self.model, self.recipe, self.plan)
+            err = None
+        except Exception as e:
+            d, err = None, str(e)
+
+        def apply():
+            self.dry, self.dry_err = d, err
+            self.show_plan()
+        self.call_from_thread(apply)
+
+    def final(self, t, ty):
+        """the type the tensor really gets: llama-quantize's answer when the dry run worked"""
+        if self.dry and t.name in self.dry["types"]:
+            return self.dry["types"][t.name]
+        return ty, qc.tensor_bytes(t, ty)
+
+    def show_plan(self):
+        m, plan = self.model, self.plan
+        s = qc.summary(m, plan)
+        rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in plan]
+        by = {}
+        for t, ty, b, _ in rows:
+            by.setdefault(ty, [0, 0])
+            by[ty][0] += t.n
+            by[ty][1] += b
+        total = self.dry["bytes"] if self.dry else s["bytes"]
+        bits = self.dry["bpw"] if self.dry else s["bpw"]
+        txt = Text()
+        txt.append(f"{qc.human(total)}", style="bold #c3e88d")
+        txt.append(f"  {bits:.3f} bpw", style="bold")
+        txt.append(f"   (source {qc.human(m.src_bytes())}; ")
+        txt.append("checked by llama-quantize --dry-run)" if self.dry else
+                   f"estimate - dry run: {self.dry_err})" if self.dry_err else "estimate, dry run …)",
+                   style="#8a93b8" if self.dry else "#ffb454")
+        txt.append("\n")
+        for ty, (n, b) in sorted(by.items(), key=lambda x: -x[1][1]):
+            if b < total * 0.001:
+                continue
+            txt.append(f"{ty:>8}", style=f"bold {type_color(ty)}")
+            txt.append(f" {100 * b / total:4.1f}% ({qc.human(b)})  ")
+        need = sorted({ty for _, ty, _, _ in rows if ty in qc.NEED_IMATRIX})
+        if need and not self.recipe.get("imatrix"):
+            txt.append(f"\n{', '.join(need)} need an imatrix: llama-quantize refuses them without one",
+                       style="bold #ff5370")
+        elif self.recipe.get("imatrix") and not os.path.exists(self.recipe["imatrix"]):
+            txt.append(f"\nimatrix {self.recipe['imatrix']} does not exist yet", style="#ffb454")
+        self.query_one("#sum", Static).update(txt)
+
+        # Layers
+        mt = self.query_one("#matrix", DataTable)
+        mt.clear()
+        cells = {}
+        for t, ty, b, why in rows:
+            if t.quantizable:
+                cells[(t.layer, t.kind)] = ty
+        glob_cells = [Text(f"{k}: {cells[(None, k)]}", style=type_color(cells[(None, k)]))
+                      for k in ("token_embd", "output") if (None, k) in cells]
+        if glob_cells:
+            mt.add_row(Text("embd/out", style="bold"), *glob_cells,
+                       *[""] * (len(self.matrix_cols) - len(glob_cells)), key="global")
+        for layer in range(m.n_layers):
+            vals = []
+            for k in self.matrix_cols:
+                ty = cells.get((layer, k))
+                vals.append(Text(short(ty), style=type_color(ty)) if ty else Text("·", style="#3a3f58"))
+            mt.add_row(Text(str(layer), style="bold"), *vals, key=str(layer))
+
+        # Tensors
+        tt = self.query_one("#tensors", DataTable)
+        tt.clear()
+        for t, ty, b, why in rows:
+            tt.add_row(t.name, "x".join(map(str, t.shape)), t.src_type, Text(ty, style=type_color(ty)),
+                       f"{b / 2**20:.1f}", why if t.quantizable else "-")
+
+    # --- running llama.cpp ---------------------------------------------------------------------------------------
+    def set_busy(self, b):
+        self.busy = b
+        self.query_one("#go", Button).disabled = b
+        self.query_one("#mkimat", Button).disabled = b
+        self.query_one("#stop", Button).disabled = not b
+
+    def action_quantize(self):
+        if self.busy or not self.model:
+            return
+        self.recipe_from_widgets()
+        out = self.query_one("#out", Input).value.strip()
+        if not out:
+            self.status("[red]no output path")
+            return
+        if os.path.abspath(out) == os.path.abspath(self.model.path):
+            self.status("[red]the output is the source")
+            return
+        need = {ty for t, ty, _, _ in self.plan if ty in qc.NEED_IMATRIX}
+        if need and not (self.recipe.get("imatrix") and os.path.exists(self.recipe["imatrix"])):
+            self.status(f"[red]{', '.join(sorted(need))} need an imatrix (Compute imatrix, or set the path)")
+            return
+        if os.path.exists(out):
+            self.status(f"[red]{out} exists: choose another name (nothing is overwritten)")
+            return
+        self.query_one(TabbedContent).active = "t-q"
+        cmd = qc.quantize_cmd(self.model, self.recipe, out, plan=self.plan)
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        # the recipe goes beside the GGUF, so the file says how it was made
+        qc.save_recipe(dict(self.recipe, source=self.model.path), out.removesuffix(".gguf") + ".recipe.json")
+        self.run_tool(cmd, f"quantizing to {out}", out)
+
+    def make_imatrix(self):
+        if self.busy or not self.model:
+            return
+        calib = self.query_one("#calib", Input).value.strip()
+        if not calib or not os.path.exists(calib):
+            self.status("[red]calibration text not found")
+            return
+        out = self.query_one("#imatrix", Input).value.strip() or os.path.join(
+            qc.ROOT, "local", "quant", os.path.basename(self.model.path).split("-0000")[0].removesuffix(".gguf")
+            + ".imatrix")
+        self.query_one("#imatrix", Input).value = out
+        ngl = self.query_one("#ngl", Input).value or "99"
+        chunks = self.query_one("#chunks", Input).value or None
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        self.run_tool(qc.imatrix_cmd(self.model.path, calib, out, int(ngl), chunks), f"imatrix -> {out}", None)
+
+    @work(thread=True, exclusive=True, group="tool")
+    def run_tool(self, cmd, what, out):
+        self.stop_flag.clear()
+        self.call_from_thread(self.set_busy, True)
+        self.call_from_thread(self.status, what + " …")
+        self.call_from_thread(self.log_line, "$ " + " ".join(cmd))
+        prog = self.query_one("#prog", ProgressBar)
+
+        def on_line(line):
+            mm = qc.PROGRESS_RE.search(line)
+            if mm:
+                a, b = int(mm.group(1)), int(mm.group(2))
+                self.call_from_thread(prog.update, total=b, progress=a)
+            self.call_from_thread(self.log_line, line)
+        try:
+            rc = qc.stream(cmd, on_line)
+        except Exception as e:
+            rc = f"error: {e}"
+        if self.stop_flag.is_set():
+            msg = f"[#ffb454]{what}: stopped"
+            if out and os.path.exists(out):
+                os.remove(out)      # a partial GGUF is not a model
+        elif rc == 0:
+            msg = f"{what}: done" + (f", {qc.human(os.path.getsize(out))}" if out and os.path.exists(out) else "")
+        else:
+            msg = f"[red]{what}: failed ({rc}), see the log"
+        self.call_from_thread(self.status, msg)
+        self.call_from_thread(self.set_busy, False)
+        if out is None:
+            self.call_from_thread(self.update_plan)
+
+    def action_stop(self):
+        p = qc.stream.proc
+        if p and p.poll() is None:
+            self.stop_flag.set()
+            p.terminate()
+
+    def on_unmount(self):
+        self.action_stop()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("src", nargs="?")
+    ap.add_argument("--recipe")
+    a = ap.parse_args()
+    QuantApp(a.src, qc.load_recipe(a.recipe) if a.recipe else None).run()
+
+
+if __name__ == "__main__":
+    main()
