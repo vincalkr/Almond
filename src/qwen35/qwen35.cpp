@@ -6,7 +6,7 @@
 //
 //   almond-engine --qwen35 -m <27B.gguf> [--gpus 0[,1]] [--max-context N] [--kv f16|q8_0] [--ubatch N]
 //                 [--mtp N] [--spec-min-p P] [--dflash <DFlash2 GGUF> [--dflash-n N]] [--spec auto]
-//                 [--serve | --bench N | --ppl ids.i32 --ppl-ctx N]
+//                 [--serve [--batch N [--batch-ctx T] [--batch-reserve-mib M]] | --bench N | --ppl ids.i32 --ppl-ctx N]
 //
 // The recurrent state: each DeltaNet layer keeps its conv window (the last W columns of the conv input, W = KSNAP+2)
 // and KSNAP snapshots of its SSM state (ggml_gated_delta_net with K = KSNAP: slot s = the state s tokens before the
@@ -103,6 +103,9 @@ struct Layer {
     // state
     ggml_tensor *k_cache = nullptr, *v_cache = nullptr;   // attention: [kv_dim, n_ctx]
     ggml_tensor *conv = nullptr, *ssm = nullptr;          // DeltaNet: [C, CONV_W] (a row per time step), [D, KSNAP]
+    // --batch N: each slot's own state.  Attention [kv_dim, batch_ctx, N]; DeltaNet conv [3, C, N] (time-inner) and
+    // SSM [D, N] (one state, no snapshots: the slots decode one token a step, without drafts)
+    ggml_tensor *k_slot = nullptr, *v_slot = nullptr, *sconv = nullptr, *sssm = nullptr;
     int dev = 0;
 };
 
@@ -128,6 +131,9 @@ struct Opts {
     std::string dump_logits;        // --ppl with --dump-logits FILE: every position's logits as raw f32 rows
     std::string prompt_ids;         // --bench: the prompt's ids (comma list), default a fixed short one
     std::vector<int32_t> eos = {248044, 248046};
+    int batch = 0;                  // --batch N (opt-in): N request slots decoded together, one token each per step
+    int64_t batch_ctx = 32768;      // --batch-ctx: each slot's context (prompt + output)
+    int64_t batch_reserve_mib = 2048;   // VRAM left free after the slots (the graphs' compute buffers)
 };
 
 // The DFlash2 drafter (z-lab/Qwen3.8-27B-DFlash2): five non-causal layers over a block [last token, MASK x n]
@@ -576,6 +582,65 @@ void load(Model& m) {
                          : ("card " + std::to_string(m.o.gpus[0])).c_str());
 }
 
+// --batch N: each slot's state (after the drafter: what is left free decides how many slots fit)
+void alloc_slots(Model& m) {
+    const Hp& h = m.hp;
+    const int ng = (int) m.gpu.size();
+    if (m.o.batch > 1 && m.o.tp) {
+        std::fprintf(stderr, "qwen35: --batch is not available with --tp (a layer split or one card): one request at a time\n");
+        m.o.batch = 0;
+    }
+    if (m.o.batch > 1) {   // each slot's state, on its layer's card; fewer slots when they do not fit
+        m.o.batch_ctx = std::max<int64_t>(256, std::min(m.o.batch_ctx, m.o.max_ctx) / 256 * 256);
+        std::vector<size_t> per(ng, 0);   // one slot's bytes per card
+        for (int il = 0; il < h.n_layer; ++il) {
+            const Layer& l = m.L[il];
+            if (l.wq) per[l.dev] += 2 * ggml_row_size(m.o.kv_type, h.kv_dim()) * (size_t) m.o.batch_ctx;
+            else per[l.dev] += ((size_t) 3 * h.conv_ch() + (size_t) h.ssm_d()) * 4;
+        }
+        int fit = m.o.batch;
+        for (int d = 0; d < ng; ++d) {
+            const size_t fr = free_vram(m.o.gpus[d]), res = (size_t) m.o.batch_reserve_mib << 20;
+            const int k = per[d] ? (int) ((fr > res ? fr - res : 0) / per[d]) : fit;
+            fit = std::min(fit, k);
+        }
+        if (fit < m.o.batch)
+            std::fprintf(stderr, "qwen35: --batch %d: %d slot(s) of %lld tokens fit with %lld MiB left free (lower "
+                                 "--batch-ctx or --max-context)\n", m.o.batch, fit, (long long) m.o.batch_ctx,
+                         (long long) m.o.batch_reserve_mib);
+        m.o.batch = fit >= 2 ? fit : 0;
+    }
+    if (m.o.batch > 1) {
+        const int N = m.o.batch;
+        std::vector<ggml_context*> bctx(ng);
+        for (auto& c : bctx) {
+            ggml_init_params ip = {ggml_tensor_overhead() * 1024, nullptr, true};
+            c = ggml_init(ip);
+        }
+        for (int il = 0; il < h.n_layer; ++il) {
+            Layer& l = m.L[il];
+            ggml_context* c = bctx[l.dev];
+            if (l.wq) {
+                l.k_slot = ggml_new_tensor_3d(c, m.o.kv_type, h.kv_dim(), m.o.batch_ctx, N);
+                l.v_slot = ggml_new_tensor_3d(c, m.o.kv_type, h.kv_dim(), m.o.batch_ctx, N);
+            } else {
+                l.sconv = ggml_new_tensor_3d(c, GGML_TYPE_F32, 3, h.conv_ch(), N);
+                l.sssm = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.ssm_d(), N);
+            }
+        }
+        size_t bb = 0;
+        for (int d = 0; d < ng; ++d) {
+            ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(bctx[d], m.gpu[d]);
+            if (!b) die("cannot allocate the --batch slots' state on card " + std::to_string(m.o.gpus[d]));
+            ggml_backend_buffer_clear(b, 0);
+            bb += ggml_backend_buffer_get_size(b);
+            m.bufs.push_back(b);
+        }
+        std::fprintf(stderr, "qwen35: --batch: %d slots of %lld tokens, %.2f GiB (no drafts in the slots)\n", N,
+                     (long long) m.o.batch_ctx, bb / 1073741824.0);
+    }
+}
+
 void load_drafter(Model& m) {
     auto d = std::make_unique<Drafter>();
     gguf_init_params gp = {true, &d->meta};
@@ -730,6 +795,7 @@ struct Inputs {
     ggml_tensor *hidx = nullptr, *pidx = nullptr;   // MTP: the hbuf columns of its h rows [r], the next pending [1]
     ggml_tensor *ring_idx = nullptr, *anchor = nullptr;   // DFlash2: ring cells of the rows [n], the anchor id x top_k
     ggml_tensor *img = nullptr, *img_idx = nullptr;        // images: the encoder's rows [E, ni] and the rows they replace
+    int nseq = 0;   // --batch: the batch step's graph, one token per slot over the slots' own state (0: the trunk)
 };
 
 // One gated full-attention block (trunk or nextn).  x: [E, n] normed.  Writes K/V rows at kv_idx, attends over the
@@ -758,9 +824,24 @@ ggml_tensor* attn_block(Model& m, ggml_context* c, ggml_cgraph* gf, Layer& l, gg
                         ext, 1.0f, 32.0f, 1.0f);
     k = ggml_rope_multi(c, k, in.pos, nullptr, h.n_rot, sec, GGML_ROPE_TYPE_IMROPE, n_orig, h.rope_base, fs,
                         ext, 1.0f, 32.0f, 1.0f);
+    const size_t row = ggml_row_size(m.o.kv_type, h.kv_dim()), hrow = ggml_row_size(m.o.kv_type, D);
+    if (in.nseq > 0) {   // --batch: token i is slot i's; its K/V go to the slot's cells, it attends to them only
+        const int N = in.nseq;
+        const int64_t sc = l.k_slot->ne[1];
+        ggml_build_forward_expand(gf, ggml_set_rows(c, ggml_reshape_2d(c, l.k_slot, h.kv_dim(), sc * N),
+                                                    ggml_reshape_2d(c, k, h.kv_dim(), n), in.kv_idx));
+        ggml_build_forward_expand(gf, ggml_set_rows(c, ggml_reshape_2d(c, l.v_slot, h.kv_dim(), sc * N),
+                                                    ggml_reshape_2d(c, v, h.kv_dim(), n), in.kv_idx));
+        ggml_tensor* kk = ggml_permute(c, ggml_view_4d(c, l.k_slot, D, h.n_head_kv, n_kv, N, hrow, row, row * sc, 0), 0, 2, 1, 3);
+        ggml_tensor* vv = ggml_permute(c, ggml_view_4d(c, l.v_slot, D, h.n_head_kv, n_kv, N, hrow, row, row * sc, 0), 0, 2, 1, 3);
+        ggml_tensor* qq = ggml_permute(c, ggml_reshape_4d(c, q, D, h.n_head, 1, N), 0, 2, 1, 3);   // [D, 1, H, N]
+        ggml_tensor* o = ggml_flash_attn_ext(c, qq, kk, vv, in.mask, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+        o = ggml_reshape_2d(c, o, D * h.n_head, n);
+        o = ggml_mul(c, o, ggml_sigmoid(c, gate));
+        return ggml_mul_mat(c, l.wo, o);
+    }
     ggml_build_forward_expand(gf, ggml_set_rows(c, l.k_cache, ggml_reshape_2d(c, k, h.kv_dim(), n), in.kv_idx));
     ggml_build_forward_expand(gf, ggml_set_rows(c, l.v_cache, ggml_reshape_2d(c, v, h.kv_dim(), n), in.kv_idx));
-    const size_t row = ggml_row_size(m.o.kv_type, h.kv_dim()), hrow = ggml_row_size(m.o.kv_type, D);
     ggml_tensor* kk = ggml_view_3d(c, l.k_cache, D, h.n_head_kv, n_kv, hrow, row, 0);
     ggml_tensor* vv = ggml_view_3d(c, l.v_cache, D, h.n_head_kv, n_kv, hrow, row, 0);
     kk = ggml_permute(c, kk, 0, 2, 1, 3);
@@ -803,6 +884,29 @@ ggml_tensor* gdn_block(Model& m, ggml_context* c, ggml_cgraph* gf, Layer& l, ggm
     g = ggml_mul(c, ggml_softplus(c, ggml_add(c, g, l.dt)), l.ssm_a);
     g = ggml_reshape_4d(c, g, 1, Hv, n, 1);
 
+    if (in.nseq > 0) {   // --batch: token i is slot i's; conv window [3, C] and SSM state per slot, one step
+        const int N = in.nseq;
+        ggml_tensor* x1 = ggml_reshape_3d(c, ggml_cont(c, qkv), 1, C, N);
+        ggml_tensor* cin = ggml_concat(c, l.sconv, x1, 0);                            // [4, C, N]
+        ggml_build_forward_expand(gf, ggml_cpy(c, ggml_view_3d(c, cin, 3, C, N, cin->nb[1], cin->nb[2], sizeof(float)),
+                                               l.sconv));
+        ggml_tensor* co = ggml_silu(c, ggml_ssm_conv(c, cin, l.conv1d));              // [C, 1, N]
+        const size_t es = ggml_element_size(co);
+        ggml_tensor* q = ggml_view_4d(c, co, S, Hk, 1, N, es * S, co->nb[1], co->nb[2], 0);
+        ggml_tensor* k = ggml_view_4d(c, co, S, Hk, 1, N, es * S, co->nb[1], co->nb[2], es * S * Hk);
+        ggml_tensor* v = ggml_view_4d(c, co, S, Hv, 1, N, es * S, co->nb[1], co->nb[2], es * 2 * S * Hk);
+        auto l2 = [&](ggml_tensor* t) { return ggml_scale(c, ggml_rms_norm(c, t, h.eps / S), 1.0f / std::sqrt((float) S)); };
+        q = l2(q);
+        k = l2(k);
+        ggml_tensor* r = ggml_gated_delta_net(c, q, k, v, ggml_reshape_4d(c, g, 1, Hv, 1, N),
+                                              ggml_reshape_4d(c, beta, 1, Hv, 1, N),
+                                              ggml_reshape_4d(c, l.sssm, S, S, Hv, N), 1);
+        const int64_t attn_el = (int64_t) S * Hv * N;
+        ggml_build_forward_expand(gf, ggml_cpy(c, ggml_view_2d(c, r, Dst, N, (size_t) Dst * 4, (size_t) attn_el * 4), l.sssm));
+        ggml_tensor* o = ggml_view_4d(c, r, S, Hv, 1, N, (size_t) S * 4, (size_t) S * Hv * 4, (size_t) S * Hv * 4, 0);
+        o = ggml_mul(c, rms(c, o, l.ssm_norm, h.eps), ggml_silu(c, ggml_reshape_4d(c, z, S, Hv, 1, N)));
+        return ggml_mul_mat(c, l.ssm_out, ggml_reshape_2d(c, o, (int64_t) S * Hv, n));
+    }
     const int mcols = std::min(3 + n, CONV_W);
     ggml_tensor* cin;
     if (m.o.tp) {   // [CONV_W, C]: the 3 columns at conv_off (the graph is rebuilt every run under --tp)
@@ -866,8 +970,8 @@ struct Built {
 // build, no allocation; ggml-hip replays its HIP graph); another shape is built anew - not re-allocated: splitting a
 // graph points its nodes at input copies in the scheduler's own context, which the next split frees.
 struct Graphs {
-    ggml_backend_sched_t sched[4] = {nullptr, nullptr, nullptr, nullptr};   // 3: the DFlash2 block
-    std::unique_ptr<Built> live[4];
+    ggml_backend_sched_t sched[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};   // 3: the DFlash2 block, 4: --batch
+    std::unique_ptr<Built> live[5];
     // -> the graph, and whether it is the live one (built and allocated); else a fresh one to build, then alloc()
     std::pair<Built*, bool> get(Model& m, const std::string& key, int kind) {
         if (!sched[kind])
@@ -931,6 +1035,50 @@ void head_outputs(ggml_context* c, ggml_cgraph* gf, Built& b, ggml_tensor* logit
     }
 }
 
+// The trunk's layers over x [E, n] (the trunk's windows, or with in.nseq the --batch step).  feats: the residual
+// stream entering each of the drafter's target layers (empty: none).
+ggml_tensor* trunk_layers(Model& m, ggml_context* c, ggml_cgraph* gf, Inputs& in, ggml_tensor* x, int n, int n_kv,
+                          int ksnap, std::vector<ggml_tensor*>& feats) {
+    const Hp& h = m.hp;
+    for (int il = 0; il < h.n_layer; ++il) {
+        Layer& l = m.L[il];
+        for (size_t k = 0; k < feats.size(); ++k)
+            if (m.df->target_layers[k] == il) feats[k] = x;   // the residual stream entering layer il
+        if (h.mhc(il)) {   // sensenova_loop: two residual streams R [E, 2, n] around attention and FFN
+            const int E = h.n_embd, S = h.mhc_streams, pl = h.phys(il);
+            ggml_tensor* R = pl == h.mhc_start ? ggml_concat(c, x, x, 0) : x;   // enter: both streams = h
+            R = ggml_reshape_3d(c, R, E, S, n);
+            auto mixer = [&](ggml_tensor* w, ggml_tensor* b, auto&& branch_fn) {
+                ggml_tensor* lg = ggml_mul_mat(c, w, ggml_rms_norm(c, ggml_reshape_2d(c, R, (int64_t) E * S, n), 1e-6f));
+                ggml_tensor* cf = ggml_loop_mhc_coef(c, ggml_add(c, lg, b), h.mhc_iter);   // [2S + S*S, n]
+                const size_t f = sizeof(float);
+                ggml_tensor* pre = ggml_view_2d(c, cf, S, n, cf->nb[1], 0);
+                ggml_tensor* post = ggml_view_2d(c, cf, S, n, cf->nb[1], S * f);
+                ggml_tensor* comb = ggml_view_3d(c, cf, S, S, n, S * f, cf->nb[1], 2 * S * f);
+                ggml_tensor* br = branch_fn(ggml_dsv4_hc_pre(c, R, pre));            // [E, n]
+                R = ggml_dsv4_hc_post(c, br, R, post, comb);                         // [E, S, n]
+            };
+            mixer(l.hc_attn_w, l.hc_attn_b, [&](ggml_tensor* t) {
+                t = rms(c, t, l.attn_norm, h.eps);
+                return h.recurrent(il) ? gdn_block(m, c, gf, l, t, in, n, ksnap) : attn_block(m, c, gf, l, t, in, n, n_kv);
+            });
+            mixer(l.hc_ffn_w, l.hc_ffn_b, [&](ggml_tensor* t) { return ffn(c, l, rms(c, t, l.post_norm, h.eps)); });
+            if (pl == h.mhc_end - 1) {   // leave: the mean of the streams
+                ggml_tensor* r0 = ggml_view_2d(c, R, E, n, R->nb[2], 0);
+                ggml_tensor* r1 = ggml_view_2d(c, R, E, n, R->nb[2], R->nb[1]);
+                x = ggml_scale(c, ggml_add(c, r0, r1), 0.5f);
+            } else
+                x = ggml_reshape_2d(c, R, (int64_t) E * S, n);
+            continue;
+        }
+        ggml_tensor* cur = rms(c, x, l.attn_norm, h.eps);
+        cur = h.recurrent(il) ? gdn_block(m, c, gf, l, cur, in, n, ksnap) : attn_block(m, c, gf, l, cur, in, n, n_kv);
+        x = ggml_add(c, cur, x);
+        x = ggml_add(c, ffn(c, l, rms(c, x, l.post_norm, h.eps)), x);
+    }
+    return x;
+}
+
 // The trunk over n tokens at positions pos0..pos0+n-1.  The h_nextn rows go to hbuf[0..n); the head runs on m_rows
 // rows: the last one (m_rows == 1) or all n (m_rows == n).
 Built& trunk_graph(Model& m, Graphs& G, int n, int64_t pos0, int m_rows, int ksnap, bool want_logits, bool want_ppl,
@@ -970,42 +1118,7 @@ Built& trunk_graph(Model& m, Graphs& G, int n, int64_t pos0, int m_rows, int ksn
         ggml_set_input(in.img_idx);
         x = ggml_set_rows(c, x, in.img, in.img_idx);
     }
-    for (int il = 0; il < h.n_layer; ++il) {
-        Layer& l = m.L[il];
-        for (size_t k = 0; k < feats.size(); ++k)
-            if (m.df->target_layers[k] == il) feats[k] = x;   // the residual stream entering layer il
-        if (h.mhc(il)) {   // sensenova_loop: two residual streams R [E, 2, n] around attention and FFN
-            const int E = h.n_embd, S = h.mhc_streams, pl = h.phys(il);
-            ggml_tensor* R = pl == h.mhc_start ? ggml_concat(c, x, x, 0) : x;   // enter: both streams = h
-            R = ggml_reshape_3d(c, R, E, S, n);
-            auto mixer = [&](ggml_tensor* w, ggml_tensor* b, auto&& branch_fn) {
-                ggml_tensor* lg = ggml_mul_mat(c, w, ggml_rms_norm(c, ggml_reshape_2d(c, R, (int64_t) E * S, n), 1e-6f));
-                ggml_tensor* cf = ggml_loop_mhc_coef(c, ggml_add(c, lg, b), h.mhc_iter);   // [2S + S*S, n]
-                const size_t f = sizeof(float);
-                ggml_tensor* pre = ggml_view_2d(c, cf, S, n, cf->nb[1], 0);
-                ggml_tensor* post = ggml_view_2d(c, cf, S, n, cf->nb[1], S * f);
-                ggml_tensor* comb = ggml_view_3d(c, cf, S, S, n, S * f, cf->nb[1], 2 * S * f);
-                ggml_tensor* br = branch_fn(ggml_dsv4_hc_pre(c, R, pre));            // [E, n]
-                R = ggml_dsv4_hc_post(c, br, R, post, comb);                         // [E, S, n]
-            };
-            mixer(l.hc_attn_w, l.hc_attn_b, [&](ggml_tensor* t) {
-                t = rms(c, t, l.attn_norm, h.eps);
-                return h.recurrent(il) ? gdn_block(m, c, gf, l, t, in, n, ksnap) : attn_block(m, c, gf, l, t, in, n, n_kv);
-            });
-            mixer(l.hc_ffn_w, l.hc_ffn_b, [&](ggml_tensor* t) { return ffn(c, l, rms(c, t, l.post_norm, h.eps)); });
-            if (pl == h.mhc_end - 1) {   // leave: the mean of the streams
-                ggml_tensor* r0 = ggml_view_2d(c, R, E, n, R->nb[2], 0);
-                ggml_tensor* r1 = ggml_view_2d(c, R, E, n, R->nb[2], R->nb[1]);
-                x = ggml_scale(c, ggml_add(c, r0, r1), 0.5f);
-            } else
-                x = ggml_reshape_2d(c, R, (int64_t) E * S, n);
-            continue;
-        }
-        ggml_tensor* cur = rms(c, x, l.attn_norm, h.eps);
-        cur = h.recurrent(il) ? gdn_block(m, c, gf, l, cur, in, n, ksnap) : attn_block(m, c, gf, l, cur, in, n, n_kv);
-        x = ggml_add(c, cur, x);
-        x = ggml_add(c, ffn(c, l, rms(c, x, l.post_norm, h.eps)), x);
-    }
+    x = trunk_layers(m, c, gf, in, x, n, n_kv, ksnap, feats);
     ggml_tensor* hn = rms(c, x, m.out_norm, h.eps);   // h_nextn: what the MTP block reads
     if (inject) {
         // the drafter's context: fc(the target layers' inputs [, h_nextn]) -> norm -> each layer's K / V at the rows'
@@ -1032,6 +1145,35 @@ Built& trunk_graph(Model& m, Graphs& G, int n, int64_t pos0, int m_rows, int ksn
     head_outputs(c, gf, b, ggml_mul_mat(c, m.output, rows), m_rows, want_logits, want_ppl);
     if (want_ppl && !m.o.dump_logits.empty()) ggml_set_output(b.logits);
     G.alloc(0, &b);
+    return b;
+}
+
+// --batch: one step of every slot (N = --batch rows, row i = slot i's next token), attending over the first n_kv
+// cells of each slot's own cache; no MTP rows, no drafter context.  Idle slots' rows run too (into their own cells,
+// which a new admission overwrites), so the graph has one shape per n_kv.
+Built& batch_graph(Model& m, Graphs& G, int n_kv, bool want_logits) {
+    const int N = m.o.batch;
+    char key[64];
+    std::snprintf(key, sizeof key, "b N%d kv%d L%d", N, n_kv, want_logits);
+    auto [bp, hit] = G.get(m, key, 4);
+    Built& b = *bp;
+    if (hit) return b;
+    b.ctx = graph_ctx();
+    ggml_context* c = b.ctx;
+    b.gf = ggml_new_graph_custom(c, GRAPH_NODES, false);
+    Inputs& in = b.in;
+    in.nseq = N;
+    in.tok = ggml_new_tensor_1d(c, GGML_TYPE_I32, N);
+    in.pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, (int64_t) N * 4);
+    in.mask = ggml_new_tensor_4d(c, GGML_TYPE_F16, n_kv, 1, 1, N);
+    in.kv_idx = ggml_new_tensor_1d(c, GGML_TYPE_I64, N);
+    for (ggml_tensor* t : {in.tok, in.pos, in.mask, in.kv_idx}) ggml_set_input(t);
+    std::vector<ggml_tensor*> feats;
+    ggml_tensor* x = ggml_get_rows(c, m.tok_embd, in.tok);
+    x = trunk_layers(m, c, b.gf, in, x, N, n_kv, 1, feats);
+    ggml_tensor* hn = rms(c, x, m.out_norm, m.hp.eps);
+    head_outputs(c, b.gf, b, ggml_mul_mat(c, m.output, hn), N, want_logits, false);
+    G.alloc(4, &b);
     return b;
 }
 
@@ -2033,6 +2175,128 @@ struct Engine {
         po.ms = ms_since(t0);
         return po;
     }
+
+    // --batch N: the request slots.  A slot is admitted after its prompt was read on the trunk's own state (BGEN:
+    // the prompt and its first token as a GEN 1), which is then copied into the slot; from there every step feeds
+    // each active slot's next token in one graph (batch_graph), without drafts.
+    struct Slot {
+        bool active = false, stop = false;
+        int64_t len = 0;                 // the cells the slot's cache holds
+        int32_t pos = 0;                 // the position of the token fed next
+        int32_t t = 0;                   // the token fed next (produced, not in the cache yet)
+        int64_t produced = 0, max_new = 0;
+        bool greedy = true;
+        Sampling s;
+        Sampler smp;
+        std::vector<int32_t> hist;
+        Clock::time_point t0;
+    };
+    std::vector<Slot> slots;
+    bool slots_busy() const {
+        for (const Slot& x : slots)
+            if (x.active) return true;
+        return false;
+    }
+    // the trunk's state after the prompt just read (cells 0..cache.size()-1, the live conv rows and SSM state) into
+    // slot b
+    void copy_to_slot(int b) {
+        const Hp& h = m.hp;
+        const int64_t len = (int64_t) cache.size();
+        Built cp;
+        cp.ctx = graph_ctx();
+        cp.gf = ggml_new_graph_custom(cp.ctx, GRAPH_NODES, false);
+        ggml_context* c = cp.ctx;
+        for (int il = 0; il < h.n_layer; ++il) {
+            Layer& l = m.L[il];
+            if (l.k_slot) {
+                for (auto [src, dst] : {std::pair{l.k_cache, l.k_slot}, std::pair{l.v_cache, l.v_slot}})
+                    ggml_build_forward_expand(cp.gf, ggml_cpy(c, ggml_view_2d(c, src, h.kv_dim(), len, src->nb[1], 0),
+                                                              ggml_view_2d(c, dst, h.kv_dim(), len, dst->nb[1],
+                                                                           (size_t) b * dst->nb[2])));
+            } else if (l.sconv) {
+                const int64_t C = h.conv_ch();
+                ggml_tensor* src = ggml_transpose(c, ggml_view_2d(c, l.conv, C, 3, l.conv->nb[1],
+                                                                  (size_t) m.conv_off * l.conv->nb[1]));
+                ggml_build_forward_expand(cp.gf, ggml_cpy(c, src, ggml_view_2d(c, l.sconv, 3, C, l.sconv->nb[1],
+                                                                               (size_t) b * l.sconv->nb[2])));
+                ggml_build_forward_expand(cp.gf, ggml_cpy(c, ggml_view_1d(c, l.ssm, h.ssm_d(), (size_t) m.ssm_slot * l.ssm->nb[1]),
+                                                          ggml_view_1d(c, l.sssm, h.ssm_d(), (size_t) b * l.sssm->nb[1])));
+            }
+        }
+        cp.sched = ggml_backend_sched_new(m.bk.data(), nullptr, (int) m.bk.size(), GRAPH_NODES, false, false);
+        if (!ggml_backend_sched_alloc_graph(cp.sched, cp.gf)) die("cannot allocate the slot copy graph");
+        if (ggml_backend_sched_graph_compute(cp.sched, cp.gf) != GGML_STATUS_SUCCESS) die("the slot copy failed");
+    }
+    void slot_done(int i, const char* fin) {
+        Slot& x = slots[(size_t) i];
+        std::printf("BDONE %d %lld %s %.1f\n", i, (long long) x.produced, fin, ms_since(x.t0));
+        x.active = x.stop = false;
+    }
+    // one step of every active slot: BT <slot> <id> for each, BDONE <slot> <produced> <finish> <ms> for those that end
+    std::vector<int32_t> b_am;
+    std::vector<float> b_lg;
+    void batch_step() {
+        const int N = m.o.batch, V = m.hp.n_vocab;
+        const int64_t SC = m.o.batch_ctx;
+        bool any = false, greedy = true;
+        int64_t top = 1;
+        for (int i = 0; i < N; ++i) {
+            Slot& x = slots[(size_t) i];
+            if (!x.active) continue;
+            if (x.stop) { slot_done(i, "cancel"); continue; }
+            any = true;
+            greedy = greedy && x.greedy;
+            top = std::max(top, x.len + 1);
+        }
+        if (!any) { std::fflush(stdout); return; }
+        const auto tp = Clock::now();
+        const int n_kv = pad_kv(top, SC);
+        Built& b = batch_graph(m, G, n_kv, !greedy);
+        std::vector<int32_t> tok(N, 0), pos((size_t) N * 4, 0);
+        std::vector<int64_t> idx(N);
+        const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> mask((size_t) n_kv * N, ninf);
+        for (int i = 0; i < N; ++i) {
+            const Slot& x = slots[(size_t) i];
+            ggml_fp16_t* row = mask.data() + (size_t) i * n_kv;
+            if (x.active) {
+                tok[i] = x.t;
+                pos[i] = pos[N + i] = pos[2 * N + i] = x.pos;
+                idx[i] = (int64_t) i * SC + x.len;
+                for (int64_t j = 0; j <= x.len; ++j) row[j] = zero;
+            } else {   // an idle slot's row: its own last cell, attending to its first
+                idx[i] = (int64_t) i * SC + SC - 1;
+                row[0] = zero;
+            }
+        }
+        ggml_backend_tensor_set(b.in.tok, tok.data(), 0, tok.size() * 4);
+        ggml_backend_tensor_set(b.in.pos, pos.data(), 0, pos.size() * 4);
+        ggml_backend_tensor_set(b.in.kv_idx, idx.data(), 0, idx.size() * 8);
+        ggml_backend_tensor_set(b.in.mask, mask.data(), 0, mask.size() * 2);
+        if (ggml_backend_sched_graph_compute(b.sched, b.gf) != GGML_STATUS_SUCCESS) die("the batch graph failed");
+        b_am.resize(N);
+        ggml_backend_tensor_get(b.argmax, b_am.data(), 0, (size_t) N * 4);
+        if (!greedy) {
+            b_lg.resize((size_t) N * V);
+            ggml_backend_tensor_get(b.logits, b_lg.data(), 0, b_lg.size() * 4);
+        }
+        prof_add("batch", tp);
+        for (int i = 0; i < N; ++i) {
+            Slot& x = slots[(size_t) i];
+            if (!x.active) continue;
+            ++x.len;
+            ++x.pos;
+            const int32_t y = x.greedy ? b_am[i] : x.smp.sample(b_lg.data() + (size_t) i * V, V, x.s, x.hist);
+            x.hist.push_back(y);
+            x.t = y;
+            ++x.produced;
+            std::printf("BT %d %d\n", i, (int) y);
+            if (std::find(m.o.eos.begin(), m.o.eos.end(), y) != m.o.eos.end()) slot_done(i, "stop");
+            else if (x.produced >= x.max_new || x.len + 1 >= SC) slot_done(i, "length");
+            else if (x.stop) slot_done(i, "cancel");
+        }
+        std::fflush(stdout);
+    }
 };
 
 // ---------------------------------------------------------------------------------------------------------------- decode
@@ -2270,6 +2534,13 @@ struct LineQueue {
         closed = true;
         cv.notify_one();
     }
+    bool try_pop(std::string& s) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (q.empty()) return false;
+        s = q.front();
+        q.pop_front();
+        return true;
+    }
     bool pop(std::string& s) {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return closed || !q.empty(); });
@@ -2434,13 +2705,47 @@ int serve(Engine& E) {
     std::thread rd([&] { lq.run(); });
     rd.detach();
     const Model& m = E.m;
-    std::printf("INFO engine=%s model=qwen35 context=%lld kv=%s mtp=%d dflash=%d\n", ALMOND_VERSION,
-                (long long) m.o.max_ctx, ggml_type_name(m.o.kv_type), m.o.mtp, m.df ? m.o.dflash_n : 0);
+    std::printf("INFO engine=%s model=qwen35 context=%lld kv=%s mtp=%d dflash=%d%s\n", ALMOND_VERSION,
+                (long long) m.o.max_ctx, ggml_type_name(m.o.kv_type), m.o.mtp, m.df ? m.o.dflash_n : 0,
+                m.o.batch > 1 ? (" batch_slots=" + std::to_string(m.o.batch)).c_str() : "");
+    E.slots.resize((size_t) std::max(0, m.o.batch));
     std::printf("READY %lld stop\n", (long long) m.o.max_ctx);
     std::fflush(stdout);
     std::string line;
-    while (lq.pop(line)) {
+    for (;;) {
+        // --batch: while a slot decodes, a line waiting is taken between steps; otherwise the next step runs
+        if (E.slots_busy()) {
+            if (!lq.try_pop(line)) {
+                E.batch_step();
+                continue;
+            }
+        } else if (!lq.pop(line)) {
+            break;
+        }
         if (line.empty()) continue;
+        if (line.rfind("BSTOP ", 0) == 0) {   // BSTOP <slot>: it ends (BDONE ... cancel) at the next step
+            const int b = std::atoi(line.c_str() + 6);
+            if (b >= 0 && b < (int) E.slots.size() && E.slots[(size_t) b].active) E.slots[(size_t) b].stop = true;
+            continue;
+        }
+        if (line.rfind("BYIELD ", 0) == 0 || line.rfind("BCO ", 0) == 0) continue;   // not used by this engine
+        int admit = -1;            // BGEN <slot> <max_new> ...: read as a GEN 1, then on in that slot
+        int64_t admit_max = 0;
+        if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+            const bool bimg = line.rfind("BGENI ", 0) == 0;
+            char* e1 = nullptr;
+            const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
+            char* e2 = nullptr;
+            const long long mn = std::strtoll(e1, &e2, 10);
+            if (b < 0 || b >= (long) E.slots.size() || E.slots[(size_t) b].active || mn < 1 || e2 == e1) {
+                std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", m.o.batch);
+                std::fflush(stdout);
+                continue;
+            }
+            admit = (int) b;
+            admit_max = mn;
+            line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
+        }
         if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
             const bool save = line[0] == 'S';
             std::printf("%s\n", E.session(save, line.substr(save ? 5 : 8)).c_str());
@@ -2456,6 +2761,11 @@ int serve(Engine& E) {
         // VLEND / VRECLAIM (between requests, as the GLM engine): the on-demand image encoder starts on card 0 in the
         // FFN memory of the last layers ("VLENT <bytes>") and has ended ("VRECLAIMED", or ERR: the server asks again)
         Model& mm = const_cast<Model&>(E.m);
+        if (line == "VLEND" && E.slots_busy()) {
+            std::printf("ERR the batch slots are decoding\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "VLEND") {
             const char* e = std::getenv("ALMOND_VISION_LEND_MB");
             if (!e) e = std::getenv("ALMOND_GLM_VISION_LEND_MB");
@@ -2543,6 +2853,7 @@ int serve(Engine& E) {
         }
         if (lq.stop) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %lld\n", ids.size(), po.ms, (long long) po.reused);
+            if (admit >= 0) std::printf("BADM %d 0\n", admit);
             std::fflush(stdout);
             continue;
         }
@@ -2562,6 +2873,33 @@ int serve(Engine& E) {
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %lld\n", (long long) gr.produced, ids.size(), po.ms, gr.ms,
                     gr.finish.c_str(), (long long) E.drafts_accepted, (long long) E.drafts_offered,
                     (long long) po.reused);
+        if (admit >= 0) {   // BADM <slot> <1: it continues in the slot | 0: done>
+            const bool eos = std::find(m.o.eos.begin(), m.o.eos.end(), first) != m.o.eos.end();
+            bool cont = !lq.stop && gr.produced == 1 && gr.finish == "length" && admit_max > 1 && !eos;
+            if (cont && (int64_t) E.cache.size() + 2 > m.o.batch_ctx) {
+                std::fprintf(stderr, "qwen35: --batch: the prompt (%zu tokens) does not fit a slot (--batch-ctx %lld): "
+                                     "it ends after its first token\n", E.cache.size(), (long long) m.o.batch_ctx);
+                cont = false;
+            }
+            if (cont) {
+                E.copy_to_slot(admit);
+                Engine::Slot& x = E.slots[(size_t) admit];
+                x.active = true;
+                x.stop = false;
+                x.len = (int64_t) E.cache.size();
+                x.pos = E.next_p;
+                x.t = first;
+                x.produced = 1;
+                x.max_new = admit_max;
+                x.s = s;
+                x.greedy = greedy;
+                if (s.seed) x.smp.rng.seed(s.seed + 1);
+                x.hist = E.cache;
+                x.hist.push_back(first);
+                x.t0 = Clock::now();
+            }
+            std::printf("BADM %d %d\n", admit, cont ? 1 : 0);
+        }
         std::fflush(stdout);
     }
     return 0;
@@ -2717,6 +3055,9 @@ int qwen35_main(int argc, char** argv) {
             else if (k != "fixed") die("--spec: auto or fixed");
         }
         else if (a == "--serve") o.serve = true;
+        else if (a == "--batch") o.batch = std::atoi(next().c_str());
+        else if (a == "--batch-ctx") o.batch_ctx = std::atoll(next().c_str());
+        else if (a == "--batch-reserve-mib") o.batch_reserve_mib = std::atoll(next().c_str());
         else if (a == "--bench") o.bench = std::atoi(next().c_str());
         else if (a == "--prompt-ids") o.prompt_ids = next();
         else if (a == "--ppl") o.ppl_file = next();
@@ -2739,6 +3080,8 @@ int qwen35_main(int argc, char** argv) {
     }
     load(E.m);
     if (!o.dflash.empty() && o.ppl_file.empty()) load_drafter(E.m);
+    if (o.serve && o.batch > 1) alloc_slots(E.m);
+    else o.batch = 0;
     if (!o.ppl_file.empty()) return ppl(E);
     if (o.bench > 0) return bench(E);
     if (o.serve) return serve(E);

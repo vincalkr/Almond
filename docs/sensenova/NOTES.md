@@ -124,3 +124,39 @@ max(K, 16). `--bench 64` on the docs' text tokenized for SenseNova (one card, q8
 read: 8K 1,672 / 1,786 tok/s sequential, 1,593 / 1,672 fp32 chunked, 1,725 / 1,820 bf16; 32K 1,481, 1,405 and 1,507.
 The DeltaNet scan is not what the prompt read waits on here; the bf16 kernel's +2% is within the runs' spread and its
 output differs (drafts accepted 36/81 against 37/78). Removed.
+
+## Parallel requests: `--batch N` (opt-in, measured 2026-11-28)
+
+`"parallel": N` in a qwen35 configuration (the server passes `--batch N`, the #465 path that Qwen3.8-Flash-Next
+uses) keeps N request slots. Each slot has its own attention K/V region (`--batch-ctx`, default 32768 tokens), its own
+DeltaNet conv window and SSM state, and its own position. A request goes into a slot after its prompt is read on the
+trunk's own state (BGEN: the prompt and its first token, as a GEN 1, with the prefix reuse and images as before).
+That state is then copied into the slot. From there, one graph per step feeds every slot's next token: the matrix
+products run over N columns, and attention (`ggml_flash_attn_ext` with ne3 = N) reads each slot's own cells. The
+DeltaNet ops use n_seqs = N. The slots decode without drafts (no MTP or DFlash2). A request alone still takes the solo
+path with its drafts. How many slots fit is checked against the free VRAM, keeping `--batch-reserve-mib` (2048) free,
+and the engine says the number (`INFO batch_slots=N`). It is not available with `--tp`. A prompt longer than
+`--batch-ctx` in a slot ends after its first token. Without `--batch` (or with 1), the engine runs exactly as before.
+The same 4 prompts at temperature 0, 256 tokens, gave the same text, byte for byte, from the old and the new build.
+
+SenseNova Q8_0, one card, q8_0 KV, 256K, MTP 3 + DFlash2 `--spec auto`, through the server. Four short prompts (code,
+prose, a list, a translation), temperature 0, at most 256 tokens each (909 tokens in all):
+
+| run | per request decode | aggregate |
+|---|---|---|
+| one at a time (no `parallel`, drafts on) | 50-91 tok/s | 65.3 tok/s |
+| one at a time, drafts off (`--mtp 0`) | 39.5-40.7 tok/s | 38.8 tok/s |
+| `"parallel": 2`, `--batch-ctx 32768` (2.03 GiB), two at a time | 34.5-35.7 tok/s | 59.0 tok/s |
+| `"parallel": 4`, `--batch-ctx 16384` (2.20 GiB), four at once | 31.5-33.7 tok/s | 106.0 tok/s |
+
+With four at once the total is 62% higher than a queue with drafts. With two it is 10% lower: a step for N rows costs
+little more than one row (40 -> 35 -> 33 tok/s per row for 1, 2 and 4), but each slot loses its drafts. The time to
+the first token grows to 0.4-1.2 s, since prompts are read one after another while the other slots wait. Not set in
+`local/sensenova-local.json`: it stays opt-in.
+
+Quality: slot 1 (prose) and, with two slots, slot 3 gave the same text as the same request run alone without drafts.
+The others leave it at one token: code at char 618 of 946, the list at 346 of 1289, the translation at 307 of 562 ("a
+giovedì" / "al giovedì"). The solo path with drafts leaves the solo path without drafts at the same places (346, 307,
+618) or close to them. These are near-tied tokens, where the products' rounding (one column, N columns, a verify
+window) decides, not a state error.
+Qwen3.8-27B (`src/qwen35` too) was not measured with `--batch`.
