@@ -42,10 +42,12 @@ INK=$M/inkling2-mini
 HY4_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq2ah/Hy4-flash-IQ2_AH-0000$i-of-00002.gguf"; done)
 HY4X_REPO=Xylolabs/Hy4-flash-GGUF
 HY4X_SHARDS=$(for i in 1 2; do echo "$M/hy4-q4m-e4/Hy4-flash-Q4M-E4-0000$i-of-00002.gguf"; done)
+HY4M_REPO=peasantsmith/Hy4-Flash-Maya-GGUF
+HY4M_SHARDS=$(for i in 1 2; do echo "$M/hy4-maya-s/Hy4-Flash-Maya-S-IQ2_S-0000$i-of-00002.gguf"; done)
 HY4X3_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq3m-e4/Hy4-flash-IQ3_M-E4-0000$i-of-00002.gguf"; done)
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
+       qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4 hy4-maya-s
        inkling inkling-q8 inkling-dspark inkling-vision)
 desc() {
     case $1 in
@@ -64,6 +66,7 @@ desc() {
         sensenova)           echo "SenseNova-Loop-9B dense looped (32 layers, 56 runs), Q8_0 + MTP + DFlash2 drafter, one card  10.8 GB";;
         hy4)                 echo "Hy4-flash IQ2-AH (Tencent/AngelSlim): experts IQ2_XXS, Engram FP8 table         135 GB";;
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
+        hy4-maya-s)          echo "Hy4-flash Maya-S (peasantsmith): experts IQ2_XXS/IQ3_XXS, Engram FP8; MTP from hy4 116 GB";;
         hy4-iq3m-e4)         echo "Hy4-flash IQ3_M-E4 (Xylolabs): experts IQ3_M, Engram IQ4_NL; MTP from hy4        108 GB";;
         hy4-q4m-e4)          echo "Hy4-flash Q4M-E4 (Xylolabs): experts Q4_K/Q6_K, Engram IQ4_NL; MTP from hy4    134 GB";;
         inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
@@ -89,6 +92,7 @@ files() {   # the files that make the item present
         sensenova)           echo "$SN/SenseNova-Loop-9B-Q8_0.gguf"; echo "$SN/tokenizer"; echo "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf";;
         hy4)                 echo "$HY4_SHARDS";;
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
+        hy4-maya-s)          echo "$HY4M_SHARDS";;
         hy4-iq3m-e4)         echo "$HY4X3_SHARDS";;
         hy4-q4m-e4)          echo "$HY4X_SHARDS";;
         inkling)             echo "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"; echo "$INK/tokenizer";;
@@ -173,6 +177,7 @@ fetch() {
                              gio trash "$M/sensenova-loop-9b-dflash2-hf" && echo "the 1.9 GB of BF16 weights went to the trash";;
         hy4)                 for f in $HY4_SHARDS; do get $HY4_REPO "$(basename "$f")" "$f"; done;;
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
+        hy4-maya-s)          for f in $HY4M_SHARDS; do get $HY4M_REPO "Maya-S/$(basename "$f")" "$f"; done;;   # --mtp-from needs hy4's shard 1
         hy4-iq3m-e4)         for f in $HY4X3_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done;;   # --mtp-from needs hy4's shard 1
         hy4-q4m-e4)          for f in $HY4X_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done;;   # --mtp-from needs hy4's shard 1
         inkling)             get $INK_UD_REPO Inkling-2-Mini-UD-Q4_K_XL.gguf "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"
@@ -206,6 +211,7 @@ fit() {   # why an item does not fit this machine, or nothing
         qwen)                cards=2; ram=100;;   # 63.5 GiB of experts, up to 56 GiB of them in RAM
         hy4)                 cards=2; ram=120;;   # 126 GB of weights; the 59 GiB Engram table read from the SSD or RAM
         hy4-vision)          cards=2; ram=120;;
+        hy4-maya-s)          cards=2; ram=120;;
         hy4-iq3m-e4)         cards=2; ram=120;;
         hy4-q4m-e4)          cards=2; ram=120;;   # 98 GB of weights besides the 33 GiB IQ4_NL Engram table
         inkling-q8)          cards=2;;            # 27.8 GB of weights

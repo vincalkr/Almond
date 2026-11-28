@@ -880,6 +880,9 @@ repo text 34.28 / 47.89 against 33.27 / 43.28 (2K / 8K chunks), which on this mo
 Its lower KL from BF16 (Xylolabs: 0.233 against 0.733) is not confirmed here (no reference run); the default stays
 IQ2_AH (docs/hy4/GGUF_NOTES.md, "Xylolabs' Q4M-E4"). Its `IQ3_M-E4` (108 GB, `local/hy4-iq3m-e4-local.json`): prompt 16K
 ~400 tok/s, decode with MTP 17.7 tok/s (-18%), perplexity 37.87 / 56.14, higher than both; not the default either.
+peasantsmith's Maya-S (`Hy4-Flash-Maya-S-IQ2_S`, 116 GB, `local/hy4-maya-s-local.json`, MTP from IQ2_AH): prompt 16K
+~555 tok/s (+18%), decode with MTP 25.3 tok/s (+18%), perplexity 29.39 / 38.51 against 33.26 / 43.35, better on both;
+opt-in until checked further (docs/hy4/GGUF_NOTES.md, "Maya-S").
 
 ## Inkling 2 Mini (Unsloth UD-Q4_K_XL, `almond-inkling`, 2026-11-23)
 
