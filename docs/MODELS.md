@@ -878,7 +878,8 @@ Xylolabs' `Hy4-flash-Q4M-E4` (experts Q4_K/Q6_K, Engram IQ4_NL, no MTP block: `-
 284 against 457 tok/s, decode with MTP 14.0 against 21.8 tok/s, without 12.4-12.5 against 17.8; perplexity on 16K of
 repo text 34.28 / 47.89 against 33.27 / 43.28 (2K / 8K chunks), which on this model does not rank closeness to BF16.
 Its lower KL from BF16 (Xylolabs: 0.233 against 0.733) is not confirmed here (no reference run); the default stays
-IQ2_AH (docs/hy4/GGUF_NOTES.md, "Xylolabs' Q4M-E4").
+IQ2_AH (docs/hy4/GGUF_NOTES.md, "Xylolabs' Q4M-E4"). Its `IQ3_M-E4` (108 GB, `local/hy4-iq3m-e4-local.json`): prompt 16K
+~400 tok/s, decode with MTP 17.7 tok/s (-18%), perplexity 37.87 / 56.14, higher than both; not the default either.
 
 ## Inkling 2 Mini (Unsloth UD-Q4_K_XL, `almond-inkling`, 2026-11-23)
 

@@ -1067,6 +1067,27 @@ Recommendation: keep `local/hy4-local.json` (IQ2_AH) the default. Q4M-E4 costs a
 gain that is reported but not measured here; it stays available as `local/hy4-q4m-e4-local.json`. A reference run (a
 BF16 or Q8_0 file on a disk with room, `--ppl-save` then `--ppl-ref` for both) is what would decide it.
 
+### IQ3_M-E4, the same runs (2026-11-28)
+
+`Hy4-flash-IQ3_M-E4` (108 GB, `local/fetch.sh hy4-iq3m-e4`, `local/hy4-iq3m-e4-local.json`, router entry
+`hy4-flash-iq3m-e4`; Q4M-E4 deleted to make room), `BFILE=... bash local/hy4-q4m-e4-measure.sh`, alternated with
+IQ2_AH:
+
+| | IQ2_AH | IQ3_M-E4 |
+| --- | ---: | ---: |
+| experts in VRAM at 256K | 27-28 of 42 layers | 23 |
+| perplexity, 16K of repo text, 2,048 / 8,192-token chunks | 33.29 / 43.20 | 37.87 / 56.14 |
+| KL from IQ2_AH, top-1 agreement, 2,048 / 8,192 | | 0.628 / 0.702, 70.4% / 70.7% |
+| prompt, 16,384 tokens at 256K | 444 / 470 / 433 / 457 tok/s | 399 / 402 / 396 / 403 tok/s |
+| decode, 500 greedy tokens, MTP | 21.92 / 21.04 tok/s (1.78 / 1.74 a round) | 17.67 / 17.72 tok/s (1.74 / 1.74) |
+| decode, no MTP | 16.86 / 17.76 tok/s | 14.13 / 14.55 tok/s |
+
+Speed: prompt -12%, decode -18% with MTP and -17% without - half of Q4M-E4's loss. Perplexity on our text is higher
+than both IQ2_AH and Q4M-E4 (+14% / +30%), the opposite of Xylolabs' ordering (WikiText-2 KL from BF16 0.403, between
+Q4M-E4's 0.233 and IQ2_AH's 0.733; their WikiText-2 perplexity 31.87 against BF16's 27.97, also the highest of the
+three). Without a BF16 reference this does not show which file is closer to the original weights, but nothing here
+supports switching: the default stays IQ2_AH.
+
 ## What is not here
 
 Video: Almond's server takes no video input for any model, so the template's video markers are not reached. The CPU path's numbers above are from before the
