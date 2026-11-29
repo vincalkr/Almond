@@ -9,6 +9,8 @@ system prompt and the engine's conversation cache stay what they were.
   memory      notes kept between conversations, one file per working directory (local/agent-memory/)
   python      a Python interpreter that keeps its variables from call to call
   subagent    a task done in a separate conversation of its own; only its final answer comes back
+  search_docs the passages of the folders indexed with /index that share the most words with a query (BM25,
+              doc_index.py)
 
 Also here: the files' checkpoints (/revert puts back the files the agent changed in the last turn), and the project
 instructions (--agents-md: AGENTS.md or CLAUDE.md from the working directory up to the repository's root, in the
@@ -28,7 +30,7 @@ from pathlib import Path
 
 cli = None          # almond_cli (say, colors, _tool, diff_text, read_image, TOOL_OUT), set by it
 
-EXTRA_NAMES = ("grep", "glob", "edit_files", "git", "view_image", "memory", "python", "subagent")
+EXTRA_NAMES = ("grep", "glob", "edit_files", "git", "view_image", "memory", "python", "subagent", "search_docs")
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox",
              "build", "dist", "target", ".cache"}
 GIT_READ = ("status", "diff", "log", "show", "blame", "branch", "ls-files", "grep", "rev-parse", "describe",
@@ -88,7 +90,41 @@ def tool_list(names) -> list:
                      "answer: your context keeps the result, not the reading. Write the task with everything it needs "
                      "(it does not see this conversation) and say what the answer must contain.",
                      task={"type": "string"}))
+    if "search_docs" in names:
+        out.append(t("search_docs", "Search the user's indexed documents (the folders they indexed with /index) for "
+                     "the passages that share the most words with the query; each with its file, first line and "
+                     "text. It matches words, not meanings: use the words the documents would use, try synonyms "
+                     "in another call, and read the file around a passage with read_file before relying on it.",
+                     query={"type": "string"},
+                     k={"type": "integer", "description": "how many passages (8, at most 30)", "optional": True},
+                     under={"type": "string", "description": "only files under this folder", "optional": True}))
     return out
+
+
+_INDEX = None
+
+
+def doc_index():
+    """local/doc-index.sqlite, opened at its first use."""
+    global _INDEX
+    if _INDEX is None:
+        import doc_index as D
+        _INDEX = D.Index(cli.ROOT / "local" / "doc-index.sqlite")
+    return _INDEX
+
+
+def search_docs(query: str, k=8, under=None) -> str:
+    idx = doc_index()
+    if not idx.roots():
+        return "no folder is indexed yet: the user indexes one with /index DIR"
+    rows = idx.search(str(query), k or 8, under)
+    if not rows:
+        return f"no passage shares a word with {query!r} (indexed: {', '.join(r for r, _, _ in idx.roots())})"
+    out = []
+    for i, r in enumerate(rows, 1):
+        text = r["text"] if len(r["text"]) <= 1600 else r["text"][:1600] + " [...]"
+        out.append(f"[{i}] {r['path']}:{r['line']}\n{text}")
+    return "\n\n".join(out)
 
 
 # ---- grep / glob
@@ -113,12 +149,15 @@ def grep(root: Path, base: Path, pattern: str, glob_pat=None, ignore_case=False,
         cmd += ["-i"] if ignore_case else []
         cmd += ["-C", str(context)] if context else []
         cmd += ["-g", glob_pat] if glob_pat else []
-        cmd += ["-e", pattern] + ([] if root == base else
-                                  ["--", os.path.relpath(root, base) if base in root.parents else str(root)])
-        r = subprocess.run(cmd, cwd=base, capture_output=True, text=True, errors="replace", timeout=120)
+        # always a path: without one ripgrep reads its standard input whenever that is not a terminal (a pipe, a
+        # bot's service), and waited there until the timeout
+        cmd += ["-e", pattern, "--", "." if root == base else
+                os.path.relpath(root, base) if base in root.parents else str(root)]
+        r = subprocess.run(cmd, cwd=base, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace", timeout=120)
         if r.returncode == 2 and not r.stdout:
             return f"error: {r.stderr.strip()}"
-        lines = r.stdout.splitlines()
+        lines = [x[2:] if x.startswith("./") else x for x in r.stdout.splitlines()]
     else:
         try:
             rx = re.compile(pattern, re.I if ignore_case else 0)
@@ -195,6 +234,7 @@ def git(base: Path, args: str) -> str:
                             for a in argv[1:]))):
         return f"error: git {sub} here only lists; changes go through run_command"
     r = subprocess.run(["git", "--no-pager", "-c", "color.ui=never", "-c", "core.pager=cat", *argv], cwd=base,
+                       stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, errors="replace", timeout=120,
                        env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0"))
     return (r.stdout + r.stderr).rstrip() + f"\n[exit code {r.returncode}]"

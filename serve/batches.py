@@ -220,6 +220,13 @@ class Batches:
         b["status"] = status
         b[{"completed": "completed_at", "cancelled": "cancelled_at", "failed": "failed_at"}[status]] = now
         self._save(b)
+        try:
+            import almond_notify                # tools/ (ALMOND_NOTIFY: Telegram / desktop)
+            c = b["request_counts"]
+            almond_notify.send(f"Almond: batch {status}", f"{b['id']}: {c['completed']} of {c['total']} answered, "
+                               f"{c['failed']} failed")
+        except ImportError:
+            pass
 
     def _loop(self):
         while not self.stopping:

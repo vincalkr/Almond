@@ -22,6 +22,9 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
 
   /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /read FILE  /system TEXT  /ctx  /status
   /image [FILE]      an image sent with the next message (no FILE: the clipboard's), to a -vision model
+  /index [DIR|drop DIR]
+                     a folder's text files and PDFs in local/doc-index.sqlite (BM25: words, not meanings; again:
+                     only the files that changed); the agent searches it with search_docs (/tools search_docs)
   /say [TEXT]        the last answer (or TEXT) spoken by Piper (local/fetch.sh tts), code and Markdown left out
   /audio [lang=it] FILE
                      an audio or video file transcribed by whisper.cpp (here on the CPU when models/whisper has its
@@ -315,6 +318,8 @@ def strip_ansi(t: str) -> str:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import launch  # noqa: E402  (./almond serve)
 import agent_extra as AX  # noqa: E402  (the agent's optional tools: --tools)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import almond_notify  # noqa: E402  (ALMOND_NOTIFY: Telegram / desktop when something long ends)
 LOGO = launch.LOGO   # the header, the same at a server's start
 
 HISTORY = Path.home() / ".almond_history"
@@ -331,6 +336,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("think", "[LEVEL]", "the thinking level"), ("nothink", "", "the lowest thinking level"),
     ("set", "[KEY VALUE]", "sampling"), ("system", "TEXT", "the system prompt"),
     ("read", "FILE", "a file sent with your next message"),
+    ("index", "[DIR|drop DIR]", "a folder in the local document index (the agent's search_docs)"),
     ("say", "[TEXT]", "the last answer (or TEXT) spoken aloud (Piper)"),
     ("audio", "[lang=it] FILE", "an audio file transcribed (whisper.cpp), the text sent with your next message"),
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
@@ -1042,6 +1048,9 @@ class Jobs:
     def _wait(self, j: dict):
         j["p"].wait()
         j["t1"] = time.time()
+        if not j["stopped"]:
+            almond_notify.send(f"Almond: job {j['id']} ended (exit code {j['p'].returncode}, "
+                               f"{fmt_secs(j['t1'] - j['t0'])})", j["cmd"][:300])
         with self.lock:
             if not j["stopped"]:                # one stopped by the model or the user: it knows already
                 self.done.append(j)
@@ -1737,6 +1746,9 @@ class Agent:
             return "denied by the user"
         return AX.glob_files(p, self.root, str(pattern))
 
+    def t_search_docs(self, query, k=8, under=None):
+        return AX.search_docs(query, k, under)
+
     def t_git(self, args):
         return AX.git(self.root, str(args))
 
@@ -2154,6 +2166,18 @@ class Chat:
 
     # ---- one turn
     def ask(self, text: str, out=None, images: list | None = None) -> bool:
+        t0, n = time.time(), len(self.messages)
+        try:
+            return self._ask(text, out, images)
+        finally:
+            took = time.time() - t0
+            if self.agent and took >= almond_notify.after_s() and almond_notify.channels():
+                answer = next((text_of(m.get("content")) for m in reversed(self.messages[n:])
+                               if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")
+                almond_notify.send(f"Almond: {self.model['id'] if self.model else 'the agent'} answered "
+                                   f"after {fmt_secs(took)}", answer.strip()[:600] or "(no answer)")
+
+    def _ask(self, text: str, out=None, images: list | None = None) -> bool:
         self.begin_turn(text)
         if self.plan and self.agent:
             self.agent.plan = True
@@ -2851,6 +2875,30 @@ class Chat:
                 return True
             self.pending = f"{arg}:\n```\n{text}\n```\n"
             say(f"{DIM}{arg}: {len(text)} characters, sent with your next message{RESET}")
+        elif cmd == "index":
+            idx = AX.doc_index()
+            words = arg.split(maxsplit=1)
+            if words[:1] == ["drop"] and len(words) == 2:
+                n = idx.drop(Path(os.path.expanduser(words[1])))
+                say(f"{DIM}{words[1]}: {n} files left out of the index{RESET}")
+            elif arg:
+                d = Path(os.path.expanduser(arg)).resolve()
+                if not d.is_dir():
+                    say(f"{RED}no folder {d}{RESET}")
+                    return True
+                t0 = time.time()
+                say(f"{DIM}indexing {d} ...{RESET}")
+                r = idx.add(d, progress=lambda n: say(f"{DIM}  {n} files read ...{RESET}"))
+                say(f"{DIM}{d}: {r['files']} files in the index ({r['read']} read, {r['unchanged']} unchanged, "
+                    f"{r['removed']} gone) in {time.time() - t0:.1f} s{RESET}")
+                if "search_docs" not in (self.agent.extra if self.agent else self.extra):
+                    say(f"{DIM}the agent searches it with search_docs: /tools search_docs (and /agent on){RESET}")
+            else:
+                roots = idx.roots()
+                for r, n, t in roots:
+                    say(f"  {r}  {DIM}{n} files, indexed {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}{RESET}")
+                if not roots:
+                    say(f"{DIM}nothing indexed: /index DIR{RESET}")
         elif cmd == "say":
             last = arg or next((text_of(m.get("content")) for m in reversed(self.messages)
                                 if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")

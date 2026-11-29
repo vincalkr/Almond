@@ -75,6 +75,7 @@ build-vision-cuda12.bat
 /local/engram/
 /local/prompts/
 /local/agent-memory/
+/local/doc-index.sqlite
 /local/*.bin
 !/local/rank.bin
 /local/*.ids

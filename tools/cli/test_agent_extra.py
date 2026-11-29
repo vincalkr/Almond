@@ -125,6 +125,42 @@ class Mcp(unittest.TestCase):
                 cli.MCP.update(hub=None, tools=[], names=set())
 
 
+class DocIndex(unittest.TestCase):
+    def test_index_search_update(self):
+        import doc_index as D
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "docs").mkdir()
+            (d / "docs" / "a.md").write_text("La prenotazione del treno per Milano è il 3 dicembre.\n" * 3)
+            (d / "docs" / "b.txt").write_text("Shopping list: bread, milk.\n")
+            (d / "docs" / "c.bin").write_bytes(b"\0\1binary")
+            idx = D.Index(d / "i.sqlite")
+            self.assertEqual(idx.add(d / "docs")["files"], 2)
+            r = idx.search("prenotazioni citta milano")
+            self.assertTrue(r[0]["path"].endswith("a.md"))
+            self.assertEqual(r[0]["line"], 1)
+            self.assertEqual(idx.add(d / "docs")["unchanged"], 2)
+            (d / "docs" / "b.txt").unlink()
+            self.assertEqual(idx.add(d / "docs")["removed"], 1)
+            self.assertEqual(idx.search("bread"), [])
+            self.assertEqual(idx.drop(d / "docs"), 1)
+            self.assertEqual(idx.roots(), [])
+
+    def test_chunks_overlap(self):
+        import doc_index as D
+        text = "\n".join(f"line {i} " + "x" * 90 for i in range(100))
+        parts = list(D.Index.chunks(text))
+        self.assertGreater(len(parts), 5)
+        self.assertTrue(all(len(p) <= D.CHUNK + 200 for _, p in parts))
+        firsts = [ln for ln, _ in parts]
+        self.assertEqual(firsts, sorted(set(firsts)))       # always forward
+        self.assertIn("line 99", parts[-1][1])
+
+    def test_query_is_safe(self):
+        import doc_index as D
+        self.assertEqual(D.Index.query('a" OR x NEAR('), '"or" OR "near"')
+
+
 class Models(unittest.TestCase):
     def test_models_text(self):
         text = cli.models_text(color=False)

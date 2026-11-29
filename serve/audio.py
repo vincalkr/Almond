@@ -125,7 +125,7 @@ class Transcriber:
             if form.get("prompt"):
                 cmd += ["--prompt", form["prompt"]]
             with self.lock:                     # one at a time: it uses most of the CPU
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=MAX_SECONDS)
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_SECONDS)
             if r.returncode != 0 or not out.with_suffix(".json").is_file():
                 raise AudioError(500, f"whisper-cli failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-500:]}")
             result = json.loads(out.with_suffix(".json").read_text(encoding="utf-8", errors="replace"))
