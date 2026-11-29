@@ -10,7 +10,8 @@ Setup: a bot from @BotFather (its token), then local/telegram.json (kept out of 
 With "allowed_users" empty the bot answers anyone with their Telegram id and nothing else, so you can read yours and
 add it; with ids in it, everyone else is ignored (logged only).  Optional keys: "model" (the one to start with, as
 -m), "agent" (true: the agent's tools on from the start), "cwd" (the agent's directory, default the home), "web"
-(true: web_search / web_fetch for the agent), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
+(true: web_search / web_fetch for the agent), "voice_replies" (true: a voice message is answered with a voice
+note too, spoken by Piper: local/fetch.sh tts), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
 tools for the agent, each call asking with buttons), "url" (the router, default http://127.0.0.1:8150), "api_key".
 
 Nothing is exposed: the bot asks Telegram for updates (long polling) and talks to the router on 127.0.0.1.
@@ -274,6 +275,22 @@ class Bot:
         if not out.get("ok"):
             raise RuntimeError(f"{method}: {out.get('description')}")
 
+    def send_voice(self, chat, data: bytes) -> None:
+        """An OGG/Opus voice message (Telegram's voice notes)."""
+        boundary = "almond" + os.urandom(12).hex()
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="voice"; filename="answer.ogg"\r\n'
+                f"Content-Type: audio/ogg\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(self.url + "sendVoice", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                out = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            out = json.loads(e.read() or b"{}")
+        if not out.get("ok"):
+            raise RuntimeError(f"sendVoice: {out.get('description')}")
+
     def download(self, file_id: str) -> bytes:
         path = self.call("getFile", file_id=file_id)["file_path"]
         with urllib.request.urlopen(self.file_url + path, timeout=60) as r:
@@ -474,7 +491,16 @@ class Chat:
             self.bot.send(self.id, "🎤 (no speech heard)", quiet=True)
             return
         self.bot.send(self.id, f"🎤 {text}", quiet=True)
+        n = len(self.messages)
         self.turn((caption + "\n" if caption else "") + f"[voice message, transcribed]\n{text}")
+        if self.conf.get("voice_replies"):      # a voice note back, after the written answer
+            answer = next((A.text_of(m.get("content")) for m in reversed(self.messages[n:])
+                           if m.get("role") == "assistant" and A.text_of(m.get("content")).strip()), "")
+            if answer:
+                try:
+                    self.bot.send_voice(self.id, A.speak(self.api, answer, "opus"))
+                except Exception as e:          # no Piper here nor on the server: the text stays
+                    log(f"chat {self.id}: voice reply: {e}")
 
     def document(self, doc: dict, caption: str):
         """A file sent to the chat: saved in the working directory's telegram-files/, then a turn with its path; a

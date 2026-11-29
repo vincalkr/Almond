@@ -414,6 +414,23 @@ Measured on this machine (16 of 24 CPU threads, 2026-11-29): 11 s of English spe
 GB of RAM while it runs; an Italian sentence from espeak-ng detected as Italian and transcribed word for word, its
 numbers written as digits ("alle 9", "320 grammi").
 
+## Text to speech
+
+`local/fetch.sh tts` installs Piper (piper-tts 1.8.0, GPL-3.0: in its own environment `third_party/piper-venv`, run
+as a separate program) and the Italian voice it_IT-paola-medium (63 MB, CC0, `models/piper/`). The 2023 Piper
+binary on GitHub cannot read this voice (its phoneme map needs Piper 1.5 or later). Then:
+
+- `./almond serve --tts` (or `"tts_voice"` in a configuration, `--tts-voice FILE`): OpenAI's `POST /v1/audio/speech`
+  (`input`, `voice` - a Piper voice's name in the same folder, any other name the default -, `response_format` mp3 /
+  opus / wav / flac / aac / pcm, `speed` 0.25-4), on the CPU (`serve/speech.py`). Code blocks, Markdown marks and
+  addresses are not read aloud. Off by default.
+- `/say [TEXT]` in the chat: the last answer (or TEXT) spoken, through paplay, aplay or ffplay.
+- Telegram, with `"voice_replies": true` in `local/telegram.json`: a voice message is answered with the text and a
+  voice note.
+
+Measured on this machine (2026-11-29): an Italian sentence of 4.0 s spoken in 0.40 s with 240 MB of RAM; whisper
+large-v3-turbo transcribed it back word for word (`serve/test_speech.py` checks the same round trip).
+
 ## Conversations
 
 DeepSeek's engine keeps every conversation a request does not continue in a 4 GiB pool of pinned RAM
