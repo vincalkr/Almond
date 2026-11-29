@@ -2144,7 +2144,7 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
         try { P.mmodel = std::make_unique<GgufModel>(GgufModel::open(o.mtp_from)); }
         catch (const std::exception & e) { err = e.what(); return false; }
         Hy4Geometry M;
-        if (!(err = hy4_read_geometry(*P.mmodel, M)).empty()) { err = "--mtp-from: " + err; return false; }
+        if (!(err = hy4_read_geometry(*P.mmodel, M, true)).empty()) { err = "--mtp-from: " + err; return false; }
         if (M.n_nextn < 1 || M.n_layer - M.n_nextn != P.G.n_layer || M.n_embd != P.G.n_embd ||
             M.n_vocab != P.G.n_vocab || M.n_expert != P.G.n_expert ||
             !std::equal(P.G.head_count.begin(), P.G.head_count.end(), M.head_count.begin()) ||

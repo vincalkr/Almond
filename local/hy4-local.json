@@ -3,7 +3,7 @@
   "args": [
     "--hy4",
     "-m",
-    "models/hy4-iq2ah/Hy4-flash-IQ2_AH-00001-of-00002.gguf",
+    "models/hy4-maya-s/Hy4-Flash-Maya-S-IQ2_S-00001-of-00002.gguf",
     "--gpus",
     "0,1",
     "-c",
@@ -11,6 +11,8 @@
     "--engram-place",
     "auto",
     "--mtp",
+    "--mtp-from",
+    "models/hy4-mtp/Hy4-Flash-mtp-BF16.gguf",
     "--fused-hc",
     "--dense-q8",
     "--reserve-mib",

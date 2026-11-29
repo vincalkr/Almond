@@ -124,7 +124,9 @@ inline std::string f64(const GgufFile & g, const std::string & k, double & out) 
 }
 }  // namespace detail
 
-inline std::string hy4_read_geometry(const GgufModel & model, Hy4Geometry & G) {
+// mtp_only: the file read by --mtp-from, whose geometry is only checked against the main file's: the Engram token map
+// and the tokenizer may be missing there (peasantsmith's MTP block file has every hy_v4_flash key but the token map)
+inline std::string hy4_read_geometry(const GgufModel & model, Hy4Geometry & G, bool mtp_only = false) {
     const GgufFile & g = model.meta();
     const MetaValue * arch = g.get("general.architecture");
     if (!arch || arch->s != "hy_v4_flash") return "not a hy_v4_flash GGUF";
@@ -167,7 +169,8 @@ inline std::string hy4_read_geometry(const GgufModel & model, Hy4Geometry & G) {
     if (!(e = hy4_read_int_array(path, P + "ple.layer_multipliers", G.ple_mult)).empty()) return e;
     if (!(e = hy4_read_int_array(path, P + "ple.head_offsets", G.ple_offsets)).empty()) return e;
     if (!(e = hy4_read_int_array(path, P + "ple.head_vocab_sizes", G.ple_sizes)).empty()) return e;
-    if (!(e = hy4_read_int_array(path, P + "engram.token_map", G.token_map)).empty()) return e;
+    if (!(mtp_only && !g.get(P + "engram.token_map")) &&
+        !(e = hy4_read_int_array(path, P + "engram.token_map", G.token_map)).empty()) return e;
 
     if ((int64_t) G.head_count.size() != G.n_layer || (int64_t) G.swa_pattern.size() != G.n_layer ||
         (int64_t) G.idx_types.size() != G.n_layer - G.n_nextn)
@@ -176,7 +179,7 @@ inline std::string hy4_read_geometry(const GgufModel & model, Hy4Geometry & G) {
         (int64_t) G.ple_sizes.size() != (int64_t) G.ple_offsets.size() ||
         (int64_t) G.ple_mult.size() != (int64_t) G.ple_layers.size() * G.ple_ngram)
         return "PLE arrays do not match their shape";
-    if ((int64_t) G.token_map.size() != G.n_vocab) return "engram.token_map size";
+    if (!(mtp_only && G.token_map.empty()) && (int64_t) G.token_map.size() != G.n_vocab) return "engram.token_map size";
     G.n_head = G.head_count[0];
     for (int64_t h : G.head_count) if (h != G.n_head && h != G.n_head_swa) {
         if (!G.n_head_swa) G.n_head_swa = h;
@@ -184,7 +187,8 @@ inline std::string hy4_read_geometry(const GgufModel & model, Hy4Geometry & G) {
     }
     if (!G.n_head_swa) G.n_head_swa = G.n_head;
     if (G.n_dense < 1 || G.n_expert < 1 || G.n_used < 1 || G.hc < 1 || G.d_latent < 1) return "unsupported shape";
-    if (!g.get("tokenizer.ggml.bos_token_id") || !g.get("tokenizer.chat_template")) return "missing tokenizer metadata";
+    if (!mtp_only && (!g.get("tokenizer.ggml.bos_token_id") || !g.get("tokenizer.chat_template")))
+        return "missing tokenizer metadata";
     return {};
 }
 

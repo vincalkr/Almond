@@ -9,7 +9,6 @@
     {"model": "hy4"},
     {"model": "hy4", "config": "local/hy4-q4m-e4-local.json"},
     {"model": "hy4", "config": "local/hy4-iq3m-e4-local.json"},
-    {"model": "hy4", "config": "local/hy4-maya-s-local.json"},
     {"model": "inkling"},
     {"model": "inkling", "config": "local/inkling-1m-local.json"}
   ],

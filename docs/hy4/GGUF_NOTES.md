@@ -1112,6 +1112,16 @@ text); the KL above is between the two quantizations only and does not say which
 first file measured here that beats IQ2_AH on both speed and perplexity; it stays opt-in until it is checked on more
 than one document and in chat (the default is unchanged).
 
+**2026-11-29: Maya-S is the default.** `local/hy4-local.json` and `local/hy4-local-vision.json` read Maya-S (the
+router's `hy4-flash`); the separate `hy4-maya-s` configuration is gone. IQ2_AH's shards are deleted. Its MTP block is
+kept as its own file: peasantsmith publishes it in the Maya repository (`mtp/Hy4-Flash-mtp-BF16.gguf_file`, 36
+tensors, sha256 `a49e5ae4...`), and its tensors are byte for byte those of IQ2_AH's shard 1 (checked tensor by tensor against
+that shard's block). `local/fetch.sh hy4` downloads it to `models/hy4-mtp`. That file has every `hy_v4_flash.*` key
+but the Engram token map and no tokenizer keys, so the engine no longer asks the `--mtp-from` file for those two
+(`hy4_read_geometry(..., mtp_only)`): its geometry is only checked against the main file's. Through the server: a
+200-token answer at 28.8 tok/s (94 of 106 drafts accepted), and an image described correctly with the encoder (the
+vision `model` now Maya-S's shard 1).
+
 ## What is not here
 
 Video: Almond's server takes no video input for any model, so the template's video markers are not reached. The CPU path's numbers above are from before the

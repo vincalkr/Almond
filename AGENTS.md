@@ -39,8 +39,10 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one
   card, 192K, q8_0 KV, MTP 3; `-vision` with its encoder); `local/qwen27-q8-local.json` the Q8_0 on two cards, 256K (with `--tp`, tensor parallel, docs/MODELS.md) (`./almond -m qwen27-q8`). Files in `models/qwen38-27b` (docs/MODELS.md, "Qwen3.8-27B").
 - Hy4-flash: `local/hy4-local.json` (`-vision` with its encoder and `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, the experts that
-  do not fit in VRAM read from RAM, the Engram table from the SSD or RAM, `--engram-place auto`); files in
-  `models/hy4-iq2ah` with the tokenizer extracted by `tools/almond_tokenizer.py`; images with
+  do not fit in VRAM read from RAM, the Engram table from the SSD or RAM, `--engram-place auto`); since 2026-11-29
+  peasantsmith's Maya-S (`models/hy4-maya-s`, measured faster and lower perplexity than IQ2_AH, whose files are
+  deleted) with Tencent's MTP block from `models/hy4-mtp` (`--mtp-from`), the tokenizer (extracted by
+  `tools/almond_tokenizer.py`) and the image encoder in `models/hy4-iq2ah`; images with
   `build-vision-hy4/bin/almond-vision` (built against the PR's mtmd); docs/hy4/GGUF_NOTES.md.
 - Inkling 2 Mini: `local/inkling-local.json` (`./almond serve --model inkling`, `./almond -m inkling`): Unsloth's
   UD-Q4_K_XL (17.6 GB) on card 0, 256K, q8_0 KV (192K with DSpark; until 2026-11-24 128K F16, the numbers below), on Almond's own engine `build-inkling/almond-inkling-native`
