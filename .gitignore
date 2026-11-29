@@ -154,3 +154,4 @@ local/inkling-measure/
 /local/quant/work/
 *.imatrix
 /third_party/whisper.cpp/
+/third_party/piper-venv/

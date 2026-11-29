@@ -66,6 +66,7 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import batches as batch_api  # noqa: E402
 from serve import audio as audio_api  # noqa: E402
+from serve import speech as speech_api  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -2914,6 +2915,7 @@ class Service:
         self.batch_dir = None                         # --batch-dir: /v1/files and /v1/batches (off when None)
         self.batches = None                           # (serve() starts its worker: serve/batches.py)
         self.transcriber = None                       # --whisper-model: /v1/audio/* (serve/audio.py; off when None)
+        self.speaker = None                           # --tts-voice: /v1/audio/speech (serve/speech.py; off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -5124,6 +5126,24 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(data)
 
+        def _speech(self, req):
+            """serve/speech.py: text to speech with Piper on the CPU, when the server has --tts-voice."""
+            if svc.speaker is None:
+                return self._json(501, {"error": {"type": "invalid_request_error", "message":
+                                  "text to speech is off (start the server with --tts-voice FILE, \"tts_voice\" in "
+                                  "the config, or ./almond serve --tts)"}})
+            try:
+                ctype, data = svc.speaker.synth(req)
+            except speech_api.SpeechError as e:
+                return self._json(e.status, {"error": {"type": "invalid_request_error" if e.status < 500 else
+                                                       "server_error", "message": str(e)}})
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self._cors()
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def _batch_api(self, method, path, req=None):
             """serve/batches.py: OpenAI's /v1/files and /v1/batches, when the server has --batch-dir."""
             b = svc.batches
@@ -5227,6 +5247,9 @@ def make_handler(svc: Service):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/batches"):
                     self._batch_api("POST", path, req)
+                    return
+                if path == "/v1/audio/speech":
+                    self._speech(req)
                     return
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
@@ -6411,6 +6434,10 @@ def main() -> int:
                     help="enable POST /v1/audio/transcriptions and /translations with this whisper.cpp model, run on "
                          "the CPU (serve/audio.py; also \"whisper_model\" in the config, env ALMOND_WHISPER_MODEL; "
                          "default: off)")
+    ap.add_argument("--tts-voice", default=os.environ.get("ALMOND_TTS_VOICE") or None, metavar="FILE",
+                    help="enable POST /v1/audio/speech with this Piper voice (.onnx; the others in its folder by name), "
+                         "run on the CPU (serve/speech.py; also \"tts_voice\" in the config, env ALMOND_TTS_VOICE; "
+                         "default: off)")
     ap.add_argument("--whisper-cli", default=None, metavar="FILE",
                     help="whisper.cpp's whisper-cli (default third_party/whisper.cpp/build/bin/whisper-cli)")
     ap.add_argument("--describe", action="store_true",
@@ -6612,6 +6639,14 @@ def main() -> int:
         except ValueError as e:
             raise SystemExit(f"[almond] speech to text: {e} (./local/fetch.sh whisper, then ./build.sh)")
         print(f"[almond] speech to text on: {wmodel}, {svc.transcriber.threads} CPU threads", flush=True)
+    tvoice = a.tts_voice or cfg.get("tts_voice")
+    if tvoice:
+        try:
+            svc.speaker = speech_api.Speaker(ROOT / tvoice if not os.path.isabs(tvoice) else tvoice,
+                                             cfg.get("tts_python") or speech_api.default_python(ROOT))
+        except ValueError as e:
+            raise SystemExit(f"[almond] text to speech: {e} (./local/fetch.sh tts)")
+        print(f"[almond] text to speech on: {svc.speaker.describe()}", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[almond] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")

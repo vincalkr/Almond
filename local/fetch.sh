@@ -49,7 +49,7 @@ HY4X3_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq3m-e4/Hy4-flash-IQ3_M-E4-0000$i-o
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
-       inkling inkling-q8 inkling-dspark inkling-vision whisper)
+       inkling inkling-q8 inkling-dspark inkling-vision whisper tts)
 desc() {
     case $1 in
         deepseek)            echo "DeepSeek-V4.1-Flash-1017, GSQ-RCO IQ2_XXS pack + Engram IQ4_NL (ISTA-DASLab)   ~249 GB";;
@@ -74,6 +74,7 @@ desc() {
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
         inkling-vision)      echo "Inkling 2 Mini image encoder (mmproj F32, Unsloth)                               1.3 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
+        tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + Italian voice paola medium   0.3 GB";;
     esac
 }
 files() {   # the files that make the item present
@@ -100,6 +101,7 @@ files() {   # the files that make the item present
         inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
         inkling-vision)      echo "$INK/mmproj-F32.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
+        tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
     esac
 }
 state() {   # present / partial / missing (by the files being there; sizes are checked at download)
@@ -193,6 +195,12 @@ fetch() {
                                  cmake -S "$W" -B "$W/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
                                        -DWHISPER_BUILD_TESTS=OFF >/dev/null
                                  cmake --build "$W/build" -j"$(nproc)" --target whisper-cli; };;
+        tts)                 for f in it_IT-paola-medium.onnx it_IT-paola-medium.onnx.json MODEL_CARD; do
+                                 get rhasspy/piper-voices "it/it_IT/paola/medium/$f" "$M/piper/$f"; done
+                             # piper-tts is GPL-3.0: its own environment, run as a program (serve/speech.py)
+                             [ "$DRY_RUN" = 1 ] || [ -x "$R/third_party/piper-venv/bin/python" ] || {
+                                 python3 -m venv "$R/third_party/piper-venv" &&
+                                 "$R/third_party/piper-venv/bin/pip" install -q piper-tts==1.8.0; };;
         *) echo "fetch: no item '$1' (${ITEMS[*]})" >&2; exit 2;;
     esac
 }

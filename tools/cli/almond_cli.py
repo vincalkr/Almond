@@ -22,6 +22,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
 
   /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /read FILE  /system TEXT  /ctx  /status
   /image [FILE]      an image sent with the next message (no FILE: the clipboard's), to a -vision model
+  /say [TEXT]        the last answer (or TEXT) spoken by Piper (local/fetch.sh tts), code and Markdown left out
   /audio [lang=it] FILE
                      an audio or video file transcribed by whisper.cpp (here on the CPU when models/whisper has its
                      model, else the server's /v1/audio/transcriptions), the text sent with the next message
@@ -99,6 +100,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -329,6 +331,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("think", "[LEVEL]", "the thinking level"), ("nothink", "", "the lowest thinking level"),
     ("set", "[KEY VALUE]", "sampling"), ("system", "TEXT", "the system prompt"),
     ("read", "FILE", "a file sent with your next message"),
+    ("say", "[TEXT]", "the last answer (or TEXT) spoken aloud (Piper)"),
     ("audio", "[lang=it] FILE", "an audio file transcribed (whisper.cpp), the text sent with your next message"),
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
     ("goal", "[CONDITION|clear]", "work until CONDITION holds"),
@@ -377,6 +380,25 @@ def transcribe(api, path: Path, language: str = "") -> tuple[str, str]:
         _, body = t.run({"file": (path.name, data), "language": language, "response_format": "json"})
         return json.loads(body)["text"], f"whisper.cpp here ({model.name}, CPU)"
     return api.transcribe(path.name, data, language), "the server"
+
+
+def speak(api, text: str, fmt: str = "opus") -> bytes:
+    """Text to speech: Piper here when its environment and voice are in this folder (the CPU, no server), else the
+    server's /v1/audio/speech (./almond serve --tts).  The text is cleaned for speaking (serve/speech.py)."""
+    sys.path.insert(0, str(ROOT))
+    from serve import speech as speech_api
+    voice = Path(os.environ.get("ALMOND_TTS_VOICE") or ROOT / "models/piper/it_IT-paola-medium.onnx")
+    if voice.is_file() and speech_api.default_python(ROOT).is_file():
+        return speech_api.Speaker(voice, speech_api.default_python(ROOT)).synth(
+            {"input": text, "response_format": fmt})[1]
+    c = api._conn(600)
+    c.request("POST", "/v1/audio/speech", body=json.dumps({"input": text, "response_format": fmt}),
+              headers=api._headers())
+    r = c.getresponse()
+    data = r.read()
+    if r.status != 200:
+        raise RuntimeError(f"/v1/audio/speech: {r.status} {data[:200]!r}")
+    return data
 
 
 def read_image(arg: str) -> tuple[str, str]:
@@ -2829,6 +2851,28 @@ class Chat:
                 return True
             self.pending = f"{arg}:\n```\n{text}\n```\n"
             say(f"{DIM}{arg}: {len(text)} characters, sent with your next message{RESET}")
+        elif cmd == "say":
+            last = arg or next((text_of(m.get("content")) for m in reversed(self.messages)
+                                if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")
+            if not last:
+                say(f"{DIM}nothing to say: no answer yet (/say TEXT says TEXT){RESET}")
+                return True
+            player = next((p for p in (["paplay"], ["aplay", "-q"], ["ffplay", "-nodisp", "-autoexit",
+                                                                        "-loglevel", "quiet", "-"])
+                           if shutil.which(p[0])), None)
+            if player is None:
+                say(f"{RED}no audio player (paplay, aplay or ffplay){RESET}")
+                return True
+            try:
+                data = speak(self.api, last, "wav")
+            except Exception as e:              # no Piper here nor on the server
+                say(f"{RED}{e}{RESET}")
+                return True
+            say(f"{DIM}speaking ({len(data) // 1024} KB; Ctrl+C stops){RESET}")
+            try:
+                subprocess.run(player, input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except KeyboardInterrupt:
+                pass
         elif cmd == "audio":
             words = arg.split()
             lang = words.pop(0)[5:] if words and words[0].startswith("lang=") else ""
