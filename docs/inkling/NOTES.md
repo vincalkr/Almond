@@ -38,6 +38,25 @@ own UD-Q8_K_XL. That is a different reference and a different text, so the two d
 Tokenizer: the server's tokenizer (`tools/almond_tokenizer.py`, pre-split `inkling2` = llama.cpp's GPT-4o split with
 ignore_merges) gives the same ids as `llama-tokenize` on all 43,709 tokens of that text.
 
+Until 2026-11-29 the server did not use it: `serve/server.py` built the tokenizer without the directory's `pre`, so
+every Inkling prompt was split with qwen35's rule, one digit a token (`serve_inkling.py` had no shim, unlike GLM's,
+Hy4's and DeepSeek's launchers). The model then read "100" as "1" "0" "0" while it writes digits in threes (`00` is
+one token): in agent sessions it wrote `head -1` for `head -100`, or `head -1â€ťâ€ť0` (the bytes of `”` read as
+cp1250), and copied the mistake into the later calls. Measured on the fix:
+
+| | qwen35 split (before) | inkling2 split (now) |
+|---|---|---|
+| ids against `llama-tokenize --no-escape`, 60 KB of an agent session + numbers, code, CJK | first difference at token 70, 24,192 tokens against 23,137 | identical, 23,137 |
+| "run `git log --oneline \| head -100; seq 1 200 \| tail -100`", temperature 1, through the server | 2 of 8 calls lost the `00`s | 12 of 12 right |
+| the same prompt on the engine directly (`GEN`, seeds 1-12) | 7 of 12 answers misread or miswrote the numbers | - |
+
+Every other model was checked the same way (GGUF `tokenizer.ggml.pre` against the split the server uses, and ids
+against `llama-tokenize` where upstream llama.cpp loads the GGUF): DeepSeek (joyai-llm), GLM (glm4), Qwen3.8-Flash,
+Qwen3.8-27B IQ3_S and Q8_0 (qwen35) identical; Hy4 and SenseNova (hy_v4, qwen35) the same pre as their GGUF, not
+loadable by upstream llama.cpp. Hy4 Maya-S reads IQ2_AH's tokenizer directory: same ids, merges and types, only 24
+special tokens are named `:opensource` instead of `:6124c78e`. Inkling numbers measured through the server before this
+date (docs/inkling/ENGINE.md) were taken with the old split.
+
 Sampling: with the card's defaults (temperature 1.0, top_p 1.0; top_k was 50 then), a tool reply over
 `{"high_c":17,"low_c":8}` wrote "1.7°C / 0.8°C" in 1 of 3 samples. At temperature 0 it was right ("17°C / 8°C"),
 and the other two samples were right too. This is sampling, not the engine. The configuration keeps the card's

@@ -6203,7 +6203,13 @@ def main() -> int:
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        # the pre-split the tokenizer directory names (tools/almond_tokenizer.py extract writes it from the GGUF's
+        # tokenizer.ggml.pre): without it every model got qwen35's, which reads digits one by one - Inkling 2 Mini
+        # (inkling2, digits in threes) then saw "100" as "1" "0" "0" and wrote "-1" for "-100" in its tool calls
+        pre = None
+        if (tpath / "tokenizer.json").exists():
+            pre = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8")).get("pre")
+        tok = ST.Tokenizer(tokens, merges, types, **({"pre": pre} if pre in ST.PRE_PATTERNS else {}))
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "almond":
         if not cfg:
