@@ -9,6 +9,7 @@
 #   ./local/fetch.sh hy4-vision Hy4-flash's image encoder (mmproj BF16)
 #   ./local/fetch.sh inkling inkling-dspark   Inkling 2 Mini UD-Q4_K_XL (Unsloth, one card) and its DSpark drafter
 #   ./local/fetch.sh --list     the list only
+#   ./local/fetch.sh --tsv      item, state, description and files, tab-separated (./almond models reads it)
 #
 # Every file goes to models/ with aria2c (CONN=4 connections, resumable); a file counts as present when its size is
 # the Hugging Face API's.  DeepSeek's pack and its FP8 Engram rows keep their own scripts (fetch-rco-1017.sh,
@@ -48,7 +49,7 @@ HY4X3_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq3m-e4/Hy4-flash-IQ3_M-E4-0000$i-o
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4 hy4-maya-s
-       inkling inkling-q8 inkling-dspark inkling-vision)
+       inkling inkling-q8 inkling-dspark inkling-vision whisper)
 desc() {
     case $1 in
         deepseek)            echo "DeepSeek-V4.1-Flash-1017, GSQ-RCO IQ2_XXS pack + Engram IQ4_NL (ISTA-DASLab)   ~249 GB";;
@@ -73,6 +74,7 @@ desc() {
         inkling-q8)          echo "Inkling 2 Mini Q8_0 (ggml-org): the KL reference for measurements, no configuration 27.8 GB";;
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
         inkling-vision)      echo "Inkling 2 Mini image encoder (mmproj F32, Unsloth)                               1.3 GB";;
+        whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
     esac
 }
 files() {   # the files that make the item present
@@ -99,6 +101,7 @@ files() {   # the files that make the item present
         inkling-q8)          echo "$INK/Inkling-2-Mini-Q8_0.gguf";;
         inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
         inkling-vision)      echo "$INK/mmproj-F32.gguf";;
+        whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
     esac
 }
 state() {   # present / partial / missing (by the files being there; sizes are checked at download)
@@ -186,6 +189,13 @@ fetch() {
         inkling-q8)          get $INK_REPO Inkling-2-Mini-Q8_0.gguf "$INK/Inkling-2-Mini-Q8_0.gguf";;
         inkling-dspark)      get $INK_UD_REPO dspark-Inkling-2-Mini-Q8_0.gguf "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
         inkling-vision)      get $INK_UD_REPO mmproj-F32.gguf "$INK/mmproj-F32.gguf";;
+        whisper)             get ggerganov/whisper.cpp ggml-large-v3-turbo.bin "$M/whisper/ggml-large-v3-turbo.bin"
+                             W=$R/third_party/whisper.cpp
+                             [ "$DRY_RUN" = 1 ] || [ -x "$W/build/bin/whisper-cli" ] || {
+                                 [ -d "$W" ] || git clone -q --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp "$W"
+                                 cmake -S "$W" -B "$W/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
+                                       -DWHISPER_BUILD_TESTS=OFF >/dev/null
+                                 cmake --build "$W/build" -j"$(nproc)" --target whisper-cli; };;
         *) echo "fetch: no item '$1' (${ITEMS[*]})" >&2; exit 2;;
     esac
 }
@@ -245,6 +255,9 @@ show() {
 }
 
 [ "${1:-}" = --list ] && { show; exit 0; }
+# --tsv: one line per item (item, state, description, its files separated by |) for ./almond models
+[ "${1:-}" = --tsv ] && { for it in "${ITEMS[@]}"; do
+    printf "%s\t%s\t%s\t%s\n" "$it" "$(state "$it")" "$(desc "$it" | sed 's/  */ /g')" "$(files "$it" | paste -sd'|')"; done; exit 0; }
 if [ $# = 0 ]; then
     show
     echo

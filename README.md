@@ -146,6 +146,20 @@ levels (`reasoning_levels`, `reasoning_default`); `POST /models/load` / `/models
 names another model loads it, stopping the one running once its requests are done (the cards hold one at a time:
 GLM loaded in 32 s, DeepSeek in 38 s from the file cache). The others go to the loaded model; `--no-autoload` refuses
 instead.
+`./almond models` lists what is downloaded: each item of `local/fetch.sh` (its quantization and source in the
+description), present / partial / missing, what its files take on the disk, the configurations that use it (and
+whether the router lists them), then each folder of `models/` as du measures it and the free space
+(`local/fetch.sh --tsv` is the table it reads).
+
+Besides the chat APIs, each model's server answers llama-server's `POST /tokenize` (`{"content", "with_pieces"}`),
+`/detokenize` (`{"tokens"}`) and `/apply-template` (an OpenAI chat request -> the prompt the engine reads, its ids
+with `"tokens": true`), which need no loaded model, and OpenAI's legacy `POST /v1/completions` (one prompt, a string
+or token ids, without the chat template; stream or not; no logprobs, echo, suffix or n > 1: the engines return token
+ids only). With `--batch-dir DIR` (or `"batch_dir"` in the configuration; off by default) it also has OpenAI's Batch
+API: `POST /v1/files` (multipart, or the JSONL as the body), `POST /v1/batches`, `GET /v1/batches/ID`, `POST
+/v1/batches/ID/cancel`, `GET /v1/files/ID/content` - the lines run one at a time only while no other request runs or
+waits, each sent to the same server over 127.0.0.1, and a batch left in progress goes on at the next start
+(`serve/batches.py`). Checked against the mock engine only (`serve/test_raw_api.py`), not yet on a model.
 
 `./almond` is the chat in the terminal (it starts the router when nothing answers, and stops it on leaving):
 
@@ -200,6 +214,19 @@ instead.
   open the whole disk); `--yes` asks only for paths outside, which always ask. Without `--system` the agent gets a
   short English system prompt (`AGENT_PROMPT` in `tools/cli/almond_cli.py`): the machine and directory, how to use the
   tools, and to report figures as the tools printed them.
+- `--tools NAMES` (or `all`; `/tools` in the chat; off by default, so the tool list and the engine's cache stay as
+  they were): `grep` (ripgrep when installed), `glob`, `edit_files` (several replacements over one or more files,
+  written together or not at all), `git` (read-only subcommands; the rest goes through `run_command`), `view_image`
+  (a picture from the disk, to a `-vision` model), `memory` (notes per working directory in `local/agent-memory/`),
+  `python` (an interpreter that keeps its variables; asks like a command) and `subagent` (a task done in a
+  conversation of its own with the same tools, only its final answer comes back) - `tools/cli/agent_extra.py`.
+  Checked with Qwen3.8-27B (`--tools all --agents-md`, 2026-11-29): `view_image` named the colour of a test picture,
+  and `subagent` found the file and value asked with `list_dir`, `grep` and `read_file`.
+- `--agents-md`: AGENTS.md (else CLAUDE.md, AGENT.md, GEMINI.md) of each folder from the repository's root down to
+  the working directory goes in the agent's system prompt, read once per conversation, each file named on the screen
+  when loaded; without it, a `read_file` of such a file is named on the screen too.
+- `/revert`: the files the agent wrote or edited in the last turn put back as they were (the last 20 turns kept, in
+  memory; a file it created is removed); the model is told.
 - Conversations: `/new` (the screen cleared, the current one saved first; `/clear` clears only the screen and the
   conversation goes on), `/save [NAME]`, `/sessions`, `/load N|NAME`, `/rename`,
   `/delete` (to the trash); they live in `local/chats/`, leaving saves too, `./almond -c` resumes the last one
@@ -363,6 +390,23 @@ and encoded in 0.2 s; encoded images are kept (8 by default, `ALMOND_VISION_CACH
 free. After any batch prompt (an image's, or text over ~128 new tokens) the next request opens the expert cache again
 once into the VRAM ggml gave back meanwhile: free VRAM 0.59-0.60 GiB after it as before, decode 20.7-21.9 tok/s
 (docs/ENGINE_REVIEW.md; `ALMOND_VRAM_REGROW=0` turns it off).
+
+## Speech to text
+
+`local/fetch.sh whisper` downloads whisper.cpp v1.9.6 into `third_party/whisper.cpp` (built for the CPU: the cards
+hold the chat model) and its large-v3-turbo model (F16, 1.6 GB, `models/whisper/`). Then:
+
+- `./almond serve --whisper` (with `--router` for every model; or `"whisper_model"` in a configuration,
+  `--whisper-model FILE`): OpenAI's `POST /v1/audio/transcriptions` and `/v1/audio/translations` (multipart: `file`
+  in any format ffmpeg reads, `language`, `prompt`, `temperature`, `response_format` json / text / srt / vtt /
+  verbose_json), one at a time (`serve/audio.py`). Off by default.
+- `/audio [lang=it] FILE` in the chat: the transcript goes with the next message; it runs here when the model is in
+  `models/whisper/`, without the server.
+- The Telegram bot transcribes voice messages, audio files and round videos, shows the transcript and answers it.
+
+Measured on this machine (16 of 24 CPU threads, 2026-11-29): 11 s of English speech in 2.55 s, 110 s in 10.3 s, 1.9
+GB of RAM while it runs; an Italian sentence from espeak-ng detected as Italian and transcribed word for word, its
+numbers written as digits ("alle 9", "320 grammi").
 
 ## Conversations
 

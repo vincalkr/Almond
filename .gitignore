@@ -74,6 +74,7 @@ build-vision-cuda12.bat
 /local/engram-src/
 /local/engram/
 /local/prompts/
+/local/agent-memory/
 /local/*.bin
 !/local/rank.bin
 /local/*.ids
@@ -152,3 +153,4 @@ local/inkling-measure/
 # almond-quant (docs/QUANT.md): the dry-run and type files, and importance matrices
 /local/quant/work/
 *.imatrix
+/third_party/whisper.cpp/

@@ -19,6 +19,8 @@ In a chat:
                         -vision model; a file: saved in the agent's directory (telegram-files/), its path to the
                         model (a text file's content too, an image as a picture); the agent's send_file sends a
                         file back (images as photos)
+  a voice message, an audio file or a round video: transcribed by whisper.cpp (local/fetch.sh whisper), the
+                        transcript shown, then sent to the model as the message
   /new                  a new conversation (the current one stays in local/chats/)
   /model [NAME]         the models, or switch (the router loads it)
   /agent [on|off]       the agent's tools: files and commands in "cwd", each write, edit and command asks with
@@ -37,6 +39,7 @@ import os
 import queue
 import sys
 import threading
+import tempfile
 import time
 import traceback
 from types import SimpleNamespace
@@ -415,6 +418,8 @@ class Chat:
                     self.turn(v[0], images=[v[1]])
                 elif kind == "document":
                     self.document(*v)
+                elif kind == "voice":
+                    self.voice(*v)
             except Exception as e:              # one bad turn must not end the chat's worker
                 log(f"chat {self.id}: {e}\n{traceback.format_exc()}")
                 try:
@@ -448,6 +453,27 @@ class Chat:
         w[1]["a"] = a
         w[0].set()
         return True
+
+    def voice(self, media: dict, caption: str):
+        """A voice message, an audio file or a round video: transcribed by whisper.cpp (A.transcribe: here on the CPU,
+        else the server's /v1/audio/transcriptions), the transcript shown, then a turn with it."""
+        if (media.get("file_size") or 0) > 20 * 2**20:
+            self.bot.send(self.id, "over 20 MB, the most a bot can download from Telegram")
+            return
+        data = self.bot.download(media["file_id"])
+        with tempfile.TemporaryDirectory(prefix="almond-tg-") as d:
+            f = Path(d) / (Path(media.get("file_name") or "voice.ogg").name)
+            f.write_bytes(data)
+            try:
+                text, _ = A.transcribe(self.api, f)
+            except Exception as e:              # no whisper here nor on the server, audio ffmpeg cannot read
+                self.bot.send(self.id, f"the audio could not be transcribed: {e} (local/fetch.sh whisper, ./build.sh)")
+                return
+        if not text.strip():
+            self.bot.send(self.id, "🎤 (no speech heard)", quiet=True)
+            return
+        self.bot.send(self.id, f"🎤 {text}", quiet=True)
+        self.turn((caption + "\n" if caption else "") + f"[voice message, transcribed]\n{text}")
 
     def document(self, doc: dict, caption: str):
         """A file sent to the chat: saved in the working directory's telegram-files/, then a turn with its path; a
@@ -807,7 +833,12 @@ class Bridge:
         if c.waiting and c.waiting[3] and text and not text.startswith("/"):
             c.answer(text)                      # a typed answer to ask_user
             return
-        if m.get("document"):
+        media = m.get("voice") or m.get("audio") or m.get("video_note")
+        if media:
+            c.inbox.put(("voice", (media, text)))
+        elif m.get("document") and (m["document"].get("mime_type") or "").startswith("audio/"):
+            c.inbox.put(("voice", (m["document"], text)))
+        elif m.get("document"):
             c.inbox.put(("document", (m["document"], text)))
         elif m.get("photo"):
             data = self.bot.download(m["photo"][-1]["file_id"])
