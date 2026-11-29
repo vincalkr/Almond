@@ -64,6 +64,8 @@ from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import batches as batch_api  # noqa: E402
+from serve import audio as audio_api  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -2909,6 +2911,9 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+        self.batch_dir = None                         # --batch-dir: /v1/files and /v1/batches (off when None)
+        self.batches = None                           # (serve() starts its worker: serve/batches.py)
+        self.transcriber = None                       # --whisper-model: /v1/audio/* (serve/audio.py; off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -3000,6 +3005,11 @@ class Service:
             if waiting:
                 with self.status_lock:
                     self.status["queued"] -= 1
+
+    def idle_for_batch(self) -> bool:
+        """A batch line may go: no request runs or waits (serve/batches.py)."""
+        with self.status_lock:
+            return not self.status.get("busy") and not self.status.get("queued") and not self.live_reqs
 
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
@@ -3623,6 +3633,36 @@ class Service:
             raise ValueError("the prompt and its images do not match")
         return out
 
+    def fit(self, ids, max_new):
+        """-> the tokens a reply may write after `ids`: an unset or non-positive max_new is the rest of the context;
+        a prompt plus max_new past the context is a 400 (never truncated), unless fit_max_tokens."""
+        ctx = self.engine.max_context
+        if ctx <= 0:
+            if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            # a failed restart leaves max_context 0: check against the last known context, so the request reaches
+            # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
+            ctx = getattr(self.engine, "known_ctx", 0)
+            if ctx <= 0:
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+        room = ctx - CTX_SLACK - len(ids)
+        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
+            if room < 1:
+                raise ValueError(f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                                 f"({ctx}); requests are never truncated")
+            max_new = room
+        elif max_new > room:
+            if not self.fit_max_tokens:
+                raise ValueError(f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                 f"({ctx}); requests are never truncated. Send a smaller "
+                                 f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                 "model's almond-<model>.json to shorten it to the room left (#545)")
+            max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
+        if self.min_max_tokens and max_new < self.min_max_tokens and room > max_new:
+            # a client that counts the prompt bigger than it is (pictures) asks for a few tokens near its own end
+            max_new = min(room, self.min_max_tokens)
+        return max_new
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -3653,31 +3693,7 @@ class Service:
                     encoded = (self.vision.encode_all(images) if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
             ids = self.expand_image_tokens(ids, encoded)
-        ctx = self.engine.max_context
-        if ctx <= 0:
-            if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            # a failed restart leaves max_context 0: check against the last known context, so the request reaches
-            # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
-            ctx = getattr(self.engine, "known_ctx", 0)
-            if ctx <= 0:
-                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-        room = ctx - CTX_SLACK - len(ids)
-        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
-            if room < 1:
-                raise ValueError(f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                 f"({ctx}); requests are never truncated")
-            max_new = room
-        elif max_new > room:
-            if not self.fit_max_tokens:
-                raise ValueError(f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                 f"({ctx}); requests are never truncated. Send a smaller "
-                                 f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                 "model's almond-<model>.json to shorten it to the room left (#545)")
-            max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        if self.min_max_tokens and max_new < self.min_max_tokens and room > max_new:
-            # a client that counts the prompt bigger than it is (pictures) asks for a few tokens near its own end
-            max_new = min(room, self.min_max_tokens)
+        max_new = self.fit(ids, max_new)
         if images:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
@@ -5073,8 +5089,80 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path.startswith(("/v1/files", "/v1/batches")):
+                if self._authorized():
+                    self._batch_api("GET", path)
             else:
                 self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if not self._authorized():
+                return
+            if path.startswith("/v1/files/"):
+                self._batch_api("DELETE", path)
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def _audio(self, which):
+            """serve/audio.py: speech to text with whisper.cpp on the CPU, when the server has --whisper-model."""
+            if svc.transcriber is None:
+                return self._json(501, {"error": {"type": "invalid_request_error", "message":
+                                  "speech to text is off (start the server with --whisper-model FILE, \"whisper_model\" "
+                                  "in the config, or ./almond serve --whisper)"}})
+            try:
+                form = audio_api.parse_form(self.headers.get("Content-Type", ""), self._body())
+                ctype, body = svc.transcriber.run(form, "translate" if which == "translations" else "transcribe")
+            except audio_api.AudioError as e:
+                return self._json(e.status, {"error": {"type": "invalid_request_error" if e.status < 500 else
+                                                       "server_error", "message": str(e)}})
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self._cors()
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _batch_api(self, method, path, req=None):
+            """serve/batches.py: OpenAI's /v1/files and /v1/batches, when the server has --batch-dir."""
+            b = svc.batches
+            if b is None:
+                return self._json(501, {"error": {"type": "invalid_request_error", "message":
+                                  "the Batch API is off (start the server with --batch-dir DIR, or \"batch_dir\" "
+                                  "in the config)"}})
+            parts = path.split("/")[2:]                      # ["files", ID, "content"] / ["batches", ID, "cancel"]
+            try:
+                if parts == ["files"] and method == "GET":
+                    return self._json(200, {"object": "list", "data": b.list_files()})
+                if parts == ["files"] and method == "POST":
+                    name = parse_qs(urlsplit(self.path).query).get("filename", [None])[0]
+                    meta = b.add_file(*batch_api.parse_upload(self.headers.get("Content-Type", ""), self._body(), name))
+                    return self._json(200, meta)
+                if parts[:1] == ["files"] and len(parts) == 2 and method == "GET":
+                    return self._json(200, b.file(parts[1]))
+                if parts[:1] == ["files"] and len(parts) == 2 and method == "DELETE":
+                    return self._json(200, b.delete_file(parts[1]))
+                if parts[:1] == ["files"] and parts[2:] == ["content"] and method == "GET":
+                    data = b.content(parts[1])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/jsonl")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if parts == ["batches"] and method == "GET":
+                    return self._json(200, {"object": "list", "data": b.list_batches(), "has_more": False})
+                if parts == ["batches"] and method == "POST":
+                    return self._json(200, b.create(req or {}))
+                if parts[:1] == ["batches"] and len(parts) == 2 and method == "GET":
+                    return self._json(200, b.batch(parts[1]))
+                if parts[:1] == ["batches"] and parts[2:] == ["cancel"] and method == "POST":
+                    return self._json(200, b.cancel(parts[1]))
+            except batch_api.BatchError as e:
+                return self._json(e.status, {"error": {"type": "invalid_request_error" if e.status < 500 else
+                                                       "server_error", "message": str(e)}})
+            self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
             try:
@@ -5127,10 +5215,19 @@ def make_handler(svc: Service):
                 except GpuBusy as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
+            if path == "/v1/files":                         # an upload: multipart or JSONL, not a JSON object
+                self._batch_api("POST", path)
+                return
+            if path in ("/v1/audio/transcriptions", "/v1/audio/translations"):
+                self._audio(path.rsplit("/", 1)[1])
+                return
             try:
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path.startswith("/v1/batches"):
+                    self._batch_api("POST", path, req)
+                    return
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -5170,7 +5267,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -5189,6 +5286,14 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path in ("/tokenize", "/v1/tokenize"):
+                    self._tokenize(req)
+                elif path in ("/detokenize", "/v1/detokenize"):
+                    self._detokenize(req)
+                elif path in ("/apply-template", "/v1/apply-template"):
+                    self._apply_template(req)
+                elif path == "/v1/completions":
+                    self._completions(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except ValueError as e:
@@ -5675,6 +5780,111 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # the same 400 as the request itself would get
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw))})
 
+        # ---- llama-server's /tokenize, /detokenize, /apply-template: the model's tokenizer and template, without the
+        # engine (they answer with the model unloaded too)
+        def _tokenize(self, req):
+            text = req.get("content")
+            if not isinstance(text, str):
+                raise ValueError("content: the text to tokenize (a string)")
+            # llama-server's parse_special (true: <|im_start|> written in the text is the control token)
+            ids = svc.tok.encode(text, parse_special=req.get("parse_special", True) is not False)
+            if req.get("with_pieces"):
+                self._json(200, {"tokens": [{"id": t, "piece": svc.tok.decode([t])} for t in ids]})
+            else:
+                self._json(200, {"tokens": ids})
+
+        def _detokenize(self, req):
+            ids = req.get("tokens")
+            if not isinstance(ids, list) or not all(isinstance(t, int) and not isinstance(t, bool) and t >= 0
+                                                    for t in ids):
+                raise ValueError("tokens: a list of token ids")
+            self._json(200, {"content": svc.tok.decode(ids)})
+
+        def _apply_template(self, req):
+            """The prompt an OpenAI chat request becomes: the chat template rendered (what the engine reads), and with
+            "tokens": true its ids."""
+            messages, tools, kw = openai_to_messages(req)
+            body = {"prompt": svc.render_prompt(messages, tools, kw)}
+            if req.get("tokens"):
+                body["tokens"] = svc.encode_prompt(messages, tools, kw)
+            self._json(200, body)
+
+        def _completions(self, req):
+            """OpenAI's legacy text completion: the prompt as it is (no chat template), the model's continuation.  One
+            prompt (a string, or a list of token ids), n = 1; no logprobs (the engine returns ids only), no echo,
+            no suffix."""
+            prompt = req.get("prompt")
+            if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
+                prompt = prompt[0]
+            if isinstance(prompt, str):
+                ids = svc.tok.encode(prompt, parse_special=True)
+            elif isinstance(prompt, list) and prompt and all(isinstance(t, int) and not isinstance(t, bool)
+                                                             and t >= 0 for t in prompt):
+                ids = list(prompt)
+            else:
+                raise ValueError("prompt: one string or one list of token ids (a batch of prompts is not supported)")
+            if not ids:
+                raise ValueError("prompt is empty")
+            if int(req.get("n") or 1) != 1 or int(req.get("best_of") or 1) != 1:
+                raise ValueError("n and best_of: only 1")
+            if req.get("logprobs") not in (None, 0, False) or req.get("echo") or req.get("suffix"):
+                raise ValueError("logprobs, echo and suffix are not supported (the engine returns token ids only)")
+            stop_strings(req)
+            req = svc.with_shared(req, "openai")
+            svc.load()
+            max_new = svc.fit(ids, int(req.get("max_tokens") if req.get("max_tokens") is not None else 16))
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            cid, created, model = "cmpl-" + uuid.uuid4().hex[:24], int(time.time()), svc.model_for(req)
+
+            def chunk(text, finish=None):
+                return {"id": cid, "object": "text_completion", "created": created, "model": model,
+                        "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": finish}]}
+
+            def chunks():
+                for kind, x in svc.run(ids, False, None, max_new, req, cancel):
+                    if kind == "ping":
+                        yield None
+                    elif kind == "event":
+                        if x.kind == "content" and x.text:
+                            yield chunk(x.text)
+                    elif kind == "done":
+                        last = chunk("", {"cancel": "stop"}.get(x["finish"], x["finish"]))
+                        pt = x.get("prompt_tokens", len(ids))
+                        last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
+                                         "total_tokens": pt + x["completion_tokens"]}
+                        if x.get("timings"):
+                            last["timings"] = x["timings"]
+                        yield last
+            if not req.get("stream"):
+                text, last = [], None
+                for c in chunks():
+                    if c is not None:
+                        text.append(c["choices"][0]["text"])
+                        last = c
+                body = chunk("".join(text), last["choices"][0]["finish_reason"] if last else "stop")
+                if last and "usage" in last:
+                    body["usage"] = last["usage"]
+                    if "timings" in last:
+                        body["timings"] = last["timings"]
+                return self._json(200, body)
+            self._sse()
+            gen = chunks()
+            try:
+                for c in gen:
+                    self.wfile.write(b": keep-alive\n\n" if c is None else
+                                     b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+            except OSError:
+                self._note(outcome="disconnected")
+                cancel.set()
+                gen.close()
+            except (EngineDied, ValueError) as e:
+                err = {"error": {"type": "server_error", "message": str(e)}}
+                self._note(error=err["error"])
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
@@ -5990,11 +6200,35 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
 
 
+def loopback_post(svc: Service, port: int):
+    """A batch line sent to this same server (serve/batches.py): -> (HTTP status, JSON body)."""
+    import http.client
+
+    def post(path, body):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=None)
+        h = {"Content-Type": "application/json"}
+        if svc.api_key:
+            h["Authorization"] = "Bearer " + svc.api_key
+        try:
+            c.request("POST", path, body=json.dumps(body).encode(), headers=h)
+            r = c.getresponse()
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw)
+            except ValueError:
+                return r.status, {"error": {"message": raw.decode("utf-8", "replace")[:2000]}}
+        finally:
+            c.close()
+    return post
+
+
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
     httpd.svc = svc
+    if svc.batch_dir and svc.batches is None:
+        svc.batches = batch_api.Batches(svc.batch_dir, loopback_post(svc, httpd.server_address[1]), svc.idle_for_batch)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 
@@ -6169,6 +6403,16 @@ def main() -> int:
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
+    ap.add_argument("--batch-dir", default=None, metavar="DIR",
+                    help="enable OpenAI's Batch API (/v1/files, /v1/batches; serve/batches.py): the requests of a JSONL "
+                         "file run one at a time while nothing else runs, kept in DIR (also \"batch_dir\" in the "
+                         "config; default: off)")
+    ap.add_argument("--whisper-model", default=os.environ.get("ALMOND_WHISPER_MODEL") or None, metavar="FILE",
+                    help="enable POST /v1/audio/transcriptions and /translations with this whisper.cpp model, run on "
+                         "the CPU (serve/audio.py; also \"whisper_model\" in the config, env ALMOND_WHISPER_MODEL; "
+                         "default: off)")
+    ap.add_argument("--whisper-cli", default=None, metavar="FILE",
+                    help="whisper.cpp's whisper-cli (default third_party/whisper.cpp/build/bin/whisper-cli)")
     ap.add_argument("--describe", action="store_true",
                     help="print the model this server would serve (name, context, thinking levels) as JSON and exit, "
                          "without loading it: the router's listing (tools/router/almond_router.py)")
@@ -6353,6 +6597,21 @@ def main() -> int:
             raise SystemExit(f"[almond] {e}")
         print(f"[almond] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    if a.batch_dir or cfg.get("batch_dir"):          # serve/batches.py: relative as the slot save path
+        try:
+            svc.batch_dir = slot_save_dir(a.batch_dir) if a.batch_dir else slot_save_dir(cfg["batch_dir"], cfg.get("cwd"))
+        except (ValueError, OSError) as e:
+            raise SystemExit(f"[almond] batch_dir: {e}")
+        print(f"[almond] Batch API on: /v1/files, /v1/batches, kept in {svc.batch_dir}", flush=True)
+    wmodel = a.whisper_model or cfg.get("whisper_model")
+    if wmodel:
+        try:
+            svc.transcriber = audio_api.Transcriber(
+                ROOT / wmodel if not os.path.isabs(wmodel) else wmodel,
+                a.whisper_cli or cfg.get("whisper_cli") or audio_api.default_cli(ROOT))
+        except ValueError as e:
+            raise SystemExit(f"[almond] speech to text: {e} (./local/fetch.sh whisper, then ./build.sh)")
+        print(f"[almond] speech to text on: {wmodel}, {svc.transcriber.threads} CPU threads", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[almond] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")

@@ -16,6 +16,8 @@
                                  --config local/qwen27-q8-local.json the Q8_0 on two cards
   ./almond serve --model sensenova  SenseNova-Loop-9B (looped dense, Q8_0, MTP 3 + DFlash2) on src/qwen35, one card:
                                  local/sensenova-local.json, tools/qwen/serve/serve_qwen.py
+  ./almond serve --whisper       POST /v1/audio/transcriptions and /translations (whisper.cpp large-v3-turbo on the
+                                 CPU, serve/audio.py); with --router for every model; local/fetch.sh whisper
   ./almond serve --ctx 1m        the context window (tokens, or 128k / 256k / 1m), in a copy of the configuration
                                  (ALMOND_CTX the same; the router's models inherit it)
 
@@ -101,6 +103,8 @@ def parse(argv: list) -> tuple:
             o[key[2:]] = val
         elif a == "--router":
             o["router"] = True
+        elif a == "--whisper":      # speech to text (serve/audio.py): the env reaches the router's children too
+            os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
         else:
             rest.append(a)
         i += 1
