@@ -231,6 +231,17 @@ waits, each sent to the same server over 127.0.0.1, and a batch left in progress
   the start, so it does not change under a conversation; each call asks y / n / a like a command (buttons on
   Telegram; `--yes` does not ask). Checked with Inkling 2 Mini and `serve/mcp_fake_server.py`: asked to add 1234 and
   4321 with the tool, it called `fake__add` and answered 5555.
+- `/index DIR` (again: only the files that changed; `/index drop DIR`, `/index` lists them) puts a folder's text
+  files and PDFs (pdftotext) in `local/doc-index.sqlite`, and the agent's `search_docs` (`--tools search_docs`) finds
+  the passages that share the most words with a query: BM25 through SQLite's FTS5, no model or GPU
+  (`tools/cli/doc_index.py`). Words, not meanings: accents do not count and a long word also finds the words that
+  start with its first five letters ("perplessità" finds "perplexity"). Checked with Inkling 2 Mini on `docs/`
+  (17 files): asked in Italian for Inkling's prefill at 256K before and after `--pf-wq8`, it searched and answered
+  394.5 -> 542.4 tok/s, and 501 -> 661 through the server, naming docs/inkling/ENGINE.md.
+- `ALMOND_NOTIFY=telegram,desktop` (either): a message on Telegram (the bot of `local/telegram.json`, to its first
+  allowed user) or the desktop (`notify-send`) when an agent's background job ends, when an agent's turn took
+  `ALMOND_NOTIFY_AFTER` seconds or more (120; its answer's start), and when a server batch ends
+  (`tools/almond_notify.py`). Off by default.
 - `/revert`: the files the agent wrote or edited in the last turn put back as they were (the last 20 turns kept, in
   memory; a file it created is removed); the model is told.
 - Conversations: `/new` (the screen cleared, the current one saved first; `/clear` clears only the screen and the
