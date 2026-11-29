@@ -52,6 +52,8 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
                      per working directory in local/agent-memory/), python (an interpreter that keeps its variables),
                      subagent (a task done in a conversation of its own, only its answer comes back)
   /revert            put back the files the agent wrote or edited in the last turn (each turn's are kept, the last 20)
+  --mcp-config FILE  the tools of the MCP servers in FILE (Claude Desktop's {"mcpServers": {...}}), named
+                     server__tool; each call asks y / n / a like a command (--yes does not ask)
   --agents-md        AGENTS.md / CLAUDE.md / AGENT.md / GEMINI.md from the repository's root to the working directory in
                      the agent's system prompt, each file named on the screen when it is loaded; read_file names one
                      too when the model reads it
@@ -828,6 +830,27 @@ TOOLS = [
                    "recommend first; the user can also write their own", "optional": True}),
 ]
 TODO = []                                       # the agent's task list (todo_write), for this conversation
+MCP = {"hub": None, "tools": [], "names": set()}  # --mcp-config: the MCP servers' tools (serve/mcp.py), for every agent
+
+
+def mcp_start(path: str, wait_s: float | None = None) -> str:
+    """Start the MCP servers of a Claude Desktop style file ({"mcpServers": {...}}) and freeze their tool list for this
+    session (a list that changed under a conversation would make the engine read it all again).  -> a line to show."""
+    sys.path.insert(0, str(ROOT))
+    from serve.mcp import hub_from_config
+    try:
+        hub = hub_from_config({}, str(Path(path).expanduser()))
+    except SystemExit as e:                      # serve/mcp.py says what is wrong with the file this way
+        raise RuntimeError(str(e))
+    if hub is None:
+        return f"{path}: no MCP servers"
+    hub.start()
+    hub.wait(wait_s if wait_s is not None else float(hub.settings["start_timeout_s"]))
+    MCP["hub"], MCP["tools"] = hub, hub.openai_tools()
+    MCP["names"] = {t["function"]["name"] for t in MCP["tools"]}
+    st = hub.status()["servers"]
+    return "MCP: " + "; ".join(f"{x['name']} {x['status']}" + (f" ({len(x['tools'])} tools)" if x["tools"] else "")
+                               + (f": {x['error']}" if x.get("error") else "") for x in st)
 
 
 def todo_text(items: list, color: bool = True) -> str:
@@ -1435,7 +1458,18 @@ class Agent:
         self.py = None                          # python's interpreter, started at its first call
 
     def tools(self) -> list:
-        return TOOLS + AX.tool_list(self.extra) + (WEB_TOOLS if self.web else [])
+        return TOOLS + AX.tool_list(self.extra) + (WEB_TOOLS if self.web else []) + MCP["tools"]
+
+    def t_mcp(self, name: str, args: dict) -> str:
+        """An MCP server's tool: it may change things outside (a calendar, a database), so it asks like a command
+        (always in plan mode); "a" allows that one tool for the session."""
+        if self.plan:
+            if not self.allow("run_command", f"call {name} (plan mode: only if it changes nothing)"):
+                return "denied by the user"
+        elif not self.allow("mcp:" + name, f"call {name} {json.dumps(args, ensure_ascii=False)[:200]}"):
+            return "denied by the user"
+        r = MCP["hub"].call(name, args)
+        return r["text"] or "(no output)"
 
     def path(self, p: str) -> Path:
         return (self.root / os.path.expanduser(p)).resolve()
@@ -1509,9 +1543,11 @@ class Agent:
                 return f"error: {e}"
         brief = str(args.get("command") or args.get("path") or args.get("query") or args.get("url") or args.get("id")
                     or args.get("pattern") or args.get("args") or args.get("task") or args.get("code")
-                    or args.get("action") or "")
+                    or args.get("action") or (json.dumps(args, ensure_ascii=False) if args else ""))
         if name in AX.EXTRA_NAMES and name not in self.extra:
             fn = None
+        if fn is None and name in MCP["names"]:
+            fn = lambda **kw: self.t_mcp(name, kw)  # noqa: E731
         head = f"  ⚙ {name} "
         line = brief.splitlines()[0] if brief else ""
         room = term_width() - len(head)
@@ -3612,6 +3648,9 @@ def main() -> int:
     ap.add_argument("--tools", metavar="NAMES", default=os.environ.get("ALMOND_TOOLS"),
                     help="with --agent: the optional tools, comma-separated, or all: " + ", ".join(AX.EXTRA_NAMES)
                          + " (default: none; env ALMOND_TOOLS)")
+    ap.add_argument("--mcp-config", metavar="FILE", default=os.environ.get("ALMOND_MCP_CONFIG"),
+                    help="with --agent: the tools of the MCP servers in FILE (Claude Desktop's format, {\"mcpServers\": "
+                         "{...}}: a command to start, or a url), each call asking like a command (env ALMOND_MCP_CONFIG)")
     ap.add_argument("--agents-md", action="store_true", default=os.environ.get("ALMOND_AGENTS_MD") == "1",
                     help="with --agent: AGENTS.md (or CLAUDE.md, AGENT.md, GEMINI.md) from the repository's root to the "
                          "working directory in the system prompt, each one named on the screen (env ALMOND_AGENTS_MD=1)")
@@ -3668,6 +3707,11 @@ def main() -> int:
         subprocess.run(["sudo", "-n", launch.PT, "on"], capture_output=True).returncode == 0
     if tuned:
         say(f"{DIM}power-tune on (off again when the chat ends and no server is left){RESET}")
+    if a.mcp_config:
+        try:
+            say(f"{DIM}{mcp_start(a.mcp_config)}{RESET}")
+        except RuntimeError as e:
+            raise SystemExit(f"almond: --mcp-config: {e}")
     chat = Chat(api, a)
     try:
         chat.pick(a.model)
@@ -3698,6 +3742,8 @@ def main() -> int:
         say(f"{RED}almond: {e}{RESET}")
         return 1
     finally:
+        if MCP["hub"] is not None:
+            MCP["hub"].close()
         if started is not None and not a.keep:
             say(f"{DIM}stopping the router ...{RESET}")
             os.killpg(started.pid, signal.SIGINT)

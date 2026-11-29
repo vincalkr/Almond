@@ -10,7 +10,8 @@ Setup: a bot from @BotFather (its token), then local/telegram.json (kept out of 
 With "allowed_users" empty the bot answers anyone with their Telegram id and nothing else, so you can read yours and
 add it; with ids in it, everyone else is ignored (logged only).  Optional keys: "model" (the one to start with, as
 -m), "agent" (true: the agent's tools on from the start), "cwd" (the agent's directory, default the home), "web"
-(true: web_search / web_fetch for the agent), "url" (the router, default http://127.0.0.1:8150), "api_key".
+(true: web_search / web_fetch for the agent), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
+tools for the agent, each call asking with buttons), "url" (the router, default http://127.0.0.1:8150), "api_key".
 
 Nothing is exposed: the bot asks Telegram for updates (long polling) and talks to the router on 127.0.0.1.
 
@@ -875,6 +876,12 @@ def main() -> int:
     if not conf.get("token"):
         print(f"almond telegram: no \"token\" in {CONF}", file=sys.stderr)
         return 1
+    if conf.get("mcp_config"):                  # the MCP servers' tools for the agent (each call asks with buttons)
+        try:
+            print(f"almond telegram: {A.mcp_start(conf['mcp_config'])}", flush=True)
+        except RuntimeError as e:
+            print(f"almond telegram: mcp_config: {e}", file=sys.stderr)
+            return 1
     api = A.Api(conf.get("url", "http://127.0.0.1:8150"), conf.get("api_key", ""))
     if not api.up():
         if conf.get("url", "").split(":")[-1].split("/")[0] not in ("", "8150") and conf.get("url"):

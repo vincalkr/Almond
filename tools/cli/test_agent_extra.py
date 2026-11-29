@@ -106,6 +106,25 @@ class Tools(unittest.TestCase):
             cli.tools_arg("grep,nope")
 
 
+class Mcp(unittest.TestCase):
+    def test_fake_server(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "mcp.json"
+            f.write_text(json.dumps({"mcpServers": {"fake": {"command": sys.executable,
+                                                             "args": [str(root / "serve/mcp_fake_server.py")]}}}))
+            try:
+                self.assertIn("fake ready (6 tools)", cli.mcp_start(str(f)))
+                ag = cli.Agent(yes=True)
+                self.assertIn("fake__add", [t["function"]["name"] for t in ag.tools()])
+                self.assertEqual(ag.run({"name": "fake__add", "arguments": '{"a": 2, "b": 40}'}), "42")
+                self.assertTrue(ag.run({"name": "fake__fail", "arguments": "{}"}).startswith("error:"))
+            finally:
+                if cli.MCP["hub"]:
+                    cli.MCP["hub"].close()
+                cli.MCP.update(hub=None, tools=[], names=set())
+
+
 class Models(unittest.TestCase):
     def test_models_text(self):
         text = cli.models_text(color=False)
