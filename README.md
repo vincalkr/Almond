@@ -225,6 +225,12 @@ waits, each sent to the same server over 127.0.0.1, and a batch left in progress
 - `--agents-md`: AGENTS.md (else CLAUDE.md, AGENT.md, GEMINI.md) of each folder from the repository's root down to
   the working directory goes in the agent's system prompt, read once per conversation, each file named on the screen
   when loaded; without it, a `read_file` of such a file is named on the screen too.
+- `--mcp-config FILE` (env `ALMOND_MCP_CONFIG`; `"mcp_config"` in `local/telegram.json` for the bot): the tools of
+  the MCP servers in FILE, Claude Desktop's format (`{"mcpServers": {"name": {"command": ..., "args": [...]}}}` or
+  `{"url": ...}`), named `server__tool`, through the server's own client (`serve/mcp.py`). The list is read once at
+  the start, so it does not change under a conversation; each call asks y / n / a like a command (buttons on
+  Telegram; `--yes` does not ask). Checked with Inkling 2 Mini and `serve/mcp_fake_server.py`: asked to add 1234 and
+  4321 with the tool, it called `fake__add` and answered 5555.
 - `/revert`: the files the agent wrote or edited in the last turn put back as they were (the last 20 turns kept, in
   memory; a file it created is removed); the model is told.
 - Conversations: `/new` (the screen cleared, the current one saved first; `/clear` clears only the screen and the
