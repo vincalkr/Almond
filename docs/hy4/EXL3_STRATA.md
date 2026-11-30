@@ -338,9 +338,11 @@ Tried, kept or not:
 | prompt steps of 2,048 tokens | 46.0 s | the engine's ppl changes with the step size by itself (Maya-S alone: 40.38 at 1,024, 38.84 at 2,048), so not a quality comparison |
 | one WMMA launch per group-size class (16 / 32 / 64-row tiles) | 49.9 s, ppl 43.3073 | kept; the buffers are cleared first (without that a class read rows the others left and the run gave NaN) |
 | the arena in Band-8 (the fork's layout, its kernels' BAND8 variants) | 48.4 s, ppl 43.3073 | kept (identical numbers, no faster) |
-| copies of a slice overlapping the previous slice's compute (two staging halves, events) | 46.0 s, NaN | off: a race not found; `HY4_EXL3_PF_PIPELINE=1` turns it on |
+| copies of a slice overlapping the previous slice's compute (two staging halves, events) | 46.0 s, NaN | the race: two events re-recorded per slice while waits on them were pending; with a fresh event per slice (a ring of 64) the result is exact (ppl 43.3073) but no faster (48.8 s against 47.7); opt-in, `HY4_EXL3_PF_PIPELINE=1` |
 | the arena of the 13 whole layers freed, the Engram table in RAM (`--engram-place ram`) | 47.7 s | kept (16.6 GiB back); the Engram reads were not the cost |
 
-So what would bring the prefill near the fork's is hiding card 0's expert copies under the compute (the pipelined
-version, once its race is found) or copying less (more of card 0's experts resident during a prompt, as the fork's
-prefill borrows cache ranks).
+With the copies overlapped and no faster, the rest of the gap is not the experts: Maya-S alone prefills at 451 tok/s
+(35.5 s for the same `--ppl`), against the fork's 905-1,169, and in the trace the cards are busy 21 s of 48 - the
+same host-side and non-expert time Maya-S has. The EXL3 experts add about 12 s to Maya-S's 35.5 here (card 0's copies
+and the WMMA kernels). Bringing the prefill to the fork's is then a matter of Almond's Hy4 prompt path as a whole
+(attention, the indexer, the work on the host between ops), for every quantization, not of `--exl3-cache`.

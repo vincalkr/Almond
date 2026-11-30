@@ -1251,6 +1251,10 @@ struct CCard {
     std::vector<int32_t> hid, htok, hdst;
     std::vector<pf::PfGroup> hgroups, hup;
     hipEvent_t ev_copy[2] = { nullptr, nullptr }, ev_free[2] = { nullptr, nullptr };
+    // a fresh event per slice (re-recording one event while a wait on it is pending gave NaN on ROCm, 2026-11-30)
+    static constexpr int kEv = 64;
+    hipEvent_t evc[kEv] = {}, evf[kEv] = {};
+    int ev_next = 0, free_of_half[2] = { -1, -1 };
     // prompt path
     DevBuf<uint16_t> px16, pwx, pwg, pwu, pwh;
     DevBuf<float> pgy, prows;
@@ -1449,13 +1453,16 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         const Slice & S = sl[i];
         const int h = S.half;
         const int s0 = stage_at[i], s1 = i + 1 < sl.size() ? stage_at[i + 1] : (int) stage.size();
+        const int my = C->ev_next;
+        C->ev_next = (C->ev_next + 1) % CCard::kEv;
         if (s1 > s0) {
-            (void) hipStreamWaitEvent(C->copy, C->ev_free[h], 0);      // the slice that last used this half is done
+            if (C->free_of_half[h] >= 0)                                // the slice that last used this half is done
+                (void) hipStreamWaitEvent(C->copy, C->evf[C->free_of_half[h]], 0);
             for (int q = s0; q < s1; ++q)
                 (void) hipMemcpyAsync(C->pfst + (size_t) (h * half + (q - s0)) * kRec, L->arena + (size_t) stage[(size_t) q].second * kRec,
                                       kRec, hipMemcpyHostToDevice, C->copy);
-            (void) hipEventRecord(C->ev_copy[h], C->copy);
-            (void) hipStreamWaitEvent(st, C->ev_copy[h], 0);
+            (void) hipEventRecord(C->evc[my], C->copy);
+            (void) hipStreamWaitEvent(st, C->evc[my], 0);
         }
         // a class's launch reads rows the others left: start them clean
         (void) hipMemsetAsync(C->pwg.p, 0, (size_t) S.rows * pf::F * 2, st);
@@ -1469,7 +1476,8 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
             pf::launch_wmma_moe_batch<false>(C->pgroups.p + g0, g1 - g0, S.rows, cls_max[i][(size_t) c], L->owner->band8, 0.0f,
                                              C->px16.p, C->ptok.p + S.first, C->pdst.p + S.first, sc, C->prows.p, nullptr, nullptr, st);
         }
-        (void) hipEventRecord(C->ev_free[h], st);
+        (void) hipEventRecord(C->evf[my], st);
+        C->free_of_half[h] = my;
         // one slice at a time: without this wait the pipelined slices gave NaN (a race not found yet, 2026-11-30)
         if (!std::getenv("HY4_EXL3_PF_PIPELINE")) { (void) hipStreamSynchronize(st); (void) hipStreamSynchronize(C->copy); }
     }
@@ -1615,6 +1623,10 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             C->device = dev;
             C->by_layer.assign((size_t) max_layer + 1, nullptr);
             if (hipStreamCreateWithFlags(&C->copy, hipStreamNonBlocking) != hipSuccess) { err = "stream"; return false; }
+            for (int q = 0; q < CCard::kEv; ++q) {
+                (void) hipEventCreateWithFlags(&C->evc[q], hipEventDisableTiming);
+                (void) hipEventCreateWithFlags(&C->evf[q], hipEventDisableTiming);
+            }
             for (int h = 0; h < 2; ++h) {
                 (void) hipEventCreateWithFlags(&C->ev_copy[h], hipEventDisableTiming);
                 (void) hipEventCreateWithFlags(&C->ev_free[h], hipEventDisableTiming);
