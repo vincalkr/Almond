@@ -19,11 +19,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <map>
 #include <thread>
 #include <tuple>
 #include <condition_variable>
 #include <mutex>
+#include <unordered_map>
 
 #include <atomic>
 #include <fcntl.h>
@@ -300,6 +302,7 @@ struct Hy4Engine::Impl {
             std::fprintf(stderr, "hy4: prefetch: %ld copies staged, %ld fallbacks\n", prefetch.copies, prefetch.fallbacks);
         if (eng_fd >= 0) ::close(eng_fd);
         if (eng_ram) ::munmap(eng_ram - (eng_off & 4095ull), eng_ram_bytes);
+        for (auto & d : direct_bufs) ::munmap(d.first, d.second);
         host_moe_stop();
         if (std::getenv("HY4_STEP_STATS"))
             std::fprintf(stderr, "hy4: steps: Engram read %.2f s (waited %.2f s), compute %.2f s\n", st_read_us / 1e6,
@@ -509,6 +512,120 @@ struct Hy4Engine::Impl {
         }
     }
 
+    /// --expert-readahead-gib: the mapped CPU expert weights in load (= layer) order; when the scheduler copies one of
+    /// them, a thread asks the kernel (MADV_WILLNEED) for the next ones up to the window, in large reads, instead of
+    /// the 4 KiB page faults the copy would take
+    struct Readahead {
+        struct R { const uint8_t * p; size_t n; int fd; uint64_t off; };
+        std::vector<R> r;
+        std::unordered_map<const void *, size_t> at;
+        std::map<std::string, int> fds;
+        uint64_t window = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        size_t want = 0, next = 0;       // ranges [next, want) still to read
+        bool stop = false;
+        std::vector<std::thread> th;
+        void add(const std::string & path, uint64_t off, const uint8_t * p, size_t n) {
+            auto it = fds.find(path);
+            if (it == fds.end()) it = fds.emplace(path, ::open(path.c_str(), O_RDONLY)).first;
+            if (it->second < 0) return;
+            at[p] = r.size();
+            r.push_back({ p, n, it->second, off });
+        }
+        /// buffered reads of 32 MiB by 8 threads: the pages land in the page cache, where the copy finds them
+        void start() {
+            for (int k = 0; k < 8; ++k)
+                th.emplace_back([this] {
+                    std::vector<uint8_t> buf((size_t) 32 << 20);
+                    std::unique_lock<std::mutex> lk(mu);
+                    for (;;) {
+                        cv.wait(lk, [this] { return stop || next < want; });
+                        if (stop) return;
+                        const R x = r[next++];
+                        lk.unlock();
+                        for (uint64_t d = 0; d < x.n; d += buf.size())
+                            if (::pread(x.fd, buf.data(), std::min<uint64_t>(buf.size(), x.n - d), (off_t) (x.off + d)) <= 0) break;
+                        lk.lock();
+                    }
+                });
+        }
+        void seen(const void * p) {
+            auto it = at.find(p);
+            if (it == at.end()) return;
+            const size_t i = it->second;
+            size_t j = i + 1;
+            for (uint64_t b = 0; j < r.size() && b < window; ++j) b += r[j].n;
+            std::lock_guard<std::mutex> lk(mu);
+            if (next <= i || next > j) next = i + 1;     // a new pass (or a jump): start after the one being copied
+            want = j;
+            cv.notify_all();
+        }
+        ~Readahead() {
+            { std::lock_guard<std::mutex> lk(mu); stop = true; }
+            cv.notify_all();
+            for (auto & t : th) t.join();
+            for (auto & f : fds) if (f.second >= 0) ::close(f.second);
+        }
+    } ra;
+    std::vector<uint8_t> ra_stage;
+    static bool copy_readahead(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * g, void * ud) {
+        auto * p = (Impl *) ud;
+        p->ra.seen(src->data);
+        if (p->ra.at.count(src->data) && ggml_backend_buffer_is_host(src->buffer)) {
+            // a mapped tensor: copied through a heap buffer, since ROCm keeps the pages of a mapped source locked
+            // after the copy (see set_staged) and the RAM fills up
+            ggml_backend_synchronize(backend);
+            const size_t n = ggml_nbytes(src), CH = (size_t) 64 << 20;
+            if (p->ra_stage.size() < std::min(n, CH)) p->ra_stage.resize(std::min(n, CH));
+            for (size_t d = 0; d < n; d += CH) {
+                const size_t k = std::min(CH, n - d);
+                std::memcpy(p->ra_stage.data(), (const uint8_t *) src->data + d, k);
+                ggml_backend_tensor_set(dst, p->ra_stage.data(), d, k);
+            }
+            return true;
+        }
+        return p->prefetch.on ? copy_prefetch(backend, src, dst, g, ud) : false;
+    }
+
+    /// --ram-experts-gib: CPU weights copied into anonymous memory (pointer, length of the mapping)
+    std::vector<std::pair<void *, size_t>> direct_bufs;
+    uint64_t direct_bytes = 0;
+    double direct_s = 0;
+    /// Bytes [off, off + n) of a file into dst with parallel O_DIRECT reads of 64 MiB (buffered when O_DIRECT fails).
+    /// dst must be 4 KiB aligned and off a multiple of 4 KiB; the reads cover n rounded up to 4 KiB.
+    static bool direct_read(const std::string & path, uint64_t off, uint64_t n, uint8_t * dst) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        const bool direct = fd >= 0;
+        if (!direct) fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) { std::fprintf(stderr, "hy4: cannot open %s: %s\n", path.c_str(), std::strerror(errno)); return false; }
+        const uint64_t span = (n + 4095) & ~4095ull, piece = 64ull << 20;
+        std::atomic<uint64_t> next{0};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> th;
+        for (int k = 0; k < 16; ++k)
+            th.emplace_back([&] {
+                for (uint64_t at; (at = next.fetch_add(piece)) < span && !bad;) {
+                    const uint64_t len = std::min(piece, span - at);
+                    uint64_t done = 0;
+                    while (done < len) {
+                        const ssize_t r = ::pread(fd, dst + at + done, len - done, (off_t) (off + at + done));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) { if (r < 0) std::fprintf(stderr, "hy4: pread at %llu: %s\n", (unsigned long long) (off + at + done), std::strerror(errno)); break; }
+                        done += (uint64_t) r;
+                    }
+                    if (done < len && at + done < n) {
+                        std::fprintf(stderr, "hy4: %s: read %llu of %llu at %llu\n", path.c_str(), (unsigned long long) done,
+                                     (unsigned long long) len, (unsigned long long) (off + at));
+                        bad = true; return;
+                    }    // short only past the file's end, beyond n
+                }
+            });
+        for (auto & t : th) t.join();
+        ::close(fd);
+        return !bad;
+    }
+
     std::vector<std::tuple<GgufModel *, size_t, const TensorInfo *>> released;
     void release_pages(GgufModel & m, size_t shard, const TensorInfo & t) {
         released.emplace_back(&m, shard, &t);
@@ -637,12 +754,41 @@ struct Hy4Engine::Impl {
                 wbuf.push_back(b);
                 continue;
             }
+            if (it.d == NG && o.ram_experts_gib > 0 && it.g->type == (enum ggml_type) it.t->type &&
+                it.t->name.find("_exps") != std::string::npos &&
+                (double) (direct_bytes + bytes) <= o.ram_experts_gib * 1073741824.0) {
+                // --ram-experts-gib: the bytes into anonymous memory with O_DIRECT, the mapping's pages released
+                const GgufFile & f = it.m->shard(it.shard);
+                const uint64_t off = f.data_start() + it.t->offset, base = off & ~4095ull, lead = off - base;
+                const size_t span = (size_t) ((lead + bytes + 4095) & ~4095ull);
+                void * p = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) { err = "cannot allocate " + it.t->name + " in RAM"; return false; }
+                const auto r0 = std::chrono::steady_clock::now();
+                if (!direct_read(f.path(), base, lead + bytes, (uint8_t *) p)) {
+                    ::munmap(p, span); err = "reading " + it.t->name + " failed"; return false;
+                }
+                direct_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
+                direct_bufs.emplace_back(p, span);
+                direct_bytes += bytes;
+                uint8_t * dst = (uint8_t *) p + lead;
+                release_pages(*it.m, it.shard, *it.t);
+                ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(dst, bytes);
+                ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_tensor_alloc(b, it.g, dst);
+                cpu_ranges.emplace_back(dst, bytes);
+                wbuf.push_back(b);
+                continue;
+            }
             if (it.d == NG) {
                 if (it.g->type != (enum ggml_type) it.t->type) { err = it.t->name + ": CPU tensor needs conversion"; return false; }
                 ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(const_cast<uint8_t *>(src), bytes);
                 ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 ggml_backend_tensor_alloc(b, it.g, const_cast<uint8_t *>(src));
                 cpu_ranges.emplace_back(src, bytes);
+                if (o.expert_readahead_gib > 0 && it.t->name.find("_exps") != std::string::npos) {
+                    const GgufFile & f = it.m->shard(it.shard);
+                    ra.add(f.path(), f.data_start() + it.t->offset, src, bytes);
+                }
                 wbuf.push_back(b);
                 continue;
             }
@@ -730,6 +876,9 @@ struct Hy4Engine::Impl {
         if (o.verbose)
             std::fprintf(stderr, "hy4: %.1f GiB of the file's pages released (%llu failed)\n", rel_bytes / 1073741824.0,
                          (unsigned long long) rel_fail);
+        if (o.verbose && direct_bytes)
+            std::fprintf(stderr, "hy4: --ram-experts-gib: %.1f GiB of CPU expert weights read into RAM with O_DIRECT in %.1f s\n",
+                         direct_bytes / 1073741824.0, direct_s);
         if (o.verbose)
             std::fprintf(stderr, "hy4: %.1f GiB of weights uploaded in %.1f s\n", up / 1073741824.0,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -2287,6 +2436,14 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
     if (std::getenv("HY4_COPY_DEBUG"))
         ggml_backend_sched_set_copy_callback(P.sched, Impl::copy_diag, &P);
     if (o.prefetch_experts || std::getenv("HY4_PREFETCH")) P.prefetch_init();
+    if (o.expert_readahead_gib > 0 && !P.ra.r.empty()) {
+        P.ra.window = (uint64_t) (o.expert_readahead_gib * 1073741824.0);
+        P.ra.start();
+        ggml_backend_sched_set_copy_callback(P.sched, Impl::copy_readahead, &P);
+        if (o.verbose)
+            std::fprintf(stderr, "hy4: --expert-readahead-gib: %zu mapped expert tensors, %.1f GiB ahead\n", P.ra.r.size(),
+                         o.expert_readahead_gib);
+    }
     if (o.verbose) {
         std::fprintf(stderr, "hy4: compute buffers:");
         for (auto * b : P.all)

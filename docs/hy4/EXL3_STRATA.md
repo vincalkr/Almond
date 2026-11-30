@@ -75,8 +75,50 @@ Published KLs from BF16 exist but were not measured here and are not comparable 
 this pack gives 0.099 (wikitext-2 inside a chat turn) and 0.111 (UltraChat), 16 rows of 2,048 tokens against their own
 exllamav3 forward of the BF16 checkpoint (their 3.5 bpw pack: 0.065 / 0.073); peasantsmith gives 0.072 for Maya-S on
 their own text and method. They point the same way as the perplexity above (Maya-S closer than the 3.0 pack), no
-more. A reference run of our own (BF16 does not fit on this machine; a Q8_0 of about 230 GB would need the disk
-freed) is what would settle it.
+more. A reference run of our own follows.
+
+### Against a Q8_0 reference
+
+BF16 (440 GB) does not fit on this machine, so Xylolabs' Q8_0 (`models/hy4-q8`, two shards, 229 GB) was run as the
+reference, on the same ids, with `local/hy4-q8-ref.sh` (2026-11-30): Q8_0 `--ppl --ppl-save`, then Maya-S with
+`--ppl-ref` (exact KL, Maya-S's full logits), then EXL3's saved top-64 against the Q8_0's (`local/hy4-topk-kl.py`; the
+same approximation, applied to Maya-S's own saved top-64 too, so the last two rows compare like with like).
+
+| | Q8_0 | Maya-S | EXL3 3.08 bpw |
+| --- | ---: | ---: | ---: |
+| perplexity, 2,048-token chunks, first 7 chunks | 36.25 | 33.77 | 39.19 |
+| perplexity, 2,048, all 8 chunks / 8,192 | 38.08 / 45.66 | 34.12 / 40.40 | - / 48.97 |
+| KL from Q8_0, exact (`--ppl-ref`), 2,048 / 8,192 | | 0.478 / 0.536 | |
+| KL from Q8_0, top-64 files, 2,048 / 8,192 | | 0.428 / 0.461 | **0.240 / 0.291** |
+| top-1 agreement with Q8_0, 2,048 / 8,192 | | 75.0% / 75.3% | **81.5% / 81.8%** |
+
+(EXL3 at 2,048 over its 7 chunks, 7,161 rows; the others over 8,184 / 8,190.)
+
+This turns the perplexity reading around: **EXL3 is closer to the Q8_0** (KL about half of Maya-S's, top-1 agreement
+81-82% against 75%), while Maya-S's perplexity on this text is *lower than the Q8_0's own* (34.1 against 38.1, 40.4
+against 45.7). A quantization cannot be better than its reference at predicting the reference, so the lower
+perplexity is Maya-S drifting in a direction that happens to suit this text (the repo's own docs and code), not
+fidelity; on fidelity to the full-precision model the Q8_0 says EXL3 3.08 bpw is ahead, which is also what the
+published BF16 KLs would suggest once their different methods are set aside. Two caveats: the Q8_0 is itself a
+quantization (Q8_0 is usually very close to BF16, but this was not measured here), and EXL3's rows come from its
+decode path (see above) while the others are batched. The KLs are large for all of them (0.24-0.54) - this text is
+far from what the model was trained on, and the perplexities are high.
+
+The Q8_0 does not fit in RAM + VRAM (10 of 42 layers' experts on the cards, 115 GiB of experts on the CPU); read
+through the mapping it did not finish its first chunk in 20 minutes. Two opt-in engine options made it run in 11-12
+minutes per pass (about 88 s per 2,048-token chunk), with the bytes unchanged:
+
+- `--ram-experts-gib N`: up to N GiB of the CPU's expert tensors read into anonymous memory with parallel O_DIRECT
+  reads of 64 MiB (72 GiB in the runs, 87 GiB measured at 7.1 s; 88 GiB left too little RAM and the machine thrashed);
+- `--expert-readahead-gib N`: the expert tensors left in the mapping are read ahead into the page cache by 8 threads
+  (32 MiB preads, 1.2 GiB in 0.2-1 s) when the scheduler copies the one before them to a card, and that copy goes
+  through a heap buffer: copied straight from the mapping, ROCm kept the source pages locked (as `set_staged` notes),
+  RAM filled up and from layer 38 each 1.2 GiB copy took about 50 s. `MADV_WILLNEED` was tried first and read
+  nothing (it returned at once).
+
+Command line: `--gpus 0,1 -t 12 --fused-hc --dense-q8 --reserve-mib 2000 --fused-proj --fused-indexer --gather-attn
+--kv-q8 --ubatch 1024 --engram-place ssd --ram-experts-gib 72 --expert-readahead-gib 4`. Neither option is in any
+configuration; the default path is unchanged.
 
 ## Where EXL3's speed comes from
 
@@ -98,10 +140,12 @@ freed) is what would settle it.
 ## Conclusion
 
 EXL3 on Strata is faster on prompts (2.2-2.4x) and on code with its drafter (+30%), slower on prose (-26% with the
-drafters, -17% without) and without a drafter, and its perplexity on our text is higher (39.19 against 33.77 at 2,048, 48.97
-against 40.38 at 8,192). It is not better on both speed and quality, so the default stays Maya-S. What would be worth trying in
+drafters, -17% without) and without a drafter. Its perplexity on our text is higher (39.19 against 33.77 at 2,048, 48.97
+against 40.38 at 8,192), but against a Q8_0 reference it is the closer of the two (KL 0.24 / 0.29 against 0.43 / 0.46,
+top-1 82% against 75%). So EXL3 3.08 bpw looks more faithful and Maya-S is faster on prose and without a drafter; it is
+not better on both speed and quality, and it runs on another engine, so the default stays Maya-S. What would be worth trying in
 Almond, measured first: per-expert VRAM caching ranked by usage instead of whole layers (mainly for prefill), and a
 multi-token drafter for code used only where its acceptance is high. No code was ported.
 
 The EXL3 pack was deleted after these runs (2026-11-30) to make room for a reference run; its saved top-64 files
-(`exl3-2048.bin`, `exl3-8192.bin`, outside the repo in `../hy4-exl3-measure`) still allow its KL against one.
+(`exl3-2048.bin`, `exl3-8192.bin`, outside the repo in `../hy4-exl3-measure`) gave its KL against the Q8_0 above.
