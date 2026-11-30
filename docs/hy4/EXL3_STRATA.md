@@ -318,3 +318,29 @@ gate).
 95.9% of the decode routes hit a resident expert. DFly2 gains 1-4% on code and loses on prose, as it did against
 Maya-S (GGUF_NOTES.md); the fork's 39-41 on code is not reached with it, so MTP stays the drafter. Where the fork's
 code number comes from, beyond what was measured here, is still open.
+
+### The prompt path under `--exl3-cache`: where the time goes (2026-11-30)
+
+`--ppl` at 8,192 (16 prompt steps of 1,024 tokens), the cache's own counters and a rocprofv3 kernel trace:
+
+- 47-52 s in all, of which the prompt calls of the experts take 39-41 s; the cards are busy 21 s (card 0 14.1 s, card 1
+  6.7 s), the experts' WMMA kernels about 9 s of that.
+- Card 1 holds its 13 layers whole: 37-40 ms a layer for 1,024 tokens, close to its kernels' time.
+- Card 0 holds 239 of 512 experts a layer, and a 1,024-token step routes to nearly all 512: about 273 experts, 730 MB, are
+  copied in per layer and step, about 36 ms at the blit copies' rate against about 13 ms of compute. That is the
+  prefill's limit now, not the kernels.
+
+Tried, kept or not:
+
+| change | `--ppl` 8,192 | result |
+| --- | ---: | --- |
+| none (one WMMA launch per slice) | 52.2-52.5 s, ppl 43.3073-43.3116 | |
+| prompt steps of 2,048 tokens | 46.0 s | the engine's ppl changes with the step size by itself (Maya-S alone: 40.38 at 1,024, 38.84 at 2,048), so not a quality comparison |
+| one WMMA launch per group-size class (16 / 32 / 64-row tiles) | 49.9 s, ppl 43.3073 | kept; the buffers are cleared first (without that a class read rows the others left and the run gave NaN) |
+| the arena in Band-8 (the fork's layout, its kernels' BAND8 variants) | 48.4 s, ppl 43.3073 | kept (identical numbers, no faster) |
+| copies of a slice overlapping the previous slice's compute (two staging halves, events) | 46.0 s, NaN | off: a race not found; `HY4_EXL3_PF_PIPELINE=1` turns it on |
+| the arena of the 13 whole layers freed, the Engram table in RAM (`--engram-place ram`) | 47.7 s | kept (16.6 GiB back); the Engram reads were not the cost |
+
+So what would bring the prefill near the fork's is hiding card 0's expert copies under the compute (the pipelined
+version, once its race is found) or copying less (more of card 0's experts resident during a prompt, as the fork's
+prefill borrows cache ranks).

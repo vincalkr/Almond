@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <map>
 #include <memory>
+#include <array>
 #include <type_traits>
 #include <vector>
 
@@ -1022,6 +1023,7 @@ struct Exl3Experts {
     std::vector<std::unique_ptr<struct CCard>> ccards;
     std::vector<std::unique_ptr<struct CLayer>> clayers;
     std::vector<uint8_t *> arenas;
+    bool band8 = false;
     ~Exl3Experts();
 };
 
@@ -1043,11 +1045,11 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
             using namespace k3;
             const int R = (int) routes;
             gather_k3<<<1, 64, 0, st>>>(L->ktable, ids, R, (int) k, C->kmats.p, C->kgroups.p, C->krows.p, C->kdst.p);
-            launch_rdna_k3_grouped<true>(1, false, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
+            launch_rdna_k3_grouped<true>(1, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
                                          C->krows.p, nullptr, nullptr, C->kgroups.p, R, C->kz.p);
             middle_grouped_f16_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kz.p, C->kz.p + (size_t) MaxRoutes * kK3Parts * Dim,
                                                                           C->kmats.p, 0.0f, C->kmid.p, C->kmid_scale.p);
-            launch_rdna_k3_grouped<false>(1, false, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
+            launch_rdna_k3_grouped<false>(1, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
                                           C->kmid.p, C->kmid_scale.p, C->kgroups.p, R, C->kzd.p);
             postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, C->kmats.p, C->kdst.p, C->kparts.p);
             dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
@@ -1245,6 +1247,10 @@ struct CCard {
     DevBuf<float> kz, kzd, kmid_scale, kparts;
     DevBuf<uint32_t> kmid;
     std::vector<k3::Mat> hmats;               // host side of kmats
+    // the prompt path's host tables, kept until the next call (whose first wait covers this call's copies)
+    std::vector<int32_t> hid, htok, hdst;
+    std::vector<pf::PfGroup> hgroups, hup;
+    hipEvent_t ev_copy[2] = { nullptr, nullptr }, ev_free[2] = { nullptr, nullptr };
     // prompt path
     DevBuf<uint16_t> px16, pwx, pwg, pwu, pwh;
     DevBuf<float> pgy, prows;
@@ -1252,7 +1258,8 @@ struct CCard {
     DevBuf<int32_t> ptok, pdst;
     std::thread th;
     std::atomic<bool> stop{false};
-    long steps = 0, misses = 0;
+    long steps = 0, misses = 0, pf_calls = 0;
+    double pf_us = 0, pf_stage_us = 0;
     uint64_t tick = 0;
     bool adapt = true;
     double host_us = 0;
@@ -1349,81 +1356,129 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         bell_publish<<<1, 64, 0, st>>>(C->bell, ids, R, (int) k, L->layer);
         bell_wait<<<1, 1, 0, st>>>(C->bell);
         routes_to_groups<<<1, 64, 0, st>>>(C->kmats.p, R, (int) k, C->kgroups.p, C->krows.p, C->kdst.p);
-        launch_rdna_k3_grouped<true>(1, false, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
+        launch_rdna_k3_grouped<true>(1, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
                                      C->krows.p, nullptr, nullptr, C->kgroups.p, R, C->kz.p);
         middle_grouped_f16_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kz.p, C->kz.p + (size_t) MaxRoutes * kK3Parts * Dim,
                                                                       C->kmats.p, 0.0f, C->kmid.p, C->kmid_scale.p);
-        launch_rdna_k3_grouped<false>(1, false, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
+        launch_rdna_k3_grouped<false>(1, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
                                       C->kmid.p, C->kmid_scale.p, C->kgroups.p, R, C->kzd.p);
         postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, C->kmats.p, C->kdst.p, C->kparts.p);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
         weighted_sum_f32<<<grid, 256, 0, st>>>(C->kparts.p, w, (int) k, (int) n_out, out);
         return;
     }
-    // a prompt step: grouped by expert on the host; resident experts read in place, the others staged kPfSlots at a
-    // time; one batched WMMA pass per slice
-    std::vector<int32_t> hid((size_t) routes);
-    (void) hipMemcpyAsync(hid.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
+    // a prompt step: grouped by expert on the host; resident experts read in place, the others staged into one of two
+    // halves of the staging slots; the copies of a slice overlap the previous slice's compute (events, no host waits)
+    const auto pt0 = std::chrono::steady_clock::now();
+    double stage_us = 0;
+    C->hid.resize((size_t) routes);
+    (void) hipMemcpyAsync(C->hid.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
     C->px16.need((size_t) (n_in * nt));
     f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, (__half *) C->px16.p, n_in * nt);
     (void) hipStreamSynchronize(st);
     const int NE = 512;
     std::vector<int> cnt(NE + 1, 0);
-    for (int64_t r = 0; r < routes; ++r) cnt[(size_t) hid[(size_t) r] + 1]++;
+    for (int64_t r = 0; r < routes; ++r) cnt[(size_t) C->hid[(size_t) r] + 1]++;
     for (int e = 0; e < NE; ++e) cnt[(size_t) e + 1] += cnt[(size_t) e];
     std::vector<int> at(cnt.begin(), cnt.end() - 1);
-    std::vector<int32_t> tok((size_t) routes), dst((size_t) routes);
+    C->htok.resize((size_t) routes); C->hdst.resize((size_t) routes);
     for (int64_t r = 0; r < routes; ++r) {
-        const int p = at[(size_t) hid[(size_t) r]]++;
-        tok[(size_t) p] = (int32_t) (r / k);
-        dst[(size_t) p] = (int32_t) r;
+        const int p = at[(size_t) C->hid[(size_t) r]]++;
+        C->htok[(size_t) p] = (int32_t) (r / k);
+        C->hdst[(size_t) p] = (int32_t) r;
     }
     C->ptok.need((size_t) routes); C->pdst.need((size_t) routes); C->prows.need((size_t) (routes * n_out));
-    (void) hipMemcpyAsync(C->ptok.p, tok.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
-    (void) hipMemcpyAsync(C->pdst.p, dst.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
-    const size_t cap = pf::kWmmaBatchCap;
-    C->pgroups.need(NE);
+    (void) hipMemcpyAsync(C->ptok.p, C->htok.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+    (void) hipMemcpyAsync(C->pdst.p, C->hdst.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+    const int cap = pf::kWmmaBatchCap, half = kPfSlots / 2;
     pf::MoePassScratch sc;
     sc.wmma_x = C->pwx.p; sc.group_y = C->pgy.p; sc.wmma_g = C->pwg.p; sc.wmma_u = C->pwu.p; sc.wmma_h = C->pwh.p;
     auto pm = [](const k3::Mat & m) { return pf::PfMat{ m.trellis, m.suh, m.svh, m.ki, m.nj, m.words }; };
-    std::vector<pf::PfGroup> gs;
-    int first = 0, rows_in = 0, maxr = 0, staged = 0;
-    auto flush = [&]() {
-        if (gs.empty()) return;
-        (void) hipStreamSynchronize(C->copy);          // this slice's staged experts are on the card
-        (void) hipMemcpyAsync(C->pgroups.p, gs.data(), gs.size() * sizeof(pf::PfGroup), hipMemcpyHostToDevice, st);
-        pf::launch_wmma_moe_batch<false>(C->pgroups.p, (int) gs.size(), rows_in, maxr, false, 0.0f, C->px16.p,
-                                         C->ptok.p + first, C->pdst.p + first, sc, C->prows.p, nullptr, nullptr, st);
-        (void) hipStreamSynchronize(st);               // the staging slots and the groups are reused by the next slice
-        gs.clear(); rows_in = 0; maxr = 0; staged = 0;
+    // the slices: whole experts (an expert with more rows than cap is cut), at most cap rows and half staged experts
+    struct Slice { int first, rows, g0, ng, half; };
+    std::vector<Slice> sl;
+    C->hgroups.clear();
+    std::vector<std::pair<int, int>> stage;     // (group index, expert) to copy, per slice in order
+    std::vector<int> stage_at;                  // first stage entry of each slice
+    int staged = 0;
+    auto open_slice = [&](int f) {
+        sl.push_back({ f, 0, (int) C->hgroups.size(), 0, (int) (sl.size() % 2) });
+        stage_at.push_back((int) stage.size());
+        staged = 0;
     };
     for (int e = 0; e < NE; ++e) {
         int f = cnt[(size_t) e], n = cnt[(size_t) e + 1] - f;
-        if (!n) continue;
-        const int sl = L->slot_of[(size_t) e];
-        if (sl < 0 && staged == kPfSlots) flush();
+        const int slot = L->slot_of[(size_t) e];
         while (n > 0) {
-            const int take = std::min<int>(n, (int) cap);
-            if (rows_in + take > (int) cap) flush();
-            if (gs.empty()) first = f;
+            const int take = std::min(n, cap);
+            if (sl.empty() || sl.back().rows + take > cap || (slot < 0 && staged == half)) open_slice(f);
+            Slice & S = sl.back();
             const uint8_t * rec;
-            if (sl >= 0) rec = L->slot_ptr[(size_t) sl];
+            if (slot >= 0) rec = L->slot_ptr[(size_t) slot];
             else {
-                // a staged expert is copied once per slice; a cut expert (more rows than cap) is staged again
-                rec = C->pfst + (size_t) staged * kRec;
-                (void) hipMemcpyAsync((void *) rec, L->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice, C->copy);
+                rec = C->pfst + (size_t) (S.half * half + staged) * kRec;
+                stage.emplace_back((int) C->hgroups.size(), e);
                 ++staged; L->pf_misses++;
             }
-            gs.push_back({ pm(rec_mat(rec, 0)), pm(rec_mat(rec, 1)), pm(rec_mat(rec, 2)), f - first, take });
-            rows_in += take; maxr = std::max(maxr, take);
+            C->hgroups.push_back({ pm(rec_mat(rec, 0)), pm(rec_mat(rec, 1)), pm(rec_mat(rec, 2)), f - S.first, take });
+            S.rows += take; S.ng++;
             f += take; n -= take;
-            if (n > 0 && sl < 0 && staged == kPfSlots) flush();
         }
     }
-    flush();
+    // the groups of every slice in one upload, sorted by size class inside each slice
+    std::vector<pf::PfGroup> up;
+    std::vector<std::array<int, 4>> cls_at;     // per slice: start of class 0, 1, 2 in `up`, end
+    std::vector<std::array<int, 3>> cls_max;
+    for (const Slice & S : sl) {
+        std::array<int, 4> ca{}; std::array<int, 3> cm{};
+        for (int c = 0; c < 3; ++c) {
+            ca[(size_t) c] = (int) up.size();
+            for (int g = S.g0; g < S.g0 + S.ng; ++g) {
+                const auto & G = C->hgroups[(size_t) g];
+                const int gc = G.rows >= 48 ? 2 : G.rows >= 17 ? 1 : 0;
+                if (gc == c) { up.push_back(G); cm[(size_t) c] = std::max(cm[(size_t) c], (int) G.rows); }
+            }
+        }
+        ca[3] = (int) up.size();
+        cls_at.push_back(ca); cls_max.push_back(cm);
+    }
+    C->hup = up;
+    C->pgroups.need(up.size());
+    (void) hipMemcpyAsync(C->pgroups.p, C->hup.data(), up.size() * sizeof(pf::PfGroup), hipMemcpyHostToDevice, st);
+    for (size_t i = 0; i < sl.size(); ++i) {
+        const Slice & S = sl[i];
+        const int h = S.half;
+        const int s0 = stage_at[i], s1 = i + 1 < sl.size() ? stage_at[i + 1] : (int) stage.size();
+        if (s1 > s0) {
+            (void) hipStreamWaitEvent(C->copy, C->ev_free[h], 0);      // the slice that last used this half is done
+            for (int q = s0; q < s1; ++q)
+                (void) hipMemcpyAsync(C->pfst + (size_t) (h * half + (q - s0)) * kRec, L->arena + (size_t) stage[(size_t) q].second * kRec,
+                                      kRec, hipMemcpyHostToDevice, C->copy);
+            (void) hipEventRecord(C->ev_copy[h], C->copy);
+            (void) hipStreamWaitEvent(st, C->ev_copy[h], 0);
+        }
+        // a class's launch reads rows the others left: start them clean
+        (void) hipMemsetAsync(C->pwg.p, 0, (size_t) S.rows * pf::F * 2, st);
+        (void) hipMemsetAsync(C->pwu.p, 0, (size_t) S.rows * pf::F * 2, st);
+        (void) hipMemsetAsync(C->pwh.p, 0, (size_t) S.rows * pf::F * 2, st);
+        (void) hipMemsetAsync(C->pwx.p, 0, (size_t) S.rows * pf::F * 2, st);
+        (void) hipMemsetAsync(C->pgy.p, 0, (size_t) S.rows * pf::F * 4, st);
+        for (int c = 0; c < 3; ++c) {
+            const int g0 = cls_at[i][(size_t) c], g1 = cls_at[i][(size_t) c + 1];
+            if (g1 <= g0) continue;
+            pf::launch_wmma_moe_batch<false>(C->pgroups.p + g0, g1 - g0, S.rows, cls_max[i][(size_t) c], L->owner->band8, 0.0f,
+                                             C->px16.p, C->ptok.p + S.first, C->pdst.p + S.first, sc, C->prows.p, nullptr, nullptr, st);
+        }
+        (void) hipEventRecord(C->ev_free[h], st);
+        // one slice at a time: without this wait the pipelined slices gave NaN (a race not found yet, 2026-11-30)
+        if (!std::getenv("HY4_EXL3_PF_PIPELINE")) { (void) hipStreamSynchronize(st); (void) hipStreamSynchronize(C->copy); }
+    }
     dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
     weighted_sum_f32<<<grid, 256, 0, st>>>(C->prows.p, w, (int) k, (int) n_out, out);
-    (void) hipStreamSynchronize(st);
+    C->pf_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pt0).count();
+    C->pf_stage_us += stage_us;
+    (void) stage_us;
+    C->pf_calls++;
 }
 
 
@@ -1438,7 +1493,7 @@ Exl3Experts::~Exl3Experts() {
         if (C->copy) (void) hipStreamDestroy(C->copy);
         if (C->bell) (void) hipHostFree((void *) C->bell);
     }
-    for (auto * p : arenas) (void) hipHostFree(p);
+    for (auto * p : arenas) if (p) (void) hipHostFree(p);
 }
 
 bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & layer_dev, int first_moe,
@@ -1520,6 +1575,31 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             });
         for (auto & t : th) t.join();
         if (bad) bad_name = "a pread of the pack failed";
+        // Band-8 (the fork's arena layout): tile (kt, nt) of a 96 x 96-tile trellis at ((nt / 8) * 96 + kt) * 8 + nt % 8,
+        // eight output tiles of one k-tile side by side; the kernels read it with their BAND8 variants
+        const bool band8 = !std::getenv("HY4_EXL3_NATIVE");
+        if (!bad && band8) {
+            std::atomic<size_t> nr{0};
+            std::vector<std::thread> rp;
+            for (int t = 0; t < 16; ++t)
+                rp.emplace_back([&] {
+                    std::vector<uint8_t> tmp(kTr);
+                    const size_t tile = 48 * 2;
+                    for (size_t i; (i = nr.fetch_add(1)) < ls.size() * NE;) {
+                        uint8_t * rec = (uint8_t *) ls[i / NE]->arena + (i % NE) * kRec;
+                        for (int pj = 0; pj < 3; ++pj) {
+                            uint8_t * tr = rec + (size_t) pj * kProj;
+                            std::memcpy(tmp.data(), tr, kTr);
+                            for (int kt = 0; kt < 96; ++kt)
+                                for (int nt = 0; nt < 96; ++nt)
+                                    std::memcpy(tr + ((size_t) ((nt / 8) * 96 + kt) * 8 + nt % 8) * tile,
+                                                tmp.data() + ((size_t) kt * 96 + nt) * tile, tile);
+                        }
+                    }
+                });
+            for (auto & t : rp) t.join();
+        }
+        x->band8 = band8;
         if (bad) { err = bad_name; return false; }
         const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         // the cards: miss and staging slots, the handoff, the buffers; then the resident slots from what is left
@@ -1535,6 +1615,11 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             C->device = dev;
             C->by_layer.assign((size_t) max_layer + 1, nullptr);
             if (hipStreamCreateWithFlags(&C->copy, hipStreamNonBlocking) != hipSuccess) { err = "stream"; return false; }
+            for (int h = 0; h < 2; ++h) {
+                (void) hipEventCreateWithFlags(&C->ev_copy[h], hipEventDisableTiming);
+                (void) hipEventCreateWithFlags(&C->ev_free[h], hipEventDisableTiming);
+                (void) hipEventRecord(C->ev_free[h], C->copy);
+            }
             void * b = nullptr;
             if (hipHostMalloc(&b, sizeof(HBell), hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) { err = "mapped bell"; return false; }
             std::memset(b, 0, sizeof(HBell));
@@ -1547,12 +1632,12 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             C->kmid.need((size_t) MaxRoutes * Dim / 2); C->kmid_scale.need(MaxRoutes); C->kparts.need((size_t) MaxRoutes * Dim);
             const size_t capr = pf::kWmmaBatchCap;
             C->pwx.need(capr * pf::F); C->pwg.need(capr * pf::F); C->pwu.need(capr * pf::F); C->pwh.need(capr * pf::F);
-            C->pgy.need(capr * pf::F); C->pgroups.need(512);
-            C->prows.need((size_t) 16384 * pf::F); C->ptok.need(16384); C->pdst.need(16384); C->px16.need((size_t) 1024 * pf::F);
+            C->pgy.need(capr * pf::F); C->pgroups.need(3 * 512);
+            C->prows.need((size_t) 32768 * pf::F); C->ptok.need(32768); C->pdst.need(32768); C->px16.need((size_t) 2048 * pf::F);
             cards[dev] = C.get();
             x->ccards.push_back(std::move(C));
         }
-        size_t resident = 0, total_slots = 0;
+        size_t resident = 0, total_slots = 0, freed = 0;
         for (auto & kv : nl) {
             const int dev = kv.first;
             CCard * C = cards[dev];
@@ -1587,14 +1672,22 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                         (void) hipMemcpy(blk + (size_t) s * kRec, L->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice);
                     }
                     resident += (size_t) per;
+                    if (per == NE && !std::getenv("HY4_EXL3_KEEP_ARENA")) {
+                        // every expert of the layer is resident: nothing is ever copied in, its arena goes back to RAM
+                        // (the Engram table can then be read into RAM next to the others)
+                        for (auto & a : x->arenas) if (a == L->arena) { (void) hipHostFree(a); a = nullptr; }
+                        L->arena = nullptr;
+                        freed += (size_t) NE * kRec;
+                    }
                 }
                 total_slots += NE;
             }
             std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d resident experts a layer\n", dev, kv.second, per);
         }
         for (auto & C : x->ccards) { C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT"); C->th = std::thread(card_loop, C.get()); }
-        std::fprintf(stderr, "hy4: --exl3-experts cache: %zu layers, arena %.1f GiB read in %.1f s, %zu of %zu experts resident (%.1f%%), %.1f s in all\n",
-                     ls.size(), ls.size() * NE * (double) kRec / 1073741824.0, read_s, resident, total_slots,
+        std::fprintf(stderr, "hy4: --exl3-experts cache: %zu layers, arena %.1f GiB read in %.1f s (%.1f GiB kept), %zu of %zu experts resident (%.1f%%), %.1f s in all\n",
+                     ls.size(), ls.size() * NE * (double) kRec / 1073741824.0, read_s,
+                     (ls.size() * NE * (double) kRec - (double) freed) / 1073741824.0, resident, total_slots,
                      100.0 * resident / std::max<size_t>(1, total_slots),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         return true;
@@ -1608,8 +1701,9 @@ void * exl3_user_cached(Exl3Experts * x, int layer) {
 
 void exl3_cache_stats(Exl3Experts * x) {
     for (auto & C : x->ccards)
-        std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time\n",
-                     C->device, C->steps, C->misses, C->host_us / 1e3);
+        std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time; "
+                     "%ld prompt calls, %.2f s (%.2f s waiting for staged experts)\n",
+                     C->device, C->steps, C->misses, C->host_us / 1e3, C->pf_calls, C->pf_us / 1e6, C->pf_stage_us / 1e6);
     long h = 0, m = 0, pm2 = 0, sw = 0;
     for (auto & L : x->clayers) { h += L->hits; m += L->misses; pm2 += L->pf_misses; sw += L->swaps; }
     std::fprintf(stderr, "hy4: --exl3-experts cache: %ld experts swapped in\n", sw);
