@@ -298,3 +298,23 @@ code with DFly2 and prefill. Maya-S stays faster on decode and prefill and its q
 unchanged (Maya-S), `--exl3-cache` is opt-in and needs a build with `ALMOND_STRATA_DIR`. Not yet measured: the KL of the
 decode path itself (the `--ppl` rows go through the prompt path; the decode chain gives the same greedy text as the
 masked path in the first 60 bytes and byte-identical text with and without adaptation).
+
+### DFly2 on top of `--exl3-cache` (2026-11-30)
+
+Tencent's DFly2 (`model-00148-of-00148.safetensors` of tencent/Hy4-flash, converted by `tools/hy4/dfly_convert.py`
+into `models/hy4-dfly2/hy4-dfly2-bf16.gguf`) needs `--mtp` and the trunk layers it reads (25-41) on the last card; the
+placement now keeps them there under `--dfly` (card 1 then holds 17 layers, 406 resident experts a layer, so it copies
+some experts over its x2 link: 1,510 copies in a run). The decode path takes up to 128 routes (8 tokens) without a host
+round trip, so a check of up to 7 guesses stays a captured graph (`kMissSlots`, `k3::MaxRoutes`, the ggml-cuda graph
+gate).
+
+| `--exl3-cache`, server, 32K, code / prose, tok/s | |
+| --- | ---: |
+| MTP, one guess | **27.5** / **24.8** |
+| DFly2, 3 guesses | 27.9 / 19.1 |
+| DFly2, 5 guesses | 28.6 / 13.6 |
+| the fork, DFly2 | 38.8-41.3 / 19.1 |
+
+95.9% of the decode routes hit a resident expert. DFly2 gains 1-4% on code and loses on prose, as it did against
+Maya-S (GGUF_NOTES.md); the fork's 39-41 on code is not reached with it, so MTP stays the drafter. Where the fork's
+code number comes from, beyond what was measured here, is still open.

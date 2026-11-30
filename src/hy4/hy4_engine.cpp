@@ -467,6 +467,8 @@ struct Hy4Engine::Impl {
                     b[(size_t) g] -= (int64_t) (dense[(size_t) k] + kvb[(size_t) k]);
                 }
                 for (int g = 0; g < NG; ++g) ok = ok && b[(size_t) g] >= 0;
+                if (dmodel)        // --dfly reads these layers' caches on the last card
+                    for (int64_t t : dfly_tl) ok = ok && (t >= n_trunk || dv[(size_t) t] == NG - 1);
                 if (!ok) continue;
                 int n_exp = 0;
                 for (int64_t k = 0; k < n_trunk && n_exp < expert_cap; ++k) {
@@ -490,7 +492,7 @@ struct Hy4Engine::Impl {
                     int64_t nlast = 0;
                     for (int64_t k = G.n_dense; k < n_trunk; ++k) nlast += dv[(size_t) k] == NG - 1;
                     const int64_t room = b[(size_t) NG - 1] - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
-                    bal = room >= nlast * (int64_t) xl_bytes ? -nlast : INT64_MAX / 2;   // the most layers that still fit whole
+                    bal = room >= nlast * (int64_t) xl_bytes ? -nlast : INT64_MAX / 4 + nlast;   // the most layers that fit whole, else the fewest
                 }
                 if (ok && (n_exp > best || (o.exl3_cache && n_exp == best && bal < best_bal))) {
                     best = n_exp; best_dev = dv; best_edev = ev; best_bal = bal;

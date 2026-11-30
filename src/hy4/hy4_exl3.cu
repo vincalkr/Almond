@@ -34,7 +34,7 @@
 // the gfx11 K3 mul1 grouped expert chain for the 1536-wide Hy4 routed experts, the code unchanged
 namespace k3 {
 constexpr int HAD = 128; constexpr float Unit = 0.08838834764831845f;
-constexpr int Dim = 1536, MaxRoutes = 64;
+constexpr int Dim = 1536, MaxRoutes = 128;
 constexpr int kK3Tiles = Dim / 16; constexpr int kK3Parts = 6;
 struct Mat { const uint16_t* trellis; const uint16_t* suh; const uint16_t* svh; int ki, nj, words; };
 struct GroupDesc {
@@ -887,7 +887,7 @@ using strata::kernels::Exl3MoeWorkspace;
 
 namespace {
 
-constexpr int kSmallRoutes = 64;
+constexpr int kSmallRoutes = 128;
 
 __global__ void f32_to_f16(const float * __restrict__ x, __half * __restrict__ y, long n) {
     for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x) y[i] = __float2half(x[i]);
@@ -1190,7 +1190,7 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
 
 constexpr size_t kTr = (size_t) 96 * 96 * 48 * 2, kSc = 1536 * 2;          // a K3 1536x1536 trellis, a scale vector
 constexpr size_t kProj = kTr + 2 * kSc, kRec = 3 * kProj;                   // one projection, one expert record
-constexpr int kMissSlots = 64;                                              // decode: one per route
+constexpr int kMissSlots = 128;                                             // decode and the drafter's check: one per route
 constexpr int kPfSlots = 96;                                                // the prompt path's staging slots
 
 k3::Mat rec_mat(const uint8_t * rec, int p) {
