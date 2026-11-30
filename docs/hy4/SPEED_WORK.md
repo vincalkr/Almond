@@ -714,3 +714,28 @@ parallelism as llama.cpp does with an asynchronous, multi-copy scheduler; the st
 reads back one graph at a time today) - up to about 1.8x by the busy times; (2) a matrix-core attention kernel for
 the 576 / 512 MLA heads. Not done yet. (Under the profiler this run's ppl came out 38.59 against 40.35 without it;
 not looked into.)
+
+### Pipelining the two cards across prompt steps: tried, no gain (2026-11-30)
+
+Built (kept as `local/hy4-pf-pipeline-tried.patch`, not in the engine): `--pf-pipeline` launched a prompt's steps with
+`ggml_backend_sched_graph_compute_async`, set the inputs with asynchronous sets on each card's stream, read the
+logits / MTP states asynchronously and waited once at the end; the scheduler kept one copy (its parallel mode with four
+copies wanted 26 GB on card 0: the RAM experts' weights are split inputs) and got an option to copy weights in host
+memory with an asynchronous set on the destination card's stream instead of a host wait.
+
+| `--ppl` 16,384 tokens at 8,192 | without | `--pf-pipeline` |
+| --- | ---: | ---: |
+| Maya-S, compute | 27.8 s | 27.2-28.3 s |
+| `--exl3-cache`, compute | 33.8 s | 40.2 s |
+
+Why: the scheduler's split list for a Maya-S step (`GGML_SCHED_DEBUG=1`) is card 0, card 1, then for each of the five
+layers whose experts are in RAM (37-41, on card 1) three splits on **card 0** (the experts are offloaded to card 0, on
+PCIe x16, not to card 1 on x2) and one back on card 1 - so card 0 is busy until the end of every step and there is
+nothing for the next step to overlap. Under `--exl3-cache` there are no RAM layers, but every MoE layer's prompt call
+waits on the host for its routes, which serializes the cards again. A pipeline needs a step that leaves card 0 free
+before it ends: no expert offload to card 0 (all expert layers on the cards) and no host round trip inside the step.
+
+Found while measuring: **Hy4 runs are not repeatable here** with these flags. The main checkout's engine (built
+2026-11-29, before any of this work) gave ppl 40.3826 and 40.2536 on two runs of the same command (`--prefetch-experts`,
+Maya-S, 8,192); AGENTS.md says a Hy4 run repeats exactly since 2026-11-22. Not looked into. Under `--exl3-cache` one run
+of about six gave NaN (the others 43.27-43.34); also open.
