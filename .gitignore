@@ -156,3 +156,4 @@ local/inkling-measure/
 *.imatrix
 /third_party/whisper.cpp/
 /third_party/piper-venv/
+build-exl3-probe/

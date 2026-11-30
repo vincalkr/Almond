@@ -149,3 +149,24 @@ multi-token drafter for code used only where its acceptance is high. No code was
 
 The EXL3 pack was deleted after these runs (2026-11-30) to make room for a reference run; its saved top-64 files
 (`exl3-2048.bin`, `exl3-8192.bin`, outside the repo in `../hy4-exl3-measure`) gave its KL against the Q8_0 above.
+
+## EXL3 experts inside Almond: a first layer-level measurement
+
+`tools/hy4/exl3/exl3_layer_probe.cpp` (built by hand against the fork's `libstrata_hy4_grouped.a`, both projects MIT)
+runs one layer's routed experts from the EXL3 pack through Strata's `exl3_moe_ffn` (one token, k = 16) and the same
+experts from the Q8_0 and Maya-S GGUFs on the CPU in float, and gives the relative L2 error of each from the Q8_0's
+output and the EXL3 kernel's time. x is a random unit-variance vector and the 16 experts and their weights are drawn at
+random, 6 trials per layer (real inputs would differ; the numbers compare the two quantizations, they are not the
+model's error). The experts are 1,536 -> 1,536 -> 1,536 (Hy4's routed-expert width), 3 bits each in this pack.
+
+| layer | EXL3 rel L2 from Q8_0 | Maya-S rel L2 from Q8_0 | EXL3 kernel, one token, k 16 |
+| --- | ---: | ---: | ---: |
+| 10 | **0.221** | 0.589 | 912 us |
+| 30 | **0.236** | 0.322 | 908 us |
+
+The experts agree with the KL above: EXL3's are closer to the Q8_0 (Maya-S's layer 10 is one of its low-bit layers).
+On speed, 0.91 ms a layer is 38 ms for the 42 layers' experts alone, about 26 tok/s before attention, the rest of the
+layer and the drafter; Maya-S does a whole token in 44 ms without a drafter (22.8 tok/s), and the fork itself reached
+20.6. So EXL3 experts inside Almond would bring EXL3's quality with Almond's MTP and 256K context, but its decode
+without a drafter would be about the fork's, not faster than Maya-S; the 3.08 bpw experts are also larger than Maya-S's,
+so fewer fit on the cards.
