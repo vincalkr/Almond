@@ -48,7 +48,9 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
   /compact [NOTE]    summarize the earlier conversation and keep the recent part verbatim (it also happens by itself
                      at 85% of the context, or when a tool result would not fit; the full history goes to
                      local/chats/compacted/)
-  /hide /show        the thinking
+  /hide /show [full | N]
+                     the thinking: hidden, or shown as a window of its last N lines (3, --think-lines) or in full
+  /thinking          the last answer's thinking in full
   /agent [on|off]    the agent: the model reads, writes and edits files, runs commands in the working directory and
                      searches and reads the web (--no-web: not the web); a write, an edit, a command, a search, a
                      page asks y / n / a (a: always, for that tool); a path outside the working directory asks y / n / a
@@ -139,6 +141,53 @@ def term_width() -> int:
         return max(20, os.get_terminal_size(sys.stdout.fileno()).columns - 1)
     except OSError:
         return 100
+
+
+class Tail:
+    """The thinking as a short window: a header (how many lines so far) and its last n lines, wrapped at the
+    terminal's width, rewritten in place as it streams, so a long thinking is no wall of text.  /thinking prints it
+    all.  Same write / end as Render."""
+
+    def __init__(self, write_fn, n: int = 3):
+        self.w, self.n, self.text, self.drawn, self.last, self.t0 = write_fn, n, "", 0, 0.0, time.time()
+
+    def _lines(self) -> tuple[int, list[str]]:
+        width = max(20, term_width() - 5)
+        out = []
+        for para in self.text.split("\n"):
+            para = para.rstrip()
+            if not para:
+                continue
+            while len(para) > width:
+                cut = para.rfind(" ", 0, width)
+                cut = cut if cut > width // 2 else width
+                out.append(para[:cut])
+                para = para[cut:].lstrip()
+            out.append(para)
+        return len(out), out[-self.n:]
+
+    def _draw(self, final: bool = False):
+        total, tail = self._lines()
+        secs = time.time() - self.t0
+        head = (f"thought for {secs:.0f} s, {total} lines (/thinking shows them)" if final
+                else f"thinking… {secs:.0f} s, {total} lines")
+        rows = [f"  {GRAY}│{RESET} {DIM}{head}{RESET}"] + [f"  {GRAY}│{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
+        seq = "\r" + "\x1b[A" * max(0, self.drawn - 1)
+        seq += "\n".join("\x1b[2K" + r for r in rows)
+        if self.drawn > len(rows):              # (a narrower redraw: blank what is left below)
+            seq += "".join("\n\x1b[2K" for _ in range(self.drawn - len(rows))) + "\x1b[A" * (self.drawn - len(rows))
+        self.w(seq)
+        self.drawn = max(self.drawn, len(rows))
+        self.last = time.time()
+
+    def write(self, text: str):
+        self.text += text
+        if time.time() - self.last >= 0.08:     # at most ~12 redraws a second
+            self._draw()
+
+    def end(self):
+        self._draw(final=True)
+        self.w("\n")
 
 
 class Render:
@@ -347,7 +396,8 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("plan", "[on|off|TASK]", "plan mode: read only, then a plan to approve"),
     ("tools", "[all|none|NAMES]", "the agent's optional tools (grep, glob, edit_files, git, ...)"),
     ("revert", "", "put back the files the agent changed in the last turn"),
-    ("cd", "DIR", "the agent's working directory"), ("hide", "", "hide the thinking"), ("show", "", "show the thinking"),
+    ("cd", "DIR", "the agent's working directory"), ("hide", "", "hide the thinking"), ("show", "[full|N]", "show the thinking (its last N lines or in full)"),
+    ("thinking", "", "the last answer's thinking in full"),
     ("status", "", "model, context, thinking, sampling, agent, conversation"), ("ctx", "", "the context in use"),
     ("stats", "", "the server's monitor"),
     ("tokens", "", "this conversation's tokens: cache hit, reused, read, written, the last request"),
@@ -2023,6 +2073,7 @@ class Chat:
         self.api, self.a = api, a
         self.messages, self.system = [], a.system
         self.show = not a.hide_thinking
+        self.think_lines = max(0, a.think_lines)   # the thinking's window on a terminal; 0: all of it
         self.sampling = {k: v for k, v in (("temperature", a.temp), ("top_p", a.top_p), ("top_k", a.top_k),
                                            ("min_p", a.min_p), ("repetition_penalty", a.repeat_penalty),
                                            ("presence_penalty", a.presence_penalty), ("seed", a.seed),
@@ -2322,7 +2373,8 @@ class Chat:
                 for k in list(blocks):          # the block before it ends, a blank line between them
                     blocks.pop(k).end()
                     bar.write(out, "\n")
-                blocks[kind] = (Render(lambda t: bar.write(think, t), margin=f"  {GRAY}│{RESET} ", base="\x1b[2m\x1b[3m")
+                blocks[kind] = ((Tail(lambda t: bar.write(think, t), self.think_lines) if self.think_lines else
+                                 Render(lambda t: bar.write(think, t), margin=f"  {GRAY}│{RESET} ", base="\x1b[2m\x1b[3m"))
                                 if kind == "reasoning" else
                                 Render(lambda t: bar.write(out, t), first=f"{GREEN}●{RESET} "))
             return blocks[kind]
@@ -3057,7 +3109,27 @@ class Chat:
                 self.ask(arg)
         elif cmd in ("hide", "show"):
             self.show = cmd == "show"
-            say(f"{DIM}thinking {'shown' if self.show else 'hidden'}{RESET}")
+            if self.show and arg:
+                if arg == "full":
+                    self.think_lines = 0
+                elif arg.isdigit() and int(arg) > 0:
+                    self.think_lines = int(arg)
+                else:
+                    say(f"{RED}/show [full | LINES]{RESET}")
+                    return True
+            how = "" if not self.show else " in full" if not self.think_lines else f", its last {self.think_lines} lines"
+            say(f"{DIM}thinking {'shown' if self.show else 'hidden'}{how}{RESET}")
+        elif cmd == "thinking":
+            last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
+                         and m.get("reasoning_content")), None)
+            if not last:
+                say(f"{DIM}no thinking yet{RESET}")
+            else:
+                r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin=f"  {GRAY}│{RESET} ",
+                           base="\x1b[2m\x1b[3m")
+                r.write(last["reasoning_content"].strip())
+                r.end()
+                say("")
         else:
             say(f"{RED}unknown command /{cmd} (/help){RESET}")
         return True
@@ -3921,6 +3993,8 @@ def main() -> int:
                     help="resume the last saved conversation (with -m: that model's last), or NAME (from --chats or "
                          "/sessions)")
     ap.add_argument("--hide-thinking", action="store_true", help="do not print the thinking")
+    ap.add_argument("--think-lines", type=int, default=3,
+                    help="on a terminal, the thinking as a window of its last N lines (0: all of it; /show full)")
     ap.add_argument("--no-start", action="store_true", help="never start the router")
     ap.add_argument("--keep", action="store_true", help="leave a router this started running on exit")
     ap.add_argument("--allow-root", action="store_true",
