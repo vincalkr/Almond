@@ -3165,6 +3165,9 @@ class Chat:
         # (CSI 27;2;13~, turned on around the prompt) or the kitty protocol's CSI 13;2u.
         for seq in (r"\e[27;2;13~", r"\e[13;2u", r"\e\C-m"):
             readline.parse_and_bind(f'"{seq}": "\\C-e\\\\\\C-m"')
+        # A paste's start (\e[200~) ends the line with a marker: _input reads the pasted block itself and puts
+        # [Pasted text #N +L lines] in the line in its place, the text going out with the message (paste_expand).
+        readline.parse_and_bind(f'"\\e[200~": "{PASTE_MARK}\\C-m"')
         readline.set_completer(self.complete)
         readline.set_completion_display_matches_hook(self.show_matches)
         self.readline = readline
@@ -3607,7 +3610,7 @@ def read_input(prompt: str, prefill: str = "", wake: bool = False) -> str:
             # the signal can land just after input() returned the line, before it reached `line`: readline put
             # it in the history, take it from there
             if readline and readline.get_current_history_length() > hist:
-                line = readline.get_history_item(readline.get_current_history_length())
+                line = paste_expand(readline.get_history_item(readline.get_current_history_length()))
             else:
                 raise
     finally:
@@ -3628,16 +3631,78 @@ def read_input(prompt: str, prefill: str = "", wake: bool = False) -> str:
     return "\n".join(lines)
 
 
+PASTE_MARK = "@@almond-paste@@"
+PASTES: dict[str, str] = {}             # placeholder -> pasted text (kept, so a recalled history line still expands)
+PASTE_INLINE = 200                      # a one-line paste up to this many characters goes in the line as it is
+
+
+def _read_paste() -> str:
+    """The pasted block after readline took its \\e[200~: the bytes up to \\e[201~, read without echo."""
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ICANON | termios.ECHO)
+    new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+    termios.tcsetattr(fd, termios.TCSANOW, new)
+    data = b""
+    try:
+        while b"\x1b[201~" not in data:
+            r, _, _ = select.select([fd], [], [], 2.0)
+            if not r:
+                break                           # no end marker: take what came
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+    text = data.split(b"\x1b[201~", 1)[0].decode("utf-8", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def paste_expand(line: str) -> str:
+    """The placeholders of pasted blocks back to their text."""
+    for k, v in PASTES.items():
+        if k in line:
+            line = line.replace(k, v)
+    return line
+
+
 def _input(prompt: str, readline) -> str:
-    """input() with xterm's modifyOtherKeys 1 on, so Shift+Enter comes as CSI 27;2;13~ and not as Enter."""
+    """input() with xterm's modifyOtherKeys 1 on, so Shift+Enter comes as CSI 27;2;13~ and not as Enter.
+    A paste longer than a short line shows as [Pasted text #N +L lines]; the returned line has the text."""
     if not (readline and TTY):
         return input(prompt)
-    sys.stdout.write("\x1b[>4;1m")
-    try:
-        return input(prompt)
-    finally:
-        sys.stdout.write("\x1b[>4m")
-        sys.stdout.flush()
+    prefix = None
+    while True:
+        if prefix is not None:
+            readline.set_startup_hook(lambda p=prefix: readline.insert_text(p))
+        sys.stdout.write("\x1b[>4;1m")
+        try:
+            line = input(prompt)
+        finally:
+            sys.stdout.write("\x1b[>4m")
+            sys.stdout.flush()
+            if prefix is not None:
+                readline.set_startup_hook(None)
+        if PASTE_MARK not in line or not termios:
+            return paste_expand(line)
+        n = readline.get_current_history_length()
+        if n and PASTE_MARK in (readline.get_history_item(n) or ""):
+            readline.remove_history_item(n - 1)
+        before = line.split(PASTE_MARK, 1)[0]
+        text = _read_paste()
+        if "\n" not in text.strip("\n") and len(text) <= PASTE_INLINE:
+            add = text.strip("\n")
+        else:
+            lines = text.strip("\n").count("\n") + 1
+            add = f"[Pasted text #{len(PASTES) + 1} +{lines} lines]" if lines > 1 \
+                else f"[Pasted text #{len(PASTES) + 1} {len(text)} chars]"
+            PASTES[add] = text.strip("\n")
+        # erase the line readline left (prompt 2 columns + what was typed + the marker), then prompt again
+        rows = (2 + len(before) + len(PASTE_MARK)) // max(1, term_width()) + 1
+        sys.stdout.write("\x1b[A\r" * rows + "\x1b[J")
+        prefix = before + add
 
 
 def say(text: str):
