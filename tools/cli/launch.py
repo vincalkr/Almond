@@ -188,8 +188,12 @@ def pick_config(o: dict) -> str:
         # (build.sh, build-vision-inkling): images on, read on the CPU
         return str(ROOT / ("local/inkling-local-vision.json" if ink_vision else "local/inkling-local.json"))
     if m == "sensenova":
-        # SenseNova-Loop-9B on src/qwen35 (the GGUF's sensenova_loop architecture), one card, no images
-        return str(ROOT / "local/sensenova-local.json")
+        # SenseNova-Loop-9B on src/qwen35 (the GGUF's sensenova_loop architecture), one card; with its encoder
+        # (local/fetch.sh sensenova-vision: the mmproj and a vocabulary-only GGUF almond-vision can read) and
+        # almond-vision built: images on, the encoder on card 0 while a request's pictures are read
+        on = vision and whole(ROOT / "models/sensenova-loop-9b/mmproj-SenseNova-Loop-9B-F16.gguf") and \
+            (ROOT / "models/sensenova-loop-9b/SenseNova-Loop-9B-vocab.gguf").exists()
+        return str(ROOT / ("local/sensenova-local-vision.json" if on else "local/sensenova-local.json"))
     if m == "qwen27":
         # the dense Qwen3.8-27B on src/qwen35 (--qwen35), one card; with its encoder (the mmproj in
         # models/qwen38-27b) and almond-vision built: images on, read on the CPU

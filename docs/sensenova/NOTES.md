@@ -124,3 +124,19 @@ max(K, 16). `--bench 64` on the docs' text tokenized for SenseNova (one card, q8
 read: 8K 1,672 / 1,786 tok/s sequential, 1,593 / 1,672 fp32 chunked, 1,725 / 1,820 bf16; 32K 1,481, 1,405 and 1,507.
 The DeltaNet scan is not what the prompt read waits on here; the bf16 kernel's +2% is within the runs' spread and its
 output differs (drafts accepted 36/81 against 37/78). Removed.
+
+## Images (2026-11-30)
+
+sensenova publishes the image encoder beside the GGUF: `mmproj-SenseNova-Loop-9B-F16.gguf` (918 MB, 456M parameters,
+projector `qwen3vl_merger`, 27 blocks, projection 4,096 = the model's width). mtmd reads it as it reads Qwen3.8-27B's,
+but `almond-vision` also opens the text model (vocabulary only) and llama.cpp refuses the `sensenova_loop`
+architecture. `tools/qwen/vocab_gguf.py` writes `SenseNova-Loop-9B-vocab.gguf` (10.9 MB): every metadata key of the
+Q8_0 with the architecture renamed `qwen35`, no tensors. `local/fetch.sh sensenova-vision` downloads the encoder and
+makes that file; `local/sensenova-local-vision.json` is `local/sensenova-local.json` with the 27B's vision section
+(encoder on card 0 only while a request's pictures are read, at most 300 image tokens), and `./almond -m sensenova`
+picks it when both files are there.
+
+Checked through the server (`--port 8199`): a 640x360 picture of a red square, blue circle and green triangle with
+the text "Errore 500: Admin" - shapes, colours, positions and text all right (thinking off); a 1920x1080 mock admin
+page with a two-line TypeError - both lines quoted exactly (thinking on, 303 prompt tokens). One answer had a Chinese
+word inside the Italian ("尝试"), the model's own slip, not the picture's.

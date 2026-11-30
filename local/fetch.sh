@@ -48,7 +48,7 @@ HY4M_SHARDS=$(for i in 1 2; do echo "$M/hy4-maya-s/Hy4-Flash-Maya-S-IQ2_S-0000$i
 HY4X3_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq3m-e4/Hy4-flash-IQ3_M-E4-0000$i-of-00002.gguf"; done)
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
+       qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
        inkling inkling-q8 inkling-dspark inkling-vision whisper tts)
 desc() {
     case $1 in
@@ -65,6 +65,7 @@ desc() {
         qwen27-q8)           echo "Qwen3.8-27B dense, Q8_0 + MTP block (unsloth), two cards                       29.0 GB";;
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
         sensenova)           echo "SenseNova-Loop-9B dense looped (32 layers, 56 runs), Q8_0 + MTP + DFlash2 drafter, one card  10.8 GB";;
+        sensenova-vision)    echo "SenseNova-Loop-9B image encoder (mmproj F16) + a vocabulary-only GGUF for it        0.9 GB";;
         hy4)                 echo "Hy4-flash Maya-S (peasantsmith): experts IQ2_XXS/IQ3_XXS, Engram FP8; + MTP 7.5 GB        124 GB";;
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4-iq3m-e4)         echo "Hy4-flash IQ3_M-E4 (Xylolabs): experts IQ3_M, Engram IQ4_NL; + MTP 7.5 GB         116 GB";;
@@ -92,6 +93,7 @@ files() {   # the files that make the item present
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
         sensenova)           echo "$SN/SenseNova-Loop-9B-Q8_0.gguf"; echo "$SN/tokenizer"; echo "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf";;
+        sensenova-vision)    echo "$SN/mmproj-SenseNova-Loop-9B-F16.gguf"; echo "$SN/SenseNova-Loop-9B-vocab.gguf";;
         hy4)                 echo "$HY4M_SHARDS"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf";;
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4-iq3m-e4)         echo "$HY4X3_SHARDS";;
@@ -178,6 +180,11 @@ fetch() {
                              # the same tensors and keys as llama.cpp's DFlash converter writes (checked byte for byte)
                              "$PY" "$R/tools/sensenova/dflash2_gguf.py" "$M/sensenova-loop-9b-dflash2-hf" "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf"
                              gio trash "$M/sensenova-loop-9b-dflash2-hf" && echo "the 1.9 GB of BF16 weights went to the trash";;
+        sensenova-vision)    get $SN_REPO mmproj-SenseNova-Loop-9B-F16.gguf "$SN/mmproj-SenseNova-Loop-9B-F16.gguf"
+                             # almond-vision reads the text model's vocabulary only, and llama.cpp does not know
+                             # sensenova_loop: the same keys under qwen35, no tensors (needs the sensenova item first)
+                             [ "$DRY_RUN" = 1 ] || [ -s "$SN/SenseNova-Loop-9B-vocab.gguf" ] ||
+                                 "$PY" "$R/tools/qwen/vocab_gguf.py" "$SN/SenseNova-Loop-9B-Q8_0.gguf" "$SN/SenseNova-Loop-9B-vocab.gguf" qwen35;;
         hy4)                 for f in $HY4M_SHARDS; do get $HY4M_REPO "Maya-S/$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4M_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4-iq3m-e4)         for f in $HY4X3_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X3_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
