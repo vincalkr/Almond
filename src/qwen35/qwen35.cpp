@@ -586,8 +586,10 @@ void load(Model& m) {
 void alloc_slots(Model& m) {
     const Hp& h = m.hp;
     const int ng = (int) m.gpu.size();
-    if (m.o.batch > 1 && m.o.tp) {
-        std::fprintf(stderr, "qwen35: --batch is not available with --tp (a layer split or one card): one request at a time\n");
+    if (m.o.batch > 1 && ng > 1) {
+        // on a layer split over two cards the batched step gave single wrong tokens now and then (Qwen3.8-27B Q8_0,
+        // 2026-11-30; not with the same engine on one card): off there until that is found
+        std::fprintf(stderr, "qwen35: --batch runs on one card only (not on a layer split or --tp): one request at a time\n");
         m.o.batch = 0;
     }
     if (m.o.batch > 1) {   // each slot's state, on its layer's card; fewer slots when they do not fit
@@ -1508,6 +1510,10 @@ struct Engine {
     std::vector<int32_t> cache;         // the tokens the trunk's state holds (cache cells 0..size-1)
     std::vector<int64_t> ckey;          // what a prompt is matched on: the token id, or an image row's key
     std::vector<int32_t> rp;            // each cached token's M-RoPE position (t, h, w)
+    // what each attention KV cell was last written with (the key, as ckey): a checkpoint restores the recurrent state
+    // only, so it is taken only while the cells of its tokens still hold them (another prompt read since overwrote
+    // them, and the restored conversation then attended to that prompt's rows)
+    std::vector<int64_t> kv_key;
     int32_t next_p = 0;                 // the position of the next text token (after a picture: p + max(nx, ny))
     // the request being read: its image rows and, per prompt token, the row it takes (-1: text)
     std::vector<float> img_buf;
@@ -1622,6 +1628,8 @@ struct Engine {
             ggml_backend_tensor_get(b.logits, lg->data(), 0, lg->size() * 4);
         }
         prof_add("trunk" + std::to_string(n), tp);
+        if (kv_key.size() < (size_t) (pos0 + n)) kv_key.resize((size_t) (pos0 + n), -1);
+        for (int i = 0; i < n; ++i) kv_key[(size_t) (pos0 + i)] = rq_key ? rq_key[i] : tok[i];
         cache.insert(cache.end(), tok, tok + n);
         rp.insert(rp.end(), r3.begin(), r3.end());
         if (rq_key) ckey.insert(ckey.end(), rq_key, rq_key + n);
@@ -1941,12 +1949,14 @@ struct Engine {
         }
         const bool ok = sess_body(f, h, false, total);
         std::fclose(f);
+        kv_key.clear();
         if (!ok) {   // the device state is partly written: start from nothing rather than from half a conversation
             clear();
             return serr("io", "reading " + path + " failed; the conversation was dropped");
         }
         m.ssm_slot = 0;
         m.conv_off = CONV_W - 3;
+        kv_key = ckey;
         next_p = (int32_t) h.next_p;
         kept_prev = (int) h.kept_prev;
         mtp_ok = h.mtp_ok != 0;
@@ -2104,6 +2114,7 @@ struct Engine {
         Ckpt* best = nullptr;
         for (Ckpt& c : cks)
             if (c.key.size() > common && c.key.size() < ids.size() && std::equal(c.key.begin(), c.key.end(), keys.begin()) &&
+                c.key.size() <= kv_key.size() && std::equal(c.key.begin(), c.key.end(), kv_key.begin()) &&
                 (!best || c.key.size() > best->key.size()))
                 best = &c;
         if (best) {

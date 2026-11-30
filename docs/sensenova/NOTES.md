@@ -135,7 +135,7 @@ That state is then copied into the slot. From there, one graph per step feeds ev
 products run over N columns, and attention (`ggml_flash_attn_ext` with ne3 = N) reads each slot's own cells. The
 DeltaNet ops use n_seqs = N. The slots decode without drafts (no MTP or DFlash2). A request alone still takes the solo
 path with its drafts. How many slots fit is checked against the free VRAM, keeping `--batch-reserve-mib` (2048) free,
-and the engine says the number (`INFO batch_slots=N`). It is not available with `--tp`. A prompt longer than
+and the engine says the number (`INFO batch_slots=N`). It runs on one card only (not with `--tp` or a layer split, see below). A prompt longer than
 `--batch-ctx` in a slot ends after its first token. Without `--batch` (or with 1), the engine runs exactly as before.
 The same 4 prompts at temperature 0, 256 tokens, gave the same text, byte for byte, from the old and the new build.
 
@@ -160,3 +160,10 @@ giovedì" / "al giovedì"). The solo path with drafts leaves the solo path witho
 618) or close to them. These are near-tied tokens, where the products' rounding (one column, N columns, a verify
 window) decides, not a state error.
 Qwen3.8-27B (`src/qwen35` too) was not measured with `--batch`.
+
+Rerun 2026-11-30 after two changes. `--batch` now runs on one card only (on a layer split the batched step gave
+single wrong tokens; docs/MODELS.md, "Qwen3.8-27B with several requests at once"). A checkpoint is now taken only while
+its KV cells still hold its tokens (the same section). The old and the new engine still give the same text with one
+request at a time. With four at once, four runs gave 106.4-109.9 tok/s, and two at a time on the 4-slot engine 57.8.
+Every difference from the solo text was a well-formed alternative ("This basic version" / "If you want to ignore";
+"a giovedì" / "al giovedì"), and the runs repeated each other.

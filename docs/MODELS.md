@@ -959,5 +959,19 @@ the first token: 0.4-1.2 s at four, since the prompts are read one after another
 Quality against the same request alone with `--mtp 0`: the code and the translation are the same text at 2 and 4 slots.
 The prose leaves it at char 167 or 190 of 710. The list leaves it at char 279 of 811 in every batched run. The solo
 path with MTP leaves it as well (at 167, 190, 279 and 583). These are near-tied tokens decided by the products'
-rounding. The Q8_0 configuration (`qwen27-q8-local.json`) runs with `--tp`, where `--batch` is not available.
-DeepSeek, GLM, Hy4 and Inkling's engines have no request slots.
+rounding. DeepSeek, GLM, Hy4 and Inkling's engines have no request slots.
+
+Qwen3.8-27B Q8_0 (`qwen27-q8-local.json`, two cards) runs with `--tp`, where `--batch` is not available. It was tried
+as a layer split instead (no `--tp`, layers 0-29 on card 0, the rest on card 1, 128K, `--batch 4 --batch-ctx 16384`,
+2.71 GiB; at 256K only 2 slots fit). The same four questions gave these rates. In a queue: 32.3 tok/s with `--tp`
+(prompt reads of 3 s), 44.1 tok/s split with MTP 3, 22.9 tok/s split with `--mtp 0`. Two at a time: 33.6 tok/s on a
+2-slot engine. Four at once: 49.4-61.0 tok/s, 18-21 tok/s each. The batched step on the layer split gave a single wrong
+token now and then (`三无邪` in an English sentence, `reads's reverse`), in about one answer in four. This happened
+with HIP graphs off too, and never on one card (20 four-at-once answers on Qwen3.8-27B IQ3_S and SenseNova). Until
+that is found, `--batch` runs on one card only, and the engine says so and serves one request at a time.
+
+The same runs found a fault of the solo path, older than the slots. A conversation checkpoint restores the DeltaNet
+state of a prompt's turn but not the attention K/V. When another prompt had been read since, its rows were still in
+those cells, and the restored request read them: on the Q8_0 split, one request in ten answered another request's
+question. The engine now records what each KV cell holds, and takes a checkpoint only while its cells still hold its
+tokens. The four questions in a fresh engine give the same text as before.
