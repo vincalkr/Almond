@@ -1297,7 +1297,38 @@ struct Sampling {
     float rep = 1.0f, freq = 0.0f, pres = 0.0f;
     int last_n = 64;
     uint64_t seed = 0;
+    int logprobs = -1;   // >= 0: each token's logprob and the top N alternatives (an LP line before its T line)
 };
+
+// The model's own distribution over one row of logits (temperature 1, before penalties and truncation): the chosen
+// token's logprob and the top n (id, logprob), as an LP line's fields "<lp> <id>:<lp> ...".
+static std::string lp_fields(const float* lg, int V, int tok, int n) {
+    float mx = -INFINITY;
+    for (int i = 0; i < V; ++i) mx = std::max(mx, lg[i]);
+    double sum = 0;
+    for (int i = 0; i < V; ++i) sum += std::exp((double) lg[i] - mx);
+    const double lse = mx + std::log(sum);
+    std::string o;
+    char b[48];
+    std::snprintf(b, sizeof b, "%.6f", (double) lg[tok] - lse);
+    o = b;
+    if (n > 0) {
+        std::vector<std::pair<float, int>> top;
+        top.reserve(n + 1);
+        for (int i = 0; i < V; ++i) {
+            if ((int) top.size() == n && lg[i] <= top.back().first) continue;
+            auto it = std::upper_bound(top.begin(), top.end(), std::make_pair(lg[i], i),
+                                       [](auto& a, auto& b) { return a.first > b.first; });
+            top.insert(it, {lg[i], i});
+            if ((int) top.size() > n) top.pop_back();
+        }
+        for (auto& [x, i] : top) {
+            std::snprintf(b, sizeof b, " %d:%.6f", i, (double) x - lse);
+            o += b;
+        }
+    }
+    return o;
+}
 
 struct Sampler {
     std::mt19937_64 rng{12345};
@@ -2075,7 +2106,7 @@ struct GenResult {
 // Generates up to max_new tokens after the prompt; `emit` gets each token.  With MTP: draft d tokens on the block,
 // verify them in one trunk window, keep the agreeing prefix plus the trunk's own next token.
 template <class Emit>
-GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emit emit) {
+GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const Sampling& s, int max_new, Emit emit) {
     Model& m = E.m;
     const int V = m.hp.n_vocab;
     GenResult gr;
@@ -2084,8 +2115,11 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
     auto is_eos = [&](int32_t t) { return std::find(m.o.eos.begin(), m.o.eos.end(), t) != m.o.eos.end(); };
     std::vector<int32_t> hist = E.cache;
     int32_t t = first;   // the next token: produced, not yet in the trunk
-    auto out = [&](int32_t y) -> bool {
-        emit(y);
+    // logprobs: the logits rows are read back as when sampling; the ids are still the device's argmax when greedy
+    const bool keep_lg = !greedy || s.logprobs >= 0;
+    std::vector<std::string> lps;
+    auto out = [&](int32_t y, int row) -> bool {
+        emit(y, row < 0 ? first_lp : s.logprobs >= 0 ? lps[row] : std::string());
         hist.push_back(y);
         ++gr.produced;
         if (is_eos(y)) { gr.finish = "stop"; return false; }
@@ -2093,9 +2127,20 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
         if (E.stop && E.stop->load()) { gr.finish = "cancel"; return false; }
         return true;
     };
-    if (!out(t)) { gr.ms = ms_since(t0); return gr; }
+    if (!out(t, -1)) { gr.ms = ms_since(t0); return gr; }
     std::vector<int32_t> am;
-    std::vector<float> lg;
+    std::vector<float> lg, raw;
+    // row i of the last trunk window: its logprobs (before the penalties change the row), then its token
+    auto pick = [&](int i) -> int32_t {
+        float* row = keep_lg ? lg.data() + (size_t) i * V : nullptr;
+        if (s.logprobs >= 0 && !greedy) raw.assign(row, row + V);   // sample() applies the penalties in place
+        const int32_t y = greedy ? am[i] : E.smp.sample(row, V, s, hist);
+        if (s.logprobs >= 0) {
+            if ((int) lps.size() <= i) lps.resize(i + 1);
+            lps[i] = lp_fields(greedy ? row : raw.data(), V, y, s.logprobs);
+        }
+        return y;
+    };
     if (m.df && m.o.spec_auto && m.o.mtp > 0) {
         // Both drafters, chosen by the text: inside a ``` block or a <tool_call> (Engine::code_scan) the block drafter
         // drafts, elsewhere MTP.  The MTP block is caught up every round (its pairs must follow the cache whichever
@@ -2141,10 +2186,10 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
                 }
             }
             const int n = (int) win.size();
-            E.trunk(win.data(), n, n, n > 1 ? KSNAP : 1, &am, greedy ? nullptr : &lg);
+            E.trunk(win.data(), n, n, n > 1 ? KSNAP : 1, &am, keep_lg ? &lg : nullptr);
             acc.clear();
             for (int i = 0; i < n; ++i) {
-                const int32_t y = greedy ? am[i] : E.smp.sample(lg.data() + (size_t) i * V, V, s, hist);
+                const int32_t y = pick(i);
                 acc.push_back(y);
                 if (!(i + 1 < n && y == win[i + 1])) break;
                 hist.push_back(y);
@@ -2184,7 +2229,7 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
             }
             mode = next;
             bool go = true;
-            for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
+            for (int i = 0; i < keep && go; ++i) go = out(acc[i], i);
             if (!go) break;
             t = acc.back();
         }
@@ -2200,10 +2245,10 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
             win.assign(1, t);
             win.insert(win.end(), drafts.begin(), drafts.end());
             const int n = (int) win.size();
-            E.trunk(win.data(), n, n, KSNAP, &am, greedy ? nullptr : &lg);
+            E.trunk(win.data(), n, n, KSNAP, &am, keep_lg ? &lg : nullptr);
             acc.clear();
             for (int i = 0; i < n; ++i) {
-                const int32_t y = greedy ? am[i] : E.smp.sample(lg.data() + (size_t) i * V, V, s, hist);
+                const int32_t y = pick(i);
                 acc.push_back(y);
                 if (!(i + 1 < n && y == win[i + 1])) break;
                 hist.push_back(y);
@@ -2214,7 +2259,7 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
             E.drafts_accepted += keep - 1;
             E.keep_window(n, keep);
             bool go = true;
-            for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
+            for (int i = 0; i < keep && go; ++i) go = out(acc[i], i);
             if (!go) break;
             t = acc.back();
         }
@@ -2224,9 +2269,9 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
     const int D = m.o.mtp;
     if (D <= 0) {
         for (;;) {
-            E.trunk(&t, 1, 1, 1, &am, greedy ? nullptr : &lg);
-            t = greedy ? am[0] : E.smp.sample(lg.data(), V, s, hist);
-            if (!out(t)) break;
+            E.trunk(&t, 1, 1, 1, &am, keep_lg ? &lg : nullptr);
+            t = pick(0);
+            if (!out(t, 0)) break;
         }
         gr.ms = ms_since(t0);
         return gr;
@@ -2253,11 +2298,11 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
             win.push_back(d2);
         }
         const int n = (int) win.size();
-        E.trunk(win.data(), n, n, n > 1 ? (std::getenv("Q35_K1") ? 1 : KSNAP) : 1, &am, greedy ? nullptr : &lg);
+        E.trunk(win.data(), n, n, n > 1 ? (std::getenv("Q35_K1") ? 1 : KSNAP) : 1, &am, keep_lg ? &lg : nullptr);
         // row i's own token against the draft at i+1: the agreeing drafts stay, then the trunk's own token
         acc.clear();
         for (int i = 0; i < n; ++i) {
-            const int32_t y = greedy ? am[i] : E.smp.sample(lg.data() + (size_t) i * V, V, s, hist);
+            const int32_t y = pick(i);
             acc.push_back(y);
             if (!(i + 1 < n && y == win[i + 1])) break;
             hist.push_back(y);   // the next row's penalties see it (out() below pushes it again: pop first)
@@ -2269,7 +2314,7 @@ GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emi
         if (n > 1) E.keep_window(n, keep);
         E.kept_prev = keep;
         bool go = true;
-        for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
+        for (int i = 0; i < keep && go; ++i) go = out(acc[i], i);
         if (!go) break;
         t = acc.back();
     }
@@ -2466,7 +2511,7 @@ int serve(Engine& E) {
     const Model& m = E.m;
     std::printf("INFO engine=%s model=qwen35 context=%lld kv=%s mtp=%d dflash=%d\n", ALMOND_VERSION,
                 (long long) m.o.max_ctx, ggml_type_name(m.o.kv_type), m.o.mtp, m.df ? m.o.dflash_n : 0);
-    std::printf("READY %lld stop\n", (long long) m.o.max_ctx);
+    std::printf("READY %lld stop logprobs\n", (long long) m.o.max_ctx);   // logprobs: GEN takes logprobs=N
     std::fflush(stdout);
     std::string line;
     while (lq.pop(line)) {
@@ -2552,6 +2597,7 @@ int serve(Engine& E) {
             else if (k == "penalty_present") s.pres = (float) x;
             else if (k == "penalty_last_n") s.last_n = (int) x;
             else if (k == "seed") s.seed = (uint64_t) x;
+            else if (k == "logprobs") s.logprobs = std::clamp((int) x, 0, 20);
         }
         if (s.seed) E.smp.rng.seed(s.seed);
         if ((int64_t) ids.size() + 1 > m.o.max_ctx) {
@@ -2567,7 +2613,7 @@ int serve(Engine& E) {
         if (E.cache.size() >= ids.size() && std::equal(ids.begin(), ids.end(), E.cache.begin())) E.clear();
         std::vector<float> lg;
         int32_t am = 0;
-        auto po = E.prompt(ids, greedy, lg, am, true, &rq);
+        auto po = E.prompt(ids, greedy && s.logprobs < 0, lg, am, true, &rq);
         if (po.reused > 0) {
             std::printf("RESUME %lld\n", (long long) po.reused);
         }
@@ -2577,10 +2623,14 @@ int serve(Engine& E) {
             continue;
         }
         std::vector<int32_t> hist = E.cache;
+        std::vector<float> raw0;
+        if (s.logprobs >= 0) raw0 = lg;
         const int32_t first = greedy ? am : E.smp.sample(lg.data(), m.hp.n_vocab, s, hist);
+        const std::string first_lp = s.logprobs >= 0 ? lp_fields(raw0.data(), m.hp.n_vocab, first, s.logprobs) : "";
         const int64_t ctx_left = m.o.max_ctx - (int64_t) E.cache.size() - KSNAP;
-        auto gr = generate(E, first, s, (int) std::min<int64_t>(max_new, std::max<int64_t>(1, ctx_left)),
-                           [&](int32_t y) {
+        auto gr = generate(E, first, first_lp, s, (int) std::min<int64_t>(max_new, std::max<int64_t>(1, ctx_left)),
+                           [&](int32_t y, const std::string& lp) {
+                               if (!lp.empty()) std::printf("LP %s\n", lp.c_str());
                                std::printf("T %d\n", y);
                                std::fflush(stdout);
                            });
@@ -2684,7 +2734,7 @@ int bench(Engine& E) {
         auto po = E.prompt(ids, true, lg, am, false);
         Sampling s;
         std::vector<int32_t> outv;
-        auto gr = generate(E, am, s, m.o.bench, [&](int32_t y) { outv.push_back(y); });
+        auto gr = generate(E, am, std::string(), s, m.o.bench, [&](int32_t y, const std::string&) { outv.push_back(y); });
         std::printf("bench: prompt %zu tok in %.1f ms (%.1f tok/s), decode %lld tok in %.1f ms (%.2f tok/s), drafts "
                     "%lld/%lld\n",
                     ids.size(), po.ms, ids.size() / (po.ms / 1000), (long long) gr.produced, gr.ms,
