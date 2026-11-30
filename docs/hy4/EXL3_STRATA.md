@@ -204,3 +204,35 @@ over: two thirds of the experts from EXL3 take the KL from the Q8_0 from 0.48 to
 routes to the host, then a synchronize), the whole step running node by node because the op stops HIP graph capture,
 and Strata's kernels at 0.91 ms a layer for one token. Making it fast would need the routes to stay on the card
 (device-side expert tables) so the graph can be captured. The default is unchanged.
+
+### Decode without the host round trip, and Strata's Hy4 kernels (2026-11-30)
+
+Two changes to `--exl3-experts`' decode path (up to 64 routes a step), both measured through the server at 32K with the
+same client:
+
+1. The routes stay on the card: a kernel gathers each route's three descriptors from the layer's device table and
+   Strata's `exl3_moe_rows_masked` reads them there, so there is no synchronize and ggml-cuda captures the step as a
+   graph again (it still refuses a graph whose `ggml_ext_moe` has more than 64 routes, the prompt path).
+2. Then Strata's own Hy4 expert chain (`src/program/hy4_exl3_hip.hip`, MIT): gate and up in one launch of
+   `rdna_k3_grouped_kernel` reading x directly, SwiGLU, down, scatter - for layers whose 512 experts are all K3 mul1
+   1,536 x 1,536 (all of this pack's). `HY4_EXL3_NO_K3=1` keeps step 1's path. The chain is called with clamp 0, the
+   plain SwiGLU Almond's GGUF path computes (see below).
+
+| decode, tok/s (code / prose) | no drafter | MTP |
+| --- | ---: | ---: |
+| host round trip (the first version) | 11.1 / 11.1 | 14.1 / 11.7 |
+| 1. routes on the card, graphs | 14.0 / 14.0 | 18.5 / 15.9 |
+| 2. + Strata's Hy4 K3 chain | **16.6 / 17.1** | **22.8 / 20.3** |
+| Maya-S, the same 25 expert layers on the cards (`--expert-layers-gpu 25`) | 19.9 / 19.9 | |
+| Maya-S as configured (37 layers on the cards at 32K) | 23.7 / 23.3 | 32.6 / 27.2 |
+| EXL3 on Strata (above) | 20.6 / 19.0 | 38.8-41.3 / 19.1 (DFly2) |
+
+The answers start with the same text in every row. Prose with MTP is now above Strata with DFly2 (20.3 against 19.1);
+code is not (Strata's DFly2 drafts blocks), and without a drafter it is 16-17 against 20.6. What is left: 16 of the 41
+layers' experts stay in RAM as Maya-S's (the pack's experts are 1.36 GB a layer and do not all fit; Strata keeps the
+most-used experts of every layer instead), and the prompt path (126 tok/s at 8.5K against Strata's 905-1,169) still
+brings the routes to the host and runs exllamav3's group GEMM per expert.
+
+Found on the way: the GGUF has `hy_v4_flash.swiglu_clamp_exp` = 10.0 for every layer (the checkpoint's
+`swiglu_limit`), and Strata applies it to the routed experts (`silu(min(g, 10)) * clamp(u, -10, 10)`); Almond's Hy4
+graph does not (`ggml_swiglu_split`). Not measured yet whether it changes anything.

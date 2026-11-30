@@ -2677,7 +2677,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
-        if (node->op == GGML_OP_EXT_MOE) {   // Almond: the caller's function may synchronize the stream
+        if (node->op == GGML_OP_EXT_MOE && node->src[1]->ne[0] * node->src[1]->ne[1] > 64) {   // Almond: a prompt step synchronizes; decode does not
             use_cuda_graph = false;
         }
 
