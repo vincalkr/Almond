@@ -1,0 +1,104 @@
+# Hy4-flash as EXL3 3.08 bpw on the Strata fork, against Almond's Maya-S (2026-11-30)
+
+A Reddit post said Hy4-flash as EXL3 3bpw on two RX 7900 XTX does 60+ tok/s on code and 45+ on prose, and
+1,300 tok/s prefill at 8K, with the DFly2 drafter. This page is what it does on this machine, next to Almond's
+default Hy4 (peasantsmith's Maya-S, `local/hy4-local.json`).
+
+## What was run
+
+- Machine: Ryzen 9 9900X (12 cores), 122 GiB RAM, two RX 7900 XTX (card 0 on PCIe x16; Strata's own probe reports
+  card 1 at an effective x2, about 3 GB/s), ROCm on Linux 7.3. Nothing else on the cards (checked with `rocm-smi`).
+- EXL3: [nasone32/Strata-EXL3-fork](https://github.com/nasone32/Strata-EXL3-fork), branch `amd-exl3-community`,
+  built outside this repo (`../strata-exl3`, its own venv) as its setup doc says (`strata-hy4`, gfx1100; the host
+  compiler has to stay g++: with `amdclang++` for the C++ files `hy4_exl3.cpp` does not build against GCC 15's
+  libstdc++). Model `0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0` (3.08 bpw, 103 GB, Engram tables 40.9 GB) in
+  `models/hy4-exl3-3.0`, its bundled DFly2 drafter. Served by the fork's `tools/serve_hy4.py` with its defaults:
+  `--gpu 0 --peer 1` (two cards) or `--gpu 0` (one), 32K context, expert arena in RAM, `--expert-adapt`, expert cache
+  `auto`, `--spec-block auto`; `--no-draft` for the runs without the drafter; `--max-context 81920` for the 64K prompt.
+- Maya-S: `local/hy4-local.json` as it is (two cards, 256K, q8_0 KV, MTP from `models/hy4-mtp`), and the same without
+  `--mtp` / `--mtp-from` for the runs without a drafter, through `tools/hy4/serve/serve_hy4.py`.
+- Both through their own OpenAI server, with the same client, `local/hy4-exl3-bench.py`: 512 greedy tokens, reasoning
+  off, a code prompt and a prose prompt; decode tok/s = (tokens - 1) / (last - first streamed token). Prefill: the
+  repo's text (the hy4 perplexity corpus) cut to about 8.5K and 67K tokens, a fresh nonce first so no prefix cache
+  applies, tok/s = prompt tokens / time to the first token.
+- `local/hy4-exl3-measure.sh` runs everything, the two engines alternated (Maya-S, EXL3, Maya-S, EXL3 ...), each
+  server started fresh. RAM: EXL3's arena took 52 GiB (MemAvailable 106 -> 53 GiB, staged in 6-8 s); Maya-S keeps the
+  59 GiB Engram table and 9 GiB of experts in RAM.
+
+## Speed
+
+Two runs each where two numbers are given; two cards unless it says one.
+
+| | Maya-S (Almond) | EXL3 3.08 bpw (Strata) |
+| --- | ---: | ---: |
+| decode, code, with the drafter (MTP / DFly2) | 30.81 / 30.54 tok/s | **38.76 / 41.30** tok/s |
+| decode, prose, with the drafter | **26.94 / 25.58** tok/s | 19.14 / 19.28 tok/s |
+| decode, code, no drafter | **22.78 / 22.84** tok/s | 20.55 / 20.55 tok/s |
+| decode, prose, no drafter | **22.73 / 22.90** tok/s | 19.00 / 16.96 tok/s |
+| prefill, ~8.5K tokens | 420 / 407 tok/s | **905 / 1,169** tok/s |
+| prefill, ~67K tokens | 415 tok/s | **1,013** tok/s |
+| one card: decode code / prose with DFly2 | | 24.10 / 13.98 tok/s |
+| one card: decode code / prose, no drafter | | 21.62 / 20.20 tok/s |
+| one card: prefill ~8.5K | | 743 tok/s |
+
+DFly2 accepted 69-73% of its drafts on the code answer and 22-25% on the prose one (the server's own count); on two
+cards 92-93% of the expert calls hit VRAM during decode, on one card 63-64%.
+
+So the post's numbers are not reached here: code 39-41 tok/s (not 60+), prose 19 (not 45+), prefill 0.9-1.2K at 8K
+(the 1,300 is close). Its prose number is below the run without the drafter on one card (20.2) - on prose DFly2
+costs more than it saves.
+
+## Quality
+
+The fork has no perplexity mode for Hy4, so a measurement-only patch (kept on a local branch of the fork,
+`almond-ppl-measure`, not part of Almond) scores the ids as Almond's `hy4 --ppl` does: chunks of N tokens, rows
+N/2 .. N-2 each predicting the next id, top-64 log-probs saved in `--ppl-save`'s format. One difference: Almond runs
+the whole chunk as one batch; the patch prefills the first N/2+1 tokens and then steps one token at a time, so
+EXL3's numbers come from its decode path for the scored rows. The ids are `local/hy4-text-ids.py`'s corpus at commit
+8752470 (its first 16,384 tokens), tokenized with Maya-S's GGUF tokenizer; the same Hy4 vocabulary (120,832) as the
+EXL3 pack. The text has grown since the Maya-S / IQ2_AH runs, so the Maya-S numbers here are not those of
+GGUF_NOTES.md (29.39 / 38.51); compare the two columns only.
+
+| | Maya-S | EXL3 3.08 bpw |
+| --- | ---: | ---: |
+| perplexity, 2,048-token chunks, first 7 chunks (7,161 rows) | **33.77** | 39.19 |
+| perplexity, 8,192-token chunks | **40.38** | 48.97 |
+| KL of EXL3 from Maya-S (top-64), top-1 agreement, 2,048 / 8,192 | | 0.457 / 0.512, 73.6% / 73.8% |
+
+The EXL3 run at 2,048 stopped in its 8th chunk: the fork refused a prefill because card 0's free VRAM had crept from
+521 to 507 MiB, under its 512 MiB reserve; so both columns are given over the first 7 chunks. The KL is
+`local/hy4-topk-kl.py` (the reference's 64 ids renormalized on both sides, as `--ppl-ref`; an id outside EXL3's
+top-64 is given EXL3's 64th log-prob, an upper bound, since only the top-64 were saved). It is between the two
+quantizations and does not say which is closer to BF16; as with IQ2_AH and Maya-S, a BF16 reference would decide it.
+
+Published KLs from BF16 exist but were not measured here and are not comparable to each other: 0xBakeer's README for
+this pack gives 0.099 (wikitext-2 inside a chat turn) and 0.111 (UltraChat), 16 rows of 2,048 tokens against their own
+exllamav3 forward of the BF16 checkpoint (their 3.5 bpw pack: 0.065 / 0.073); peasantsmith gives 0.072 for Maya-S on
+their own text and method. They point the same way as the perplexity above (Maya-S closer than the 3.0 pack), no
+more. A reference run of our own (BF16 does not fit on this machine; a Q8_0 of about 230 GB would need the disk
+freed) is what would settle it.
+
+## Where EXL3's speed comes from
+
+- **Prefill (2.2-2.4x)**: EXL3 prefills 2,048 tokens a chunk through WMMA kernels with the routed experts in VRAM
+  caches; the fork lends cache ranks to the prefill workspace. Maya-S at 256K prefills 1,024 at a time with 7 of 42
+  layers' experts in RAM.
+- **Experts in VRAM by expert, not by layer**: the fork fills both cards with the most-used experts of every layer,
+  ranked by a profile shipped with it (`data/hy4-expert-profile.txt`), 171 per layer on card 0 and 216 on card 1,
+  75.6% of all experts, and replaces them at run time from the RAM arena (`--expert-adapt`). 92-93% of the expert
+  calls were served from VRAM. Almond places whole layers: 35 of 42 in VRAM, the other 7 from RAM. Without a drafter
+  this does not make EXL3 faster here (20.6 against 22.8 tok/s on code), so on decode the gain is the drafter.
+- **The drafter**: DFly2 drafts blocks of 2..6 tokens with a high acceptance on code, and that is where the 39-41
+  tok/s come from; on prose its acceptance falls to about 22% and it is slower than no drafter. Almond's MTP drafts
+  one token and gains on both (+34% code, +15% prose here).
+- **Context**: the fork ran at 32K (81,920 for the 64K prompt), Maya-S at 256K with a q8_0 cache; at 256K the fork
+  would have less VRAM for its expert cache.
+- The second card's link (x2 as the fork measures it) limits what moves to card 1 at run time; both engines share it.
+
+## Conclusion
+
+EXL3 on Strata is faster on prompts (2.2-2.4x) and on code with its drafter (+30%), slower on prose (-26% with the
+drafters, -17% without) and without a drafter, and its perplexity on our text is higher (39.19 against 33.77 at 2,048, 48.97
+against 40.38 at 8,192). It is not better on both speed and quality, so the default stays Maya-S. What would be worth trying in
+Almond, measured first: per-expert VRAM caching ranked by usage instead of whole layers (mainly for prefill), and a
+multi-token drafter for code used only where its acceptance is high. No code was ported.
