@@ -115,6 +115,7 @@ import sys
 import threading
 import time
 import codecs
+import unicodedata
 import select
 try:
     import termios
@@ -151,19 +152,34 @@ class Tail:
     def __init__(self, write_fn, n: int = 3):
         self.w, self.n, self.text, self.drawn, self.last, self.t0 = write_fn, n, "", 0, 0.0, time.time()
 
+    @staticmethod
+    def _cw(ch: str) -> int:
+        """Columns a character takes: 2 for wide ones (CJK, most emoji), 0 for combining marks."""
+        if unicodedata.combining(ch):
+            return 0
+        return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
     def _lines(self) -> tuple[int, list[str]]:
         width = max(20, term_width() - 5)
+        # tabs and control characters out: each row must take exactly one line of the terminal, or the redraw's
+        # count of rows to go back up goes wrong
+        text = re.sub(r"\x1b\[[0-9;?]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]", "", self.text.replace("\t", "    "))
         out = []
-        for para in self.text.split("\n"):
+        for para in text.split("\n"):
             para = para.rstrip()
-            if not para:
-                continue
-            while len(para) > width:
-                cut = para.rfind(" ", 0, width)
-                cut = cut if cut > width // 2 else width
-                out.append(para[:cut])
-                para = para[cut:].lstrip()
-            out.append(para)
+            while para:
+                cols, cut, space = 0, len(para), -1
+                for i, ch in enumerate(para):
+                    cols += self._cw(ch)
+                    if cols > width:
+                        cut = i
+                        break
+                    if ch == " ":
+                        space = i
+                if cut < len(para) and space > cut // 2:
+                    cut = space
+                out.append(para[:max(1, cut)])
+                para = para[max(1, cut):].lstrip()
         return len(out), out[-self.n:]
 
     def _draw(self, final: bool = False):
@@ -177,11 +193,11 @@ class Tail:
             spin = "✶✸✹✺✹✸"[int(secs * 6) % 6]
             head = f"\x1b[1;35m{spin} Thinking…{RESET} {DIM}{secs:.0f} s · {total} lines{RESET}"
         rows = [f"  {head}"] + [f"  {vio}┊{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
-        seq = "\r" + "\x1b[A" * max(0, self.drawn - 1)
+        seq = "\x1b[?7l\r" + "\x1b[A" * max(0, self.drawn - 1)     # autowrap off: a row never spills over
         seq += "\n".join("\x1b[2K" + r for r in rows)
         if self.drawn > len(rows):              # (a narrower redraw: blank what is left below)
             seq += "".join("\n\x1b[2K" for _ in range(self.drawn - len(rows))) + "\x1b[A" * (self.drawn - len(rows))
-        self.w(seq)
+        self.w(seq + "\x1b[?7h")
         self.drawn = max(self.drawn, len(rows))
         self.last = time.time()
 
