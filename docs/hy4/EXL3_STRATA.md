@@ -170,3 +170,37 @@ layer and the drafter; Maya-S does a whole token in 44 ms without a drafter (22.
 20.6. So EXL3 experts inside Almond would bring EXL3's quality with Almond's MTP and 256K context, but its decode
 without a drafter would be about the fork's, not faster than Maya-S; the 3.08 bpw experts are also larger than Maya-S's,
 so fewer fit on the cards.
+
+## EXL3 experts inside Almond: `--exl3-experts` (opt-in, 2026-11-30)
+
+The engine can now run the EXL3 pack's routed experts for the layers whose experts are on the cards, with everything
+else (attention, shared expert, routing, Engram, MTP, the layers whose experts are in RAM) from the GGUF as before:
+
+- `ggml_ext_moe` (vendored ggml, `GGML_OP_EXT_MOE`): one MoE layer's routed experts handed to a function of the
+  engine on the card's stream; the graphs holding it are not captured as HIP graphs (the function synchronizes).
+- `src/hy4/hy4_exl3.cu`: the routes come to the host, x goes to F16, then up to 64 routes (decode, MTP verify) go
+  through Strata's `exl3_moe_rows_indexed` in one call and a weighted sum; more (a prompt step) are grouped by expert
+  through `exl3_moe_group_wmma` (or `exl3_moe_group_gemm`) and added into their tokens. One workspace per card.
+- Built only with `cmake -DALMOND_STRATA_DIR=<the fork>` (its `build-hy4-exl3-hip/libstrata_hy4_grouped.a`, hipBLAS,
+  rocBLAS); without it the option says so. The placement charges each layer the pack's expert bytes (1.36 GB a layer,
+  against Maya-S's), so fewer layers' experts fit: 25 of 41 MoE layers at 2,048 context with `--reserve-mib 3000`.
+
+Measured on the Maya-S GGUF with `--exl3-experts models/hy4-exl3-3.0 --ram-experts-gib 24 --engram-place ssd
+--reserve-mib 3000` (the Engram table in RAM next to the experts left too little RAM and the machine thrashed):
+
+| | Maya-S | Maya-S + EXL3 experts on 25 layers |
+| --- | ---: | ---: |
+| KL from Q8_0, 2,048 (exact, `--ppl-ref`) | 0.478 | **0.301** |
+| top-1 agreement with Q8_0 | 75.2% | **79.7%** |
+| perplexity, 2,048, 8 chunks | 34.12 | 34.77 |
+| `--ppl` time for the 8 chunks | **31 s** | 81 s |
+| server, 32K, MTP: decode code / prose | **32.6 / 27.2** tok/s | 14.1 / 11.7 tok/s |
+| server, 32K, no drafter: decode code / prose | (22.8 / 22.9 at 256K) | 11.1 / 11.1 tok/s |
+| server, 32K, MTP: prefill ~8.5K tokens | **451** tok/s | 126 tok/s |
+
+(`local/hy4-exl3-mix-bench.sh`, the same client as above; the answers start the same.) So the quality gain carries
+over: two thirds of the experts from EXL3 take the KL from the Q8_0 from 0.48 to 0.30. The speed does not: decode is
+2-2.3x slower and prefill 3.6x. What costs, not yet measured one by one: a host round trip per layer and step (the
+routes to the host, then a synchronize), the whole step running node by node because the op stops HIP graph capture,
+and Strata's kernels at 0.91 ms a layer for one token. Making it fast would need the routes to stay on the card
+(device-side expert tables) so the graph can be captured. The default is unchanged.

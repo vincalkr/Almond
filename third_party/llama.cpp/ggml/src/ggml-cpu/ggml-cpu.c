@@ -2115,6 +2115,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_HOST_MOE:
         case GGML_OP_HOST_MOE_PUBLISH:
+        case GGML_OP_EXT_MOE:
             {
                 GGML_ABORT("host_moe runs on the GPU only");
             }
@@ -2313,6 +2314,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_HOST_MOE:
         case GGML_OP_HOST_MOE_PUBLISH:
+        case GGML_OP_EXT_MOE:
             {
                 n_tasks = 1;
             } break;

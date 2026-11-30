@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <unordered_map>
+#include "hy4_exl3.hpp"
 
 #include <atomic>
 #include <fcntl.h>
@@ -301,6 +302,12 @@ struct Hy4Engine::Impl {
         if (prefetch.on)
             std::fprintf(stderr, "hy4: prefetch: %ld copies staged, %ld fallbacks\n", prefetch.copies, prefetch.fallbacks);
         if (eng_fd >= 0) ::close(eng_fd);
+        if (exl3) {
+            long dc = 0, bc = 0;
+            hy4x::exl3_stats(exl3, dc, bc);
+            if (o.verbose) std::fprintf(stderr, "hy4: --exl3-experts: %ld small calls, %ld batched calls\n", dc, bc);
+            hy4x::exl3_close(exl3);
+        }
         if (eng_ram) ::munmap(eng_ram - (eng_off & 4095ull), eng_ram_bytes);
         for (auto & d : direct_bufs) ::munmap(d.first, d.second);
         host_moe_stop();
@@ -379,6 +386,13 @@ struct Hy4Engine::Impl {
                     if (t.name.find("_exps") != std::string::npos) exps[(size_t) l] += b; else dense[(size_t) l] += b;
                 } else if (t.name.rfind("output", 0) == 0) head += b;
             }
+        if (!o.exl3_experts.empty()) {   // --exl3-experts: a layer on a card holds the pack's experts instead
+            std::string e2;
+            exl3 = hy4x::exl3_open(o.exl3_experts, e2);
+            if (!exl3) { err = "--exl3-experts: " + e2; return false; }
+            for (int64_t l = G.n_dense; l < n_trunk; ++l)
+                exps[(size_t) l] = hy4x::exl3_layer_bytes(exl3, (int) l, (int) G.n_expert) + (64ull << 20);
+        }
         // each layer's caches: a full layer keeps n_ctx KV rows, a sliding one a ring of r_swa rows; an indexer layer
         // also its pooled keys and its ring of token rows (measured 2026-11-19: charging every layer a full layer's
         // KV left 20 expert layers in VRAM at 256K instead of what fits)
@@ -569,6 +583,7 @@ struct Hy4Engine::Impl {
         }
     } ra;
     std::vector<uint8_t> ra_stage;
+    hy4x::Exl3Experts * exl3 = nullptr;   // --exl3-experts
     static bool copy_readahead(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * g, void * ud) {
         auto * p = (Impl *) ud;
         p->ra.seen(src->data);
@@ -674,6 +689,7 @@ struct Hy4Engine::Impl {
                 if (n == "token_embd.weight") d = NG;
                 else if (l < 0) d = dev[(size_t) n_trunk - 1];
                 else d = n.find("_exps") != std::string::npos ? edev[(size_t) l] : dev[(size_t) l];
+                if (exl3 && l >= 0 && l < n_trunk && d < NG && n.find("_exps") != std::string::npos) continue;
                 auto type = d == NG ? (enum ggml_type) t.type : kept_type(t);
                 if (d == NG && ram_type != GGML_TYPE_COUNT && n.find("ffn_down_exps") != std::string::npos && t.type == ty::Q4_K)
                     type = ram_type;      // --ram-requant: the down experts kept in RAM, requantized (fewer bytes a token)
@@ -876,6 +892,22 @@ struct Hy4Engine::Impl {
         if (o.verbose)
             std::fprintf(stderr, "hy4: %.1f GiB of the file's pages released (%llu failed)\n", rel_bytes / 1073741824.0,
                          (unsigned long long) rel_fail);
+        if (exl3) {    // --exl3-experts: the pack's experts for every layer whose experts are on a card
+            const auto x0 = std::chrono::steady_clock::now();
+            size_t xb = 0;
+            int nl = 0;
+            for (int64_t l = G.n_dense; l < n_trunk; ++l) {
+                if (edev[(size_t) l] >= NG) continue;
+                (void) hipSetDevice(o.gpus[(size_t) edev[(size_t) l]]);
+                std::string e2;
+                if (!hy4x::exl3_load_layer(exl3, (int) l, (int) G.n_expert, xb, e2)) { err = "--exl3-experts: " + e2; return false; }
+                ++nl;
+            }
+            if (o.verbose)
+                std::fprintf(stderr, "hy4: --exl3-experts: %d layers' experts from %s, %.1f GiB in %.1f s\n", nl,
+                             o.exl3_experts.c_str(), xb / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - x0).count());
+        }
         if (o.verbose && direct_bytes)
             std::fprintf(stderr, "hy4: --ram-experts-gib: %.1f GiB of CPU expert weights read into RAM with O_DIRECT in %.1f s\n",
                          direct_bytes / 1073741824.0, direct_s);
@@ -1286,6 +1318,11 @@ struct Hy4Engine::Impl {
 
     /// The routed experts: x [LAT, 1, nt], ids [USED, nt], wts [1, USED, nt] -> [1, LAT, nt]
     ggml_tensor * experts(ggml_context * c, ggml_tensor * routed, ggml_tensor * ids, ggml_tensor * wts, const std::string & b) const {
+        if (exl3) {
+            const int il = layer_of(b + "x");
+            if (void * u = il >= 0 ? hy4x::exl3_user(exl3, il) : nullptr)
+                return ggml_ext_moe(c, cont(c, routed), cont(c, ids), cont(c, wts), G.d_latent, hy4x::exl3_fn(), u);
+        }
         return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts);
     }
     static ggml_tensor * experts_w(ggml_context * c, ggml_tensor * wg, ggml_tensor * wu, ggml_tensor * wd, ggml_tensor * routed,
