@@ -701,3 +701,16 @@ Idea from project-maya issue #1167 (its tensor-parallel sums' spinning helpers t
 temperature 0, alternated, 2 runs each: the same 228 rounds and the same text in all four; decode 80.4 / 81.8 ms a round
 default against 83.3 / 83.4 passive (21.83 / 21.46 against 21.06 / 21.03 tok/s), prompt 418.5 / 444.8 against 445.2 /
 445.2 tok/s. Sleeping costs the wake-up each graph; the default stays.
+
+## The prompt path, profiled (2026-11-30)
+
+Maya-S (`local/hy4-local.json`'s flags, `--ppl` of 16,384 tokens at 8,192, steps of 1,024, rocprofv3 kernel trace):
+compute 27.8 s of 34.6 (`HY4_STEP_STATS`; Engram reads 0.07 s), and in the trace card 0 is busy 12.9 s and card 1
+10.7 s - 23.5 s, nearly all of the compute, but **one card at a time**: a step runs card 0's 22 layers, then card 1's 20,
+and the next step starts only when the step is read back. The largest kernels: `flash_attn_tile<576, 512>` (the
+generic tile kernel, no matrix cores) 6.7 s, the expert MMQ (IQ2 types) 6.4 s, hipBLAS GEMMs 3.0 s, Q8_0 get_rows
+1.4 s. So the two levers for prefill are (1) running the two cards at the same time on consecutive steps (pipeline
+parallelism as llama.cpp does with an asynchronous, multi-copy scheduler; the step function builds, computes and
+reads back one graph at a time today) - up to about 1.8x by the busy times; (2) a matrix-core attention kernel for
+the 576 / 512 MLA heads. Not done yet. (Under the profiler this run's ppl came out 38.59 against 40.35 without it;
+not looked into.)
