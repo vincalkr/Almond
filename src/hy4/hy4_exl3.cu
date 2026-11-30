@@ -17,6 +17,8 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
+#include <chrono>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <type_traits>
@@ -410,6 +412,468 @@ __global__ __launch_bounds__(256) void postscale_scatter_f32_kernel(
 }
 }  // namespace k3
 
+// ---- ported from nasone32/Strata-EXL3-fork src/program/hy4_prefill_moe.cuh and hy4_prefill_dense.cuh (MIT, Niko1221
+// and the Strata contributors): the batched WMMA K3 mul1 MoE of the prompt path, the code unchanged
+namespace pf {
+constexpr int F = 1536; constexpr int kHad = 128; constexpr float kUnit = 0.08838834764831845f;
+constexpr int kWmmaBatchCap = 4096;
+using h16_vec = _Float16 __attribute__((ext_vector_type(16)));
+using f8_vec = float __attribute__((ext_vector_type(8)));
+using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float dh2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+__device__ __forceinline__ uint16_t f16b(float f) { return __half_as_ushort(__float2half_rn(f)); }
+__device__ __forceinline__ int wmma_row(int e, int hi) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return 8 * hi + e;
+#else
+    return 2 * e + hi;
+#endif
+}
+
+__device__ __forceinline__ f8_vec wmma_f16(h16_vec a, h16_vec b, f8_vec c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using h8_vec = _Float16 __attribute__((ext_vector_type(8)));
+    const int hi = (int(threadIdx.x) >> 4) & 1;
+    uint32_t au[8], bu[8];
+    __builtin_memcpy(au, &a, sizeof(au));
+    __builtin_memcpy(bu, &b, sizeof(bu));
+    const uint32_t a4[4] = {hi ? au[4] : au[0], hi ? au[5] : au[1], hi ? au[6] : au[2], hi ? au[7] : au[3]};
+    const uint32_t b4[4] = {hi ? bu[4] : bu[0], hi ? bu[5] : bu[1], hi ? bu[6] : bu[2], hi ? bu[7] : bu[3]};
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+        __builtin_bit_cast(h8_vec, a4), __builtin_bit_cast(h8_vec, b4), c);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+struct PfMat {
+    const uint16_t* trellis;
+    const uint16_t* suh;
+    const uint16_t* svh;
+    int32_t ki;
+    int32_t nj;
+    int32_t words;
+};
+
+struct PfGroup {
+    PfMat gate;
+    PfMat up;
+    PfMat down;
+    int32_t first;
+    int32_t rows;
+};
+__device__ __forceinline__ float pf_clamped_swiglu(float g, float u, float clamp) {
+    if (!(clamp > 0.0f)) return (g / (1.0f + expf(-g))) * u;
+    const float gv = fminf(clamp, g);
+    const float uv = fminf(clamp, fmaxf(-clamp, u));
+    return (gv / (1.0f + expf(-gv))) * uv;
+}
+
+__global__ void pf_clamped_swiglu_f16_kernel(
+        const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
+        uint16_t* __restrict__ h_out, float clamp, int64_t total_elems) {
+    const int64_t i = int64_t(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= total_elems) return;
+    h_out[i] = f16b(pf_clamped_swiglu(dh2f(g[i]), dh2f(u[i]), clamp));
+}
+
+// =====================================================================================================
+//  Self-contained K3 mul1 WMMA MoE (stg_slots = 9, K = 32 paired MMA, Band-8 + Native)
+// =====================================================================================================
+
+__device__ __forceinline__ uint32_t pf_funnel(uint32_t lo, uint32_t hi, int shift) {
+    return uint32_t(((uint64_t(hi) << 32) | uint64_t(lo)) >> shift);
+}
+
+__device__ __forceinline__ uint32_t pf_bytesum(uint32_t x, uint32_t add) {
+#if defined(__GFX11__) && __has_builtin(__builtin_amdgcn_sudot4)
+    return uint32_t(__builtin_amdgcn_sudot4(false, x, false, 0x01010101u, add, false));
+#else
+    return (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24) + add;
+#endif
+}
+
+__device__ __forceinline__ __half2 pf_mul1_h2(uint32_t x0, uint32_t x1) {
+    x0 *= 0x83DCD12Du;
+    x1 *= 0x83DCD12Du;
+    const uint16_t s0 = uint16_t(pf_bytesum(x0, 0x6400u));
+    const uint16_t s1 = uint16_t(pf_bytesum(x1, 0x6400u));
+    return __hfma2(__halves2half2(__ushort_as_half(s0), __ushort_as_half(s1)),
+                   __half2half2(__ushort_as_half(uint16_t(0x1eeeu))),
+                   __half2half2(__ushort_as_half(uint16_t(0xc931u))));
+}
+
+struct PfFrag {
+    __half2 v[2];
+};
+
+__device__ __forceinline__ void pf_decode_k3_mul1(const uint32_t* ptr, int offset, PfFrag& f0, PfFrag& f1) {
+    const int b1 = (offset + 257) * 3;
+    const int b0 = b1 - 16;
+    const int b2 = b1 + 3 * 7;
+    const int i0 = b0 / 32, i2 = (b2 - 1) / 32;
+    const int shift = (i2 + 1) * 32 - b2;
+    const uint32_t lo = ptr[i2 % 24], hi = ptr[i0 % 24];
+    const uint32_t w7 = pf_funnel(lo, hi, shift);
+    const uint32_t w6 = w7 >> 3, w5 = w6 >> 3, w4 = w5 >> 3;
+    const uint32_t w3 = pf_funnel(lo, hi, shift + 12);
+    const uint32_t w2 = w3 >> 3, w1 = w2 >> 3, w0 = w1 >> 3;
+    f0.v[0] = pf_mul1_h2(w0 & 0xffffu, w1 & 0xffffu);
+    f0.v[1] = pf_mul1_h2(w2 & 0xffffu, w3 & 0xffffu);
+    f1.v[0] = pf_mul1_h2(w4 & 0xffffu, w5 & 0xffffu);
+    f1.v[1] = pf_mul1_h2(w6 & 0xffffu, w7 & 0xffffu);
+}
+
+// Gather input rows, fold suh and 128-point Hadamard via warp shuffles, emit FP16.
+// Note: pass input_rows = nullptr for `down` (projection == 2) since wmma_h is already route-major!
+template <bool BATCHED>
+__global__ void pf_gather_h128_f16_kernel(
+        const uint16_t* __restrict__ x, const int32_t* __restrict__ input_rows,
+        const uint16_t* __restrict__ suh, uint16_t* __restrict__ out, int in_features,
+        const PfGroup* __restrict__ groups, int projection) {
+    int route = int(blockIdx.y);
+    if constexpr (BATCHED) {
+        const PfGroup group = groups[blockIdx.z];
+        if (route >= group.rows) return;
+        route += group.first;
+        suh = (projection == 0 ? group.gate : (projection == 1 ? group.up : group.down)).suh;
+    }
+    const int lane = int(threadIdx.x);
+    const uint16_t* src = x + size_t(input_rows ? input_rows[route] : route) * in_features;
+    uint16_t* dst = out + size_t(route) * in_features;
+    const int base = int(blockIdx.x) * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = dh2f(src[base + i]) * dh2f(suh[base + i]);
+    float h0 = v[0] + v[1], h1 = v[0] - v[1], h2 = v[2] + v[3], h3 = v[2] - v[3];
+    const float s0 = h0 + h2, d0 = h1 + h3, s1 = h0 - h2, d1 = h1 - h3;
+    h0 = s0; h1 = d0; h2 = s1; h3 = d1;
+#pragma unroll
+    for (int mask = 1; mask < 32; mask <<= 1) {
+        const float p0 = __shfl_xor(h0, mask, 32);
+        const float p1 = __shfl_xor(h1, mask, 32);
+        const float p2 = __shfl_xor(h2, mask, 32);
+        const float p3 = __shfl_xor(h3, mask, 32);
+        h0 = (lane & mask ? -h0 : h0) + p0;
+        h1 = (lane & mask ? -h1 : h1) + p1;
+        h2 = (lane & mask ? -h2 : h2) + p2;
+        h3 = (lane & mask ? -h3 : h3) + p3;
+    }
+    dst[base + 0] = f16b(h0 * kUnit);
+    dst[base + 1] = f16b(h1 * kUnit);
+    dst[base + 2] = f16b(h2 * kUnit);
+    dst[base + 3] = f16b(h3 * kUnit);
+}
+
+template <int ROW_TILES, bool BATCHED, int STG_SLOTS, bool BAND8>
+__global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
+        const uint16_t* __restrict__ input16, const uint16_t* __restrict__ trellis,
+        float* __restrict__ output, int rows, int in_features, int out_features,
+        const PfGroup* __restrict__ groups, int projection) {
+    if constexpr (BATCHED) {
+        const PfGroup group = groups[blockIdx.z];
+        const PfMat m = projection == 0 ? group.gate : (projection == 1 ? group.up : group.down);
+        input16 += size_t(group.first) * in_features;
+        output += size_t(group.first) * out_features;
+        trellis = m.trellis;
+        rows = group.rows;
+    }
+
+    constexpr int kWarps = 16;
+    constexpr int kChunk = 16;
+    constexpr int kWords16 = 48; // 16 * 3 uint16 words per K3 tile
+    __shared__ __half2 sh_a[kChunk][16 * ROW_TILES][STG_SLOTS];
+
+    const int lane = int(threadIdx.x) & 31, wave = int(threadIdx.x) >> 5;
+    const int lo = lane & 15, hi = lane >> 4;
+    const int rows_total = in_features >> 4;
+    const int subtile = int(blockIdx.y) * kWarps + wave;
+    const bool active = subtile * 16 < out_features;
+
+    for (int base_m = int(blockIdx.x) * 16 * ROW_TILES; base_m < rows; base_m += int(gridDim.x) * 16 * ROW_TILES) {
+        const int match_count = min(16 * ROW_TILES, rows - base_m);
+        f8_vec acc[ROW_TILES];
+#pragma unroll
+        for (int rt = 0; rt < ROW_TILES; ++rt) acc[rt] = f8_vec{0, 0, 0, 0, 0, 0, 0, 0};
+
+        for (int kc = 0; kc < rows_total; kc += kChunk) {
+            const int kct = min(kChunk, rows_total - kc);
+            const __half2 zero2 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
+            for (int i = int(threadIdx.x); i < kct * 16 * ROW_TILES * 8; i += 512) {
+                const int p = i & 7;
+                const int m = (i >> 3) % (16 * ROW_TILES);
+                const int k = i / (16 * ROW_TILES * 8);
+                const int m_idx = m < match_count ? (base_m + m) : -1;
+                sh_a[k][m][p] = m_idx < 0 ? zero2
+                                          : *reinterpret_cast<const __half2*>(
+                                                input16 + size_t(m_idx) * in_features + (kc + k) * 16 + p * 2);
+            }
+            __syncthreads();
+
+            int k = 0;
+            for (; k + 1 < kct; k += 2) { // K = 32 paired MMA
+                uint32_t d00[2] = {0, 0}, d01[2] = {0, 0}, d10[2] = {0, 0}, d11[2] = {0, 0};
+                if (active) {
+#pragma unroll
+                    for (int step = 0; step < 2; ++step) {
+                        const uint32_t* packed;
+                        if constexpr (BAND8) {
+                            packed = reinterpret_cast<const uint32_t*>(
+                                trellis + ((size_t(subtile >> 3) * rows_total * 8 +
+                                            size_t(kc + k + step) * 8 + size_t(subtile & 7)) * kWords16));
+                        } else {
+                            packed = reinterpret_cast<const uint32_t*>(
+                                trellis + (size_t(kc + k + step) * (out_features >> 4) + size_t(subtile)) * kWords16);
+                        }
+                        PfFrag f0, f1;
+                        pf_decode_k3_mul1(packed, lane * 8, f0, f1);
+                        d00[step] = __builtin_bit_cast(uint32_t, f0.v[0]);
+                        d01[step] = __builtin_bit_cast(uint32_t, f0.v[1]);
+                        d10[step] = __builtin_bit_cast(uint32_t, f1.v[0]);
+                        d11[step] = __builtin_bit_cast(uint32_t, f1.v[1]);
+                    }
+                }
+#pragma unroll
+                for (int step = 0; step < 2; ++step) {
+                    uint32_t bw[8];
+#pragma unroll
+                    for (int group = 0; group < 4; ++group) {
+                        const int src_lane = 4 * (lo & 7) + group;
+                        const uint32_t v00 = __shfl(d00[step], src_lane, 32);
+                        const uint32_t v01 = __shfl(d01[step], src_lane, 32);
+                        const uint32_t v10 = __shfl(d10[step], src_lane, 32);
+                        const uint32_t v11 = __shfl(d11[step], src_lane, 32);
+                        bw[group] = lo < 8 ? v00 : v10;
+                        bw[4 + group] = lo < 8 ? v01 : v11;
+                    }
+                    const h16_vec b = __builtin_bit_cast(h16_vec, bw);
+#pragma unroll
+                    for (int rt = 0; rt < ROW_TILES; ++rt) {
+                        uint32_t aw[8];
+                        const int m = rt * 16 + lo;
+#pragma unroll
+                        for (int pair = 0; pair < 8; ++pair)
+                            aw[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
+                        const h16_vec a = __builtin_bit_cast(h16_vec, aw);
+                        acc[rt] = wmma_f16(a, b, acc[rt]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int rt = 0; rt < ROW_TILES; ++rt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int rel = rt * 16 + wmma_row(e, hi);
+                if (active && rel < match_count) {
+                    output[size_t(base_m + rel) * out_features + subtile * 16 + lo] = acc[rt][e];
+                }
+            }
+        }
+    }
+}
+
+template <bool BATCHED>
+__global__ void pf_postscale_rows_f16_kernel(
+        const float* __restrict__ z, const uint16_t* __restrict__ svh, uint16_t* __restrict__ y,
+        int n, const PfGroup* __restrict__ groups, int projection) {
+    __shared__ float b[kHad];
+    int r = int(blockIdx.y);
+    if constexpr (BATCHED) {
+        const PfGroup group = groups[blockIdx.z];
+        if (r >= group.rows) return;
+        r += group.first;
+        svh = (projection == 0 ? group.gate : group.up).svh;
+    }
+    const int t = int(threadIdx.x), idx = int(blockIdx.x) * kHad + t;
+    b[t] = z[size_t(r) * n + idx];
+    __syncthreads();
+    for (int step = 1; step < kHad; step <<= 1) {
+        if ((t & step) == 0) {
+            const float a = b[t], d = b[t | step];
+            b[t] = a + d;
+            b[t | step] = a - d;
+        }
+        __syncthreads();
+    }
+    y[size_t(r) * n + idx] = f16b(b[t] * kUnit * dh2f(svh[idx]));
+}
+
+// Output-side Hadamard + down.svh, scattering either FP32 (Main GPU 0 -> parts_d) or
+// normalized FP16 + scale (Peer GPU 1 -> peer_rows16 + peer_scales).
+template <bool BATCHED, bool SCALED_F16>
+__global__ void __launch_bounds__(256) pf_postscale_rows_scatter_kernel(
+        const float* __restrict__ z, const uint16_t* __restrict__ svh,
+        const PfGroup* __restrict__ groups, const int32_t* __restrict__ destinations,
+        float* __restrict__ out_f32, uint16_t* __restrict__ out_f16, float* __restrict__ out_scales) {
+    __shared__ float bfly[2][kHad];
+    __shared__ float smax[256];
+
+    int r = int(blockIdx.x);
+    if constexpr (BATCHED) {
+        const PfGroup group = groups[blockIdx.y];
+        if (r >= group.rows) return;
+        r += group.first;
+        svh = group.down.svh;
+    }
+    const int dst = destinations ? destinations[r] : r;
+    const int tid = int(threadIdx.x);
+    const int half = tid >> 7, t = tid & 127;
+
+    float vals[6];
+    float local_max = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 6; ++p) {
+        const int idx = (2 * p + half) * kHad + t;
+        float v = z[size_t(r) * F + idx];
+#pragma unroll
+        for (int step = 1; step < kHad; step <<= 1) {
+            __syncthreads();
+            bfly[half][t] = v;
+            __syncthreads();
+            const float d = bfly[half][t ^ step];
+            v = (t & step) ? (d - v) : (d + v);
+        }
+        v = v * kUnit * dh2f(svh[idx]);
+        vals[p] = v;
+        if constexpr (SCALED_F16) local_max = fmaxf(local_max, fabsf(v));
+    }
+
+    if constexpr (SCALED_F16) {
+        smax[tid] = local_max;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) smax[tid] = fmaxf(smax[tid], smax[tid + s]);
+            __syncthreads();
+        }
+        const float amax = smax[0];
+        const float scale = (amax > 0.0f) ? (amax * (1.0f / 32.0f)) : 1.0f;
+        const float inv = (amax > 0.0f) ? (32.0f / amax) : 0.0f;
+        if (tid == 0) out_scales[dst] = scale;
+        uint16_t* dst16 = out_f16 + size_t(dst) * F;
+#pragma unroll
+        for (int p = 0; p < 6; ++p) {
+            const int idx = (2 * p + half) * kHad + t;
+            dst16[idx] = f16b(vals[p] * inv);
+        }
+    } else {
+        float* dst32 = out_f32 + size_t(dst) * F;
+#pragma unroll
+        for (int p = 0; p < 6; ++p) {
+            const int idx = (2 * p + half) * kHad + t;
+            dst32[idx] = vals[p];
+        }
+    }
+}
+
+// =====================================================================================================
+//  Multi-group RDNA3 K3 mul1 fdot2 for 1..15 row tail groups (supports MAX_ROWS = 1, 2, 4, 8, 16)
+// =====================================================================================================
+
+__device__ __forceinline__ float pf_rdna_dot2(uint32_t a, uint32_t b, float c) {
+#if defined(__GFX11__)
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(HalfPair, a), __builtin_bit_cast(HalfPair, b), c, false);
+#else
+    return (c + dh2f(uint16_t(a)) * dh2f(uint16_t(b))) + dh2f(uint16_t(a >> 16)) * dh2f(uint16_t(b >> 16));
+#endif
+}
+
+__device__ __forceinline__ uint32_t pf_rdna_raw_pair_mul1(uint32_t w0, uint32_t w1) {
+#if defined(__GFX11__)
+    const uint32_t ha = (w0 & 0xFFFFu) * 0x83DCD12Du;
+    const uint32_t hb = (w1 & 0xFFFFu) * 0x83DCD12Du;
+    const uint32_t s = __builtin_amdgcn_sad_u8(ha, 0u, 0x64006400u);
+    return __builtin_amdgcn_sad_hi_u8(hb, 0u, s);
+#else
+    auto bytes = [](uint32_t u) { return (u & 0xFFu) + ((u >> 8) & 0xFFu) + ((u >> 16) & 0xFFu) + (u >> 24); };
+    const uint32_t ha = (w0 & 0xFFFFu) * 0x83DCD12Du;
+    const uint32_t hb = (w1 & 0xFFFFu) * 0x83DCD12Du;
+    return ((0x6400u + bytes(hb)) << 16) | (0x6400u + bytes(ha));
+#endif
+}
+
+__device__ __forceinline__ uint32_t pf_rdna_alignbit(uint32_t a, uint32_t b, uint32_t s) {
+#if defined(__GFX11__)
+    return __builtin_amdgcn_alignbit(a, b, s);
+#else
+    return uint32_t(((uint64_t(a) << 32) | uint64_t(b)) >> (s & 31u));
+#endif
+}
+
+struct MoePassScratch {
+    uint16_t* wmma_x = nullptr;  // [kWmmaBatchCap, F]
+    float* group_y = nullptr;    // [kWmmaBatchCap, F] (aliased with rdna z [2 * kSmallRoutesCap * 6 * F])
+    uint16_t* wmma_g = nullptr;  // [kWmmaBatchCap, F]
+    uint16_t* wmma_u = nullptr;  // [kWmmaBatchCap, F]
+    uint16_t* wmma_h = nullptr;  // [kWmmaBatchCap, F]
+    float* z_small = nullptr;    // [2 * kSmallRoutesCap * kK3Parts * F]
+    float* z_down = nullptr;     // [kSmallRoutesCap * kK3Parts * F]
+    uint32_t* mid_pairs = nullptr; // [kSmallRoutesCap * (F / 2)]
+    float* mid_scale = nullptr;  // [kSmallRoutesCap]
+};
+
+template <bool SCALED_F16>
+inline void launch_wmma_moe_batch(
+        const PfGroup* groups_dev, int batch_count, int total_rows, int max_rows,
+        bool band8, float clamp, const uint16_t* x16_dev,
+        const int32_t* tok_rows_dev, const int32_t* dst_slots_dev,
+        const MoePassScratch& sc, float* out_f32, uint16_t* out_f16, float* out_scales,
+        hipStream_t st) {
+    const int rt = max_rows >= 48 ? 4 : (max_rows >= 24 ? 2 : 1);
+    const int mb = min((max_rows + 16 * rt - 1) / (16 * rt), 32);
+    const dim3 wmma_grid(unsigned(mb), unsigned(F / 256), unsigned(batch_count));
+
+    auto run_proj = [&](int proj, const uint16_t* in_ptr, const int32_t* r_ptr, uint16_t* h_out) {
+        pf_gather_h128_f16_kernel<true><<<dim3(unsigned(F / 128), unsigned(max_rows), unsigned(batch_count)), 32, 0, st>>>(
+            in_ptr, r_ptr, nullptr, sc.wmma_x, F, groups_dev, proj);
+        if (band8) {
+            if (rt == 1)
+                pf_routed_wmma_k3_kernel<1, true, 9, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else if (rt == 2)
+                pf_routed_wmma_k3_kernel<2, true, 9, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else
+                pf_routed_wmma_k3_kernel<4, true, 9, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+        } else {
+            if (rt == 1)
+                pf_routed_wmma_k3_kernel<1, true, 9, false><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else if (rt == 2)
+                pf_routed_wmma_k3_kernel<2, true, 9, false><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else
+                pf_routed_wmma_k3_kernel<4, true, 9, false><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+        }
+        if (h_out) {
+            pf_postscale_rows_f16_kernel<true><<<dim3(unsigned(F / kHad), unsigned(max_rows), unsigned(batch_count)), kHad, 0, st>>>(
+                sc.group_y, nullptr, h_out, F, groups_dev, proj);
+        } else {
+            pf_postscale_rows_scatter_kernel<true, SCALED_F16>
+                <<<dim3(unsigned(max_rows), unsigned(batch_count), 1), 256, 0, st>>>(
+                    sc.group_y, nullptr, groups_dev, dst_slots_dev, out_f32, out_f16, out_scales);
+        }
+    };
+
+    run_proj(0, x16_dev, tok_rows_dev, sc.wmma_g);
+    run_proj(1, x16_dev, tok_rows_dev, sc.wmma_u);
+    const int64_t hidden = int64_t(total_rows) * F;
+    pf_clamped_swiglu_f16_kernel<<<unsigned((hidden + 255) / 256), 256, 0, st>>>(
+        sc.wmma_g, sc.wmma_u, sc.wmma_h, clamp, hidden);
+    // CRITICAL: wmma_h is route-major -> pass input_rows = nullptr on down!
+    run_proj(2, sc.wmma_h, nullptr, nullptr);
+}
+
+}  // namespace pf
+
 namespace hy4x {
 
 using strata::kernels::Exl3Mat;
@@ -508,6 +972,11 @@ struct Card {
     DevBuf<int32_t> krows, kdst;
     DevBuf<float> kz, kzd, kmid_scale, kparts;
     DevBuf<uint32_t> kmid;
+    // the batched WMMA prompt path (Strata's prefill MoE)
+    DevBuf<uint16_t> px16, pwx, pwg, pwu, pwh;
+    DevBuf<float> pgy, prows;
+    DevBuf<pf::PfGroup> pgroups;
+    DevBuf<int32_t> ptok, pdst;
     DevBuf<__half> x16, rows16;
     DevBuf<float> rows32, wdev;
     DevBuf<int> idev;
@@ -520,6 +989,7 @@ struct Layer {
     Card * card = nullptr;
     Exl3Mat * table = nullptr;                // device: gate[512], up[512], down[512]
     k3::Mat * ktable = nullptr;               // the same for the K3 chain, when every expert is K3 mul1 at 1536
+    std::vector<k3::Mat> khost;               // its host copy (the prompt path builds its groups from it)
     std::vector<int32_t> ids;
     std::vector<float> w;
     std::vector<int> in_rows, grp_tok, grp_first;
@@ -540,7 +1010,8 @@ struct Exl3Experts {
     std::unique_ptr<strata::Exl3Model> model;
     std::map<int, std::unique_ptr<Layer>> layers;
     std::map<int, std::unique_ptr<Card>> cards;
-    long decode_calls = 0, batch_calls = 0;
+    long decode_calls = 0, batch_calls = 0, wmma_groups = 0, gemm_groups = 0;
+    double batch_us = 0;
 };
 
 static void run(void * user, void * stream, int, const float * x, const int32_t * ids, const float * w, float * out,
@@ -585,6 +1056,77 @@ static void run(void * user, void * stream, int, const float * x, const int32_t 
     f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, C->x16.p, n_in * nt);
     (void) hipStreamSynchronize(st);
     L->owner->batch_calls++;
+    if (L->ktable && n_in == pf::F && n_out == pf::F && !std::getenv("HY4_EXL3_NO_PFWMMA")) {
+        // Strata's batched WMMA MoE: the routes grouped by expert on the host, then for each slice of at most
+        // kWmmaBatchCap routes one launch per projection over all its experts; each route's row lands in its own
+        // slot (its token-major index), then the router-weighted sum per token
+        L->ids.resize((size_t) routes);
+        (void) hipMemcpyAsync(L->ids.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
+        C->px16.need((size_t) (n_in * nt));
+        f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, (__half *) C->px16.p, n_in * nt);
+        (void) hipStreamSynchronize(st);
+        const int NE = 512;
+        std::vector<int> cnt(NE + 1, 0);
+        for (int64_t r = 0; r < routes; ++r) cnt[(size_t) L->ids[(size_t) r] + 1]++;
+        for (int e = 0; e < NE; ++e) cnt[(size_t) e + 1] += cnt[(size_t) e];
+        std::vector<int> at(cnt.begin(), cnt.end() - 1);
+        std::vector<int32_t> tok((size_t) routes), dst((size_t) routes);
+        for (int64_t r = 0; r < routes; ++r) {
+            const int p = at[(size_t) L->ids[(size_t) r]]++;
+            tok[(size_t) p] = (int32_t) (r / k);
+            dst[(size_t) p] = (int32_t) r;
+        }
+        C->ptok.need((size_t) routes); C->pdst.need((size_t) routes);
+        C->prows.need((size_t) (routes * n_out));
+        (void) hipMemcpyAsync(C->ptok.p, tok.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(C->pdst.p, dst.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+        const size_t cap = pf::kWmmaBatchCap;
+        C->pwx.need(cap * pf::F); C->pwg.need(cap * pf::F); C->pwu.need(cap * pf::F); C->pwh.need(cap * pf::F);
+        C->pgy.need(cap * pf::F);
+        C->pgroups.need(NE);
+        pf::MoePassScratch sc;
+        sc.wmma_x = C->pwx.p; sc.group_y = C->pgy.p; sc.wmma_g = C->pwg.p; sc.wmma_u = C->pwu.p; sc.wmma_h = C->pwh.p;
+        // slices of whole experts, at most cap routes each (an expert with more rows than cap goes alone, cut)
+        std::vector<pf::PfGroup> gs;
+        std::vector<std::vector<pf::PfGroup>> slices;
+        std::vector<int> slice_first, slice_rows, slice_max;
+        auto pm = [&](const k3::Mat & m) { return pf::PfMat{ m.trellis, m.suh, m.svh, m.ki, m.nj, m.words }; };
+        int first = 0, rows_in = 0, maxr = 0;
+        std::vector<k3::Mat> kt(3 * 512);
+        (void) kt;
+        for (int e = 0; e < NE; ++e) {
+            int f = cnt[(size_t) e], n = cnt[(size_t) e + 1] - f;
+            while (n > 0) {
+                const int take = std::min<int>(n, (int) cap);
+                if (rows_in + take > (int) cap) {
+                    slices.push_back(gs); slice_first.push_back(first); slice_rows.push_back(rows_in); slice_max.push_back(maxr);
+                    gs.clear(); first = f; rows_in = 0; maxr = 0;
+                }
+                const auto & H = L->khost;
+                gs.push_back({ pm(H[(size_t) e]), pm(H[(size_t) 512 + e]), pm(H[(size_t) 1024 + e]), f - first, take });
+                rows_in += take; maxr = std::max(maxr, take);
+                f += take; n -= take;
+            }
+        }
+        if (!gs.empty()) { slices.push_back(gs); slice_first.push_back(first); slice_rows.push_back(rows_in); slice_max.push_back(maxr); }
+        for (size_t i = 0; i < slices.size(); ++i) {
+            const auto & g = slices[i];
+            const size_t base = (size_t) C->pgroups.cap / 2 >= g.size() ? 0 : 0;
+            (void) base;
+            C->pgroups.need(g.size());
+            (void) hipMemcpyAsync(C->pgroups.p, g.data(), g.size() * sizeof(pf::PfGroup), hipMemcpyHostToDevice, st);
+            pf::launch_wmma_moe_batch<false>(C->pgroups.p, (int) g.size(), slice_rows[i], slice_max[i], false, 0.0f,
+                                             C->px16.p, C->ptok.p + slice_first[i], C->pdst.p + slice_first[i], sc,
+                                             C->prows.p, nullptr, nullptr, st);
+            (void) hipStreamSynchronize(st);   // the groups' host vector and device copy are reused by the next slice
+        }
+        dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
+        weighted_sum_f32<<<grid, 256, 0, st>>>(C->prows.p, w, (int) k, (int) n_out, out);
+        (void) hipStreamSynchronize(st);
+        L->owner->batch_us += 0;
+        return;
+    }
+    const auto bt0 = std::chrono::steady_clock::now();
     // group the routes by expert: rows (token indices) and their weights, expert by expert
     const int NE = (int) L->gate.size();
     std::vector<int> count((size_t) NE + 1, 0);
@@ -611,12 +1153,15 @@ static void run(void * user, void * stream, int, const float * x, const int32_t 
         const int f = L->grp_first[(size_t) e], n = L->grp_first[(size_t) e + 1] - f;
         if (!n) continue;
         const Exl3Mat & G = L->gate[(size_t) e], & U = L->up[(size_t) e], & D = L->down[(size_t) e];
-        if (!strata::kernels::exl3_moe_group_wmma(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws))
+        if (strata::kernels::exl3_moe_group_wmma(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws))
+            L->owner->wmma_groups++;
+        else if (++L->owner->gemm_groups, true)
             strata::kernels::exl3_moe_group_gemm(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) n);
         scatter_add_rows<<<grid, 256, 0, st>>>(C->rows32.p, C->idev.p + f, C->wdev.p + f, n, (int) n_out, out);
     }
     (void) hipStreamSynchronize(st);
+    L->owner->batch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - bt0).count();
 }
 
 Exl3Experts * exl3_open(const std::string & dir, std::string & err) {
@@ -688,6 +1233,7 @@ bool exl3_load_layer(Exl3Experts * x, int layer, int n_expert, size_t & bytes, s
                 std::vector<k3::Mat> kt(t.size());
                 for (size_t i = 0; i < t.size(); ++i) kt[i] = { t[i].trellis, t[i].suh, t[i].svh, t[i].ki, t[i].nj, 16 * t[i].bits };
                 L->ktable = (k3::Mat *) put(kt.size() * sizeof(k3::Mat), kt.data());
+                L->khost = kt;
                 if (!C->kmats.p) {
                     using namespace k3;
                     C->kmats.need(3 * MaxRoutes); C->kgroups.need(MaxRoutes); C->krows.need(MaxRoutes); C->kdst.need(MaxRoutes);
@@ -719,7 +1265,10 @@ void * exl3_user(Exl3Experts * x, int layer) {
     auto it = x->layers.find(layer);
     return it == x->layers.end() ? nullptr : it->second.get();
 }
-void exl3_stats(Exl3Experts * x, long & d, long & b) { d = x->decode_calls; b = x->batch_calls; }
+void exl3_stats(Exl3Experts * x, long & d, long & b) {
+    d = x->decode_calls; b = x->batch_calls;
+    std::fprintf(stderr, "hy4: --exl3-experts: prompt groups %ld WMMA, %ld GEMM, %.1f s in prompt calls\n", x->wmma_groups, x->gemm_groups, x->batch_us / 1e6);
+}
 void exl3_close(Exl3Experts * x) { delete x; }
 
 }  // namespace hy4x

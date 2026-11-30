@@ -236,3 +236,24 @@ brings the routes to the host and runs exllamav3's group GEMM per expert.
 Found on the way: the GGUF has `hy_v4_flash.swiglu_clamp_exp` = 10.0 for every layer (the checkpoint's
 `swiglu_limit`), and Strata applies it to the routed experts (`silu(min(g, 10)) * clamp(u, -10, 10)`); Almond's Hy4
 graph does not (`ggml_swiglu_split`). Not measured yet whether it changes anything.
+
+### The prompt path: Strata's batched WMMA MoE (2026-11-30)
+
+The prompt path (more than 64 routes) now runs Strata's batched K3 mul1 WMMA MoE (`hy4_prefill_moe.cuh`,
+`launch_wmma_moe_batch`, MIT): the routes are grouped by expert on the host, then for each slice of up to 4,096 routes
+one launch per projection covers all its experts (gather + Hadamard, WMMA, postscale; SwiGLU in between, clamp 0), each
+route's row written to its own slot and the router-weighted sum taken per token - about ten launches a layer instead
+of one exllamav3 group GEMM and one scatter per expert (about 480 of each). `HY4_EXL3_NO_PFWMMA=1` keeps the old path.
+
+| | exllamav3 per-expert groups | Strata's batched WMMA |
+| --- | ---: | ---: |
+| `--ppl` 2,048, 8 chunks, time | 80.1 s (42.3 s in the EXL3 calls) | **45.2 s** |
+| KL from Q8_0 / top-1 | 0.301 / 79.7% | 0.295 / 79.7% |
+| server, 32K, prefill ~8.5K / ~17.5K tokens | 126 tok/s | **265 / 268** tok/s |
+| server, 32K, MTP, decode code / prose | 22.8 / 20.3 | 21.7 / 19.1 (same path; run to run) |
+
+Maya-S alone does 451 tok/s at 8.5K and Strata 905-1,169. What is still between us and the fork is the same thing in
+decode and prefill: 16 of the 41 layers' experts stay in RAM (as Maya-S's, on the CPU), where the fork keeps the
+most-used experts of every layer in VRAM (75.6% of them, 92-93% of the calls) and brings the rest from a RAM arena.
+That is also why DFly2 does not help here: a wide verify reads the union of the RAM layers' experts (measured before,
+`SPEED_WORK.md`: never faster than MTP), while the fork's verify reads VRAM.
