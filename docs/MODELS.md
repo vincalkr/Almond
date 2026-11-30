@@ -935,3 +935,29 @@ more of them over PCIe (43-49% of the routed experts in the batched runs). Not a
 configuration. The engine also logs `prefill gemm: hipBLASLt version mismatch: file=100401 runtime=100500; using
 hipBLASEx` since ROCm 10.2: `local/hipblaslt/gfx1100-qwen-hipblaslt-100401-local.txt` no longer applies (prompt-read
 speed on 10.2 not measured).
+
+### Qwen3.8-27B with several requests at once (`"parallel"`, `--batch N`, measured 2026-11-30)
+
+The qwen35 engine's request slots (docs/sensenova/NOTES.md, "Parallel requests", how they work). `local/qwen27-local.json`
+(IQ3_S, one card, 192K, q8_0 KV, MTP 3), through the server on port 8199. Four short questions (code, prose, a list, a
+translation), temperature 0, at most 256 tokens each. Thinking was left as the template has it; the answers ran 100-230
+tokens:
+
+| run | per request decode | aggregate |
+|---|---|---|
+| one at a time, MTP 3 | 69.3-80.4 tok/s | 67.8 tok/s |
+| one at a time, `--mtp 0` | 41.9-42.2 tok/s | 39.8 tok/s |
+| `"parallel": 2`, `--batch-ctx 32768` (2.42 GiB), two at a time | 36.4-38.8 tok/s | 62.1 tok/s |
+| `"parallel": 4`, `--batch-ctx 16384` (2.71 GiB), four at once | 28.4-31.4 tok/s | 86.5 tok/s |
+| `"parallel": 4`, two at a time | 29.9-31.4 tok/s | 54.2 tok/s |
+
+With four at once the total is 28% above the queue with MTP. SenseNova gains 62% (106.0 against 65.3 tok/s), because
+the 27B's wider products cost more per added row (42 -> 37 -> 30 tok/s per row for 1, 2 and 4, against 40 -> 35 -> 33).
+Two at a time are 8% below the queue, and on a 4-slot engine 20% below, because the idle slots' rows run too. Time to
+the first token: 0.4-1.2 s at four, since the prompts are read one after another. Not set in the configuration.
+
+Quality against the same request alone with `--mtp 0`: the code and the translation are the same text at 2 and 4 slots.
+The prose leaves it at char 167 or 190 of 710. The list leaves it at char 279 of 811 in every batched run. The solo
+path with MTP leaves it as well (at 167, 190, 279 and 583). These are near-tied tokens decided by the products'
+rounding. The Q8_0 configuration (`qwen27-q8-local.json`) runs with `--tp`, where `--batch` is not available.
+DeepSeek, GLM, Hy4 and Inkling's engines have no request slots.
