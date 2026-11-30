@@ -110,6 +110,75 @@ class Completions(Base):
             self.assertEqual(self.req("POST", "/v1/completions", body)[0], 400, body)
 
 
+class Logprobs(Base):
+    """An engine that reports logprobs (qwen35's LP lines; the mock: -0.25 per token, top N below it)."""
+
+    def setUp(self):
+        self.engine.can_logprobs = True
+
+    def tearDown(self):
+        self.engine.can_logprobs = False
+
+    def test_chat(self):
+        s, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                                                         "logprobs": True, "top_logprobs": 3, "max_tokens": 100})
+        self.assertEqual(s, 200, b)
+        c = b["choices"][0]["logprobs"]["content"]
+        self.assertEqual("".join(x["token"] for x in c if x["token"] != "\x00")[:len(ANSWER)], ANSWER)
+        self.assertTrue(all(x["logprob"] == -0.25 and len(x["top_logprobs"]) == 3 for x in c))
+        self.assertEqual(c[0]["top_logprobs"][0]["logprob"], -0.25)
+        self.assertEqual(bytes(c[0]["bytes"]).decode(), c[0]["token"])
+
+    def test_chat_stream(self):
+        r = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
+            {"messages": [{"role": "user", "content": "hi"}], "logprobs": True, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            events = [line[6:] for line in resp.read().decode().splitlines() if line.startswith("data: ")]
+        chunks = [json.loads(e) for e in events[:-1]]
+        lp = [x for c in chunks for x in (c["choices"][0].get("logprobs") or {}).get("content", [])]
+        n = len(self.tok.encode(ANSWER)) + 1                 # the answer and the end-of-turn token
+        self.assertEqual(len(lp), n)
+        self.assertTrue(all(x["top_logprobs"] == [] for x in lp))
+
+    def test_completions(self):
+        s, b = self.req("POST", "/v1/completions", {"prompt": "x", "logprobs": 2, "max_tokens": 5})
+        self.assertEqual(s, 200, b)
+        lp = b["choices"][0]["logprobs"]
+        self.assertEqual("".join(lp["tokens"]), ANSWER[:5])
+        self.assertEqual(lp["token_logprobs"], [-0.25] * 5)
+        self.assertEqual(lp["text_offset"], [0, 1, 2, 3, 4])
+        self.assertTrue(all(len(t) <= 2 for t in lp["top_logprobs"]))
+
+    def test_without_is_unchanged(self):
+        s, b = self.req("POST", "/v1/completions", {"prompt": "x", "max_tokens": 5})
+        self.assertIsNone(b["choices"][0]["logprobs"])
+        s, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertNotIn("logprobs", b["choices"][0])
+
+    def test_bad(self):
+        for path, body in (("/v1/completions", {"prompt": "x", "logprobs": 21}),
+                           ("/v1/completions", {"prompt": "x", "logprobs": True}),
+                           ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                                                     "top_logprobs": 2}),
+                           ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                                                     "logprobs": True, "top_logprobs": 21})):
+            self.assertEqual(self.req("POST", path, body)[0], 400, body)
+
+    def test_refused_without_engine_support(self):
+        self.engine.can_logprobs = False
+        s, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                                                         "logprobs": True})
+        self.assertEqual(s, 400)
+        self.assertIn("qwen35", b["error"]["message"])
+
+    def test_engine_key(self):
+        from serve.server import AlmondEngine, parse_lp_line
+        self.assertEqual(AlmondEngine.sampling_keys({"_lp_sink": [], "_lp_n": 4}), " logprobs=4")
+        self.assertEqual(AlmondEngine.sampling_keys({"logprobs": True}), "")   # a client's key alone sends nothing
+        self.assertEqual(parse_lp_line("LP -0.5 12:-0.5 7:-1.25"), (-0.5, [(12, -0.5), (7, -1.25)]))
+
+
 class BatchesOff(Base):
     def test_off(self):
         self.assertEqual(self.req("GET", "/v1/batches")[0], 501)
