@@ -169,9 +169,14 @@ class Tail:
     def _draw(self, final: bool = False):
         total, tail = self._lines()
         secs = time.time() - self.t0
-        head = (f"thought for {secs:.0f} s, {total} lines (/thinking shows them)" if final
-                else f"thinking… {secs:.0f} s, {total} lines")
-        rows = [f"  {GRAY}│{RESET} {DIM}{head}{RESET}"] + [f"  {GRAY}│{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
+        # the thinking in its own color (violet), a spinner while it runs, so it stands apart from tools and answer
+        vio = "\x1b[35m" if TTY else ""
+        if final:
+            head = (f"{vio}✻ Thought{RESET} {DIM}for {secs:.0f} s · {total} lines · /thinking{RESET}")
+        else:
+            spin = "✶✸✹✺✹✸"[int(secs * 6) % 6]
+            head = f"\x1b[1;35m{spin} Thinking…{RESET} {DIM}{secs:.0f} s · {total} lines{RESET}"
+        rows = [f"  {head}"] + [f"  {vio}┊{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
         seq = "\r" + "\x1b[A" * max(0, self.drawn - 1)
         seq += "\n".join("\x1b[2K" + r for r in rows)
         if self.drawn > len(rows):              # (a narrower redraw: blank what is left below)
