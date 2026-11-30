@@ -972,6 +972,6 @@ that is found, `--batch` runs on one card only, and the engine says so and serve
 
 The same runs found a fault of the solo path, older than the slots. A conversation checkpoint restores the DeltaNet
 state of a prompt's turn but not the attention K/V. When another prompt had been read since, its rows were still in
-those cells, and the restored request read them: on the Q8_0 split, one request in ten answered another request's
+those cells, and the restored request read them: on the Q8_0 split, 1 of 32 sequential answers began by answering another request's
 question. The engine now records what each KV cell holds, and takes a checkpoint only while its cells still hold its
 tokens. The four questions in a fresh engine give the same text as before.
