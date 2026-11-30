@@ -17,8 +17,14 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
 #include <map>
 #include <memory>
 #include <type_traits>
@@ -983,6 +989,7 @@ struct Card {
 };
 
 struct Layer {
+    int kind = 0;
     int layer = -1, device = -1;
     std::vector<Exl3Mat> gate, up, down;
     std::vector<void *> allocs;
@@ -1012,10 +1019,18 @@ struct Exl3Experts {
     std::map<int, std::unique_ptr<Card>> cards;
     long decode_calls = 0, batch_calls = 0, wmma_groups = 0, gemm_groups = 0;
     double batch_us = 0;
+    std::vector<std::unique_ptr<struct CCard>> ccards;
+    std::vector<std::unique_ptr<struct CLayer>> clayers;
+    std::vector<uint8_t *> arenas;
+    ~Exl3Experts();
 };
 
-static void run(void * user, void * stream, int, const float * x, const int32_t * ids, const float * w, float * out,
+static void run_cached(void * user, void * stream, int, const float * x, const int32_t * ids, const float * w, float * out,
+                       int64_t n_in, int64_t k, int64_t nt, int64_t n_out);
+
+static void run(void * user, void * stream, int dev, const float * x, const int32_t * ids, const float * w, float * out,
                 int64_t n_in, int64_t k, int64_t nt, int64_t n_out) {
+    if (*(const int *) user == 1) { run_cached(user, stream, dev, x, ids, w, out, n_in, k, nt, n_out); return; }
     auto * L = (Layer *) user;
     Card * C = L->card;
     hipStream_t st = (hipStream_t) stream;
@@ -1164,6 +1179,444 @@ static void run(void * user, void * stream, int, const float * x, const int32_t 
     L->owner->batch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - bt0).count();
 }
 
+
+// ================================ --exl3-experts with a per-expert VRAM cache ================================
+// Every MoE layer from the pack. Each layer's 512 experts live in pinned host RAM (the arena, one record per expert:
+// gate, up, down, each trellis + suh + svh); on the layer's card the most-used experts of the layer (a usage
+// profile) sit in resident slots. A step's routes are published to mapped memory, the card's host thread copies the
+// experts that are not resident into miss slots and uploads the step's descriptors, the stream waits on a mapped flag
+// (no return to the launch loop, so the step stays one captured graph), then Strata's K3 chain runs.
+
+
+constexpr size_t kTr = (size_t) 96 * 96 * 48 * 2, kSc = 1536 * 2;          // a K3 1536x1536 trellis, a scale vector
+constexpr size_t kProj = kTr + 2 * kSc, kRec = 3 * kProj;                   // one projection, one expert record
+constexpr int kMissSlots = 64;                                              // decode: one per route
+constexpr int kPfSlots = 96;                                                // the prompt path's staging slots
+
+k3::Mat rec_mat(const uint8_t * rec, int p) {
+    const uint8_t * b = rec + (size_t) p * kProj;
+    return { (const uint16_t *) b, (const uint16_t *) (b + kTr), (const uint16_t *) (b + kTr + kSc), 96, 96, 48 };
+}
+
+struct HBell {                    // mapped host memory, read and written by the card and the host thread
+    volatile uint32_t seq;        // the card: a step published
+    volatile uint32_t done;       // the host: its descriptors are on the card
+    int32_t layer, routes, k;
+    int32_t ids[kMissSlots];
+};
+
+__global__ void bell_publish(HBell * b, const int32_t * __restrict__ ids, int routes, int k, int layer) {
+    for (int i = threadIdx.x; i < routes; i += blockDim.x) b->ids[i] = ids[i];
+    if (threadIdx.x == 0) { b->layer = layer; b->routes = routes; b->k = k; }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { b->seq = b->seq + 1u; __threadfence_system(); }
+}
+
+__global__ void bell_wait(const HBell * b) {
+    const uint32_t want = b->seq;
+    while (b->done != want) __builtin_amdgcn_s_sleep(2);
+    __threadfence_system();
+}
+
+// the step's descriptors (uploaded by the host) -> the K3 chain's groups, tokens and slots
+__global__ void routes_to_groups(const k3::Mat * __restrict__ mats, int routes, int k, k3::GroupDesc * groups,
+                                 int32_t * rows, int32_t * dst) {
+    for (int r = threadIdx.x; r < routes; r += blockDim.x) {
+        groups[r] = { mats[3 * r], mats[3 * r + 1], mats[3 * r + 2], r, 1 };
+        rows[r] = r / k;
+        dst[r] = r;
+    }
+}
+
+struct CLayer;
+
+struct CCard {
+    int device = -1;
+    hipStream_t copy = nullptr;
+    HBell * bell = nullptr;
+    uint8_t * miss = nullptr;                 // kMissSlots records (decode)
+    uint8_t * pfst = nullptr;                 // kPfSlots records (prompt staging)
+    std::vector<uint8_t *> slot_blocks;
+    std::vector<CLayer *> by_layer;           // layer -> its cache entry
+    DevBuf<k3::Mat> kmats;
+    DevBuf<k3::GroupDesc> kgroups;
+    DevBuf<int32_t> krows, kdst;
+    DevBuf<float> kz, kzd, kmid_scale, kparts;
+    DevBuf<uint32_t> kmid;
+    std::vector<k3::Mat> hmats;               // host side of kmats
+    // prompt path
+    DevBuf<uint16_t> px16, pwx, pwg, pwu, pwh;
+    DevBuf<float> pgy, prows;
+    DevBuf<pf::PfGroup> pgroups;
+    DevBuf<int32_t> ptok, pdst;
+    std::thread th;
+    std::atomic<bool> stop{false};
+    long steps = 0, misses = 0;
+    uint64_t tick = 0;
+    bool adapt = true;
+    double host_us = 0;
+};
+
+struct CLayer {
+    int kind = 1;                             // first, as Layer's: run() tells the two apart
+    int layer = -1;
+    CCard * card = nullptr;
+    const uint8_t * arena = nullptr;          // 512 records, pinned host
+    std::vector<int> slot_of;                 // expert -> resident slot, or -1
+    std::vector<uint8_t *> slot_ptr;          // resident slot -> device record
+    std::vector<int> slot_e;                  // resident slot -> its expert
+    std::vector<uint64_t> slot_used;          // resident slot -> the last step that read it (--exl3-cache adapts)
+    long swaps = 0;
+    struct Exl3Experts * owner = nullptr;
+    long hits = 0, misses = 0, pf_misses = 0;
+};
+
+// the card's host thread: one published step at a time
+void card_loop(CCard * C) {
+    (void) hipSetDevice(C->device);
+    const char * gv = std::getenv("HY4_EXL3_GUARD");
+    const uint64_t guard = gv ? (uint64_t) std::atoll(gv) : 0;
+    uint32_t served = 0;
+    std::vector<int> miss_e;
+    while (!C->stop.load(std::memory_order_relaxed)) {
+        const uint32_t s = C->bell->seq;
+        if (s == served) { __builtin_ia32_pause(); continue; }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const auto t0 = std::chrono::steady_clock::now();
+        CLayer * L = C->by_layer[(size_t) C->bell->layer];
+        const int R = C->bell->routes;
+        ++C->tick;
+        miss_e.clear();
+        C->hmats.resize((size_t) 3 * R);
+        for (int r = 0; r < R; ++r) {
+            const int e = C->bell->ids[r];
+            const uint8_t * rec;
+            const int sl = L->slot_of[(size_t) e];
+            if (sl >= 0) { rec = L->slot_ptr[(size_t) sl]; L->hits++; L->slot_used[(size_t) sl] = C->tick; }
+            else if (C->adapt && !L->slot_ptr.empty()) {
+                // the expert takes the layer's least recently read slot (not one this step reads): the stream reads
+                // this layer's slots only in this layer's steps, and the previous one is finished
+                size_t v = 0;
+                uint64_t best = UINT64_MAX;
+                for (size_t q = 0; q < L->slot_used.size(); ++q)
+                    if (L->slot_used[q] < best && L->slot_used[q] + guard < C->tick) { best = L->slot_used[q]; v = q; }
+                if (best == UINT64_MAX) goto miss_slot;   // every slot read too recently: a miss slot this time
+                L->slot_of[(size_t) L->slot_e[v]] = -1;
+                L->slot_of[(size_t) e] = (int) v;
+                L->slot_e[v] = e;
+                L->slot_used[v] = C->tick;
+                (void) hipMemcpyAsync(L->slot_ptr[v], L->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice, C->copy);
+                rec = L->slot_ptr[v];
+                L->misses++; L->swaps++;
+                miss_e.push_back(e);
+            } else {
+            miss_slot:
+                int m = -1;
+                for (size_t j = 0; j < miss_e.size(); ++j) if (miss_e[j] == e) m = (int) j;
+                if (m < 0) {
+                    m = (int) miss_e.size();
+                    miss_e.push_back(e);
+                    (void) hipMemcpyAsync(C->miss + (size_t) m * kRec, L->arena + (size_t) e * kRec, kRec,
+                                          hipMemcpyHostToDevice, C->copy);
+                }
+                rec = C->miss + (size_t) m * kRec;
+                L->misses++;
+            }
+            for (int p = 0; p < 3; ++p) C->hmats[(size_t) 3 * r + p] = rec_mat(rec, p);
+        }
+        (void) hipMemcpyAsync(C->kmats.p, C->hmats.data(), (size_t) 3 * R * sizeof(k3::Mat), hipMemcpyHostToDevice, C->copy);
+        (void) hipStreamSynchronize(C->copy);
+        C->steps++;
+        C->misses += (long) miss_e.size();
+        C->host_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        C->bell->done = s;
+        served = s;
+    }
+}
+
+
+static void run_cached(void * user, void * stream, int, const float * x, const int32_t * ids, const float * w, float * out,
+                       int64_t n_in, int64_t k, int64_t nt, int64_t n_out) {
+    auto * L = (CLayer *) user;
+    CCard * C = L->card;
+    hipStream_t st = (hipStream_t) stream;
+    const int64_t routes = k * nt;
+    using namespace k3;
+    if (routes <= kMissSlots) {
+        const int R = (int) routes;
+        bell_publish<<<1, 64, 0, st>>>(C->bell, ids, R, (int) k, L->layer);
+        bell_wait<<<1, 1, 0, st>>>(C->bell);
+        routes_to_groups<<<1, 64, 0, st>>>(C->kmats.p, R, (int) k, C->kgroups.p, C->krows.p, C->kdst.p);
+        launch_rdna_k3_grouped<true>(1, false, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
+                                     C->krows.p, nullptr, nullptr, C->kgroups.p, R, C->kz.p);
+        middle_grouped_f16_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kz.p, C->kz.p + (size_t) MaxRoutes * kK3Parts * Dim,
+                                                                      C->kmats.p, 0.0f, C->kmid.p, C->kmid_scale.p);
+        launch_rdna_k3_grouped<false>(1, false, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
+                                      C->kmid.p, C->kmid_scale.p, C->kgroups.p, R, C->kzd.p);
+        postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, C->kmats.p, C->kdst.p, C->kparts.p);
+        dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
+        weighted_sum_f32<<<grid, 256, 0, st>>>(C->kparts.p, w, (int) k, (int) n_out, out);
+        return;
+    }
+    // a prompt step: grouped by expert on the host; resident experts read in place, the others staged kPfSlots at a
+    // time; one batched WMMA pass per slice
+    std::vector<int32_t> hid((size_t) routes);
+    (void) hipMemcpyAsync(hid.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
+    C->px16.need((size_t) (n_in * nt));
+    f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, (__half *) C->px16.p, n_in * nt);
+    (void) hipStreamSynchronize(st);
+    const int NE = 512;
+    std::vector<int> cnt(NE + 1, 0);
+    for (int64_t r = 0; r < routes; ++r) cnt[(size_t) hid[(size_t) r] + 1]++;
+    for (int e = 0; e < NE; ++e) cnt[(size_t) e + 1] += cnt[(size_t) e];
+    std::vector<int> at(cnt.begin(), cnt.end() - 1);
+    std::vector<int32_t> tok((size_t) routes), dst((size_t) routes);
+    for (int64_t r = 0; r < routes; ++r) {
+        const int p = at[(size_t) hid[(size_t) r]]++;
+        tok[(size_t) p] = (int32_t) (r / k);
+        dst[(size_t) p] = (int32_t) r;
+    }
+    C->ptok.need((size_t) routes); C->pdst.need((size_t) routes); C->prows.need((size_t) (routes * n_out));
+    (void) hipMemcpyAsync(C->ptok.p, tok.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+    (void) hipMemcpyAsync(C->pdst.p, dst.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+    const size_t cap = pf::kWmmaBatchCap;
+    C->pgroups.need(NE);
+    pf::MoePassScratch sc;
+    sc.wmma_x = C->pwx.p; sc.group_y = C->pgy.p; sc.wmma_g = C->pwg.p; sc.wmma_u = C->pwu.p; sc.wmma_h = C->pwh.p;
+    auto pm = [](const k3::Mat & m) { return pf::PfMat{ m.trellis, m.suh, m.svh, m.ki, m.nj, m.words }; };
+    std::vector<pf::PfGroup> gs;
+    int first = 0, rows_in = 0, maxr = 0, staged = 0;
+    auto flush = [&]() {
+        if (gs.empty()) return;
+        (void) hipStreamSynchronize(C->copy);          // this slice's staged experts are on the card
+        (void) hipMemcpyAsync(C->pgroups.p, gs.data(), gs.size() * sizeof(pf::PfGroup), hipMemcpyHostToDevice, st);
+        pf::launch_wmma_moe_batch<false>(C->pgroups.p, (int) gs.size(), rows_in, maxr, false, 0.0f, C->px16.p,
+                                         C->ptok.p + first, C->pdst.p + first, sc, C->prows.p, nullptr, nullptr, st);
+        (void) hipStreamSynchronize(st);               // the staging slots and the groups are reused by the next slice
+        gs.clear(); rows_in = 0; maxr = 0; staged = 0;
+    };
+    for (int e = 0; e < NE; ++e) {
+        int f = cnt[(size_t) e], n = cnt[(size_t) e + 1] - f;
+        if (!n) continue;
+        const int sl = L->slot_of[(size_t) e];
+        if (sl < 0 && staged == kPfSlots) flush();
+        while (n > 0) {
+            const int take = std::min<int>(n, (int) cap);
+            if (rows_in + take > (int) cap) flush();
+            if (gs.empty()) first = f;
+            const uint8_t * rec;
+            if (sl >= 0) rec = L->slot_ptr[(size_t) sl];
+            else {
+                // a staged expert is copied once per slice; a cut expert (more rows than cap) is staged again
+                rec = C->pfst + (size_t) staged * kRec;
+                (void) hipMemcpyAsync((void *) rec, L->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice, C->copy);
+                ++staged; L->pf_misses++;
+            }
+            gs.push_back({ pm(rec_mat(rec, 0)), pm(rec_mat(rec, 1)), pm(rec_mat(rec, 2)), f - first, take });
+            rows_in += take; maxr = std::max(maxr, take);
+            f += take; n -= take;
+            if (n > 0 && sl < 0 && staged == kPfSlots) flush();
+        }
+    }
+    flush();
+    dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
+    weighted_sum_f32<<<grid, 256, 0, st>>>(C->prows.p, w, (int) k, (int) n_out, out);
+    (void) hipStreamSynchronize(st);
+}
+
+
+Exl3Experts::~Exl3Experts() {
+    for (auto & C : ccards) {
+        C->stop = true;
+        if (C->th.joinable()) C->th.join();
+        (void) hipSetDevice(C->device);
+        for (auto * p : C->slot_blocks) (void) hipFree(p);
+        if (C->miss) (void) hipFree(C->miss);
+        if (C->pfst) (void) hipFree(C->pfst);
+        if (C->copy) (void) hipStreamDestroy(C->copy);
+        if (C->bell) (void) hipHostFree((void *) C->bell);
+    }
+    for (auto * p : arenas) (void) hipHostFree(p);
+}
+
+bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & layer_dev, int first_moe,
+                      const std::string & profile, const std::map<int, size_t> & budget, std::string & err) {
+    try {
+        // the experts copied in by the card's host thread are read by kernels already queued behind the wait: with
+        // SDMA copies those kernels read stale data (measured: greedy text changing run to run), with the runtime's
+        // blit copies (HSA_ENABLE_SDMA=0) the text repeats and matches the run without adaptation
+        const char * sdma = std::getenv("HSA_ENABLE_SDMA");
+        if (!sdma || std::strcmp(sdma, "0") != 0) { err = "set HSA_ENABLE_SDMA=0 (the cache's copies must go through blit kernels)"; return false; }
+        const auto t0 = std::chrono::steady_clock::now();
+        // the usage profile: one line per MoE layer from first_moe, 512 counts (Strata's data/hy4-expert-profile.txt)
+        std::vector<std::vector<long>> prof;
+        if (!profile.empty()) {
+            FILE * f = std::fopen(profile.c_str(), "r");
+            if (!f) { err = "cannot open the expert profile " + profile; return false; }
+            char line[1 << 14];
+            if (!std::fgets(line, sizeof line, f)) line[0] = 0;   // header
+            while (std::fgets(line, sizeof line, f)) {
+                std::vector<long> v; char * q = line;
+                for (int e = 0; e < 512; ++e) v.push_back(std::strtol(q, &q, 10));
+                prof.push_back(v);
+            }
+            std::fclose(f);
+        }
+        // the arena: every layer's 512 records in pinned host memory, read with 16 threads
+        const int NE = 512;
+        std::vector<CLayer *> ls;
+        for (auto & ld : layer_dev) {
+            void * p = nullptr;
+            if (hipHostMalloc(&p, (size_t) NE * kRec, hipHostMallocPortable) != hipSuccess) { err = "cannot pin the expert arena"; return false; }
+            x->arenas.push_back((uint8_t *) p);
+            auto L = std::make_unique<CLayer>();
+            L->layer = ld.first; L->arena = (const uint8_t *) p; L->owner = x;
+            ls.push_back(L.get());
+            x->clayers.push_back(std::move(L));
+        }
+        // every tensor's file and range first, on this thread (the pack's shard table opens shards lazily, not thread-safe)
+        static const char * P[3] = { ".gate_proj", ".up_proj", ".down_proj" }, * S[3] = { ".trellis", ".suh", ".svh" };
+        const size_t sz[3] = { kTr, kSc, kSc }, off[3] = { 0, kTr, kTr + kSc };
+        struct Job { uint8_t * dst; int file; size_t off, n; };
+        std::vector<Job> jobs;
+        std::vector<std::string> files;
+        std::map<std::string, int> fidx;
+        std::string bad_name;
+        for (CLayer * L : ls)
+            for (int e = 0; e < NE; ++e)
+                for (int pj = 0; pj < 3; ++pj)
+                    for (int k = 0; k < 3; ++k) {
+                        const std::string name = "model.layers." + std::to_string(L->layer) + ".mlp.experts." +
+                                                 std::to_string(e) + P[pj] + S[k];
+                        std::string path; size_t o = 0, n = 0;
+                        if (!x->model->locate(name, path, o, n) || n != sz[k]) {
+                            err = "--exl3-cache: " + name + " is " + std::to_string(n) + " bytes, not " + std::to_string(sz[k]) +
+                                  " (only K3 1536 x 1536 experts are cached)";
+                            return false;
+                        }
+                        auto it = fidx.find(path);
+                        if (it == fidx.end()) { it = fidx.emplace(path, (int) files.size()).first; files.push_back(path); }
+                        jobs.push_back({ (uint8_t *) L->arena + (size_t) e * kRec + (size_t) pj * kProj + off[k], it->second, o, n });
+                    }
+        std::atomic<size_t> next{0};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 16; ++t)
+            th.emplace_back([&] {
+                std::vector<int> fds(files.size(), -1);
+                for (size_t i = 0; i < files.size(); ++i) fds[i] = ::open(files[i].c_str(), O_RDONLY);
+                for (size_t i; (i = next.fetch_add(1)) < jobs.size() && !bad;) {
+                    const Job & j = jobs[i];
+                    size_t done = 0;
+                    while (done < j.n) {
+                        const ssize_t r = ::pread(fds[(size_t) j.file], j.dst + done, j.n - done, (off_t) (j.off + done));
+                        if (r <= 0) { bad = true; break; }
+                        done += (size_t) r;
+                    }
+                }
+                for (int f : fds) if (f >= 0) ::close(f);
+            });
+        for (auto & t : th) t.join();
+        if (bad) bad_name = "a pread of the pack failed";
+        if (bad) { err = bad_name; return false; }
+        const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        // the cards: miss and staging slots, the handoff, the buffers; then the resident slots from what is left
+        std::map<int, CCard *> cards;
+        std::map<int, int> nl;
+        for (auto & ld : layer_dev) nl[ld.second]++;
+        int max_layer = 0;
+        for (auto & ld : layer_dev) max_layer = std::max(max_layer, ld.first);
+        for (auto & kv : nl) {
+            const int dev = kv.first;
+            (void) hipSetDevice(dev);
+            auto C = std::make_unique<CCard>();
+            C->device = dev;
+            C->by_layer.assign((size_t) max_layer + 1, nullptr);
+            if (hipStreamCreateWithFlags(&C->copy, hipStreamNonBlocking) != hipSuccess) { err = "stream"; return false; }
+            void * b = nullptr;
+            if (hipHostMalloc(&b, sizeof(HBell), hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) { err = "mapped bell"; return false; }
+            std::memset(b, 0, sizeof(HBell));
+            C->bell = (HBell *) b;
+            if (hipMalloc(&C->miss, (size_t) kMissSlots * kRec) != hipSuccess ||
+                hipMalloc(&C->pfst, (size_t) kPfSlots * kRec) != hipSuccess) { err = "miss slots"; return false; }
+            using namespace k3;
+            C->kmats.need(3 * MaxRoutes); C->kgroups.need(MaxRoutes); C->krows.need(MaxRoutes); C->kdst.need(MaxRoutes);
+            C->kz.need((size_t) 2 * MaxRoutes * kK3Parts * Dim); C->kzd.need((size_t) MaxRoutes * kK3Parts * Dim);
+            C->kmid.need((size_t) MaxRoutes * Dim / 2); C->kmid_scale.need(MaxRoutes); C->kparts.need((size_t) MaxRoutes * Dim);
+            const size_t capr = pf::kWmmaBatchCap;
+            C->pwx.need(capr * pf::F); C->pwg.need(capr * pf::F); C->pwu.need(capr * pf::F); C->pwh.need(capr * pf::F);
+            C->pgy.need(capr * pf::F); C->pgroups.need(512);
+            C->prows.need((size_t) 16384 * pf::F); C->ptok.need(16384); C->pdst.need(16384); C->px16.need((size_t) 1024 * pf::F);
+            cards[dev] = C.get();
+            x->ccards.push_back(std::move(C));
+        }
+        size_t resident = 0, total_slots = 0;
+        for (auto & kv : nl) {
+            const int dev = kv.first;
+            CCard * C = cards[dev];
+            (void) hipSetDevice(dev);
+            size_t fr = 0, tot = 0;
+            (void) hipMemGetInfo(&fr, &tot);
+            const size_t want = budget.count(dev) ? budget.at(dev) : 0;
+            const size_t room = fr > want ? fr - want : 0;
+            const int per = (int) std::min<size_t>(NE, room / kRec / (size_t) kv.second);
+            for (auto & ld : layer_dev) {
+                if (ld.second != dev) continue;
+                CLayer * L = nullptr;
+                for (auto * q : ls) if (q->layer == ld.first) L = q;
+                L->card = C;
+                C->by_layer[(size_t) L->layer] = L;
+                L->slot_of.assign(NE, -1);
+                std::vector<int> order(NE);
+                for (int e = 0; e < NE; ++e) order[(size_t) e] = e;
+                const int pi = L->layer - first_moe;
+                if (pi >= 0 && pi < (int) prof.size())
+                    std::stable_sort(order.begin(), order.end(), [&](int a, int b2) { return prof[(size_t) pi][(size_t) a] > prof[(size_t) pi][(size_t) b2]; });
+                if (per > 0) {
+                    uint8_t * blk = nullptr;
+                    if (hipMalloc(&blk, (size_t) per * kRec) != hipSuccess) { err = "resident slots"; return false; }
+                    C->slot_blocks.push_back(blk);
+                    for (int s = 0; s < per; ++s) {
+                        const int e = order[(size_t) s];
+                        L->slot_of[(size_t) e] = s;
+                        L->slot_ptr.push_back(blk + (size_t) s * kRec);
+                        L->slot_e.push_back(e);
+                        L->slot_used.push_back(0);
+                        (void) hipMemcpy(blk + (size_t) s * kRec, L->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice);
+                    }
+                    resident += (size_t) per;
+                }
+                total_slots += NE;
+            }
+            std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d resident experts a layer\n", dev, kv.second, per);
+        }
+        for (auto & C : x->ccards) { C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT"); C->th = std::thread(card_loop, C.get()); }
+        std::fprintf(stderr, "hy4: --exl3-experts cache: %zu layers, arena %.1f GiB read in %.1f s, %zu of %zu experts resident (%.1f%%), %.1f s in all\n",
+                     ls.size(), ls.size() * NE * (double) kRec / 1073741824.0, read_s, resident, total_slots,
+                     100.0 * resident / std::max<size_t>(1, total_slots),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        return true;
+    } catch (const std::exception & e) { err = e.what(); return false; }
+}
+
+void * exl3_user_cached(Exl3Experts * x, int layer) {
+    for (auto & L : x->clayers) if (L->layer == layer) return L.get();
+    return nullptr;
+}
+
+void exl3_cache_stats(Exl3Experts * x) {
+    for (auto & C : x->ccards)
+        std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time\n",
+                     C->device, C->steps, C->misses, C->host_us / 1e3);
+    long h = 0, m = 0, pm2 = 0, sw = 0;
+    for (auto & L : x->clayers) { h += L->hits; m += L->misses; pm2 += L->pf_misses; sw += L->swaps; }
+    std::fprintf(stderr, "hy4: --exl3-experts cache: %ld experts swapped in\n", sw);
+    if (h + m) std::fprintf(stderr, "hy4: --exl3-experts cache: decode routes %.1f%% resident, prompt experts staged %ld\n",
+                            100.0 * h / (h + m), pm2);
+}
+
 Exl3Experts * exl3_open(const std::string & dir, std::string & err) {
     try {
         auto * x = new Exl3Experts;
@@ -1283,6 +1736,9 @@ Exl3Experts * exl3_open(const std::string &, std::string & err) {
 }
 bool exl3_load_layer(Exl3Experts *, int, int, size_t &, std::string & err) { err = "no EXL3"; return false; }
 uint64_t exl3_layer_bytes(Exl3Experts *, int, int) { return 0; }
+bool exl3_load_cached(Exl3Experts *, const std::vector<std::pair<int, int>> &, int, const std::string &, const std::map<int, size_t> &, std::string & err) { err = "no EXL3"; return false; }
+void * exl3_user_cached(Exl3Experts *, int) { return nullptr; }
+void exl3_cache_stats(Exl3Experts *) {}
 ggml_ext_moe_fn exl3_fn() { return nullptr; }
 void * exl3_user(Exl3Experts *, int) { return nullptr; }
 void exl3_stats(Exl3Experts *, long & d, long & b) { d = b = 0; }

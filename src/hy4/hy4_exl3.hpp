@@ -7,7 +7,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace hy4x {
 
@@ -19,6 +22,13 @@ Exl3Experts * exl3_open(const std::string & dir, std::string & err);
 bool exl3_load_layer(Exl3Experts * x, int layer, int n_expert, size_t & bytes, std::string & err);
 /// Bytes a layer's n_expert experts take on a card (their trellis and scales, from the pack's headers).
 uint64_t exl3_layer_bytes(Exl3Experts * x, int layer, int n_expert);
+/// Every listed (layer, HIP device) from the pack with a per-expert VRAM cache: the 512 experts of each layer in
+/// pinned host RAM, the most-used ones (profile: lines of 512 counts from first_moe; empty = expert order) resident on
+/// the layer's card in what is left above budget[device] bytes, the rest copied in when a step routes to them.
+bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & layer_dev, int first_moe,
+                      const std::string & profile, const std::map<int, size_t> & budget, std::string & err);
+void * exl3_user_cached(Exl3Experts * x, int layer);
+void exl3_cache_stats(Exl3Experts * x);
 /// The ggml_ext_moe function and its user pointer for a loaded layer.
 ggml_ext_moe_fn exl3_fn();
 void * exl3_user(Exl3Experts * x, int layer);

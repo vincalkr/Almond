@@ -305,6 +305,7 @@ struct Hy4Engine::Impl {
         if (exl3) {
             long dc = 0, bc = 0;
             hy4x::exl3_stats(exl3, dc, bc);
+            hy4x::exl3_cache_stats(exl3);
             if (o.verbose) std::fprintf(stderr, "hy4: --exl3-experts: %ld small calls, %ld batched calls\n", dc, bc);
             hy4x::exl3_close(exl3);
         }
@@ -390,8 +391,10 @@ struct Hy4Engine::Impl {
             std::string e2;
             exl3 = hy4x::exl3_open(o.exl3_experts, e2);
             if (!exl3) { err = "--exl3-experts: " + e2; return false; }
-            for (int64_t l = G.n_dense; l < n_trunk; ++l)
-                exps[(size_t) l] = hy4x::exl3_layer_bytes(exl3, (int) l, (int) G.n_expert) + (64ull << 20);
+            for (int64_t l = G.n_dense; l < n_trunk; ++l) {   // --exl3-cache: the cache takes what is left after the weights
+                xl_bytes = hy4x::exl3_layer_bytes(exl3, (int) l, (int) G.n_expert);
+                exps[(size_t) l] = o.exl3_cache ? 0 : xl_bytes + (64ull << 20);
+            }
         }
         // each layer's caches: a full layer keeps n_ctx KV rows, a sliding one a ring of r_swa rows; an indexer layer
         // also its pooled keys and its ring of token rows (measured 2026-11-19: charging every layer a full layer's
@@ -450,6 +453,7 @@ struct Hy4Engine::Impl {
             const int expert_cap = o.expert_layers_gpu < 0 ? (int) n_trunk : o.expert_layers_gpu;
             std::vector<int> best_dev, best_edev;
             int best = -1;
+            int64_t best_bal = INT64_MAX;
             std::vector<int64_t> cuts;
             if (NG == 1) cuts.push_back(n_trunk);
             else for (int64_t a = 0; a <= n_trunk; ++a) cuts.push_back(a);
@@ -477,7 +481,20 @@ struct Hy4Engine::Impl {
                 // 2026-11-19, 64K: 13.6-14.7 tok/s with one to three such layers on card 0, 16.0-17.1 without), so a
                 // cut that leaves one on an earlier card is not taken
                 for (int64_t k = 0; k < n_trunk; ++k) ok = ok && (dv[(size_t) k] == NG - 1 || ev[(size_t) k] < NG);
-                if (ok && n_exp > best) { best = n_exp; best_dev = dv; best_edev = ev; }
+                // --exl3-cache: the experts take what is left, so among equal cuts the one that leaves the cards the most
+                // even room (each card caches its own layers' experts)
+                // ... and the last card (card 1 here sits on a PCIe x2 link, 3.3 GB/s) takes no more layers than it can
+                // hold whole, so its misses are few; the first card's misses cross x16
+                int64_t bal = NG > 1 ? std::llabs(b[0] - b[(size_t) NG - 1]) : 0;
+                if (o.exl3_cache && NG > 1 && xl_bytes) {
+                    int64_t nlast = 0;
+                    for (int64_t k = G.n_dense; k < n_trunk; ++k) nlast += dv[(size_t) k] == NG - 1;
+                    const int64_t room = b[(size_t) NG - 1] - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
+                    bal = room >= nlast * (int64_t) xl_bytes ? -nlast : INT64_MAX / 2;   // the most layers that still fit whole
+                }
+                if (ok && (n_exp > best || (o.exl3_cache && n_exp == best && bal < best_bal))) {
+                    best = n_exp; best_dev = dv; best_edev = ev; best_bal = bal;
+                }
             }
             if (best < 0) l = 0;
             else { dev = best_dev; edev = best_edev; }
@@ -584,6 +601,7 @@ struct Hy4Engine::Impl {
     } ra;
     std::vector<uint8_t> ra_stage;
     hy4x::Exl3Experts * exl3 = nullptr;   // --exl3-experts
+    uint64_t xl_bytes = 0;                // one layer's experts in the pack
     static bool copy_readahead(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * g, void * ud) {
         auto * p = (Impl *) ud;
         p->ra.seen(src->data);
@@ -892,7 +910,15 @@ struct Hy4Engine::Impl {
         if (o.verbose)
             std::fprintf(stderr, "hy4: %.1f GiB of the file's pages released (%llu failed)\n", rel_bytes / 1073741824.0,
                          (unsigned long long) rel_fail);
-        if (exl3) {    // --exl3-experts: the pack's experts for every layer whose experts are on a card
+        if (exl3 && o.exl3_cache) {   // --exl3-cache: every MoE layer, a per-expert cache on its card
+            std::vector<std::pair<int, int>> ld;
+            std::map<int, size_t> budget;
+            for (int64_t l = G.n_dense; l < n_trunk; ++l) ld.emplace_back((int) l, o.gpus[(size_t) edev[(size_t) l]]);
+            for (int g = 0; g < NG; ++g)    // the compute buffers, allocated after this, and the reserve
+                budget[o.gpus[(size_t) g]] = ((size_t) o.reserve_mib + 512) << 20;
+            std::string e2;
+            if (!hy4x::exl3_load_cached(exl3, ld, (int) G.n_dense, o.exl3_profile, budget, e2)) { err = "--exl3-cache: " + e2; return false; }
+        } else if (exl3) {    // --exl3-experts: the pack's experts for every layer whose experts are on a card
             const auto x0 = std::chrono::steady_clock::now();
             size_t xb = 0;
             int nl = 0;
@@ -1320,7 +1346,7 @@ struct Hy4Engine::Impl {
     ggml_tensor * experts(ggml_context * c, ggml_tensor * routed, ggml_tensor * ids, ggml_tensor * wts, const std::string & b) const {
         if (exl3) {
             const int il = layer_of(b + "x");
-            if (void * u = il >= 0 ? hy4x::exl3_user(exl3, il) : nullptr)
+            if (void * u = il < 0 ? nullptr : o.exl3_cache ? hy4x::exl3_user_cached(exl3, il) : hy4x::exl3_user(exl3, il))
                 return ggml_ext_moe(c, cont(c, routed), cont(c, ids), cont(c, wts), G.d_latent, hy4x::exl3_fn(), u);
         }
         return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts);

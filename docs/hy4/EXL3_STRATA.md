@@ -257,3 +257,44 @@ decode and prefill: 16 of the 41 layers' experts stay in RAM (as Maya-S's, on th
 most-used experts of every layer in VRAM (75.6% of them, 92-93% of the calls) and brings the rest from a RAM arena.
 That is also why DFly2 does not help here: a wide verify reads the union of the RAM layers' experts (measured before,
 `SPEED_WORK.md`: never faster than MTP), while the fork's verify reads VRAM.
+
+## Every layer from the pack: `--exl3-cache` (2026-11-30)
+
+`--exl3-experts DIR --exl3-cache [--exl3-profile F]` takes every MoE layer's routed experts from the pack, as the fork
+does, instead of the layers that fit whole:
+
+- **Arena**: the 41 layers' 512 experts in pinned host RAM, one 2.67 MB record per expert (gate, up, down: trellis,
+  suh, svh), 52.3 GiB read in 12-13 s (16 threads, the pack's ranges resolved first on one thread - its shard table
+  opens shards lazily and is not thread-safe).
+- **Resident slots**: on each layer's card, what is left after the weights and the reserve (+512 MiB) is shared
+  equally by its layers; the initial experts are the most-used by a usage profile (the fork's
+  `data/hy4-expert-profile.txt`, copied to `local/hy4-expert-profile-strata.txt`).
+- **Placement**: card 1 (PCIe x2, 3.3 GB/s) takes only as many layers as it holds whole (13 at 32K), so it never copies
+  an expert; card 0 the other 28 (243 resident a layer). With the first equal split (21 / 20 layers, 342 / 360
+  resident) card 1's copies cost 1.5 ms a step and decode fell to 7-13 tok/s.
+- **Decode** (up to 64 routes): the card publishes the step's routes to mapped memory and waits on a mapped flag; the
+  card's host thread uploads the step's descriptors and copies each missing expert into the layer's least recently
+  read slot (adaptation, like the fork's `--expert-adapt`; `HY4_EXL3_NO_ADAPT=1` uses 64 miss slots instead), then
+  sets the flag; the step stays one captured graph. Then the K3 chain above.
+- **Prompt**: grouped by expert; resident experts read in place, the others staged 96 at a time; the batched WMMA MoE.
+- **Copies need `HSA_ENABLE_SDMA=0`** (the engine sets it with `--exl3-cache`, and refuses to load without it): with SDMA
+  copies the kernels already queued behind the wait read stale data - the greedy answer changed run to run (from its
+  27th byte); with the runtime's blit copies it repeats exactly and is byte-identical to the run without adaptation.
+  It costs about 4% of decode (23.1 -> 22.2 tok/s without a drafter).
+
+Measured, two cards, 32K, through the server (`local/hy4-exl3-mix-bench.sh`), and `--ppl` at 2,048 against the Q8_0:
+
+| | Maya-S | Maya-S + EXL3 on 25 layers | **EXL3 every layer, `--exl3-cache`** | EXL3 on Strata |
+| --- | ---: | ---: | ---: | ---: |
+| KL from Q8_0 (top-1 agreement) | 0.478 (75.2%) | 0.295 (79.7%) | **0.265 (81.4%)** | 0.240 (81.5%), top-64 approximation |
+| decode, no drafter, code / prose | **23.7 / 23.3** | 16.6 / 17.1 | 22.2 / 22.2 | 20.6 / 19.0 |
+| decode, drafter, code / prose | **32.6 / 27.2** (MTP) | 21.7 / 19.1 (MTP) | 27.5 / 24.8 (MTP) | **38.8-41.3** / 19.1 (DFly2) |
+| prefill ~8.5K | **451** | 265 | 261 | 905-1,169 |
+| decode routes on a resident expert | | | 92.6% (card 0 78% without adaptation) | 92-93% |
+
+So the whole-pack engine is faster than the fork on prose and without a drafter, and has the pack's quality (the KL
+from Q8_0 0.265 here, 0.240 for the fork's own run with a cruder top-64 estimate); what the fork still does better is
+code with DFly2 and prefill. Maya-S stays faster on decode and prefill and its quality is the lowest; the default is
+unchanged (Maya-S), `--exl3-cache` is opt-in and needs a build with `ALMOND_STRATA_DIR`. Not yet measured: the KL of the
+decode path itself (the `--ppl` rows go through the prompt path; the decode chain gives the same greedy text as the
+masked path in the first 60 bytes and byte-identical text with and without adaptation).
