@@ -102,3 +102,6 @@ drafters, -17% without) and without a drafter, and its perplexity on our text is
 against 40.38 at 8,192). It is not better on both speed and quality, so the default stays Maya-S. What would be worth trying in
 Almond, measured first: per-expert VRAM caching ranked by usage instead of whole layers (mainly for prefill), and a
 multi-token drafter for code used only where its acceptance is high. No code was ported.
+
+The EXL3 pack was deleted after these runs (2026-11-30) to make room for a reference run; its saved top-64 files
+(`exl3-2048.bin`, `exl3-8192.bin`, outside the repo in `../hy4-exl3-measure`) still allow its KL against one.
