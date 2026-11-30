@@ -22,6 +22,9 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
 
   /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /read FILE  /system TEXT  /ctx  /status
   /image [FILE]      an image sent with the next message (no FILE: the clipboard's), to a -vision model
+  Ctrl+V             the clipboard in the line: an image as [Image #N] (several in one message), files copied in
+                     the file manager as [File name] (their text sent) or [Image #N], text as a paste; a pasted
+                     block of text shows as [Pasted text #N +L lines], the whole text sent
   /index [DIR|drop DIR]
                      a folder's text files and PDFs in local/doc-index.sqlite (BM25: words, not meanings; again:
                      only the files that changed); the agent searches it with search_docs (/tools search_docs)
@@ -3168,6 +3171,9 @@ class Chat:
         # A paste's start (\e[200~) ends the line with a marker: _input reads the pasted block itself and puts
         # [Pasted text #N +L lines] in the line in its place, the text going out with the message (paste_expand).
         readline.parse_and_bind(f'"\\e[200~": "{PASTE_MARK}\\C-m"')
+        # Ctrl+V: the clipboard read by the chat - an image becomes [Image #N] (several allowed), copied files
+        # [File name] (an image file as an image), text as a paste
+        readline.parse_and_bind(f'"\\C-v": "{CLIP_MARK}\\C-m"')
         readline.set_completer(self.complete)
         readline.set_completion_display_matches_hook(self.show_matches)
         self.readline = readline
@@ -3313,7 +3319,7 @@ class Chat:
                     break
                 continue
             text, self.pending = self.pending + line, ""
-            imgs, self.images = self.images, []
+            imgs, self.images = self.images + take_images(text), []
             self.ask(text, images=imgs)
 
 
@@ -3660,6 +3666,105 @@ def _read_paste() -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+CLIP_MARK = "@@almond-clip@@"
+CLIP_IMAGES: dict[str, str] = {}        # [Image #N] -> data URL, for the message being written (take_images)
+FILE_CHARS = 400_000                    # a copied text file larger than this is cut
+
+
+def _paste_text(text: str) -> str:
+    """What a pasted text puts in the line: itself when short and on one line, else a placeholder."""
+    text = text.strip("\n")
+    if "\n" not in text and len(text) <= PASTE_INLINE:
+        return text
+    lines = text.count("\n") + 1
+    add = f"[Pasted text #{len(PASTES) + 1} +{lines} lines]" if lines > 1 \
+        else f"[Pasted text #{len(PASTES) + 1} {len(text)} chars]"
+    PASTES[add] = text
+    return add
+
+
+def _clip(kind: str) -> bytes | None:
+    """The clipboard as type kind (wl-paste on Wayland, else xclip); None when it has no such type."""
+    cmds = [["wl-paste", "--no-newline", "--type", kind]] if os.environ.get("WAYLAND_DISPLAY") else []
+    cmds.append(["xclip", "-selection", "clipboard", "-t", kind, "-o"])
+    for c in cmds:
+        try:
+            r = subprocess.run(c, capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and r.stdout:
+            return r.stdout
+    return None
+
+
+def _clip_types() -> list[str]:
+    for c in ([["wl-paste", "--list-types"]] if os.environ.get("WAYLAND_DISPLAY") else []) + \
+             [["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"]]:
+        try:
+            r = subprocess.run(c, capture_output=True, timeout=5, text=True)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            return r.stdout.split()
+    return []
+
+
+def _add_image(url: str) -> str:
+    tag = f"[Image #{len(CLIP_IMAGES) + 1}]"
+    CLIP_IMAGES[tag] = url
+    return tag
+
+
+def _clip_paste() -> tuple[str, str]:
+    """Ctrl+V: (what goes in the line, a note to show). Copied files first (a file manager's copy), then an
+    image, then text."""
+    types = _clip_types()
+    if "text/uri-list" in types or "x-special/gnome-copied-files" in types:
+        raw = (_clip("text/uri-list") or b"").decode("utf-8", "replace")
+        paths = [Path(unquote(u[7:])) for u in raw.split() if u.startswith("file://")]
+        parts, notes = [], []
+        for p in paths:
+            try:
+                if p.suffix.lower() in IMAGE_TYPES:
+                    url, what = read_image(str(p))
+                    parts.append(_add_image(url))
+                    notes.append(what)
+                elif p.is_file():
+                    data = p.read_bytes()
+                    if b"\0" in data[:8192]:
+                        notes.append(f"{p.name}: not a text file, left out")
+                        continue
+                    text = data[:FILE_CHARS].decode("utf-8", "replace")
+                    cut = " (cut)" if len(data) > FILE_CHARS else ""
+                    tag = f"[File {p.name}]"
+                    PASTES[tag] = f"[file {p}{cut}]\n{text}\n[end of {p.name}]"
+                    parts.append(tag)
+                    notes.append(f"{p.name}, {len(data) // 1024} KB{cut}")
+                else:
+                    notes.append(f"{p}: not a file, left out")
+            except OSError as e:
+                notes.append(str(e))
+        if parts or notes:
+            return " ".join(parts), "; ".join(notes)
+    if any(t.startswith("image/") for t in types):
+        try:
+            url, what = read_image("")
+            return _add_image(url), what
+        except OSError as e:
+            return "", str(e)
+    data = _clip("text/plain;charset=utf-8") or _clip("UTF8_STRING") or _clip("text/plain")
+    if data:
+        return _paste_text(data.decode("utf-8", "replace").replace("\r\n", "\n")), ""
+    return "", "the clipboard is empty"
+
+
+def take_images(text: str) -> list[str]:
+    """The images pasted with Ctrl+V that the sent message still names, in order; the list starts again."""
+    urls = [u for tag, u in CLIP_IMAGES.items() if tag in text]
+    CLIP_IMAGES.clear()
+    return urls
+
+
 def paste_expand(line: str) -> str:
     """The placeholders of pasted blocks back to their text."""
     for k, v in PASTES.items():
@@ -3685,23 +3790,23 @@ def _input(prompt: str, readline) -> str:
             sys.stdout.flush()
             if prefix is not None:
                 readline.set_startup_hook(None)
-        if PASTE_MARK not in line or not termios:
+        mark = PASTE_MARK if PASTE_MARK in line else CLIP_MARK if CLIP_MARK in line else None
+        if not mark or not termios:
             return paste_expand(line)
         n = readline.get_current_history_length()
-        if n and PASTE_MARK in (readline.get_history_item(n) or ""):
+        if n and mark in (readline.get_history_item(n) or ""):
             readline.remove_history_item(n - 1)
-        before = line.split(PASTE_MARK, 1)[0]
-        text = _read_paste()
-        if "\n" not in text.strip("\n") and len(text) <= PASTE_INLINE:
-            add = text.strip("\n")
+        before = line.split(mark, 1)[0]
+        note = ""
+        if mark == PASTE_MARK:
+            add = _paste_text(_read_paste())
         else:
-            lines = text.strip("\n").count("\n") + 1
-            add = f"[Pasted text #{len(PASTES) + 1} +{lines} lines]" if lines > 1 \
-                else f"[Pasted text #{len(PASTES) + 1} {len(text)} chars]"
-            PASTES[add] = text.strip("\n")
+            add, note = _clip_paste()
         # erase the line readline left (prompt 2 columns + what was typed + the marker), then prompt again
-        rows = (2 + len(before) + len(PASTE_MARK)) // max(1, term_width()) + 1
+        rows = (2 + len(before) + len(mark)) // max(1, term_width()) + 1
         sys.stdout.write("\x1b[A\r" * rows + "\x1b[J")
+        if note:
+            sys.stdout.write(f"{DIM}{note}{RESET}\n")
         prefix = before + add
 
 
