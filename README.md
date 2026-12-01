@@ -126,7 +126,7 @@ local/fetch.sh                                                        # the mode
   of cards
   picks the configuration: `local/ds41-local.json` (two cards) or `local/ds41-local-1gpu.json` (one);
   `--config FILE` uses that file. Other arguments go to the server (`./almond serve --port 8151`). `./stop.sh` stops a
-  server started in the background (as Ctrl+C would; `--force` kills it if it does not end in 60 s). Loading takes about a minute; the API is at
+  server started in the background (as Ctrl+C would, then kills what is still running after 30 s: `./stop.sh 10` another wait, `--no-force` never kills). Loading takes about a minute; the API is at
   `http://127.0.0.1:8150/v1` (OpenAI and Anthropic), the chat is `./almond` (below). Never expose the server beyond
   `127.0.0.1` without `--api-key`.
 
@@ -248,7 +248,11 @@ waits, each sent to the same server over 127.0.0.1, and a batch left in progress
   conversation goes on), `/save [NAME]`, `/sessions`, `/load N|NAME`, `/rename`,
   `/delete` (to the trash); they live in `local/chats/`, leaving saves too, `./almond -c` resumes the last one
   (`./almond -m qwen27 -c` that model's last, `./almond -c NAME` a given one); `./almond --chats [-m MODEL]` lists
-  them from the shell without starting anything.
+  them from the shell without starting anything. A saved conversation is text, so it goes on with another model:
+  `./almond -m qwen-1m -c NAME` (the same Qwen3.8-Flash-Next at 1M; `-m glm` another one), or `/model NAME` in the
+  chat; `./almond -c` alone loads the model it was saved with, not the default first. The next save keeps the new model. The engine's kept copy belongs to the model and configuration that made it, so the
+  new one reads the whole conversation again on its first turn (then a turn reads only what is new), and the router
+  stops the model running to load it (the cards hold one at a time).
 - Compaction: before a new turn when the conversation fills 85% of the
   context or leaves at most 8192 tokens, and at once when a tool result would leave no room for the answer, the model
   writes a durable task-state summary (goals, files, commands and results, decisions, next steps) at the end of the

@@ -9,11 +9,12 @@
                                  server keeps its own)
   ./almond serve [--router]      a server without the chat: one model (--model glm / qwen, DeepSeek by default) or
                                  the router; ./almond serve --help for its options (tools/cli/launch.py)
-  ./almond stop [--force]        stop this folder's servers (./stop.sh)
+  ./almond stop [SECONDS]        stop this folder's servers (./stop.sh: killed if still running after 30 s)
   ./almond models                the models downloaded (local/fetch.sh's items), their quantization, what they take on
                                  the disk, the configurations that use them; then models/ by folder and the free space
   ./almond --chats [-m MODEL]    the saved conversations (local/chats/), newest first, without starting anything
-  ./almond -c [NAME]             resume the last saved conversation (with -m MODEL: that model's last), or NAME
+  ./almond -c [NAME]             resume the last saved conversation, or NAME, with the model it was saved with
+                                 (loaded first); with -m MODEL: that model's last, or NAME going on with MODEL
   ./almond --cwd DIR             the working directory the agent runs in (default: the current one)
 
 Thinking: --nothink, --think (the model's default), --think-max, --think-level LEVEL - the levels are the model's own
@@ -1323,6 +1324,79 @@ class TypeAhead:
 TYPEAHEAD = TypeAhead()
 
 
+def pick_menu(opts: list[str]):
+    """ask_user's options as a menu: Up / Down (or Tab / Shift+Tab) move, Enter picks, a digit picks that one at once, the last
+    row (or any other key, which starts it) is your own answer, Esc / Ctrl+D none.  Returns the option's index, the
+    own answer's start (a str, maybe empty), or None."""
+    rows = opts + ["your own answer..."]
+    fd, cur, drawn = sys.stdin.fileno(), 0, 0
+    tip = f"{DIM}    ↑/↓ and Enter, 1-{len(opts)}, or type your own answer; Esc: none{RESET}"
+
+    def draw():
+        nonlocal drawn
+        out = ("\x1b[A" * (drawn - 1) + "\r" if drawn else "") + "\x1b[J"
+        for i, o in enumerate(rows):
+            num = f"{i + 1}." if i < len(opts) else "  "
+            out += (f"  {CYAN}❯ {num} {BOLD}{o}{RESET}" if i == cur else f"    {DIM}{num}{RESET} {o}") + "\n"
+        out += tip
+        sys.stdout.write("\x1b[?7l" + out + "\x1b[?7h")
+        sys.stdout.flush()
+        drawn = len(rows) + 1
+
+    saved = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ICANON | termios.ECHO)
+    new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+    res = None
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, new)
+        sys.stdout.write("\x1b[?25l")
+        draw()
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        keys = []
+        while True:
+            if not keys:                        # one read can hold several keys (arrows typed fast, a paste)
+                chunk = dec.decode(os.read(fd, 4096))
+                keys = re.findall(r"\x1b\[[0-9;?]*[@-~]|\x1bO.|\x1b|[\s\S]", chunk)
+                if keys and keys[0] not in ("\r", "\n") and keys[0][0] >= " " and not keys[0].isdigit():
+                    keys = ["".join(keys)]      # typing: the whole chunk starts the own answer
+                if not keys:
+                    continue
+            k = keys.pop(0)
+            if k in ("\x1b[A", "\x1bOA", "\x1b[Z"):
+                cur = (cur - 1) % len(rows)
+            elif k in ("\x1b[B", "\x1bOB", "\t"):
+                cur = (cur + 1) % len(rows)
+            elif k in ("\x1b[H", "\x1b[1~"):
+                cur = 0
+            elif k in ("\x1b[F", "\x1b[4~"):
+                cur = len(rows) - 1
+            elif k in ("\r", "\n"):
+                res = cur if cur < len(opts) else ""
+                break
+            elif k.isdigit() and 1 <= int(k) <= len(opts):
+                cur = res = int(k) - 1
+                break
+            elif k in ("\x1b", "\x04"):
+                break
+            elif k.startswith("\x1b"):
+                continue                        # other keys' sequences
+            elif k and k[0] >= " ":
+                cur, res = len(rows) - 1, k.split("\r")[0].split("\n")[0]   # typing: the own answer, started with it
+                break
+            else:
+                continue
+            draw()
+        draw()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+        sys.stdout.write("\x1b[?25h\r\x1b[2K")    # the tip's row cleared: the answer's prompt goes there
+        sys.stdout.flush()
+    if isinstance(res, int):
+        say(f"{DIM}    ->{RESET} {opts[res]}")
+    return res
+
+
 class Jobs:
     """The agent's background commands, for the whole session (the Agent is rebuilt on /agent, /cd, /load: the jobs
     stay).  Each one's output goes to local/jobs/; a thread waits for it and, when it ends, queues it for the model
@@ -1948,11 +2022,33 @@ class Agent:
             r.end()
         else:
             say(f"? {question}")
-        for i, o in enumerate(opts, 1):
-            say(f"    {CYAN}{i}{RESET}. {o}")
-        hint = f"1-{len(opts)} or your own answer" if opts else "your answer"
+        if opts and TTY and termios and sys.stdin.isatty():
+            got = pick_menu(opts)
+            if got is None:
+                return "the user gave no answer"
+            if isinstance(got, int):
+                return f"the user answered: {opts[got]}"
+            prefill = got                       # "your own answer", or a key typed that starts it
+        else:
+            prefill = None
+            for i, o in enumerate(opts, 1):
+                say(f"    {CYAN}{i}{RESET}. {o}")
+        hint = f"1-{len(opts)} or your own answer" if opts and prefill is None else "your answer"
         try:
-            a = input(f"    ({hint}) ").strip()
+            if prefill:
+                try:
+                    import readline
+                    readline.set_startup_hook(lambda: readline.insert_text(prefill))
+                except ImportError:
+                    pass
+            try:
+                a = input(f"    ({hint}) ").strip()
+            finally:
+                if prefill:
+                    try:
+                        readline.set_startup_hook(None)
+                    except NameError:
+                        pass
         except EOFError:
             return "the user gave no answer"
         if a.isdigit() and 1 <= int(a) <= len(opts):
@@ -2441,13 +2537,17 @@ class Chat:
     def find(self, name: str):
         n = name.lower()
         # the launcher's model names; "qwen" would otherwise also match the two Qwen3.8-27B entries
-        alias = {"ds41": "deepseek", "ds4": "deepseek", "qwen": "qwen3.8-flash-next", "qwen-q4": "qwen3.8-flash-next-q4", "qwen27": "qwen3.8-27b",
+        alias = {"ds41": "deepseek", "ds4": "deepseek", "qwen": "qwen3.8-flash-next-q4", "qwen-q4": "qwen3.8-flash-next-q4", "qwen-1m": "qwen3.8-flash-next-q4-1m", "qwen27": "qwen3.8-27b",
                  "qwen27-q8": "qwen3.8-27b-q8", "qwen27-dspine": "qwen3.8-27b-dspine", "qwen27-q8-dspine": "qwen3.8-27b-q8-dspine", "hy4": "hy4-flash", "inkling": "inkling-2-mini", "inkling-dspark": "inkling-2-mini-dspark", "sensenova": "sensenova-loop-9b"}.get(n, n)
         for want in (n, alias):
             for m in self.models:
                 if m["id"].lower() == want:
                     return m
         hits = [m for m in self.models if m["id"].lower().startswith(alias) or alias in m["id"].lower()]
+        if len(hits) > 1:       # "qwen3.8-flash-next" names the -q4 one, not its -q4-1m variant: the base the others extend
+            base = min(hits, key=lambda m: len(m["id"]))
+            if all(m["id"].lower().startswith(base["id"].lower()) for m in hits):
+                return base
         return hits[0] if len(hits) == 1 else None
 
     def pick(self, name: str | None):
@@ -2723,6 +2823,8 @@ class Chat:
             bar.done()
             end_blocks()
             say(f"{RESET}{RED}error: {e}{RESET}")
+            if isinstance(e, ConnectionRefusedError) and self.router_back():
+                say(f"{DIM}the router answers again: send the message again (↑ brings it back){RESET}")
             return None
         finally:
             TYPEAHEAD.stop()
@@ -3463,11 +3565,12 @@ class Chat:
         say(f"{RED}{'which one? ' + ', '.join(f.stem for f in hits) if hits else 'no saved conversation ' + repr(arg) + ' (/sessions)'}{RESET}")
         return None
 
-    def load(self, f: Path):
+    def load(self, f: Path, keep_model: bool = False):
+        """keep_model: the model in use stays (./almond -m MODEL -c: the conversation goes on with MODEL)."""
         d = json.loads(f.read_text(encoding="utf-8"))
         if self.messages and self.name != f.stem:
             say(f"{DIM}the current one saved as {self.save()}{RESET}")
-        if d.get("model") and d["model"] != self.model["id"]:
+        if d.get("model") and d["model"] != self.model["id"] and not keep_model:
             try:
                 self.pick(d["model"])
             except (SystemExit, RuntimeError) as e:
@@ -3680,12 +3783,38 @@ class Chat:
             if not line.strip():
                 continue
             if line.startswith("/"):
-                if not self.command(line.strip()):
-                    break
+                try:
+                    if not self.command(line.strip()):
+                        break
+                except ConnectionError:
+                    if self.router_back():          # the router was stopped under the chat: started again, once more
+                        if not self.command(line.strip()):
+                            break
                 continue
             text, self.pending = self.pending + line, ""
             imgs, self.images = self.images + take_images(text), []
             self.ask(text, images=imgs)
+
+    def router_back(self) -> bool:
+        """The server stopped answering (./stop.sh, a crash): on this machine the router is started again, as at the
+        start (stopped with the chat); elsewhere, or with --no-start, a message.  True when it answers again."""
+        a = self.a
+        if self.api.up():
+            return True
+        if getattr(a, "no_start", False) or self.api.host not in ("127.0.0.1", "localhost"):
+            say(f"{RED}nothing answers at {a.url} any more: the conversation is kept; /save, or /quit{RESET}")
+            return False
+        try:
+            self.started = start_router(self.api, self.api.port, a.ctx, a.session_log)
+        except SystemExit as e:
+            say(f"{RED}{e}{RESET}")
+            return False
+        try:
+            self.pick(self.model["id"])
+        except (SystemExit, RuntimeError, ConnectionError) as e:
+            say(f"{RED}{e}{RESET}")
+            return False
+        return True
 
 
 def _f(x, nd=0):
@@ -3866,7 +3995,7 @@ def sessions_text() -> str:
     return "\n".join(lines)
 
 
-CHAT_ALIASES = {"ds41": "deepseek", "ds4": "deepseek", "qwen": "qwen3.8-flash-next", "qwen-q4": "qwen3.8-flash-next-q4", "qwen27": "qwen3.8-27b",
+CHAT_ALIASES = {"ds41": "deepseek", "ds4": "deepseek", "qwen": "qwen3.8-flash-next-q4", "qwen-q4": "qwen3.8-flash-next-q4", "qwen-1m": "qwen3.8-flash-next-q4-1m", "qwen27": "qwen3.8-27b",
                 "qwen27-q8": "qwen3.8-27b-q8", "qwen27-dspine": "qwen3.8-27b-dspine", "qwen27-q8-dspine": "qwen3.8-27b-q8-dspine", "hy4": "hy4-flash", "inkling": "inkling-2-mini", "inkling-dspark": "inkling-2-mini-dspark", "sensenova": "sensenova-loop-9b"}
 
 
@@ -4283,8 +4412,8 @@ def main() -> int:
                          "working directory in the system prompt, each one named on the screen (env ALMOND_AGENTS_MD=1)")
     ap.add_argument("--yes", action="store_true", help="with --agent: do not ask before a write, an edit or a command (a path outside the directory still asks)")
     ap.add_argument("-c", "--resume", nargs="?", const="", default=None, metavar="NAME",
-                    help="resume the last saved conversation (with -m: that model's last), or NAME (from --chats or "
-                         "/sessions)")
+                    help="resume the last saved conversation, or NAME (from --chats or /sessions), with its own model; "
+                         "with -m: that model's last, or NAME going on with that model")
     ap.add_argument("--hide-thinking", action="store_true", help="do not print the thinking")
     ap.add_argument("--think-lines", type=int, default=3,
                     help="on a terminal, the thinking as a window of its last N lines (0: all of it; /show full)")
@@ -4342,8 +4471,22 @@ def main() -> int:
         except RuntimeError as e:
             raise SystemExit(f"almond: --mcp-config: {e}")
     chat = Chat(api, a)
+    chat.started = started
     try:
-        chat.pick(a.model)
+        resume_f = None
+        if a.resume is not None and a.prompt is None and not a.model:
+            # -c without -m: the conversation's own model from the start (not the default loaded first, then swapped)
+            resume_f = chat.saved_one(a.resume) if a.resume else next((f for f, _ in chat.saved()), None)
+            if a.resume and resume_f is None:
+                return 1
+            want = json.loads(resume_f.read_text(encoding="utf-8")).get("model") if resume_f else None
+            try:
+                chat.pick(want)
+            except SystemExit as e:                     # its model is not served any more: the default
+                say(f"{DIM}{e}; the default model{RESET}")
+                chat.pick(None)
+        else:
+            chat.pick(a.model)
         if a.ctx and started is None and (chat.model or {}).get("max_context") not in (None, a.ctx):
             say(f"{DIM}--ctx {a.ctx}: the server was already running with {chat.model.get('max_context')} tokens "
                 f"(./stop.sh, then ./almond --ctx {a.ctx} starts it with yours){RESET}")
@@ -4359,10 +4502,10 @@ def main() -> int:
             return 0 if chat.ask(a.prompt) else 1
         if a.resume is not None:
             # -c alone: the last saved conversation; with -m, that model's last
-            f = chat.saved_one(a.resume) if a.resume else next(
-                (f for f, d in chat.saved() if not a.model or d.get("model") == chat.model["id"]), None)
+            f = resume_f or (chat.saved_one(a.resume) if a.resume else next(
+                (f for f, d in chat.saved() if not a.model or d.get("model") == chat.model["id"]), None))
             if f:
-                chat.load(f)
+                chat.load(f, keep_model=bool(a.model))
             elif not a.resume:
                 say(f"{DIM}no saved conversation: a new one{RESET}")
         chat.loop()
@@ -4373,7 +4516,8 @@ def main() -> int:
     finally:
         if MCP["hub"] is not None:
             MCP["hub"].close()
-        if started is not None and not a.keep:
+        started = chat.started                  # (a router started again during the chat: router_back)
+        if started is not None and started.poll() is None and not a.keep:
             say(f"{DIM}stopping the router ...{RESET}")
             os.killpg(started.pid, signal.SIGINT)
             try:
