@@ -766,3 +766,13 @@ Maya-S, `--ppl` of 16,384 tokens at 2,048, two runs each (ppl):
   intermittent NaN. Not yet found: no ggml-cuda op uses a second stream here (GGML_CUDA_GRAPH_OPT is off), the
   cross-card copy and the MUL_MAT_ID fallback are ordered. Next: the host-side copies that are not ordered with the
   compute stream (the per-thread stream in ggml-cuda's buffer functions, the engine's own), and the RAM layers' offload.
+
+More (2026-12-01, same command, per-chunk ppl):
+- Chunk 1 is the same on every run (8.0505); the runs part from chunk 2 or 3.
+- A host wait after every node (`HY4_SYNC_OPS=*`, the scheduler's eval callback) does not make the runs equal (34.92 /
+  35.00); the earlier hash comparison stopped before the point where runs part, so it did not show otherwise.
+- Computing the RAM layers' experts on the CPU (`GGML_OP_OFFLOAD_MIN_BATCH=1000000`) and clearing the caches when a chunk
+  starts (`HY4_CLEAR_ON_RESET=1`) do not either.
+- So the cause is not the order of operations nor state carried between chunks but something inside a step that is not
+  repeatable by itself - a kernel whose result depends on more than its inputs. Ruled out so far: the routing argsort
+  (bitonic, deterministic), the MUL_MAT_ID fallback, the cross-card copy, hipBLAS atomics and hipBLASLt.
