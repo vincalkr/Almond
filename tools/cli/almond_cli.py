@@ -3601,10 +3601,19 @@ class Chat:
             self.agent.root = Path(d["cwd"])
         n = sum(1 for m in self.messages if m.get("role") == "user")
         say(f"{DIM}{f.stem}: {n} turns, {self.ctx_used} tokens, {self.model['id']}, thinking {self.level_text()}{RESET}")
-        last = next((m for m in reversed(self.messages) if m.get("role") == "assistant" and m.get("content")), None)
+        # where it was left: the last turn as the chat showed it, the question after the prompt and the answer whole
+        ask = next((m for m in reversed(self.messages) if m.get("role") == "user"), None)
+        last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
+                     and isinstance(m.get("content"), str) and m["content"].strip()), None)
+        if ask:
+            n = len(images_of(ask["content"]))
+            say("\n" + PROMPT.replace("\001", "").replace("\002", "") + text_of(ask["content"]).strip()
+                + (f" {DIM}({n} image{'s' if n > 1 else ''}){RESET}" if n else ""))
         if last:
-            tail = last["content"].strip()
-            say(f"{DIM}the last answer: {tail[:300]}{'...' if len(tail) > 300 else ''}{RESET}")
+            r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), first=f"{GREEN}●{RESET} ")
+            r.write(last["content"].strip())
+            r.end()
+            say("")
 
     def markdown(self) -> str:
         out = [f"# {self.name or 'conversation'}", "", f"{self.model['id']}, thinking {self.level_text()}", ""]
