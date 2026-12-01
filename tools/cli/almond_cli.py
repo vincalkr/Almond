@@ -3599,8 +3599,17 @@ class Chat:
         if self.agent and d.get("cwd") and Path(d["cwd"]).is_dir():
             os.chdir(d["cwd"])
             self.agent.root = Path(d["cwd"])
+        # its summary and last turn: now in a chat, after the logo and the banner when the chat starts (./almond -c)
+        if getattr(self, "in_chat", False):
+            self.last_turn()
+        else:
+            self.replay = True
+
+    def last_turn(self):
+        """A loaded conversation's summary, then its last turn as the chat showed it: the question after the prompt
+        and the answer whole, drawn as it was (the turns before it are not printed again)."""
         n = sum(1 for m in self.messages if m.get("role") == "user")
-        say(f"{DIM}{f.stem}: {n} turns, {self.ctx_used} tokens, {self.model['id']}, thinking {self.level_text()}{RESET}")
+        say(f"{DIM}{self.name}: {n} turns, {self.ctx_used} tokens, {self.model['id']}, thinking {self.level_text()}{RESET}")
         # where it was left: the last turn as the chat showed it, the question after the prompt and the answer whole
         ask = next((m for m in reversed(self.messages) if m.get("role") == "user"), None)
         last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
@@ -3708,6 +3717,10 @@ class Chat:
             self.complete_setup(readline)
         say(f"{CYAN}{BOLD}{LOGO}{RESET}")
         self.banner()
+        self.in_chat = True
+        if getattr(self, "replay", False):
+            self.replay = False
+            self.last_turn()
         signal.signal(signal.SIGUSR1, wake_handler)     # a job's end wakes the prompt
         JOBS.notify = lambda: WAKE["armed"] and os.kill(os.getpid(), signal.SIGUSR1)
         JOBS.enabled = True
