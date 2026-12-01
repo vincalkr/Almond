@@ -577,9 +577,26 @@ CMD_WHAT = {   # the first program of a command -> what the tool line says it do
 }
 
 
+def cmd_rows(command: str, rows: int, width: int) -> str:
+    """The start of a command that fills at most `rows` screen rows of `width` (a long line wraps over several)."""
+    out, left = [], rows
+    for line in command.splitlines():
+        need = max(1, -(-len(line) // width))
+        if need > left:
+            if left:
+                out.append(line[:left * width - 1].rstrip() + "…")
+            break
+        out.append(line)
+        left -= need
+    return "\n".join(out)
+
+
 def cmd_what(command: str) -> str:
     """What a shell command does, in a few words, for the tool line (cd and variables in front are skipped)."""
     text = command.strip()
+    funcs = dict(re.findall(r"(\w+)\s*\(\)\s*\{(.*?)\}", text, re.S))   # Q(){ docker ... }: Q is docker's
+    text = re.sub(r"(?:function\s+)?\w+\s*\(\)\s*\{.*?\}\s*;?", ";", text, flags=re.S)
+    found = []                                       # (program, what): echo and the like only when alone
     for part in re.split(r"\s*(?:&&|;|\|\||\n)\s*", text):
         words = part.split()
         while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in ("sudo", "env", "nohup",
@@ -588,22 +605,56 @@ def cmd_what(command: str) -> str:
         if not words or words[0] in ("cd", "pushd", "set", "export", "source", "."):
             continue
         prog = words[0].rsplit("/", 1)[-1]
+        if prog in funcs:
+            found.append((prog, cmd_what(funcs[prog])))
+            continue
         if prog == "cat" and re.search(r"cat\s*>+\s*(\S+)\s*<<", part):
-            return "writing " + re.search(r"cat\s*>+\s*(\S+)", part).group(1).rsplit("/", 1)[-1]
+            found.append((prog, "writing " + re.search(r"cat\s*>+\s*(\S+)", part).group(1).rsplit("/", 1)[-1]))
+            continue
         if prog in ("docker", "podman") and "psql" in part:
-            return "querying a database (" + prog + ")"
+            found.append((prog, "querying a database (" + prog + ")"))
+            continue
         if prog in ("python", "python3") and len(words) > 1 and words[1].endswith(".py"):
-            return "running " + words[1].rsplit("/", 1)[-1]
+            found.append((prog, "running " + words[1].rsplit("/", 1)[-1]))
+            continue
         what = CMD_WHAT.get(prog) or CMD_WHAT.get(re.sub(r"[0-9.]+$", "", prog))
-        if what and what.lower() != prog:
-            return f"{what} ({prog})"
-        return what or "running " + prog
-    return "shell"
+        found.append((prog, f"{what} ({prog})" if what and what.lower() != prog else what or "running " + prog))
+    for prog, what in found:
+        if prog not in ("echo", "printf", "true", ":", "sleep", "printenv", "date"):
+            return what
+    return found[0][1] if found else "shell"
+
+
+SHELL_TOKEN = re.compile(r"""(?P<str>'[^']*'?|"(?:\\.|[^"\\])*"?)|(?P<var>\$\{[^}]*\}?|\$\(|\$[A-Za-z_0-9?#@*!]+)"""
+                         r"""|(?P<op>&&|\|\||[0-9]?>>?&?[0-9]?|<<-?|<|\||;|\(|\)|\n)|(?P<flag>(?<![^\s])--?[A-Za-z0-9][\w-]*=?)"""
+                         r"""|(?P<sp>[ \t]+)|(?P<word>[^\s'"$|;&<>()]+|.)""")
+SHELL_STYLE = {"str": "\x1b[32m", "var": "\x1b[35m", "op": "\x1b[1m\x1b[33m", "flag": "\x1b[36m", "prog": "\x1b[1m\x1b[34m",
+               "word": "", "sp": ""}
+
+
+def shell_write(r, command: str):
+    """A shell command through a Render (md off) with its parts coloured: the programs, options, strings, variables
+    and the operators between commands."""
+    base, at_cmd = r.base, True
+    for m in SHELL_TOKEN.finditer(command):
+        kind, tok = m.lastgroup, m.group()
+        if kind == "word" and at_cmd and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            kind, at_cmd = "prog", tok in ("sudo", "env", "time", "nohup", "exec", "then", "do", "else", "if",
+                                           "while", "until", "!")
+        elif kind == "op":
+            at_cmd = tok in ("&&", "||", "|", ";", "(", "\n") or tok == "$("
+        elif kind == "var" and tok == "$(":
+            at_cmd = True
+        elif kind not in ("sp",):
+            at_cmd = at_cmd and kind == "word" and "=" in tok
+        r.base = SHELL_STYLE[kind] or base         # the coloured parts at full strength, the rest dim
+        r.write(tok)
+    r.base = base
 
 
 LAST_CMD = [""]          # the last run_command (/cmd)
 CMD_FULL = [False]       # /cmd full: allowed commands shown whole too
-CMD_LINES = 6            # an allowed run_command's lines shown (the whole command when the user is asked)
+CMD_LINES = 3            # an allowed run_command's rows on the screen (the whole command when the user is asked)
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
                ".gif": "image/gif", ".bmp": "image/bmp"}
 IMAGE_CHARS = 3000      # what an image counts for in the context estimate (its base64 is not what the model reads)
@@ -784,6 +835,7 @@ class Bar:
         # a resize: SIGWINCH runs its handler on the main thread between two bytecodes, also in the middle of a
         # write under the (reentrant) lock: then it only marks it, and the write's end redraws
         self.depth, self.resized, self.h = 0, False, 0
+        self.drawn = 0                          # the columns the line took when it was last drawn
         self.phase = "thinking"                 # what the stream shows: thinking / answer
 
     def rows(self):
@@ -813,12 +865,17 @@ class Bar:
         """The scroll region over rows 1 .. H-1 (again after a resize), then the line."""
         with self.lock:
             self.resized = False
-            h, _ = self.rows()
+            h, w = self.rows()
             old = self.h
             self.h = h
             seq = "\x1b7"
             if old and old < h:             # taller: the old line is now a row of the conversation, blank it
                 seq += f"\x1b[{old};1H\x1b[2K"
+            # narrower (a zoom, a smaller window): the terminal wrapped the old line over several rows, the last
+            # at the bottom; the rows above it hold its first part - blanked, the line is drawn again below
+            for k in range(1, min(4, -(-self.drawn // max(1, w)))):
+                if h - k >= 1:
+                    seq += f"\x1b[{h - k};1H\x1b[2K"
             sys.stdout.write(seq + f"\x1b[1;{max(1, h - 1)}r\x1b8")
             self.draw()
 
@@ -843,6 +900,7 @@ class Bar:
                 h, w = self.rows()
                 pre_p, pre_c = TYPEAHEAD.status()
                 line = self.text[:max(0, w - 1 - len(pre_p))]
+                self.drawn = len(pre_p) + len(line)
                 sys.stdout.write(f"\x1b7\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
                 sys.stdout.flush()
             finally:
@@ -2144,11 +2202,11 @@ class Agent:
             key = "plan:run_command" if self.plan else "run_command"
             shown, cut = command, ""
             if not CMD_FULL[0] and (key in self.always or (key == "run_command" and self.yes)):
-                lines = command.splitlines()
-                if len(lines) > CMD_LINES:
-                    shown, cut = "\n".join(lines[:CMD_LINES]), f"… (+{len(lines) - CMD_LINES} lines · /cmd)"
+                shown = cmd_rows(command, CMD_LINES, max(20, term_width() - 5))
+                if shown != command:
+                    cut = f"… ({len(command.splitlines())} lines, {len(command)} characters · /cmd)"
             r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", base="\x1b[2m", md=False)
-            r.write(shown)
+            shell_write(r, shown)
             r.end()
             if cut:
                 say(f"    {DIM}{cut}{RESET}")
@@ -3352,7 +3410,7 @@ class Chat:
                 say(f"{DIM}no command yet{RESET}")
             else:
                 r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", base="\x1b[2m", md=False)
-                r.write(LAST_CMD[0])
+                shell_write(r, LAST_CMD[0])
                 r.end()
         elif cmd == "thinking":
             last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
