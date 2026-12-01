@@ -739,3 +739,30 @@ Found while measuring: **Hy4 runs are not repeatable here** with these flags. Th
 2026-11-29, before any of this work) gave ppl 40.3826 and 40.2536 on two runs of the same command (`--prefetch-experts`,
 Maya-S, 8,192); AGENTS.md says a Hy4 run repeats exactly since 2026-11-22. Not looked into. Under `--exl3-cache` one run
 of about six gave NaN (the others 43.27-43.34); also open.
+
+### Hy4 run-to-run differences: what is known (2026-12-01)
+
+Maya-S, `--ppl` of 16,384 tokens at 2,048, two runs each (ppl):
+
+| setting | run 1 | run 2 |
+| --- | ---: | ---: |
+| minimal flags (`--gpus 0,1 -t 12 --engram-place auto`) | 34.6903 | 34.6755 |
+| + `--prefetch-experts` / without | 34.17-34.21 | 34.19-34.25 |
+| `-t 1` | 34.7841 | 34.6807 |
+| one card (`--gpus 0`) | 34.4728 | 34.5538 |
+| `AMD_SERIALIZE_KERNEL=3 AMD_SERIALIZE_COPY=3` | 34.7067 | 34.6582 |
+| `GGML_CUDA_DISABLE_GRAPHS=1` | 34.5953 | 34.5738 |
+| `GGML_CUDA_DISABLE_FUSION=1` (and both) | 35.1979 (35.0562) | 35.1588 (34.9748) |
+| `ROCBLAS_DEFAULT_ATOMICS_MODE=0`, `ROCBLAS_USE_HIPBLASLT=0` | 34.70-34.72 | 34.64-34.71 |
+| compute buffers zeroed at allocation (diagnosis env in ggml-alloc.c) | 34.6725 | 34.6381 |
+| `HSA_ENABLE_SDMA=0` (three runs) | 34.4815 | **NaN, NaN** |
+
+- With the scheduler's eval callback on every node (a host wait after each node), the first 35,770 node outputs of
+  two runs hash the same; without it, hashing each layer's attention and FFN output after a step puts the first
+  difference in step 2, layer 11's FFN, with that layer's attention output equal - and marking a few MoE tensors as
+  graph outputs (which changes the allocation) moves the first difference (to step 1, layer 10's FFN) or hides it.
+- So: a result that depends on the timing between operations inside a step, around the MoE, and that turns into NaN
+  when copies run as blit kernels (`HSA_ENABLE_SDMA=0`) - the same setting `--exl3-cache` needs, which explains its
+  intermittent NaN. Not yet found: no ggml-cuda op uses a second stream here (GGML_CUDA_GRAPH_OPT is off), the
+  cross-card copy and the MUL_MAT_ID fallback are ordered. Next: the host-side copies that are not ordered with the
+  compute stream (the per-thread stream in ggml-cuda's buffer functions, the engine's own), and the RAM layers' offload.
