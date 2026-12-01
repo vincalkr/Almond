@@ -51,6 +51,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
   /hide /show [full | N]
                      the thinking: hidden, or shown as a window of its last N lines (3, --think-lines) or in full
   /thinking          the last answer's thinking in full
+  /cmd [full|short]  the last run_command in full; full: every allowed command whole from now on
   /agent [on|off]    the agent: the model reads, writes and edits files, runs commands in the working directory and
                      searches and reads the web (--no-web: not the web); a write, an edit, a command, a search, a
                      page asks y / n / a (a: always, for that tool); a path outside the working directory asks y / n / a
@@ -419,6 +420,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("revert", "", "put back the files the agent changed in the last turn"),
     ("cd", "DIR", "the agent's working directory"), ("hide", "", "hide the thinking"), ("show", "[full|N]", "show the thinking (its last N lines or in full)"),
     ("thinking", "", "the last answer's thinking in full"),
+    ("cmd", "[full|short]", "the last run_command in full; full / short: allowed commands whole or cut"),
     ("status", "", "model, context, thinking, sampling, agent, conversation"), ("ctx", "", "the context in use"),
     ("stats", "", "the server's monitor"),
     ("tokens", "", "this conversation's tokens: cache hit, reused, read, written, the last request"),
@@ -432,6 +434,57 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
 ]
 
 
+CMD_WHAT = {   # the first program of a command -> what the tool line says it does
+    "grep": "searching text", "rg": "searching text", "ag": "searching text", "find": "looking for files",
+    "fd": "looking for files", "ls": "listing files", "tree": "listing files", "du": "measuring disk use",
+    "df": "measuring disk use", "cat": "reading a file", "head": "reading a file", "tail": "reading a file",
+    "less": "reading a file", "wc": "counting lines", "sed": "editing text", "awk": "processing text",
+    "sort": "sorting", "diff": "comparing files", "cmp": "comparing files", "cp": "copying files",
+    "mv": "moving files", "rm": "deleting files", "mkdir": "making a folder", "touch": "creating a file",
+    "chmod": "changing permissions", "ln": "linking files", "tar": "packing / unpacking", "unzip": "unpacking",
+    "curl": "fetching from the network", "wget": "downloading", "ssh": "connecting to another machine",
+    "git": "git", "gh": "GitHub", "docker": "Docker", "podman": "containers", "python": "running Python",
+    "python3": "running Python", "pip": "installing Python packages", "pip3": "installing Python packages",
+    "uv": "Python packages", "node": "running JavaScript", "npm": "npm", "npx": "npm", "pnpm": "pnpm",
+    "yarn": "yarn", "make": "building", "cmake": "building", "ninja": "building", "cargo": "Rust",
+    "go": "Go", "gcc": "compiling", "g++": "compiling", "clang": "compiling", "hipcc": "compiling",
+    "pytest": "running tests", "apt": "system packages", "apt-get": "system packages", "apt-cache": "system packages",
+    "dpkg": "system packages", "systemctl": "system services", "journalctl": "reading system logs",
+    "ps": "looking at processes", "kill": "stopping a process", "top": "looking at processes",
+    "ss": "looking at network ports", "rocm-smi": "looking at the GPUs", "nvidia-smi": "looking at the GPUs",
+    "psql": "querying a database", "sqlite3": "querying a database", "mysql": "querying a database",
+    "echo": "printing", "printf": "printing", "sleep": "waiting", "timeout": "running with a time limit",
+    "jq": "reading JSON", "file": "identifying files", "stat": "looking at files", "which": "finding a program",
+}
+
+
+def cmd_what(command: str) -> str:
+    """What a shell command does, in a few words, for the tool line (cd and variables in front are skipped)."""
+    text = command.strip()
+    for part in re.split(r"\s*(?:&&|;|\|\||\n)\s*", text):
+        words = part.split()
+        while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in ("sudo", "env", "nohup",
+                                                                                        "time", "exec", "(")):
+            words = words[1:]
+        if not words or words[0] in ("cd", "pushd", "set", "export", "source", "."):
+            continue
+        prog = words[0].rsplit("/", 1)[-1]
+        if prog == "cat" and re.search(r"cat\s*>+\s*(\S+)\s*<<", part):
+            return "writing " + re.search(r"cat\s*>+\s*(\S+)", part).group(1).rsplit("/", 1)[-1]
+        if prog in ("docker", "podman") and "psql" in part:
+            return "querying a database (" + prog + ")"
+        if prog in ("python", "python3") and len(words) > 1 and words[1].endswith(".py"):
+            return "running " + words[1].rsplit("/", 1)[-1]
+        what = CMD_WHAT.get(prog) or CMD_WHAT.get(re.sub(r"[0-9.]+$", "", prog))
+        if what and what.lower() != prog:
+            return f"{what} ({prog})"
+        return what or "running " + prog
+    return "shell"
+
+
+LAST_CMD = [""]          # the last run_command (/cmd)
+CMD_FULL = [False]       # /cmd full: allowed commands shown whole too
+CMD_LINES = 6            # an allowed run_command's lines shown (the whole command when the user is asked)
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
                ".gif": "image/gif", ".bmp": "image/bmp"}
 IMAGE_CHARS = 3000      # what an image counts for in the context estimate (its base64 is not what the model reads)
@@ -1667,6 +1720,9 @@ class Agent:
         if len(line) > room or len(brief.splitlines()) > 1:
             # a long command comes whole on the next lines (t_run_command): here only the tool
             line = "" if name == "run_command" else line[:max(10, room - 1)] + "…"
+        if name == "run_command":
+            line = f"{DIM}· {cmd_what(str(args.get('command') or ''))}{RESET}" + (
+                "" if line == "" else f" {line}")
         say(f"\n  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
         if fn is None:
             return f"error: no tool {name}"
@@ -1962,11 +2018,21 @@ class Agent:
         return head + part
 
     def t_run_command(self, command, timeout=None, background=False, free_gpu=False):
+        LAST_CMD[0] = command
         background, free_gpu = flag(background), flag(free_gpu)    # the model writes "True" too
-        if TTY and (len(command) > term_width() - 18 or "\n" in command):    # cut on the tool's line: whole here
+        if TTY and (len(command) > term_width() - 18 or "\n" in command):    # cut on the tool's line: here
+            # whole when the user is asked to allow it; already allowed (--yes, "a"), its first lines only
+            key = "plan:run_command" if self.plan else "run_command"
+            shown, cut = command, ""
+            if not CMD_FULL[0] and (key in self.always or (key == "run_command" and self.yes)):
+                lines = command.splitlines()
+                if len(lines) > CMD_LINES:
+                    shown, cut = "\n".join(lines[:CMD_LINES]), f"… (+{len(lines) - CMD_LINES} lines · /cmd)"
             r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", base="\x1b[2m", md=False)
-            r.write(command)
+            r.write(shown)
             r.end()
+            if cut:
+                say(f"    {DIM}{cut}{RESET}")
         elif not TTY:
             say(f"  $ {command}")
         if background:
@@ -3159,6 +3225,16 @@ class Chat:
                     return True
             how = "" if not self.show else " in full" if not self.think_lines else f", its last {self.think_lines} lines"
             say(f"{DIM}thinking {'shown' if self.show else 'hidden'}{how}{RESET}")
+        elif cmd == "cmd":
+            if arg in ("full", "short"):
+                CMD_FULL[0] = arg == "full"
+                say(f"{DIM}allowed commands shown {'whole' if CMD_FULL[0] else f'cut to {CMD_LINES} lines'}{RESET}")
+            elif not LAST_CMD[0]:
+                say(f"{DIM}no command yet{RESET}")
+            else:
+                r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", base="\x1b[2m", md=False)
+                r.write(LAST_CMD[0])
+                r.end()
         elif cmd == "thinking":
             last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
                          and m.get("reasoning_content")), None)
