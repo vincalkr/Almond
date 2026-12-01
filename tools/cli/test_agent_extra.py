@@ -90,6 +90,23 @@ class Tools(unittest.TestCase):
         self.assertTrue(self.ag.images[0][1].startswith("data:image/png;base64,"))
         self.assertIn("not an image", self.call("view_image", path="a.txt"))
 
+    def test_view_image_follows_the_model(self):
+        class FakeChat:
+            tools_chosen, model = False, {"architecture": {"input_modalities": ["text", "image"]}}
+            takes_images = cli.Chat.takes_images
+        ag = cli.Agent(yes=True)
+        names = lambda: {t["function"]["name"] for t in ag.tools()}  # noqa: E731
+        self.assertNotIn("view_image", names())                  # no chat: only --tools
+        ag.chat = FakeChat()
+        self.assertIn("view_image", names())                     # a model that reads images: on by itself
+        FakeChat.model = {"architecture": {"input_modalities": ["text"]}}
+        self.assertNotIn("view_image", names())                  # a text-only model: off
+        FakeChat.model, FakeChat.tools_chosen = {"architecture": {"input_modalities": ["image"]}}, True
+        self.assertNotIn("view_image", names())                  # /tools none (or a list without it) wins
+        (self.d / "p.jpg").write_bytes(b"\xff\xd8\xff\x00" + b"0" * 10)
+        self.assertIn("turn view_image on (/tools)", ag.t_read_file("p.jpg"))   # off: the user is told how
+        self.assertIn("view_image looks at it", self.call("read_file", path="p.jpg"))
+
     def test_project_instructions(self):
         (self.d / "AGENTS.md").write_text("rule one\n")
         (self.d / "sub" / "CLAUDE.md").write_text("rule two\n")

@@ -1562,8 +1562,16 @@ class Agent:
         self.chat = None                        # the conversation (Chat sets it), for subagent
         self.py = None                          # python's interpreter, started at its first call
 
+    def on(self) -> set:
+        """The optional tools in use: --tools / /tools, and view_image when the model reads images and the user did
+        not choose the list (a vision model that lacks it reads its pictures with OCR or read_file)."""
+        c = self.chat
+        if c is not None and not getattr(c, "tools_chosen", True) and c.takes_images():
+            return self.extra | {"view_image"}
+        return self.extra
+
     def tools(self) -> list:
-        return TOOLS + AX.tool_list(self.extra) + (WEB_TOOLS if self.web else []) + MCP["tools"]
+        return TOOLS + AX.tool_list(self.on()) + (WEB_TOOLS if self.web else []) + MCP["tools"]
 
     def t_mcp(self, name: str, args: dict) -> str:
         """An MCP server's tool: it may change things outside (a calendar, a database), so it asks like a command
@@ -1649,7 +1657,7 @@ class Agent:
         brief = str(args.get("command") or args.get("path") or args.get("query") or args.get("url") or args.get("id")
                     or args.get("pattern") or args.get("args") or args.get("task") or args.get("code")
                     or args.get("action") or (json.dumps(args, ensure_ascii=False) if args else ""))
-        if name in AX.EXTRA_NAMES and name not in self.extra:
+        if name in AX.EXTRA_NAMES and name not in self.on():
             fn = None
         if fn is None and name in MCP["names"]:
             fn = lambda **kw: self.t_mcp(name, kw)  # noqa: E731
@@ -1747,6 +1755,9 @@ class Agent:
             return "denied by the user"
         raw = p.read_bytes()
         if b"\0" in raw[:8192]:
+            if p.suffix.lower() in IMAGE_TYPES:
+                return (f"error: {p} is a picture ({len(raw)} bytes): view_image looks at it" if "view_image" in self.on()
+                        else f"error: {p} is a picture ({len(raw)} bytes); the user can turn view_image on (/tools)")
             return f"error: {p} is a binary file ({len(raw)} bytes)"
         lines = raw.decode("utf-8", errors="replace").splitlines()
         if p.name.lower() in AGENT_FILES:
@@ -1898,7 +1909,7 @@ class Agent:
         sub.__dict__.update({k: v for k, v in chat.__dict__.items()})
         sub.messages, sub.system, sub.name, sub.goal, sub.prefill = [], None, None, None, ""
         sub.usage, sub.ctx_used = usage_new(), 0
-        a = Agent(self.yes, self.web, self.extra - {"subagent"})
+        a = Agent(self.yes, self.web, self.on() - {"subagent"})
         a.root, a.always, a.allowed_paths, a.plan, a.ckpt = self.root, self.always, self.allowed_paths, self.plan, self.ckpt
         a.chat = sub
         sub.agent = a
@@ -2111,6 +2122,7 @@ class Chat:
         # conversation changed its first lines, and the engine read the whole conversation again (143K tokens)
         self.date = time.strftime("%Y-%m-%d")
         self.extra = tools_arg(getattr(a, "tools", None))     # --tools: the agent's optional tools
+        self.tools_chosen = getattr(a, "tools", None) is not None  # --tools / /tools given: view_image not added
         self.agents_md = getattr(a, "agents_md", False)       # --agents-md: the project's instructions in the prompt
         self.instr = None                       # (the instruction files read for this conversation, once)
         self.yes, self.stopped = a.yes, False
@@ -2168,6 +2180,11 @@ class Chat:
                 self.model = self.find(mid) or self.model
             except (OSError, RuntimeError, http.client.HTTPException) as e:
                 say(f"{RED}{mid} did not load again: {e} (/model {mid} tries again){RESET}")
+
+    def takes_images(self) -> bool:
+        """The model in use lists image among its inputs (the router's and the server's /v1/models)."""
+        mods = ((self.model or {}).get("architecture") or {}).get("input_modalities")
+        return bool(mods) and "image" in mods
 
     def refresh(self):
         data = self.api.get("/v1/models").get("data") or []
@@ -2898,13 +2915,15 @@ class Chat:
             if arg:
                 try:
                     self.extra = tools_arg(arg)
+                    self.tools_chosen = True
                 except ValueError as e:
                     say(f"{RED}{e}{RESET}")
                     return True
                 if self.agent:
                     self.agent.extra = set(self.extra)
                 say(f"{DIM}(the tool list changed: the engine reads the conversation again at the next turn){RESET}")
-            say(f"{DIM}optional tools on: {', '.join(sorted(self.extra)) or 'none'}; there are "
+            on = self.agent.on() if self.agent else self.extra
+            say(f"{DIM}optional tools on: {', '.join(sorted(on)) or 'none'}; there are "
                 f"{', '.join(AX.EXTRA_NAMES)} (/tools all, /tools none, /tools grep,glob)"
                 + ("" if self.agent else "; the agent is off (/agent on)") + RESET)
         elif cmd == "revert":
@@ -3105,7 +3124,7 @@ class Chat:
             say(f"{DIM}agent {'on' if self.agent else 'off'}"
                 + (f": tools read_file, write_file, edit_file, list_dir, run_command (also in the background: /jobs), job_output, job_stop, schedule, schedule_stop"
                    + (", web_search, web_fetch" if self.agent.web else "")
-                   + "".join(", " + x for x in AX.EXTRA_NAMES if x in self.agent.extra)
+                   + "".join(", " + x for x in AX.EXTRA_NAMES if x in self.agent.on())
                    + f" in {os.getcwd()}" if self.agent else "")
                 + RESET)
         elif cmd == "goal":
