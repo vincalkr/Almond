@@ -305,7 +305,22 @@ class Render:
                 self._md(ch)
 
     def _md(self, ch: str):
+        if getattr(self, "tline", None) is not None:   # a table's row: kept until its end of line
+            if ch == "\n":
+                self.rows.append(self.tline)
+                self.tline, self.bol = None, True
+            else:
+                self.tline += ch
+            return
         h = self.hold + ch
+        if self.bol and not self.fence and getattr(self, "rows", None):
+            body = h.lstrip(" ")
+            if body and not body.startswith("|"):     # the table ended: drawn before the next line
+                self._table()
+        if self.bol and not self.fence and h.lstrip(" ").startswith("|"):
+            self.rows = getattr(self, "rows", None) or []
+            self.tline, self.hold, self.bol = h.lstrip(" "), "", False
+            return
         if self.fence and not (self.bol and "```".startswith(h.lstrip(" "))):
             self.hold = ""
             self._text(h)
@@ -374,7 +389,111 @@ class Render:
                 if not self.fence:
                     self.bold = self.code = False
 
+    # ---- Markdown tables: the rows are kept, then drawn with box lines fitted to the terminal
+    @staticmethod
+    def _cells(line: str) -> list:
+        line = line.strip()
+        if line.startswith("|"):
+            line = line[1:]
+        if line.endswith("|"):
+            line = line[:-1]
+        return [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+
+    def _styled(self, text: str, head: bool) -> list:
+        """A cell's text as (character, style) pairs: **bold** and `code` as styles, the marks dropped."""
+        out, bold, code, i = [], head, False, 0
+        while i < len(text):
+            if text.startswith("**", i) and not code:
+                bold, i = (not bold) if not head else bold, i + 2
+                continue
+            if text[i] == "`":
+                code, i = not code, i + 1
+                continue
+            st = "\x1b[0m" + self.base + ("\x1b[1m\x1b[36m" if head else "\x1b[1m" if bold else "") + \
+                ("\x1b[33m" if code else "")
+            out.append((text[i].replace("\\|", "|"), st))
+            i += 1
+        return out
+
+    @staticmethod
+    def _wrap(chars: list, width: int) -> list:
+        lines, line, word = [], [], []
+        def put(w):
+            nonlocal line
+            while len(w) > width:              # a word longer than the column: cut
+                if line:
+                    lines.append(line)
+                    line = []
+                lines.append(w[:width])
+                w = w[width:]
+            if line and len(line) + 1 + len(w) > width:
+                lines.append(line)
+                line = []
+            if line and w:
+                line.append((" ", w[0][1]))
+            line.extend(w)
+        for c in chars:
+            if c[0] == " ":
+                put(word)
+                word = []
+            else:
+                word.append(c)
+        put(word)
+        if line or not lines:
+            lines.append(line)
+        return lines
+
+    def _table(self):
+        rows, self.rows = [self._cells(r) for r in (getattr(self, "rows", None) or [])], []
+        if not rows:
+            return
+        sep = [i for i, r in enumerate(rows) if all(re.fullmatch(r":?-{1,}:?", c) for c in r if c)]
+        head = 1 if sep and sep[0] == 1 else 0
+        rows = [r for i, r in enumerate(rows) if i not in sep]
+        n = max(len(r) for r in rows)
+        rows = [r + [""] * (n - len(r)) for r in rows]
+        cells = [[self._styled(c, i < head) for c in r] for i, r in enumerate(rows)]
+        want = [max(max(len(c) for c in col), 1) for col in zip(*cells)]
+        room = max(n * 4, term_width() - len(strip_ansi(self.margin)) - 3 * n - 1)
+        width = list(want)
+        while sum(width) > room:              # the widest column gives up a character until it fits
+            i = max(range(n), key=lambda k: width[k])
+            if width[i] <= 4:
+                break
+            width[i] -= 1
+        g = "\x1b[0m\x1b[2m"
+        def rule(l, m, r):
+            return g + l + m.join("─" * (w + 2) for w in width) + r + "\x1b[0m"
+        if self.col:
+            self._newline()
+        out = [rule("┌", "┬", "┐")]
+        allw = [[self._wrap(c, width[k]) for k, c in enumerate(r)] for r in cells]
+        tall = any(max(len(w) for w in ws) > 1 for ws in allw[head:])   # rows of several lines: a rule between
+        for ri, r in enumerate(cells):
+            wrapped = allw[ri]
+            if tall and ri > head:
+                out.append(rule("├", "┼", "┤"))
+            for li in range(max(len(w) for w in wrapped)):
+                line = g + "│"
+                for k, w in enumerate(wrapped):
+                    part = w[li] if li < len(w) else []
+                    line += " " + "".join(st + ch for ch, st in part) + "\x1b[0m" + " " * (width[k] - len(part)) + \
+                        g + " │"
+                out.append(line + "\x1b[0m")
+            if ri == head - 1 and ri < len(cells) - 1:
+                out.append(rule("├", "┼", "┤"))
+        out.append(rule("└", "┴", "┘"))
+        for line in out:
+            self._out("\x1b[0m" + self.margin + line + "\n")
+            self.line_no += 1
+        self.col, self.cur = 0, None
+
     def end(self):
+        if getattr(self, "tline", None) is not None:
+            self.rows.append(self.tline)
+            self.tline = None
+        if getattr(self, "rows", None):
+            self._table()
         if getattr(self, "star", False):
             self.star = False
             self._char("*")
