@@ -799,5 +799,15 @@ Both RX 7900 XTX had a -150 mV voltage offset (`OD_VDDGFX_OFFSET` in `pp_od_clk_
 So the run-to-run differences above were silent compute errors from the undervolt, not the engine: with stock voltage a Hy4
 run repeats exactly, as AGENTS.md says. Measurements taken with the offset (the tables above, and the 2026-11-29/30
 pipeline and `--exl3-cache` numbers) carry that noise: their ppl spread (about +-0.1 at 16K) is the undervolt's.
-The NaN with `HSA_ENABLE_SDMA=0` stays (one run of two at stock voltage) and is a separate, real problem - the setting
-`--exl3-cache` needs - still open.
+The NaN with `HSA_ENABLE_SDMA=0` stayed at stock voltage (2 runs of 4 NaN, and with the RAM layers' experts on the CPU
+1 of 4; always in the last chunk, every earlier chunk exact) - while the cards still had their overclock (SCLK 3,000 MHz,
+MCLK 1,300 MHz). With the clocks back at the factory values (2,500 / 1,250 MHz):
+
+| at factory voltage and clocks | runs |
+| --- | --- |
+| Maya-S, `--ppl` 16,384 at 2,048, `HSA_ENABLE_SDMA=0` | 34.6852 on 10 of 10 (every chunk the same) |
+| `--exl3-cache`, `--ppl` 16,384 at 8,192 (the EXL3_STRATA.md command) | 43.3073 on 4 of 4 |
+
+So the NaN was the overclock too (blit copies load the cards differently from SDMA): no engine change. Hy4 needs the
+cards at their factory settings for exact and NaN-free runs; earlier `--exl3-cache` ppl spread (43.27-43.34) and its
+occasional NaN were this.

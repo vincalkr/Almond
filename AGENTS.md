@@ -92,7 +92,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `docs/MODELS.md`, `docs/ENGINE_PLAN.md`, `docs/ENGINE_REVIEW.md`; the state and what is open: `HANDOVER.md`.
 - Reproducibility: **a hy4 run repeats exactly** run to run since 2026-11-22 - the indexer's pool pick sorts instead of
   taking `ggml_top_k`'s tied keys as they come (`docs/hy4/SPEED_WORK.md`, "The cause is the pick, not the score
-  kernel"). The other engines do not: an expert's kernel depends on where it is served from, which depends on timing,
+  kernel"). Only with the cards at factory voltage and clocks: an undervolt (-150 mV) or overclock made
+  random kernels give different results and NaN (docs/hy4/SPEED_WORK.md, 2026-12-02). The other engines do not: an expert's kernel depends on where it is served from, which depends on timing,
   and `src/ds41/ds41_dense.cpp:741,744` and `src/qwen35/qwen35.cpp:1057` still pick through `ggml_top_k`. Compare
   quality with repeated runs, PPL on fixed documents or the Lucebox set in `local/eval-lucebox/`, not with a diff.
 - Keep the docs' style: plain words, measured numbers with what they were measured on, no claims without a
