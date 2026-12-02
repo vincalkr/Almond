@@ -776,3 +776,28 @@ More (2026-12-01, same command, per-chunk ppl):
 - So the cause is not the order of operations nor state carried between chunks but something inside a step that is not
   repeatable by itself - a kernel whose result depends on more than its inputs. Ruled out so far: the routing argsort
   (bitonic, deterministic), the MUL_MAT_ID fallback, the cross-card copy, hipBLAS atomics and hipBLASLt.
+
+### Hy4 run-to-run differences: the cause was the cards' undervolt (2026-12-02)
+
+Repeating the same 2,048-token chunk eight times in one process (`--ppl` on the chunk x8, Maya-S, minimal flags) and
+hashing each layer's attention and FFN parts after every step: the first difference came where a kernel's inputs hash the
+same and its output does not - the routed experts' sum (`MUL_MAT_ID`) in most steps, once the flash attention - in
+layers on both cards (4, 5, 9, 10, 16, 17, 21 on card 0; 22, 25, 26 on card 1), a different place every time. No change to
+the software removed it for good (a wait after every split, the split graph as a view, no HIP graphs, MMQ one block per
+tile without the stream-k fixup, the fixup buffer zeroed): runs that looked fixed (8 of 8 chunks equal) diverged on the
+next try.
+
+Both RX 7900 XTX had a -150 mV voltage offset (`OD_VDDGFX_OFFSET` in `pp_od_clk_voltage`, SCLK up to 3,000 MHz, MCLK
+1,300 MHz), and the kernel log showed a GPU reset of card 0000:03:00.0 the same day. With the offset at 0 mV:
+
+| Maya-S, minimal flags | runs |
+| --- | --- |
+| the same chunk x8 in one process (chunk ppl) | 8.0505 on all 16 chunks of two runs |
+| `--ppl` 16,384 tokens at 2,048 | 34.6852, 34.6852 |
+| the same with `HSA_ENABLE_SDMA=0` | NaN, 34.6852 |
+
+So the run-to-run differences above were silent compute errors from the undervolt, not the engine: with stock voltage a Hy4
+run repeats exactly, as AGENTS.md says. Measurements taken with the offset (the tables above, and the 2026-11-29/30
+pipeline and `--exl3-cache` numbers) carry that noise: their ppl spread (about +-0.1 at 16K) is the undervolt's.
+The NaN with `HSA_ENABLE_SDMA=0` stays (one run of two at stock voltage) and is a separate, real problem - the setting
+`--exl3-cache` needs - still open.
