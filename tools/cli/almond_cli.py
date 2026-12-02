@@ -1097,6 +1097,8 @@ Put in them:
 Keep to what happened in this conversation: no guesses, no new results, no finished versions of unfinished work. \
 Quote file contents only where a conclusion rests on them. Use the conversation's language. Write the notes and \
 nothing else: no tool calls, no answer to the user, no next step carried out."""
+COMPACT_NO_TOOL = ("\n\n[Almond] Tools are not run now: a tool call here is dropped and the notes are lost. "
+                   "Reply with the notes as plain text.")
 COMPACT_HEAD = "[Notes on the earlier part of this conversation, which was shortened]\n"
 COMPACT_TAIL = "\n[End of the notes; the latest messages follow as they were]"
 
@@ -3003,14 +3005,31 @@ class Chat:
         summary, t0 = [], time.time()
         self.bar.run(self.model["id"], self.ctx_used)
         try:
-            for kind, v in self.api.stream(body):
-                if kind == "content":
-                    summary.append(v)
-                    self.bar.write(sys.stdout, (DIM if TTY else "") + v)
-                elif kind == "tool":            # a tool call while summarizing: the summary stops before it
+            # a model in the middle of agent work may answer the request with a tool call (seen: Qwen3.8 writing a
+            # todo_write, the summary then empty): asked again with the call refused (same tools, so the cached
+            # prefix holds), then with no tools offered at all
+            for attempt in range(3):
+                called = False
+                for kind, v in self.api.stream(body):
+                    if kind == "content":
+                        summary.append(v)
+                        self.bar.write(sys.stdout, (DIM if TTY else "") + v)
+                    elif kind == "tool":        # a tool call while summarizing: the summary stops before it
+                        called = True
+                        break
+                    elif kind == "end" and v.get("usage"):
+                        self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                if not called or "".join(summary).strip():
                     break
-                elif kind == "end" and v.get("usage"):
-                    self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                try:
+                    self.api.live.close()
+                except Exception:
+                    pass
+                summary = []
+                if attempt == 0:
+                    body["messages"] = body["messages"][:-1] + [{"role": "user", "content": req + COMPACT_NO_TOOL}]
+                else:
+                    body["tool_choice"] = "none"
         except KeyboardInterrupt:
             self.bar.done()
             try:
