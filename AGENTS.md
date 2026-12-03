@@ -80,6 +80,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   upstream llama.cpp's `llama-quantize` (`build-inkling/llama.cpp`), plan checked by its `--dry-run`, imatrix,
   HF -> GGUF conversion; Textual UI, `plan` / `run` / `imatrix` / `convert` without it; recipes in
   `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows (not `sensenova_loop`).
+- `build-gpu/gpu_stress` (`tools/gpu/gpu_stress.hip`, built by `./build.sh`): stability test of the cards under
+  overclock / undervolt (VRAM patterns, FP32/integer chains, matrix cores, every result checked); docs/GPU_STRESS.md.
 - The model files live in `models/`, inside this folder (gitignored); `local/fetch.sh` downloads and prepares them,
   `./setup.sh` walks a new installation.
 

@@ -62,6 +62,10 @@ fi
 cmake -S tools/glm/vision -B build-vision-hy4 -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$PWD/$VH"
 cmake --build build-vision-hy4 --target almond-vision -j "$JOBS"
 echo "=== done: build-hip-fused/almond-engine, build-vision/build/bin/almond-vision, build-vision-hy4/bin/almond-vision"
+# gpu_stress: VRAM / ALU / matrix-core stability test for overclocked or undervolted cards (docs/GPU_STRESS.md)
+mkdir -p build-gpu
+"$CXX_HIP" -O2 -std=c++17 -ffp-contract=off --offload-arch="$GFX" tools/gpu/gpu_stress.hip -o build-gpu/gpu_stress
+echo "=== done: build-gpu/gpu_stress"
 # Inkling 2 Mini (docs/inkling/): llama.cpp's inkling2_loop graph at a pinned master commit with its own ggml, and
 # almond-inkling (src/inkling) linked to it. Built when its model is downloaded (local/fetch.sh inkling) or INKLING=1.
 if [ -d models/inkling2-mini ] || [ -n "${INKLING:-}" ]; then
