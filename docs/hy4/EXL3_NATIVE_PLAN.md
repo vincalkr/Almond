@@ -236,3 +236,12 @@ Through the server (factory clocks, `local/hy4-exl3-bench.py`, two starts, `--df
 | Maya-S trunk + EXL3 experts (before) | 35.1 / 35.6 | 23.0 / 23.2 | 515 | 0.321* |
 
 \* Maya-S dense with EXL3 experts, measured earlier in this file; Maya-S alone 0.535.
+
+### Maya-S removed (2026-12-03)
+
+`local/hy4-local.json` (and `-vision`) are now the pack-alone configuration above; `local/hy4-exl3-local.json` and
+its router entry are gone, and `local/fetch.sh hy4` downloads the pack. The image encoder's text side is
+`models/hy4-exl3-3.0/hy4-vocab.gguf` (`tools/hy4/vocab_gguf.py`: the MTP block's metadata plus the pack's tokenizer,
+no tensors; `almond-vision` opens it with `vocab_only`): a picture of a red square and a blue circle, greedy, gave the
+same answer word for word with Maya-S's shard and with it. Maya-S's files (`models/hy4-maya-s`, 109 GB) moved to the
+trash.
