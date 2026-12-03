@@ -3010,15 +3010,18 @@ class Chat:
             # prefix holds), then with no tools offered at all
             for attempt in range(3):
                 called = False
+                # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply)
+                r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "")
                 for kind, v in self.api.stream(body):
                     if kind == "content":
                         summary.append(v)
-                        self.bar.write(sys.stdout, (DIM if TTY else "") + v)
+                        r.write(v)
                     elif kind == "tool":        # a tool call while summarizing: the summary stops before it
                         called = True
                         break
                     elif kind == "end" and v.get("usage"):
                         self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                r.end()
                 if not called or "".join(summary).strip():
                     break
                 try:
