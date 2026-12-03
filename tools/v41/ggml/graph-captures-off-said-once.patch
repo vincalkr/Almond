@@ -1,0 +1,23 @@
+diff --git a/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu b/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu
+index 85988a8..4ed303e 100644
+--- a/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2823,10 +2823,14 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+                 CUDA_CHECK(cudaGraphDestroy(graph->graph));
+                 graph->graph = nullptr;
+             }
+-            GGML_LOG_INFO("cuda graph: %lld recaptures in %lld computes, %d rebuilds in all: not capturing this "
+-                          "graph any more (GGML_CUDA_GRAPH_RECAPTURE_MAX / GGML_CUDA_GRAPH_CAPTURE_MAX), it runs "
+-                          "node by node\n", (long long) graph->n_recaptures, (long long) graph->n_computes,
+-                          n_recaptures);
++            // once captures are off for the whole process every new graph lands here: said once, not per graph
++            static std::atomic<bool> said_off{false};
++            const bool all_off = ggml_cuda_graph_captures_off.load(std::memory_order_relaxed);
++            if (!all_off || !said_off.exchange(true, std::memory_order_relaxed))
++                GGML_LOG_INFO("cuda graph: %lld recaptures in %lld computes, %d rebuilds in all: not capturing %s "
++                              "any more (GGML_CUDA_GRAPH_RECAPTURE_MAX / GGML_CUDA_GRAPH_CAPTURE_MAX), %s node by node\n",
++                              (long long) graph->n_recaptures, (long long) graph->n_computes, n_recaptures,
++                              all_off ? "any graph" : "this graph", all_off ? "they run" : "it runs");
+         }
+     }
+     if ((diff_max > 0 || recap_max > 0) && (graph->n_computes % 4096) == 0) {
