@@ -46,9 +46,11 @@ HY4X_SHARDS=$(for i in 1 2; do echo "$M/hy4-q4m-e4/Hy4-flash-Q4M-E4-0000$i-of-00
 HY4M_REPO=peasantsmith/Hy4-Flash-Maya-GGUF
 HY4M_SHARDS=$(for i in 1 2; do echo "$M/hy4-maya-s/Hy4-Flash-Maya-S-IQ2_S-0000$i-of-00002.gguf"; done)
 HY4X3_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq3m-e4/Hy4-flash-IQ3_M-E4-0000$i-of-00002.gguf"; done)
+HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
+HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
+       qwen27 qwen27-q8 qwen27-vision sensenova hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4 hy4-exl3
        inkling inkling-q8 inkling-dspark inkling-vision whisper tts)
 desc() {
     case $1 in
@@ -69,6 +71,7 @@ desc() {
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4-iq3m-e4)         echo "Hy4-flash IQ3_M-E4 (Xylolabs): experts IQ3_M, Engram IQ4_NL; + MTP 7.5 GB         116 GB";;
         hy4-q4m-e4)          echo "Hy4-flash Q4M-E4 (Xylolabs): experts Q4_K/Q6_K, Engram IQ4_NL; + MTP 7.5 GB     142 GB";;
+        hy4-exl3)            echo "Hy4-flash EXL3 3.0 bpw experts (0xBakeer) + DFly2 drafter; needs hy4, a Strata build  ~65 GB";;
         inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
         inkling-q8)          echo "Inkling 2 Mini Q8_0 (ggml-org): the KL reference for measurements, no configuration 27.8 GB";;
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
@@ -96,6 +99,7 @@ files() {   # the files that make the item present
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4-iq3m-e4)         echo "$HY4X3_SHARDS";;
         hy4-q4m-e4)          echo "$HY4X_SHARDS";;
+        hy4-exl3)            echo "$HY4E/model.safetensors.index.json"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
         inkling)             echo "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"; echo "$INK/tokenizer";;
         inkling-q8)          echo "$INK/Inkling-2-Mini-Q8_0.gguf";;
         inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
@@ -182,6 +186,16 @@ fetch() {
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4-iq3m-e4)         for f in $HY4X3_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X3_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
         hy4-q4m-e4)          for f in $HY4X_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
+        hy4-exl3)            # the pack's routed experts only (Almond takes the rest, Engram included, from Maya-S: item hy4); the
+                             # DFly2 drafter from Tencent's last shard, converted (tools/hy4/dfly_convert.py), the shard then trashed
+                             for f in config.json quantization_config.json model.safetensors.index.json; do get $HY4E_REPO $f "$HY4E/$f"; done
+                             for i in 1 2 3 4 5 6 7 8 9; do get $HY4E_REPO model-0000$i-of-00009.safetensors "$HY4E/model-0000$i-of-00009.safetensors"; done
+                             [ -s "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" ] || {
+                                 get tencent/Hy4-flash model-00148-of-00148.safetensors "$M/hy4-dfly2/model-00148-of-00148.safetensors"
+                                 [ "$DRY_RUN" = 1 ] && return
+                                 PYTHONPATH="$R/third_party/llama.cpp/gguf-py" "$PY" "$R/tools/hy4/dfly_convert.py" \
+                                     "$M/hy4-dfly2/model-00148-of-00148.safetensors" "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" &&
+                                     gio trash "$M/hy4-dfly2/model-00148-of-00148.safetensors"; };;
         inkling)             get $INK_UD_REPO Inkling-2-Mini-UD-Q4_K_XL.gguf "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"
                              [ "$DRY_RUN" = 1 ] || [ -s "$INK/tokenizer/tokenizer.json" ] ||
                                  PYTHONPATH="$R/tools/qwen" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf" --out "$INK";;
@@ -235,6 +249,7 @@ fit() {   # why an item does not fit this machine, or nothing
         hy4-vision)          cards=2; ram=120;;
         hy4-iq3m-e4)         cards=2; ram=120;;
         hy4-q4m-e4)          cards=2; ram=120;;   # 98 GB of weights besides the 33 GiB IQ4_NL Engram table
+        hy4-exl3)            cards=2; ram=120;;   # the 52.3 GiB pinned expert arena
         inkling-q8)          cards=2;;            # 27.8 GB of weights
     esac
     [ "$CARDS" -lt $cards ] && { echo "needs $cards cards of 24 GB"; return; }
