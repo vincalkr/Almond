@@ -37,7 +37,8 @@ struct Args {
     bool no_cache = false;               // rerun the whole prefix each step (the old path, for comparison)
     std::string ppl;                     // a file of token ids: perplexity over chunks of -c tokens
     std::string ppl_save, ppl_ref;       // the scored rows' top-64 log-probs to a file / KL and top-1 against such a file
-    bool serve = false;                  // the serve protocol on stdin/stdout (serve/server.py)
+    bool serve = false;
+    bool draft_auto = false;             // --draft-auto: the server picks DFly2 or MTP per round (with --dfly)                  // the serve protocol on stdin/stdout (serve/server.py)
     std::vector<int64_t> eos{ 120025 };  // <｜hy_end｜> (tokenizer.ggml.eos_token_id)
     bool cpu = false;                    // the CPU reference path (hy4_forward.cpp) instead of the engine
     Hy4EngineOptions eo;
@@ -100,6 +101,7 @@ int parse(int argc, char ** argv, Args & a) {
         } else if (!std::strcmp(s, "--no-kv-cache")) a.no_cache = true;
         else if (!std::strcmp(s, "--cpu")) a.cpu = true;
         else if (!std::strcmp(s, "--serve")) a.serve = true;
+        else if (!std::strcmp(s, "--draft-auto")) a.draft_auto = true;
         else if (!std::strcmp(s, "--vision")) {}           // serve/server.py: pictures come as GENI lines
         else if (!std::strcmp(s, "--vram-reserve-mib")) {  // (the encoder runs on the CPU: nothing to keep free)
             if (++i >= argc) return 2;
@@ -309,7 +311,7 @@ int hy4_main(int argc, char ** argv) {
         Hy4Sampling d;
         d.temp = a.temp < 0 ? 0.0f : a.temp;
         d.top_p = a.top_p < 0 ? 1.0f : a.top_p;
-        return hy4_serve(eng, a.eos, d, a.eo.mtp_n);
+        return hy4_serve(eng, a.eos, d, a.eo.mtp_n, 120120, a.draft_auto);
     }
     if (!a.ppl.empty()) {
         // perplexity: the file holds token ids (commas or whitespace); each chunk of n_ctx tokens starts an empty

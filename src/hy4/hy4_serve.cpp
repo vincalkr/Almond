@@ -197,7 +197,10 @@ int64_t hy4_sample(const float * logits, int64_t V, const Hy4Sampling & s, const
 }
 
 int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampling & defaults, int mtp_n,
-              int64_t image_pad) {
+              int64_t image_pad, bool draft_auto) {
+    // --draft-auto: tokens a second of each drafter (moving averages, kept across answers), DFly2 = 0, MTP = 1
+    double rate[2] = { 0.0, 0.0 };
+    long since_other = 0;
     LineQueue lq;
     std::thread rd([&] { lq.run(); });
     rd.detach();
@@ -307,7 +310,7 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         int produced = 0;
         std::string finish = "length";
         std::vector<int64_t> hist(eng.history());
-        int64_t offered = 0, accepted = 0, rounds = 0;
+        int64_t offered = 0, accepted = 0, rounds = 0, rounds_mtp = 0;
         double draft_ms = 0;
         // emits one token; true when the turn goes on
         auto emit = [&](int64_t y) {
@@ -327,10 +330,21 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
                 // sampled at its place is that guess (exact for any sampling), the rest cut from the cache
                 std::vector<int64_t> d;
                 ++rounds;
+                // --draft-auto: the drafter with the better recent rate; the other one every 16th round, to follow it
+                bool use_dfly = eng.has_dfly();
+                if (draft_auto && eng.has_dfly()) {
+                    const int best = rate[1] > rate[0] ? 1 : 0;
+                    const bool probe = ++since_other >= 16;
+                    if (probe) since_other = 0;
+                    use_dfly = (probe ? 1 - best : best) == 0;
+                    if (!use_dfly) ++rounds_mtp;
+                }
+                const auto tr0 = std::chrono::steady_clock::now();
+                const int64_t emitted0 = produced;
                 const auto td = std::chrono::steady_clock::now();
                 struct DraftTime { double & ms; std::chrono::steady_clock::time_point t; ~DraftTime() { ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); } };
                 std::optional<DraftTime> dt(DraftTime{ draft_ms, td });
-                if (!(eng.has_dfly() ? eng.dfly_draft(y, mtp_n, d, err) : eng.draft_chain(y, mtp_n, d, err))) { ok = false; break; }
+                if (!(use_dfly ? eng.dfly_draft(y, mtp_n, d, err) : eng.draft_chain(y, eng.has_dfly() ? 1 : mtp_n, d, err))) { ok = false; break; }
                 dt.reset();
                 std::vector<int64_t> run{ y };
                 run.insert(run.end(), d.begin(), d.end());
@@ -350,6 +364,12 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
                     more = emit(y);
                     break;
                 }
+                if (draft_auto && eng.has_dfly()) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+                    const double r = (double) (produced - emitted0) / std::max(ms, 1e-3);
+                    double & m = rate[use_dfly ? 0 : 1];
+                    m = m == 0.0 ? r : 0.8 * m + 0.2 * r;
+                }
                 continue;
             }
             if (eng.n_past() + 1 > eng.n_ctx()) break;
@@ -360,8 +380,8 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         const double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         if (!ok) { eng.truncate(0); say("ERR %s\n", err.c_str()); continue; }
         if (rounds)        // the drafter's side of the turn, for the log (stderr)
-            std::fprintf(stderr, "hy4: %s: %lld rounds, %lld of %lld drafts accepted (%.2f tokens a round), %.1f ms a round (%.1f drafting)\n",
-                         eng.has_dfly() ? "DFly2" : "MTP", (long long) rounds, (long long) accepted, (long long) offered,
+            std::fprintf(stderr, "hy4: %s: %lld rounds (%lld MTP), %lld of %lld drafts accepted (%.2f tokens a round), %.1f ms a round (%.1f drafting)\n",
+                         eng.has_dfly() ? (draft_auto ? "auto" : "DFly2") : "MTP", (long long) rounds, (long long) rounds_mtp, (long long) accepted, (long long) offered,
                          (double) (accepted + rounds) / (double) rounds, gen_ms / (double) rounds, draft_ms / (double) rounds);
         say("DONE %d %zu %.1f %.1f %s %lld %lld %zu\n", produced, ids.size(), pp_ms, gen_ms, finish.c_str(),
             (long long) accepted, (long long) offered, keep);

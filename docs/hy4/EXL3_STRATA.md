@@ -507,3 +507,19 @@ keeps the old placement. The same greedy text (DFly2-3).
 Card 1 copies no expert any more (0 against 5,359-5,794); card 0 now does all of them (106,480-132,112 copies, 11-14 s of
 its host thread's time over the two answers). Against the fork's 37.5 / 19.2-21.1: code 3% short, prose ahead; MTP
 stays the better drafter for prose (25.0).
+
+Third change, opt-in: `--draft-auto` (with `--dfly`, the server only): each round drafts with DFly2 or with one MTP
+guess, whichever has emitted more tokens a second lately (a moving average of each, kept across answers; the other one
+every 16th round). Greedy output cannot change with the drafter and does not (the same text). `--dfly` 3 guesses:
+
+| tok/s, code / prose | DFly2 always | MTP only (its own placement) | `--draft-auto` (two runs) |
+| --- | ---: | ---: | ---: |
+| `--exl3-cache --exl3-prefetch` | 36.3 / 21.6 | 27.7 / 25.0 | 35.1-35.6 / 23.0-23.2 |
+
+On code it drafts with DFly2 in 141 of 150 rounds, on prose with MTP in 276 of 306. Prose stays under MTP alone: an MTP
+round costs 72 ms under `--dfly`'s placement (card 0 holds 210 experts a layer) against 66 without it, plus the DFly2
+probes. Against the fork (37.5 / 19.2-21.1): code 5% short, prose 10-20% ahead.
+
+Where `--exl3-cache` stands after steps 1, 3 and 4 (server, 32K, factory settings): prefill ~8.5K about 515 tok/s (fork
+1,177-1,187, Maya-S 404), decode with `--dfly 3 --draft-auto` 35.1-35.6 code / 23.0-23.2 prose (fork 37.5 / 19.2-21.1,
+Maya-S with MTP 30.3 / 26.2), KL from Q8_0 about 0.3 (Maya-S 0.5).
