@@ -16,7 +16,7 @@
     "--fused-hc",
     "--dense-q8",
     "--reserve-mib",
-    "2000",
+    "5500",
     "--fused-proj",
     "--fused-indexer",
     "--gather-attn",
