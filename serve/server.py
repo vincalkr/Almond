@@ -504,6 +504,9 @@ def start_step(line: str):
     (the experts start going into RAM), "loaded" (they are in, with what), "cache" (the GPU's expert cache, its size),
     "up" (the engine is about to serve).  Each engine words its log its own way (Qwen's src/qwen, GLM's src/glm,
     DeepSeek's src/ds41); None for every other line."""
+    # Hy4: the pack's trunk image rebuilt (no saved one for these files and flags)
+    if line.startswith("hy4: building the ") and " trunk image " in line:
+        return "trunk", line[5:].strip()
     # Qwen
     if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:   # #505: mapped
         return "arena", ""
@@ -575,7 +578,9 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                 if step is None:
                     continue
                 key, detail = step
-                if key == "arena":
+                if key == "trunk":
+                    say("trunk", f"[almond] {detail}")
+                elif key == "arena":
                     say("arena", f"[almond] {loading}\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window; it says ready when it is.")

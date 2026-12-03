@@ -316,6 +316,9 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
         if (P->fd < 0) { err = "memfd_create failed"; return nullptr; }
         const bool reused = P->bytes != 0;
         if (!reused) {
+            std::fprintf(stderr, "hy4: building the %.2f GiB trunk image from the pack (no saved image for these files and flags; "
+                                 "about 3 minutes, %s)\n", total / 1073741824.0,
+                         saving ? "saved for the next starts" : "not saved: this start only");
             Out o{ P->fd };
             o.put(header.data(), header.size());
             const uint64_t data0 = o.at;
