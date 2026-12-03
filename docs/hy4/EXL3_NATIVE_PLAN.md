@@ -204,5 +204,5 @@ memory access with `--dfly`; each node is now pinned to its layer's card).
 | pack alone, `--exl3-dense` | 19.7 / 20.4 tok/s | 13.3 / 13.2 tok/s | 375 tok/s |
 | Maya-S trunk + EXL3 experts (same day) | 35.1 / 35.6 | 23.0 / 23.2 | 515 |
 
-Rounds take 127-160 ms against about 70-90 before: the 430 dense linears as separate custom-op nodes cost more than
+Rounds take 127-160 ms against 72-97 ms on the Maya-S runs (engine log, same prompts), with similar acceptance: the 430 dense linears as separate custom-op nodes cost more than
 their Q8_0 matrices at decode. Not the default; the configuration stays on the Maya-S trunk.
