@@ -492,3 +492,18 @@ layers its drafter reads (25-41) on card 1, which then holds 389 of each layer's
 copies and 4.9-8.2 s of host time on card 1 over the two answers, against none without `--dfly`. Card 0's misses take
 another 0.5-0.9 ms of host time per layer call. Those waits, not the drafter, are what the check costs; next: serve the
 drafter's layers without making card 1 miss, and switch between DFly2 and MTP by acceptance (DFly2 loses on prose).
+
+Second change, kept: with `--exl3-cache --dfly` the experts of the last card's layers that it cannot hold whole go to
+card 0's cache (6 of its 17 layers here: card 1 then holds 11 layers' experts whole, card 0 30 layers at 210 resident
+experts each); the layers' dense part and caches stay on card 1 for the drafter, and their `ggml_ext_moe` node is pinned
+to card 0 (`ggml_backend_sched_set_tensor_backend`), so only the activations cross the x2 link. `HY4_DFLY_EXPERTS_LAST=1`
+keeps the old placement. The same greedy text (DFly2-3).
+
+| `--dfly`, tok/s code / prose (ms a round) | experts with their layer | 6 layers' experts on card 0 |
+| --- | ---: | ---: |
+| 3 guesses | 33.0 / 20.6 (109.0 / 90.1) | **36.3** / **21.6** (99.2 / 86.0) |
+| 5 guesses | 26.3 / 16.3 (175.1 / 112.3) | 34.6 / 16.1 (133.1 / 113.6) |
+
+Card 1 copies no expert any more (0 against 5,359-5,794); card 0 now does all of them (106,480-132,112 copies, 11-14 s of
+its host thread's time over the two answers). Against the fork's 37.5 / 19.2-21.1: code 3% short, prose ahead; MTP
+stays the better drafter for prose (25.0).

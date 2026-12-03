@@ -70,6 +70,7 @@ struct Hy4Engine::Impl {
     std::map<std::string, ggml_tensor *> w;
     std::vector<int> dev;       // [layer] card of the layer's dense weights and KV
     std::vector<int> edev;      // [layer] card of its routed experts, or ng for the CPU
+    mutable std::vector<std::pair<ggml_tensor *, int>> pins;   // nodes to run on a given card (set after the scheduler's reset)
     std::vector<ggml_tensor *> kv;   // [layer] F16 [kv_lora + rope, rows]: n_ctx rows, a ring of r_swa on SWA layers
     std::vector<ggml_tensor *> itok;  // [layer] F32 [2 * idx_dim, r_tok]: the indexer's value | gate, a ring
     std::vector<ggml_tensor *> ipool; // [layer] F32 [idx_dim, n_ctx / kpool]: the pooled keys
@@ -500,6 +501,22 @@ struct Hy4Engine::Impl {
             }
             if (best < 0) l = 0;
             else { dev = best_dev; edev = best_edev; }
+            // --exl3-cache with --dfly: the drafter needs trunk layers 25-41's caches on the last card, so that card
+            // takes 17 layers and cannot hold their experts whole; its misses then cross its x2 link. The experts of
+            // the first of those layers go to the first card's cache instead (x16), as many as the last card cannot
+            // hold whole; their dense part and caches stay (HY4_DFLY_EXPERTS_LAST=1 keeps the old placement)
+            if (best >= 0 && o.exl3_cache && dmodel && NG > 1 && xl_bytes && !std::getenv("HY4_DFLY_EXPERTS_LAST")) {
+                int64_t used = 0, nlast = 0;
+                for (int64_t k = 0; k < n_trunk; ++k)
+                    if (dev[(size_t) k] == NG - 1) { used += (int64_t) (dense[(size_t) k] + kvb[(size_t) k]); nlast += k >= G.n_dense; }
+                const int64_t room = budget[(size_t) NG - 1] - used - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
+                const int64_t whole = std::max<int64_t>(0, room / (int64_t) xl_bytes);
+                int64_t move = nlast - whole;
+                for (int64_t k = G.n_dense; k < n_trunk && move > 0; ++k)
+                    if (dev[(size_t) k] == NG - 1) { edev[(size_t) k] = 0; --move; }
+                if (o.verbose) std::fprintf(stderr, "hy4: --dfly: the experts of %lld of the last card's %lld layers on card 0\n",
+                                            (long long) (nlast - whole > 0 ? nlast - whole : 0), (long long) nlast);
+            }
         }
         if (l < n_trunk) {
             uint64_t ds = 0, es = 0;
@@ -1348,8 +1365,11 @@ struct Hy4Engine::Impl {
     ggml_tensor * experts(ggml_context * c, ggml_tensor * routed, ggml_tensor * ids, ggml_tensor * wts, const std::string & b) const {
         if (exl3) {
             const int il = layer_of(b + "x");
-            if (void * u = il < 0 ? nullptr : o.exl3_cache ? hy4x::exl3_user_cached(exl3, il) : hy4x::exl3_user(exl3, il))
-                return ggml_ext_moe(c, cont(c, routed), cont(c, ids), cont(c, wts), G.d_latent, hy4x::exl3_fn(), u);
+            if (void * u = il < 0 ? nullptr : o.exl3_cache ? hy4x::exl3_user_cached(exl3, il) : hy4x::exl3_user(exl3, il)) {
+                ggml_tensor * t = ggml_ext_moe(c, cont(c, routed), cont(c, ids), cont(c, wts), G.d_latent, hy4x::exl3_fn(), u);
+                if (edev[(size_t) il] != dev[(size_t) il] && edev[(size_t) il] < ng()) pins.emplace_back(t, edev[(size_t) il]);
+                return t;
+            }
         }
         return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts, o.swiglu_clamp);
     }
@@ -2141,8 +2161,10 @@ struct Hy4Engine::Impl {
         ggml_init_params ip = { meta.size(), meta.data(), true };
         ggml_context * c = ggml_init(ip);
         Inputs in;
+        pins.clear();
         ggml_cgraph * gf = dfly ? build_dfly(c, sh, in) : draft ? build_draft(c, sh, in) : build(c, sh, in, all);
         ggml_backend_sched_reset(sched);
+        for (auto & [t, g] : pins) ggml_backend_sched_set_tensor_backend(sched, t, gpu[(size_t) g]);
         if (!ggml_backend_sched_alloc_graph(sched, gf)) { reader.join(); ggml_free(c); err = "graph allocation failed"; return false; }
 
         std::vector<int32_t> tok((size_t) nt), pos((size_t) nt);
@@ -2457,8 +2479,10 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
         ggml_context * c = ggml_init(ip);
         Impl::Inputs in;
         const int64_t nt = std::min<int64_t>(P.o.n_ubatch, P.n_ctx);
+        P.pins.clear();
         ggml_cgraph * gf = P.build(c, P.shape(P.n_ctx - nt, nt), in);
         P.sched = ggml_backend_sched_new(P.all.data(), nullptr, (int) P.all.size(), GRAPH_NODES, false, true);
+        for (auto & [t, g] : P.pins) ggml_backend_sched_set_tensor_backend(P.sched, t, P.gpu[(size_t) g]);
         bool ok = ggml_backend_sched_reserve(P.sched, gf);
         // what the cards will have left once this step's compute buffers are in. The HIP runtime wants room of its own
         // for the graphs it captures and its cuBLAS workspaces, and when it cannot get it it dies inside
