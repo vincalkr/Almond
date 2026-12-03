@@ -3,7 +3,7 @@
   "args": [
     "--hy4",
     "-m",
-    "models/hy4-maya-s/Hy4-Flash-Maya-S-IQ2_S-00001-of-00002.gguf",
+    "models/hy4-exl3-3.0",
     "--gpus",
     "0,1",
     "-c",
@@ -23,8 +23,6 @@
     "--kv-q8",
     "--ubatch",
     "1024",
-    "--exl3-experts",
-    "models/hy4-exl3-3.0",
     "--exl3-cache",
     "--exl3-prefetch",
     "--exl3-profile",
@@ -36,7 +34,7 @@
     "--draft-auto"
   ],
   "cwd": ".",
-  "tokenizer": "models/hy4-iq2ah/tokenizer",
+  "tokenizer": "models/hy4-exl3-3.0/tokenizer",
   "model_name": "hy4-flash-exl3",
   "log": "local/serve-hy4-exl3-engine.log",
   "port": 8150,

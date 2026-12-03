@@ -71,7 +71,7 @@ desc() {
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4-iq3m-e4)         echo "Hy4-flash IQ3_M-E4 (Xylolabs): experts IQ3_M, Engram IQ4_NL; + MTP 7.5 GB         116 GB";;
         hy4-q4m-e4)          echo "Hy4-flash Q4M-E4 (Xylolabs): experts Q4_K/Q6_K, Engram IQ4_NL; + MTP 7.5 GB     142 GB";;
-        hy4-exl3)            echo "Hy4-flash EXL3 3.0 bpw experts (0xBakeer) + DFly2 drafter; needs hy4                  ~65 GB";;
+        hy4-exl3)            echo "Hy4-flash EXL3 3.0 bpw, the whole model (0xBakeer) + MTP + DFly2 drafter         ~105 GB";;
         inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
         inkling-q8)          echo "Inkling 2 Mini Q8_0 (ggml-org): the KL reference for measurements, no configuration 27.8 GB";;
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
@@ -99,7 +99,7 @@ files() {   # the files that make the item present
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4-iq3m-e4)         echo "$HY4X3_SHARDS";;
         hy4-q4m-e4)          echo "$HY4X_SHARDS";;
-        hy4-exl3)            echo "$HY4E/model.safetensors.index.json"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
+        hy4-exl3)            echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
         inkling)             echo "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"; echo "$INK/tokenizer";;
         inkling-q8)          echo "$INK/Inkling-2-Mini-Q8_0.gguf";;
         inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
@@ -186,10 +186,16 @@ fetch() {
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4-iq3m-e4)         for f in $HY4X3_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X3_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
         hy4-q4m-e4)          for f in $HY4X_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
-        hy4-exl3)            # the pack's routed experts only (Almond takes the rest, Engram included, from Maya-S: item hy4); the
-                             # DFly2 drafter from Tencent's last shard, converted (tools/hy4/dfly_convert.py), the shard then trashed
-                             for f in config.json quantization_config.json model.safetensors.index.json; do get $HY4E_REPO $f "$HY4E/$f"; done
+        hy4-exl3)            # the whole model from the EXL3 pack (Almond builds the trunk from it, linears made Q8_0 at load,
+                             # Engram from its rings), the tokenizer from the pack's own files (tools/hy4/pack_tokenizer.py),
+                             # Tencent's MTP block (hy4side); the DFly2 drafter from Tencent's last shard, converted
+                             # (tools/hy4/dfly_convert.py), the shard then trashed
+                             for f in config.json quantization_config.json model.safetensors.index.json tokenizer.json \
+                                      tokenizer_config.json chat_template.jinja; do get $HY4E_REPO $f "$HY4E/$f"; done
                              for i in 1 2 3 4 5 6 7 8 9; do get $HY4E_REPO model-0000$i-of-00009.safetensors "$HY4E/model-0000$i-of-00009.safetensors"; done
+                             get $HY4M_REPO mtp/Hy4-Flash-mtp-BF16.gguf_file "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"
+                             [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/tokenizer/vocab.json" ] ||
+                                 "$PY" "$R/tools/hy4/pack_tokenizer.py" "$HY4E" "$HY4E"
                              [ -s "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" ] || {
                                  get tencent/Hy4-flash model-00148-of-00148.safetensors "$M/hy4-dfly2/model-00148-of-00148.safetensors"
                                  [ "$DRY_RUN" = 1 ] && return

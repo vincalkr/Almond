@@ -218,3 +218,21 @@ bandwidth: the trellis decode is compute-bound at one token. The Q8_0 linears' `
 token. The wide linears (`nj >= 512`, the pre-Hadamard variant) average 115 us a call, the others 44 us. So
 `--exl3-dense` stays opt-in; the pack alone with its linears made Q8_0 at load (no `--exl3-dense`) decodes at 24.3 tok/s
 (Maya-S trunk 22.7) with KL 0.3282 (Maya-S 0.535).
+
+### The served configuration: the pack alone (2026-12-03)
+
+`local/hy4-exl3-local.json` now runs `-m models/hy4-exl3-3.0` with its linears made Q8_0 at load (no Maya-S, no
+`--exl3-dense`), tokenizer `models/hy4-exl3-3.0/tokenizer` written by `tools/hy4/pack_tokenizer.py` from the pack's
+Hugging Face files (byte for byte the tokenizer `tools/almond_tokenizer.py` extracts from Maya-S's GGUF; the chat
+template is the pack's own). `tools/hy4/serve/serve_hy4.py` reads the special tokens' suffix from the template
+(`:opensource` for Tencent's release, `:6124c78e` for AngelSlim's GGUFs). `local/fetch.sh hy4-exl3` no longer needs
+item `hy4`: the pack, Tencent's MTP block and the DFly2 drafter, 105 GB.
+
+Through the server (factory clocks, `local/hy4-exl3-bench.py`, two starts, `--dfly --draft-auto`, ubatch 1024):
+
+| | decode code | decode prose | prefill 8.5K | KL from Q8_0 (16K) |
+| --- | ---: | ---: | ---: | ---: |
+| pack alone, Q8_0 linears | 33.7 / 34.0 tok/s | 22.5 / 22.4 | 522 tok/s | 0.3282 |
+| Maya-S trunk + EXL3 experts (before) | 35.1 / 35.6 | 23.0 / 23.2 | 515 | 0.321* |
+
+\* Maya-S dense with EXL3 experts, measured earlier in this file; Maya-S alone 0.535.
