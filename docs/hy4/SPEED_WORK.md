@@ -831,3 +831,20 @@ agreement not at all, no size better across the board: a different step size giv
 and this 2-bit model is that sensitive to rounding (kernel fusion off alone moved its ppl 34.69 -> 35.20, table above).
 Compare runs at one ubatch; the ppl differences between quantizations or options here are only meaningful beyond about
 2%, or as KL against a reference.
+
+### Pipelining the prompt steps, second try: the host is the blocker (2026-12-03)
+
+`local/hy4-pf-pipeline-tried.patch` applied again, Maya-S, `--ppl` 16,384 at 8,192, steps of 1,024, cards at factory
+settings:
+
+| | without | `--pf-pipeline` |
+| --- | ---: | ---: |
+| RAM layers' experts offloaded to card 0 (default) | 35.0 s, ppl 40.3826 | 36.4 s, ppl 40.3826 |
+| RAM layers' experts on the CPU (`GGML_OP_OFFLOAD_MIN_BATCH=1000000`) | 41.4 s, ppl 40.3537 | 42.5 s |
+
+`HY4_STEP_STATS` with the pipeline: 34.2 s of the 42.0 inside `ggml_backend_sched_graph_compute_async` - the host does
+not return before the step ends. The five layers whose experts are in RAM (37-41) are the last of the step: on the CPU
+the host computes them inside the call; offloaded, the host copies their weights after a wait on card 0. Either way the
+host is busy to the end of each step, so the next step cannot be launched early. A pipeline would need those layers among
+card 0's (the start of the step), which the placement refuses on purpose (decode 13.6-14.7 tok/s with RAM layers on
+card 0 against 16.0-17.1, 2026-11-19), and card 1 has no room to hold its own 20 layers' experts whole. Reverted again.
