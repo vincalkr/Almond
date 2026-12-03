@@ -206,3 +206,8 @@ memory access with `--dfly`; each node is now pinned to its layer's card).
 
 Rounds take 127-160 ms against 72-97 ms on the Maya-S runs (engine log, same prompts), with similar acceptance: the 430 dense linears as separate custom-op nodes cost more than
 their Q8_0 matrices at decode. Not the default; the configuration stays on the Maya-S trunk.
+
+Decode alone (`--prompt-ids` 69 tokens, `-n 128`, no drafter, same flags): pack with Q8_0 linears 24.3 tok/s, Maya-S
+trunk 22.7, `--exl3-dense` 11.7. Each dense node had its own two dummy inputs (860 host copies a step); one pair per
+card and token count: 16.9 tok/s. A kernel trace of the `--exl3-dense` decode shows about 760 fp32 hipBLAS GEMMs a
+token that the Q8_0 run does not have: the next thing to find.

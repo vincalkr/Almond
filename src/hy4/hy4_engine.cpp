@@ -74,6 +74,7 @@ struct Hy4Engine::Impl {
     std::vector<int> edev;      // [layer] card of its routed experts, or ng for the CPU
     mutable std::vector<std::pair<ggml_tensor *, int>> pins;
     std::map<std::string, void *> dense_lin;                      // --exl3-dense: name -> its ggml_ext_moe user
+    mutable std::map<std::pair<ggml_context *, int64_t>, std::pair<ggml_tensor *, ggml_tensor *>> ext_shared;
     mutable std::vector<std::pair<ggml_tensor *, ggml_tensor *>> ext_ones;   // the dense ops' constant ids (0) / weights (1)
 
     /// x [n_in, ...] times the weight `name`: from its EXL3 trellis when --exl3-dense keeps it there, else ggml_mul_mat
@@ -82,9 +83,16 @@ struct Hy4Engine::Impl {
         if (it == dense_lin.end()) return ggml_mul_mat(c, W(name), x);
         const hy4p::PackLinear * l = hy4p::pack_linear(pack, name);
         const int64_t n_in = x->ne[0], nt = ggml_nelements(x) / n_in;
-        ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1, nt);  ggml_set_input(ids);
-        ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, nt);  ggml_set_input(w);
-        ext_ones.emplace_back(ids, w);
+        // the ids / weights the op does not read: one pair per card and token count, not one per linear (each input
+        // is a host copy at every step)
+        const int card = l->layer >= 0 && l->layer < (int) dev.size() ? dev[(size_t) l->layer] : 0;
+        auto & pr = ext_shared[std::make_pair(c, nt * 16 + card)];
+        if (!pr.first) {
+            pr.first = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1, nt);  ggml_set_input(pr.first);
+            pr.second = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, nt);  ggml_set_input(pr.second);
+            ext_ones.emplace_back(pr.first, pr.second);
+        }
+        ggml_tensor * ids = pr.first, * w = pr.second;
         ggml_tensor * y = ggml_ext_moe(c, ggml_cont(c, ggml_reshape_2d(c, x, n_in, nt)), ids, w, l->out, hy4x::exl3_dense_fn(), it->second);
         // the trellis lives on its layer's card: the node runs there whatever card its input comes from
         if (l->layer >= 0 && l->layer < (int) dev.size()) pins.emplace_back(y, dev[(size_t) l->layer]);
@@ -2228,7 +2236,7 @@ struct Hy4Engine::Impl {
         ggml_context * c = ggml_init(ip);
         Inputs in;
         pins.clear();
-        ext_ones.clear();
+        ext_ones.clear(); ext_shared.clear();
         ggml_cgraph * gf = dfly ? build_dfly(c, sh, in) : draft ? build_draft(c, sh, in) : build(c, sh, in, all);
         ggml_backend_sched_reset(sched);
         for (auto & [t, g] : pins) ggml_backend_sched_set_tensor_backend(sched, t, gpu[(size_t) g]);
@@ -2566,7 +2574,7 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
         Impl::Inputs in;
         const int64_t nt = std::min<int64_t>(P.o.n_ubatch, P.n_ctx);
         P.pins.clear();
-        P.ext_ones.clear();
+        P.ext_ones.clear(); P.ext_shared.clear();
         ggml_cgraph * gf = P.build(c, P.shape(P.n_ctx - nt, nt), in);
         P.sched = ggml_backend_sched_new(P.all.data(), nullptr, (int) P.all.size(), GRAPH_NODES, false, true);
         for (auto & [t, g] : P.pins) ggml_backend_sched_set_tensor_backend(P.sched, t, P.gpu[(size_t) g]);
