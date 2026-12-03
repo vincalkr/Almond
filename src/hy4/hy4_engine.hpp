@@ -114,6 +114,7 @@ public:
 
     int64_t n_past() const;
     int64_t n_ctx() const;
+    int64_t n_ubatch() const;      ///< the prompt step size in use (load may have halved --ubatch to fit)
     const Hy4Geometry & geometry() const;
     const std::vector<int64_t> & history() const;   ///< the tokens in the cache, in order
 

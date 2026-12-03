@@ -2703,6 +2703,7 @@ bool Hy4Engine::draft_chain(int64_t token, int n, std::vector<int64_t> & out, st
 
 int64_t Hy4Engine::n_past() const { return p_->n_past; }
 int64_t Hy4Engine::n_ctx() const { return p_->n_ctx; }
+int64_t Hy4Engine::n_ubatch() const { return p_->o.n_ubatch; }
 const Hy4Geometry & Hy4Engine::geometry() const { return p_->G; }
 const std::vector<int64_t> & Hy4Engine::history() const { return p_->hist; }
 

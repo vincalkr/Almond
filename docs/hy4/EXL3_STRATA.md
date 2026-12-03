@@ -435,3 +435,26 @@ Server, 32K, MTP, one run each, tok/s:
 The prefetch buffers cost card 0 twenty resident experts a layer: decode 1.5-2% lower. Not measured: contexts other than
 32K, the one-card placement. Next steps of the plan: the two cards on consecutive prompt steps (nothing in a prompt step
 waits on the host now but the routes' read-back per layer), and prompt steps of 2,048 tokens.
+
+### Step 3 (prompt steps of 2,048) and the server's prompt pieces (2026-12-03)
+
+`--ppl` 16,384 at 8,192 with `--exl3-cache --exl3-prefetch` and `--ppl-ref q8-8192.bin` (the KL itself adds time to
+both rows): `--ubatch 1024` 46.7 s, KL from Q8_0 0.3208, top-1 81.76%; `--ubatch 2048` 36.5 s (-22%), KL 0.3108, top-1
+81.62% (card 0 keeps 1.33 GiB free; no lending needed). Through the server the 2,048 steps did not show (374.5 tok/s
+against 384.9): **`hy4_serve.cpp` fed every prompt to the engine in fixed pieces of 512 tokens** (one PP progress line
+each), so every server prefill measured on Hy4 so far, Maya-S's included, ran as 512-token steps whatever `--ubatch`
+said. The pieces now follow the engine's step (`Hy4Engine::n_ubatch()`, at least 512).
+
+Server, 32K, MTP, prefill ~8.5K tokens / decode code / prose, tok/s (two runs where two values):
+
+| | pieces of 512 (before) | pieces of `--ubatch` |
+| --- | ---: | ---: |
+| Maya-S, `--ubatch 1024` (the configuration of record's flags) | 403-407 / 31.1-31.3 / 26.2-26.9 | 404.5 / 30.3 / 26.2 |
+| `--exl3-cache --exl3-prefetch`, `--ubatch 1024` | 384.9 / 28.2 / 24.3 | **513.4 / 518.5** / 24.2-27.0 / 24.6-24.9 |
+| `--exl3-cache --exl3-prefetch`, `--ubatch 2048` | 374.5 / 27.4 / 24.3 | 432.3 / 499.6 / 27.6 / 24.2-24.5 |
+
+Maya-S's prefill does not change (its steps cost in proportion to their tokens); the EXL3 cache's does, since each step
+copies every non-resident expert once whatever its size: +34% at 1,024. Steps of 2,048 are not faster through the server
+(longer attention at 32K, the first layer of each step not prefetched) and vary more, so 1,024 stays. With steps 1 and
+3, `--exl3-cache`'s server prefill went from 286.6 to about 515 tok/s (1.8x), against Maya-S's 404 and the fork's
+1,177-1,187; the first decode request after start is slower (24.2 on code once).

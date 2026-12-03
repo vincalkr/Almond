@@ -281,7 +281,9 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         std::vector<float> lg;
         std::string err;
         bool ok = true, cancelled = false;
-        const int64_t chunk = 512;
+        // the prompt in pieces of the engine's step (at least 512), each followed by its PP progress line: a fixed
+        // 512 made every --ubatch above it run as 512-token steps through the server (2026-12-03)
+        const int64_t chunk = std::max<int64_t>(512, eng.n_ubatch());
         for (size_t at = keep; at < ids.size();) {
             const size_t n = std::min<size_t>((size_t) chunk, ids.size() - at);
             if (!eng.decode(ids.data() + at, (int64_t) n, lg, err, rows.empty() ? nullptr : rows.data() + at,
