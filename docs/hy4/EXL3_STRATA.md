@@ -361,3 +361,19 @@ With the copies overlapped and no faster, the rest of the gap is not the experts
 same host-side and non-expert time Maya-S has. The EXL3 experts add about 12 s to Maya-S's 35.5 here (card 0's copies
 and the WMMA kernels). Bringing the prefill to the fork's is then a matter of Almond's Hy4 prompt path as a whole
 (attention, the indexer, the work on the host between ops), for every quantization, not of `--exl3-cache`.
+
+### Two more prefill levers tried, neither kept (2026-12-03, cards at factory settings)
+
+`--ppl` 16,384 at 8,192, steps of 1,024 (the flags of the table above):
+
+| change | Maya-S | `--exl3-cache` |
+| --- | --- | --- |
+| none | 35.4 s, ppl 40.3826, KL from Q8_0 0.5354, top-1 75.20% | 47.3 s, ppl 43.3073 |
+| the 576 / 512 MLA attention on ggml's RDNA3 WMMA kernel (its selection and its device-code guard opened to 576) | 34.4 s, ppl 38.5070, KL 0.5503, top-1 74.98% | |
+| the cache's copies through SDMA instead of blit kernels (the loader's `HSA_ENABLE_SDMA=0` check bypassed) | | 45.2-45.5 s, ppl 43.3073 (two runs) |
+
+The WMMA attention is 3% faster and further from the Q8_0; with `--gather-attn` the attention is a small part of a
+prompt step. The SDMA copies are exact now (the stale reads that made the loader require blit copies were measured with
+the undervolt and overclock on) but only 4% faster: card 0's copies are no longer what limits the prefill. Both reverted.
+The gap to the fork (905-1,169 tok/s) stays Almond's Hy4 prompt path as a whole: Maya-S alone takes 35 s here, with
+one card busy at a time.
