@@ -28,7 +28,7 @@
     "--exl3-cache",
     "--exl3-prefetch",
     "--exl3-profile",
-    "local/hy4-expert-profile-strata.txt",
+    "local/hy4-expert-profile.txt",
     "--dfly",
     "models/hy4-dfly2/hy4-dfly2-bf16.gguf",
     "--mtp-n",

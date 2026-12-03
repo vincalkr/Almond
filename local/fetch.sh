@@ -71,7 +71,7 @@ desc() {
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4-iq3m-e4)         echo "Hy4-flash IQ3_M-E4 (Xylolabs): experts IQ3_M, Engram IQ4_NL; + MTP 7.5 GB         116 GB";;
         hy4-q4m-e4)          echo "Hy4-flash Q4M-E4 (Xylolabs): experts Q4_K/Q6_K, Engram IQ4_NL; + MTP 7.5 GB     142 GB";;
-        hy4-exl3)            echo "Hy4-flash EXL3 3.0 bpw experts (0xBakeer) + DFly2 drafter; needs hy4, a Strata build  ~65 GB";;
+        hy4-exl3)            echo "Hy4-flash EXL3 3.0 bpw experts (0xBakeer) + DFly2 drafter; needs hy4                  ~65 GB";;
         inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
         inkling-q8)          echo "Inkling 2 Mini Q8_0 (ggml-org): the KL reference for measurements, no configuration 27.8 GB";;
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;

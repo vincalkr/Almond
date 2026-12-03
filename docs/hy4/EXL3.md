@@ -181,7 +181,8 @@ else (attention, shared expert, routing, Engram, MTP, the layers whose experts a
 - `src/hy4/hy4_exl3.cu`: the routes come to the host, x goes to F16, then up to 64 routes (decode, MTP verify) go
   through Strata's `exl3_moe_rows_indexed` in one call and a weighted sum; more (a prompt step) are grouped by expert
   through `exl3_moe_group_wmma` (or `exl3_moe_group_gemm`) and added into their tokens. One workspace per card.
-- Built only with `cmake -DALMOND_STRATA_DIR=<the fork>` (its `build-hy4-exl3-hip/libstrata_hy4_grouped.a`, hipBLAS,
+- Built with `-DALMOND_EXL3=ON` (the default since 2026-12-03: the EXL3 code is in `src/exl3`; until then an external
+  checkout of the fork and its built library, hipBLAS,
   rocBLAS); without it the option says so. The placement charges each layer the pack's expert bytes (1.36 GB a layer,
   against Maya-S's), so fewer layers' experts fit: 25 of 41 MoE layers at 2,048 context with `--reserve-mib 3000`.
 
@@ -283,7 +284,7 @@ does, instead of the layers that fit whole:
   opens shards lazily and is not thread-safe).
 - **Resident slots**: on each layer's card, what is left after the weights and the reserve (+512 MiB) is shared
   equally by its layers; the initial experts are the most-used by a usage profile (the fork's
-  `data/hy4-expert-profile.txt`, copied to `local/hy4-expert-profile-strata.txt`).
+  `data/hy4-expert-profile.txt`, copied to `local/hy4-expert-profile.txt`).
 - **Placement**: card 1 (PCIe x2, 3.3 GB/s) takes only as many layers as it holds whole (13 at 32K), so it never copies
   an expert; card 0 the other 28 (243 resident a layer). With the first equal split (21 / 20 layers, 342 / 360
   resident) card 1's copies cost 1.5 ms a step and decode fell to 7-13 tok/s.
@@ -310,7 +311,7 @@ Measured, two cards, 32K, through the server (`local/hy4-exl3-mix-bench.sh`), an
 So the whole-pack engine is faster than the fork on prose and without a drafter, and has the pack's quality (the KL
 from Q8_0 0.265 here, 0.240 for the fork's own run with a cruder top-64 estimate); what the fork still does better is
 code with DFly2 and prefill. Maya-S stays faster on decode and prefill and its quality is the lowest; the default is
-unchanged (Maya-S), `--exl3-cache` is opt-in and needs a build with `ALMOND_STRATA_DIR`. Not yet measured: the KL of the
+unchanged (Maya-S), `--exl3-cache` is opt-in and needs a build with `ALMOND_EXL3` (the default). Not yet measured: the KL of the
 decode path itself (the `--ppl` rows go through the prompt path; the decode chain gives the same greedy text as the
 masked path in the first 60 bytes and byte-identical text with and without adaptation).
 
@@ -382,7 +383,7 @@ one card busy at a time.
 
 The fork at `89b9943` ("EXL3 2026.12.01": automatic PCIe BAR1 P2P, Hy4 speedups) built in a worktree of its own
 (`strata-exl3-1201`, with the local HY4_PPL_CTX measurement commits on top), the cards at factory voltage and clocks,
-the same server measurement as the 2026-11-30 table (`local/hy4-strata-remeasure.sh` for Strata; Almond's Maya-S
+the same server measurement as the 2026-11-30 table (`local/hy4-exl3-ref-remeasure.sh` for Strata; Almond's Maya-S
 through `serve_hy4.py` with the same two configurations), two runs each, tok/s:
 
 | server, 32K | Maya-S (Almond) | EXL3 3.08 bpw (Strata 2026-12-01) |

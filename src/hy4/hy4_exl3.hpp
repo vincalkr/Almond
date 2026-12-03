@@ -1,6 +1,6 @@
-// src/hy4/hy4_exl3.hpp - Hy4-flash routed experts from an EXL3 pack (0xBakeer's exllamav3 3.0 bpw), run by the Strata
-// fork's EXL3 kernels through ggml_ext_moe (--exl3-experts, opt-in; docs/hy4/EXL3_STRATA.md). Built only when CMake is
-// given ALMOND_STRATA_DIR (the fork's sources and its built libstrata_hy4_grouped.a); otherwise open() says so.
+// src/hy4/hy4_exl3.hpp - Hy4-flash routed experts from an EXL3 pack (0xBakeer's exllamav3 3.0 bpw), run by the EXL3
+// kernels in src/exl3 through ggml_ext_moe (--exl3-experts, opt-in; docs/hy4/EXL3.md). Built with ALMOND_EXL3 (the
+// default); without it open() says so.
 #pragma once
 
 #include "ggml.h"

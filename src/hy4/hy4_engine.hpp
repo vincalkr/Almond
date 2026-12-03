@@ -37,7 +37,7 @@ struct Hy4EngineOptions {
     std::string exl3_experts;
     bool exl3_prefetch = false;    ///< --exl3-prefetch: with --exl3-cache, a prompt step copies the next layer's non-resident experts while the current one computes
     bool exl3_cache = false;       ///< --exl3-cache: every MoE layer from the pack, the most-used experts resident per card, the rest from pinned RAM
-    std::string exl3_profile;      ///< --exl3-profile: the usage profile that ranks them (Strata's data/hy4-expert-profile.txt format)      ///< routed experts of the layers on the cards from this EXL3 pack (--exl3-experts, Strata kernels)
+    std::string exl3_profile;      ///< --exl3-profile: the usage profile that ranks them (local/hy4-expert-profile.txt's format: a header, then 512 counts a MoE layer)      ///< routed experts of the layers on the cards from this EXL3 pack (--exl3-experts, the EXL3 kernels in src/exl3)
     double ram_experts_gib = 0;    ///< up to this many GiB of the CPU's expert weights copied into RAM with O_DIRECT reads (--ram-experts-gib), the rest read through the mapping
     double expert_readahead_gib = 0; ///< ask the kernel to read this many GiB of mapped CPU experts ahead of the one being copied (--expert-readahead-gib)
     bool pin_experts = false;      ///< the CPU's mapped weights registered as pinned memory (--pin-experts)

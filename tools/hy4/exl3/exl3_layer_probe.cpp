@@ -1,6 +1,6 @@
-// tools/hy4/exl3/exl3_layer_probe.cpp - one Hy4-flash MoE layer's routed experts, EXL3 (Strata's kernels) against
+// tools/hy4/exl3/exl3_layer_probe.cpp - one Hy4-flash MoE layer's routed experts, EXL3 (src/exl3's kernels) against
 // GGUF quantizations: the same token through the same k experts, error from a reference GGUF (the Q8_0), and the
-// EXL3 kernel's time for one token. A measurement step for running EXL3 experts inside Almond (docs/hy4/EXL3_STRATA.md).
+// EXL3 kernel's time for one token. A measurement step for running EXL3 experts inside Almond (docs/hy4/EXL3.md).
 //
 //   exl3_layer_probe EXL3_DIR LAYER REF.gguf OTHER.gguf [TRIALS]
 //
@@ -8,8 +8,8 @@
 // distribution is not), the k = 16 experts and their weights drawn at random. Errors are relative L2 against the
 // reference's output, computed in float on the CPU from each file's dequantized rows.
 #include "almond/artifact/gguf_reader.hpp"
-#include "strata/artifact/exl3_model.hpp"
-#include "strata/kernels/exl3.hpp"
+#include "almond/exl3/artifact/exl3_model.hpp"
+#include "almond/exl3/kernels/exl3.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -24,12 +24,12 @@
 #include <string>
 #include <vector>
 
-using strata::kernels::Exl3Mat;
+using almond::exl3::kernels::Exl3Mat;
 
 static void die(const char * m) { std::fprintf(stderr, "exl3_layer_probe: %s\n", m); std::exit(1); }
 #define HC(x) do { if ((x) != hipSuccess) die(#x); } while (0)
 
-static Exl3Mat upload(const strata::Exl3Linear & L) {
+static Exl3Mat upload(const almond::exl3::Exl3Linear & L) {
     auto put = [](size_t n, const void * src) { void * p = nullptr; HC(hipMalloc(&p, n)); HC(hipMemcpy(p, src, n, hipMemcpyHostToDevice)); return p; };
     Exl3Mat M;
     M.trellis = (const uint16_t *) put((size_t) L.ki * L.nj * L.words() * 2, L.trellis);
@@ -98,7 +98,7 @@ int main(int argc, char ** argv) {
     ggml_cpu_init();
     auto ref = almond::GgufModel::open(argv[3]);
     auto oth = almond::GgufModel::open(argv[4]);
-    strata::Exl3Model em(dir);
+    almond::exl3::Exl3Model em(dir);
     std::mt19937 rng(1234 + layer);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::uniform_int_distribution<int> ue(0, NE - 1);
@@ -131,7 +131,7 @@ int main(int argc, char ** argv) {
     std::printf("layer %d: EXL3 experts %d -> %d -> %d, bits gate %d up %d down %d, k %d, %d trials\n", layer, n_in, n_ff,
                 n_out, G[(size_t) tid[0][0]].bits, U[(size_t) tid[0][0]].bits, D[(size_t) tid[0][0]].bits, K, trials);
 
-    strata::kernels::Exl3MoeWorkspace ws;
+    almond::exl3::kernels::Exl3MoeWorkspace ws;
     ws.reserve(K, n_in, n_ff, n_out);
     uint16_t * dx = nullptr, * dout = nullptr;
     float * dw = nullptr;
@@ -149,11 +149,11 @@ int main(int argc, char ** argv) {
         for (int e : tid[(size_t) t]) { g.push_back(G[(size_t) e]); u.push_back(U[(size_t) e]); d.push_back(D[(size_t) e]); }
         HC(hipMemcpy(dw, tw[(size_t) t].data(), K * 4, hipMemcpyHostToDevice));
         // host weights: exl3_moe_ffn takes `weights` as a host array (see Exl3ExpertStore::run)
-        strata::kernels::exl3_moe_ffn(g.data(), u.data(), d.data(), tw[(size_t) t].data(), K, dx, dout, st, &ws);
+        almond::exl3::kernels::exl3_moe_ffn(g.data(), u.data(), d.data(), tw[(size_t) t].data(), K, dx, dout, st, &ws);
         HC(hipStreamSynchronize(st));
         const int R = 50;
         auto t0 = std::chrono::steady_clock::now();
-        for (int r = 0; r < R; ++r) strata::kernels::exl3_moe_ffn(g.data(), u.data(), d.data(), tw[(size_t) t].data(), K, dx, dout, st, &ws);
+        for (int r = 0; r < R; ++r) almond::exl3::kernels::exl3_moe_ffn(g.data(), u.data(), d.data(), tw[(size_t) t].data(), K, dx, dout, st, &ws);
         HC(hipStreamSynchronize(st));
         us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / R;
         std::vector<__half> oh((size_t) n_out);

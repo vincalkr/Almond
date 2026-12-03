@@ -806,7 +806,7 @@ MCLK 1,300 MHz). With the clocks back at the factory values (2,500 / 1,250 MHz):
 | at factory voltage and clocks | runs |
 | --- | --- |
 | Maya-S, `--ppl` 16,384 at 2,048, `HSA_ENABLE_SDMA=0` | 34.6852 on 10 of 10 (every chunk the same) |
-| `--exl3-cache`, `--ppl` 16,384 at 8,192 (the EXL3_STRATA.md command) | 43.3073 on 4 of 4 |
+| `--exl3-cache`, `--ppl` 16,384 at 8,192 (the EXL3.md command) | 43.3073 on 4 of 4 |
 
 So the NaN was the overclock too (blit copies load the cards differently from SDMA): no engine change. Hy4 needs the
 cards at their factory settings for exact and NaN-free runs; earlier `--exl3-cache` ppl spread (43.27-43.34) and its
@@ -815,7 +815,7 @@ occasional NaN were this.
 ### Hy4 ppl and the ubatch size (2026-12-03)
 
 Maya-S, `--ppl` 16,384 at 2,048 (`--gpus 0,1 -t 12 --engram-place auto`), cards at factory settings; KL against the
-clamped Q8_0 reference (`q8c-2048.bin`, EXL3_STRATA.md):
+clamped Q8_0 reference (`q8c-2048.bin`, EXL3.md):
 
 | `--ubatch` | ppl | KL from Q8_0 | top-1 agreement |
 | ---: | ---: | ---: | ---: |

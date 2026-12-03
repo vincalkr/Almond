@@ -1,5 +1,5 @@
-// tools/hy4/exl3/exl3_pack_check.cpp - phase A's first check (docs/hy4/EXL3_NATIVE_PLAN.md): every weight the Strata
-// fork's pack reader (strata::hy4x::Checkpoint, MIT) gives a trunk layer, against the same tensor of a reference GGUF
+// tools/hy4/exl3/exl3_pack_check.cpp - phase A's first check (docs/hy4/EXL3_NATIVE_PLAN.md): every weight the pack
+// reader (src/exl3/hy4/pack_reader.hpp) gives a trunk layer, against the same tensor of a reference GGUF
 // (the Q8_0), on the CPU: the EXL3 linears reconstructed to fp16, the unquantized ones as stored. Prints, per tensor,
 // the GGUF name it maps to, the shapes and the relative L2 error from the reference.
 //
@@ -8,8 +8,8 @@
 //       pack's ring (decode_ring) against the same rows of the GGUF's FP8 table; GEOM.txt holds the GGUF's
 //       ple.head_offsets and ple.head_vocab_sizes, one line each
 #include "almond/artifact/gguf_reader.hpp"
-#include "hy4_exl3.hpp"
-#include "../../../src/hy4/hy4_engram.hpp"   // Almond's FP8 decode (the path keeps the fork's hy4_exl3.hpp first)
+#include "../../../src/exl3/hy4/pack_reader.hpp"
+#include "../../../src/hy4/hy4_engram.hpp"   // Almond's FP8 decode (Almond's)
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -23,8 +23,8 @@
 #include <string>
 #include <vector>
 
-namespace S = strata::hy4;
-namespace X = strata::hy4x;
+namespace S = almond::exl3::hy4;
+namespace X = almond::exl3::hy4x;
 
 static float h2f(uint16_t h) { return ggml_fp16_to_fp32(h); }
 static float b2f(uint16_t b) { uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; }

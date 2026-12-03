@@ -4,6 +4,7 @@
 
 #include "hy4_attn.hpp"
 #include "hy4_engram.hpp"
+#include "hy4_pack.hpp"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <map>
 #include <thread>
+#include <sys/stat.h>
 #include <tuple>
 #include <condition_variable>
 #include <mutex>
@@ -290,6 +292,7 @@ struct Hy4Engine::Impl {
     std::vector<uint8_t> meta;
 
     ~Impl() {
+        hy4p::pack_close(pack);   // the image's mapping (in model) outlives the descriptor; nothing reads it after this
         if (route_stats && !route_count.empty()) {
             if (std::FILE * f = std::fopen(route_stats, "w")) {
                 for (size_t l = 0; l < route_count.size(); ++l) {
@@ -1893,6 +1896,8 @@ struct Hy4Engine::Impl {
     uint64_t eng_rb = 0;      // bytes of one row
     ggml_to_float_t eng_tofl = nullptr;   // the ggml type's dequantizer (nullptr for F8_E4M3)
     uint8_t * eng_ram = nullptr;   // the whole table in RAM (--engram ram, or auto when it fits)
+    hy4p::Pack * pack = nullptr;   // -m DIR: the EXL3 pack (the trunk image, the Engram rings)
+    float ring_scale = 1.0f;       // HY4_ENGRAM_RING_SCALE: the rings' rows times this (docs/hy4/EXL3_NATIVE_PLAN.md)
     size_t eng_ram_bytes = 0;
 
     static uint64_t mem_available() {
@@ -1974,6 +1979,11 @@ struct Hy4Engine::Impl {
     }
 
     bool open_engram(std::string & err) {
+        if (pack) {          // the pack's rings, mapped by its reader; rows decoded on the host as they are read
+            if (const char * sc = std::getenv("HY4_ENGRAM_RING_SCALE")) ring_scale = std::strtof(sc, nullptr);
+            if (o.verbose) std::fprintf(stderr, "hy4: Engram rows from the pack's rings (scale %g)\n", ring_scale);
+            return true;
+        }
         size_t which = 0;
         const TensorInfo * tt = model->find("per_layer_token_embd.weight", &which);
         if (!tt) { err = "no Engram table"; return false; }
@@ -2034,6 +2044,7 @@ struct Hy4Engine::Impl {
 
     /// Reads row `id` (dim bytes) into `out` as floats.
     bool read_row(int64_t id, int64_t dim, float * out, uint8_t * blk) {
+        if (pack) return hy4p::pack_engram_row(pack, (uint64_t) id, out, (int) dim, ring_scale);
         auto decode_row = [&](const uint8_t * r) {
             if (eng_tofl) eng_tofl(r, out, dim);
             else for (int64_t j = 0; j < dim; ++j) out[j] = hy4_f8_e4m3_to_float(r[j]);
@@ -2370,7 +2381,19 @@ Hy4Engine::~Hy4Engine() = default;
 bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::string & err) {
     Impl & P = *p_;
     P.o = o;
-    try { P.model = std::make_unique<GgufModel>(GgufModel::open(gguf)); }
+    std::string path = gguf;
+    {   // -m DIR: Hy4-flash from the EXL3 pack directory (docs/hy4/EXL3_NATIVE_PLAN.md, phase A), the metadata from the
+        // MTP block's GGUF (--mtp-from), the routed experts from the same directory
+        struct stat st{};
+        if (::stat(gguf.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (o.mtp_from.empty()) { err = "-m DIR (an EXL3 pack) needs --mtp-from: the model's metadata come from it"; return false; }
+            P.pack = hy4p::pack_open(gguf, o.mtp_from, o.verbose, err);
+            if (!P.pack) return false;
+            path = hy4p::pack_gguf_path(P.pack);
+            if (P.o.exl3_experts.empty()) P.o.exl3_experts = gguf;
+        }
+    }
+    try { P.model = std::make_unique<GgufModel>(GgufModel::open(path)); }
     catch (const std::exception & e) { err = e.what(); return false; }
     if (!(err = hy4_read_geometry(*P.model, P.G)).empty()) return false;
     P.L = hy4_engram_layout(P.G);

@@ -1,7 +1,7 @@
 # Hy4-flash from the EXL3 pack alone: plan (2026-12-03)
 
 Today `--exl3-experts` takes only the routed experts from 0xBakeer's EXL3 3.08 bpw pack and everything else from
-Maya-S's GGUF (EXL3_STRATA.md). The goal: Almond runs Hy4-flash from the pack directory alone, as the Strata fork does,
+Maya-S's GGUF (EXL3.md). The goal: Almond runs Hy4-flash from the pack directory alone, as the Strata fork does,
 so `local/fetch.sh` downloads only the pack (plus, for MTP, the one block the pack lacks).
 
 ## What the pack holds (inventory, 2026-12-03)
@@ -31,7 +31,7 @@ checked against the split GGUF of the same model. That reader is what Almond wou
 ## Phases
 
 **A. Load the pack (no Maya-S), dense weights reconstructed.** `--hy4 -m DIR` with a directory opens the pack through
-Strata's `Checkpoint` (built with `ALMOND_STRATA_DIR` as `--exl3-experts` is); the trunk's non-expert linears are
+the pack reader `Checkpoint` (src/exl3/hy4/pack_reader.cpp); the trunk's non-expert linears are
 reconstructed to fp16 at load and kept as Q8_0 on the cards (as `--dense-q8` keeps Maya-S's), the small tensors as F32,
 `embed_tokens` as it is; the Engram reader gathers ring rows through `decode_ring` on the host (RAM or SSD, as now); the
 tokenizer and chat template from the pack. The graph does not change. Cost: Q8_0's error on top of the 5-bit EXL3
@@ -58,8 +58,8 @@ Every phase opt-in; `local/hy4-exl3-local.json` and the `hy4-exl3` fetch item mo
 
 ### Step 1-2 done (2026-12-03, CPU only)
 
-`tools/hy4/exl3/exl3_pack_check.cpp` (built by hand, as the layer probe: g++ with `-DSTRATA_HY4_EXL3=1`, the fork's
-`src/program/hy4_exl3.cpp` and `libstrata_hy4_exl3cpu.a`, ggml's CPU library) opens the pack with the fork's
+`tools/hy4/exl3/exl3_pack_check.cpp` (built by hand, as the layer probe; today against `src/exl3/hy4/pack_reader.cpp` and
+`libalmond_exl3_cpu.a`, ggml's CPU library) opens the pack with the fork's
 `Checkpoint`, loads layers 0, 1, 2, 11, 41 and the head, and compares every weight the reader gives with the same tensor
 of the Q8_0 GGUF: 173 tensors, every name and shape matching the graph's (the reader's `dense` is a MoE layer's shared
 expert). Relative L2 from the Q8_0, by kind:
@@ -102,3 +102,26 @@ it is against the ring rescaled to the FP8 rows' RMS, by KL from the Q8_0.
   SSD as `--engram-place` says) instead of FP8 rows.
 - Tokenizer and chat template: from the pack's `tokenizer.json` / `chat_template.jinja` (the server's tokenizer folder).
 - MTP: the separate block (`models/hy4-mtp`) as now; DFly2: Tencent's converted GGUF as now (phase C moves both).
+
+
+## The EXL3 code inside Almond (2026-12-03)
+
+The fork's code Almond uses is now part of the tree, under Almond's names: `include/almond/exl3/` (the EXL3 model and
+safetensors readers, the CPU decode, the GPU kernels' header, the HIP shim) and `src/exl3/` (`gpu/exl3.cu`,
+`cpu/exl3.cpp`, `cpu/exl3_moe.cpp`, `hy4/pack_reader.cpp` and its headers), 22 files, namespace `almond::exl3`, macros
+and environment variables `ALMOND_EXL3_*`; `src/exl3/LICENSE` keeps the original MIT notice, as the license requires.
+CMake builds them with `ALMOND_EXL3` (ON by default: libraries `almond_exl3_gpu`, `almond_exl3_cpu`, `hy4_pack`);
+`ALMOND_STRATA_DIR` and the external checkout are gone. The engine binary has no reference to the external tree.
+
+## Phase A: the loader, written (2026-12-03, CPU-checked)
+
+`src/hy4/hy4_pack.{hpp,cpp}`: `--hy4 -m DIR` with a pack directory (and `--mtp-from` for the model's metadata) builds the
+trunk image in a memfd and the engine opens it as a GGUF; the routed experts default to the same directory
+(`--exl3-experts`), the Engram rows come from the rings (`HY4_ENGRAM_RING_SCALE` multiplies them; 1 by default). The
+image takes the MTP file's metadata minus its block (block_count 42, nextn 0, per-layer arrays cut), the pack's token
+map, chat template and BOS id.
+
+`tools/hy4/exl3/pack_image_check.cpp` (CPU): builds the image (1,256 trunk tensors, 8.00 GiB, 181-192 s), reads its
+geometry as the engine does and compares it with the Q8_0's: 42 layers, the same token map (0 entries differ), and all
+1,256 tensors present with the reference's names and shapes, none extra; values within Q8_0-of-EXL3 error except the
+12 indexer query projections (3-bit EXL3, 0.15-0.17 as measured above). Not run on the cards yet.

@@ -1,4 +1,4 @@
-// src/hy4/hy4_exl3.cu - Hy4-flash routed experts from an EXL3 pack through the Strata fork's kernels (see the header).
+// src/hy4/hy4_exl3.cu - Hy4-flash routed experts from an EXL3 pack through the EXL3 kernels in src/exl3 (see the header).
 //
 // One call per MoE layer and step (ggml_ext_moe, on the layer's card and stream): the routes come to the host (the
 // EXL3 entries take host descriptors in route order), x goes to F16, then
@@ -11,8 +11,8 @@
 
 #if defined(ALMOND_HY4_EXL3)
 
-#include "strata/artifact/exl3_model.hpp"
-#include "strata/kernels/exl3.hpp"
+#include "almond/exl3/artifact/exl3_model.hpp"
+#include "almond/exl3/kernels/exl3.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -884,8 +884,8 @@ inline void launch_wmma_moe_batch(
 
 namespace hy4x {
 
-using strata::kernels::Exl3Mat;
-using strata::kernels::Exl3MoeWorkspace;
+using almond::exl3::kernels::Exl3Mat;
+using almond::exl3::kernels::Exl3MoeWorkspace;
 
 namespace {
 
@@ -974,13 +974,13 @@ struct Card {
     DevBuf<Exl3Mat> dg, du, dd;               // per route descriptors, kSmallRoutes
     DevBuf<int> drows;
     DevBuf<__half> dx16;
-    // the K3 chain (Strata's Hy4 kernels): its descriptors and partial sums
+    // the K3 chain (the EXL3 K3 kernels): its descriptors and partial sums
     DevBuf<k3::Mat> kmats;
     DevBuf<k3::GroupDesc> kgroups;
     DevBuf<int32_t> krows, kdst;
     DevBuf<float> kz, kzd, kmid_scale, kparts;
     DevBuf<uint32_t> kmid;
-    // the batched WMMA prompt path (Strata's prefill MoE)
+    // the batched WMMA prompt path (the EXL3 prefill MoE)
     DevBuf<uint16_t> px16, pwx, pwg, pwu, pwh;
     DevBuf<float> pgy, prows;
     DevBuf<pf::PfGroup> pgroups;
@@ -1016,7 +1016,7 @@ struct Layer {
 }  // namespace
 
 struct Exl3Experts {
-    std::unique_ptr<strata::Exl3Model> model;
+    std::unique_ptr<almond::exl3::Exl3Model> model;
     std::map<int, std::unique_ptr<Layer>> layers;
     std::map<int, std::unique_ptr<Card>> cards;
     long decode_calls = 0, batch_calls = 0, wmma_groups = 0, gemm_groups = 0;
@@ -1059,7 +1059,7 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
         }
         f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, C->dx16.p, n_in * nt);
         gather_routes<<<1, 64, 0, st>>>(L->table, ids, (int) routes, (int) k, C->dg.p, C->du.p, C->dd.p, C->drows.p);
-        const uint16_t * rows = strata::kernels::exl3_moe_rows_masked(C->dg.p, C->du.p, C->dd.p, (int) routes, (int) n_in,
+        const uint16_t * rows = almond::exl3::kernels::exl3_moe_rows_masked(C->dg.p, C->du.p, C->dd.p, (int) routes, (int) n_in,
             L->gate[0].nj * 16, (int) n_out, (const uint16_t *) C->dx16.p, C->drows.p, st, *C->wsd, 0);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
         weighted_sum_tokens<<<grid, 256, 0, st>>>((const __half *) rows, w, (int) k, (int) n_out, out);
@@ -1075,7 +1075,7 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
     (void) hipStreamSynchronize(st);
     L->owner->batch_calls++;
     if (L->ktable && n_in == pf::F && n_out == pf::F && !std::getenv("HY4_EXL3_NO_PFWMMA")) {
-        // Strata's batched WMMA MoE: the routes grouped by expert on the host, then for each slice of at most
+        // the batched WMMA MoE: the routes grouped by expert on the host, then for each slice of at most
         // kWmmaBatchCap routes one launch per projection over all its experts; each route's row lands in its own
         // slot (its token-major index), then the router-weighted sum per token
         L->ids.resize((size_t) routes);
@@ -1171,10 +1171,10 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
         const int f = L->grp_first[(size_t) e], n = L->grp_first[(size_t) e + 1] - f;
         if (!n) continue;
         const Exl3Mat & G = L->gate[(size_t) e], & U = L->up[(size_t) e], & D = L->down[(size_t) e];
-        if (strata::kernels::exl3_moe_group_wmma(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws))
+        if (almond::exl3::kernels::exl3_moe_group_wmma(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws))
             L->owner->wmma_groups++;
         else if (++L->owner->gemm_groups, true)
-            strata::kernels::exl3_moe_group_gemm(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws);
+            almond::exl3::kernels::exl3_moe_group_gemm(G, U, D, n, (const uint16_t *) C->x16.p, C->idev.p + f, C->rows32.p, st, *C->ws);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) n);
         scatter_add_rows<<<grid, 256, 0, st>>>(C->rows32.p, C->idev.p + f, C->wdev.p + f, n, (int) n_out, out);
     }
@@ -1188,7 +1188,7 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
 // gate, up, down, each trellis + suh + svh); on the layer's card the most-used experts of the layer (a usage
 // profile) sit in resident slots. A step's routes are published to mapped memory, the card's host thread copies the
 // experts that are not resident into miss slots and uploads the step's descriptors, the stream waits on a mapped flag
-// (no return to the launch loop, so the step stays one captured graph), then Strata's K3 chain runs.
+// (no return to the launch loop, so the step stays one captured graph), then the K3 chain runs.
 
 
 constexpr size_t kTr = (size_t) 96 * 96 * 48 * 2, kSc = 1536 * 2;          // a K3 1536x1536 trellis, a scale vector
@@ -1594,9 +1594,9 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
         // The copies go through SDMA (the runtime's default). Until 2026-12-03 the cache required blit copies
         // (HSA_ENABLE_SDMA=0) after greedy text changed run to run with SDMA; that was measured with the cards
         // undervolted and overclocked. At factory settings SDMA gives the exact ppl and the same greedy text on every
-        // run, and the blit copies are the ones that diverge or give NaN now and then (docs/hy4/EXL3_STRATA.md).
+        // run, and the blit copies are the ones that diverge or give NaN now and then (docs/hy4/EXL3.md).
         const auto t0 = std::chrono::steady_clock::now();
-        // the usage profile: one line per MoE layer from first_moe, 512 counts (Strata's data/hy4-expert-profile.txt)
+        // the usage profile: one line per MoE layer from first_moe, 512 counts (local/hy4-expert-profile.txt)
         std::vector<std::vector<long>> prof;
         if (!profile.empty()) {
             FILE * f = std::fopen(profile.c_str(), "r");
@@ -1821,7 +1821,7 @@ void exl3_cache_stats(Exl3Experts * x) {
 Exl3Experts * exl3_open(const std::string & dir, std::string & err) {
     try {
         auto * x = new Exl3Experts;
-        x->model = std::make_unique<strata::Exl3Model>(dir);
+        x->model = std::make_unique<almond::exl3::Exl3Model>(dir);
         return x;
     } catch (const std::exception & e) { err = e.what(); return nullptr; }
 }
@@ -1841,7 +1841,7 @@ bool exl3_load_layer(Exl3Experts * x, int layer, int n_expert, size_t & bytes, s
             return p;
         };
         auto mat = [&](const std::string & name) {
-            const strata::Exl3Linear & l = x->model->linear(name);
+            const almond::exl3::Exl3Linear & l = x->model->linear(name);
             Exl3Mat M;
             M.trellis = (const uint16_t *) put((size_t) l.ki * l.nj * l.words() * 2, l.trellis);
             M.suh = (const uint16_t *) put((size_t) l.in() * 2, l.suh);
@@ -1878,11 +1878,11 @@ bool exl3_load_layer(Exl3Experts * x, int layer, int n_expert, size_t & bytes, s
             std::vector<Exl3Mat> t(3 * 512);
             for (int e = 0; e < n_expert && e < 512; ++e) { t[(size_t) e] = L->gate[(size_t) e]; t[(size_t) 512 + e] = L->up[(size_t) e]; t[(size_t) 1024 + e] = L->down[(size_t) e]; }
             L->table = (Exl3Mat *) put(t.size() * sizeof(Exl3Mat), t.data());
-            // the K3 chain (Strata's Hy4 kernels) takes the layer when every expert is K3, mul1, 1536 x 1536, native
+            // the K3 chain (the EXL3 K3 kernels) takes the layer when every expert is K3, mul1, 1536 x 1536, native
             bool k3ok = n_expert == 512 && !std::getenv("HY4_EXL3_NO_K3");
             for (const auto & m : t)
                 k3ok = k3ok && m.bits == 3 && m.frac == 0 && m.cb == 2 && m.ki * 16 == k3::Dim && m.nj * 16 == k3::Dim &&
-                       m.layout == strata::Exl3TrellisLayout::Native;
+                       m.layout == almond::exl3::Exl3TrellisLayout::Native;
             if (k3ok) {
                 std::vector<k3::Mat> kt(t.size());
                 for (size_t i = 0; i < t.size(); ++i) kt[i] = { t[i].trellis, t[i].suh, t[i].svh, t[i].ki, t[i].nj, 16 * t[i].bits };
@@ -1932,7 +1932,7 @@ void exl3_close(Exl3Experts * x) { delete x; }
 namespace hy4x {
 struct Exl3Experts {};
 Exl3Experts * exl3_open(const std::string &, std::string & err) {
-    err = "this build has no EXL3 experts (configure with -DALMOND_STRATA_DIR=<the Strata fork>)";
+    err = "this build has no EXL3 (configure with -DALMOND_EXL3=ON)";
     return nullptr;
 }
 bool exl3_load_layer(Exl3Experts *, int, int, size_t &, std::string & err) { err = "no EXL3"; return false; }
