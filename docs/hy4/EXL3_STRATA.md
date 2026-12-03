@@ -377,3 +377,27 @@ prompt step. The SDMA copies are exact now (the stale reads that made the loader
 the undervolt and overclock on) but only 4% faster: card 0's copies are no longer what limits the prefill. Both reverted.
 The gap to the fork (905-1,169 tok/s) stays Almond's Hy4 prompt path as a whole: Maya-S alone takes 35 s here, with
 one card busy at a time.
+
+### Strata updated to 2026-12-01, both engines remeasured at factory clocks (2026-12-03)
+
+The fork at `89b9943` ("EXL3 2026.12.01": automatic PCIe BAR1 P2P, Hy4 speedups) built in a worktree of its own
+(`strata-exl3-1201`, with the local HY4_PPL_CTX measurement commits on top), the cards at factory voltage and clocks,
+the same server measurement as the 2026-11-30 table (`local/hy4-strata-remeasure.sh` for Strata; Almond's Maya-S
+through `serve_hy4.py` with the same two configurations), two runs each, tok/s:
+
+| server, 32K | Maya-S (Almond) | EXL3 3.08 bpw (Strata 2026-12-01) |
+| --- | ---: | ---: |
+| decode, code, with the drafter (MTP / DFly2) | 31.1-31.3 | **37.4-37.5** |
+| decode, prose, with the drafter | **26.2-26.9** | 19.2-21.1 |
+| decode, code, no drafter | **22.4-22.6** | 20.1 |
+| decode, prose, no drafter | **22.4-22.5** | 20.0-20.6 |
+| prefill ~8.5K tokens | 403-407 | **1,177-1,187** |
+
+Against the 2026-11-30 runs (taken with the undervolt and overclock) Maya-S lost 5-10% (prefill 451, code with MTP
+32.6); Strata's decode is the same or a little lower and its prefill steadier (905-1,169 then). The new P2P did not
+come up here: the fork's startup probe failed ("BAR1 round-trip probe failed or timed out between GPU 0 and GPU 1")
+with Resizable BAR on (both cards' BAR 0 is 32 GB) and the IOMMU in passthrough (`iommu=pt`, "Default domain type:
+Passthrough"). Card 1 (16:00.0) sits behind two chained chipset bridges (00:02.1 -> ... -> 14-16), the fork author's
+second card behind one, x4; P2P would need card 1 in a slot wired to the CPU. The EXL3 pack's Engram tables,
+`chat_template.jinja`, `engram_quant.json` and `processor_config.json` were downloaded again (sha256 checked against
+the pack's SHA256SUMS): the new `serve_hy4.py` requires the chat template.
