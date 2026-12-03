@@ -27,7 +27,24 @@ sys.path.insert(0, str(ALMOND / "tools"))
 from serve import frontend as F  # noqa: E402
 from serve import server as S  # noqa: E402
 
-HYTK = ":6124c78e"
+
+
+def _hytk(default=":6124c78e"):
+    """The special tokens' suffix: AngelSlim's GGUFs name them `<think:6124c78e>`, Tencent's release (Maya-S, the EXL3
+    pack) `<think:opensource>`; the model's own chat template sets it (`{%- set HYTK = '...' %}`)."""
+    import json, re
+    try:
+        cfg = sys.argv[sys.argv.index("--config") + 1]
+        tok = Path(json.loads(Path(cfg).read_text(encoding="utf-8")).get("tokenizer") or "")
+        if not tok.is_absolute() and not tok.exists():
+            tok = ALMOND / tok
+        m = re.search(r"set HYTK = '([^']+)'", (tok / "chat_template.jinja").read_text(encoding="utf-8"))
+        return m.group(1) if m else default
+    except (ValueError, IndexError, OSError):
+        return default
+
+
+HYTK = _hytk()
 END = "<｜hy_end" + HYTK + "｜>"
 EOS_ID = 120025
 

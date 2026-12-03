@@ -23,7 +23,9 @@ int64_t hy4_sample(const float * logits, int64_t V, const Hy4Sampling & s, const
                    std::mt19937_64 & rng);
 
 /// Reads commands from stdin until it closes or QUIT. `eos` ends a turn.
+/// draft_auto (--draft-auto, with --dfly): each round drafts with DFly2 or with one MTP guess, whichever has been
+/// emitting more tokens a second lately (a moving average of each; the other one is tried every 16 rounds)
 int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampling & defaults, int mtp_n = 1,
-              int64_t image_pad = 120120);   // <｜hy_image▁pad｜>
+              int64_t image_pad = 120120, bool draft_auto = false);   // <｜hy_image▁pad｜>
 
 }  // namespace almond::hy4

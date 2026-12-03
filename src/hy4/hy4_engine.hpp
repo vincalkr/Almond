@@ -30,9 +30,17 @@ struct Hy4EngineOptions {
     bool dense_q8 = false;
     bool mtp = false;
     bool fused_hc = false;
+    float swiglu_clamp = 0.0f;   // --swiglu-clamp L: the routed experts' SwiGLU as silu(min(g, L)) * clamp(u, -L, L) (the GGUF's swiglu_clamp_exp); 0 off
     bool fused_proj = false;
     std::string ram_requant;       ///< ffn_down_exps of the layers whose experts stay in RAM, requantized at load (--ram-requant)
     std::string down_requant;      ///< ffn_down_exps (Q4_K in the file) requantized for the cards: q3_k, iq3_s, iq3_xxs, q2_k       ///< with --dense-q8: the attention input's four projections as one product (--fused-proj)         ///< iHC through the vendored ggml's fused DeepSeek-V4 ops (--fused-hc)
+    std::string exl3_experts;
+    bool exl3_prefetch = false;    ///< --exl3-prefetch: with --exl3-cache, a prompt step copies the next layer's non-resident experts while the current one computes
+    bool exl3_dense = false;       ///< --exl3-dense (with -m DIR): the trunk's dense EXL3 linears run from their trellis (docs/hy4/EXL3_NATIVE_PLAN.md, phase B)
+    bool exl3_cache = false;       ///< --exl3-cache: every MoE layer from the pack, the most-used experts resident per card, the rest from pinned RAM
+    std::string exl3_profile;      ///< --exl3-profile: the usage profile that ranks them (local/hy4-expert-profile.txt's format: a header, then 512 counts a MoE layer)      ///< routed experts of the layers on the cards from this EXL3 pack (--exl3-experts, the EXL3 kernels in src/exl3)
+    double ram_experts_gib = 0;    ///< up to this many GiB of the CPU's expert weights copied into RAM with O_DIRECT reads (--ram-experts-gib), the rest read through the mapping
+    double expert_readahead_gib = 0; ///< ask the kernel to read this many GiB of mapped CPU experts ahead of the one being copied (--expert-readahead-gib)
     bool pin_experts = false;      ///< the CPU's mapped weights registered as pinned memory (--pin-experts)
     bool prefetch_experts = false; ///< stage the RAM experts in device memory ahead of their split (--prefetch-experts)
     bool kv_q8 = false;            ///< the full layers' KV rows as Q8_0 (--kv-q8)
@@ -107,6 +115,7 @@ public:
 
     int64_t n_past() const;
     int64_t n_ctx() const;
+    int64_t n_ubatch() const;      ///< the prompt step size in use (load may have halved --ubatch to fit)
     const Hy4Geometry & geometry() const;
     const std::vector<int64_t> & history() const;   ///< the tokens in the cache, in order
 

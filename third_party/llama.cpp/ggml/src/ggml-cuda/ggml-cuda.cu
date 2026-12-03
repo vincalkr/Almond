@@ -2490,6 +2490,14 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_HOST_MOE_PUBLISH:
             ggml_cuda_op_host_moe_publish(ctx, dst);
             break;
+        case GGML_OP_EXT_MOE: {
+            ggml_ext_moe_fn fn; void * user;
+            memcpy(&fn, (const char *) dst->op_params, sizeof(fn));
+            memcpy(&user, (const char *) dst->op_params + sizeof(fn), sizeof(user));
+            fn(user, (void *) ctx.stream(), ctx.device, (const float *) dst->src[0]->data, (const int32_t *) dst->src[1]->data,
+               (const float *) dst->src[2]->data, (float *) dst->data, dst->src[0]->ne[0], dst->src[1]->ne[0],
+               dst->src[1]->ne[1], dst->ne[1]);
+            } break;
         case GGML_OP_LOOP_MHC_COEF:
             ggml_cuda_op_loop_mhc_coef(ctx, dst);
             break;
@@ -2667,6 +2675,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        if (node->op == GGML_OP_EXT_MOE && node->src[1]->ne[0] * node->src[1]->ne[1] > 128) {   // Almond: a prompt step synchronizes; decode and a drafter check (up to 8 tokens) do not
+            use_cuda_graph = false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -5950,6 +5962,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;
         case GGML_OP_HOST_MOE:
             return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+        case GGML_OP_EXT_MOE:
+            return true;
         case GGML_OP_HOST_MOE_PUBLISH:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_F32;
         case GGML_OP_LOOP_MHC_COEF:

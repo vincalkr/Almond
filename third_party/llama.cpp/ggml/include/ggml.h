@@ -590,6 +590,7 @@ extern "C" {
         GGML_OP_HOST_MOE,
         GGML_OP_HOST_MOE_PUBLISH,
         GGML_OP_LOOP_MHC_COEF,
+        GGML_OP_EXT_MOE,
 
         GGML_OP_UNARY,
 
@@ -2781,6 +2782,20 @@ extern "C" {
             struct ggml_tensor  * ticket,
             struct ggml_tensor  * x,             // for its shape only: the wait copies bell->out, not x
             const struct ggml_host_moe_bell * bell);
+
+    // Almond: routed experts computed by the caller's function on the GPU backend's stream (ggml_ext_moe):
+    // x [n_in, nt] F32, ids [k, nt] I32, w [k * nt] F32 (any shape with k * nt elements), all on the device;
+    // out [1, n_out, nt] F32. The function may synchronize the stream; graphs holding the op are not captured.
+    typedef void (*ggml_ext_moe_fn)(void * user, void * stream, int device, const float * x, const int32_t * ids,
+                                    const float * w, float * out, int64_t n_in, int64_t k, int64_t nt, int64_t n_out);
+    GGML_API struct ggml_tensor * ggml_ext_moe(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * w,
+            int64_t               n_out,
+            ggml_ext_moe_fn       fn,
+            void                * user);
 
     GGML_API struct ggml_tensor * ggml_dsv41_hc_mixes(
             struct ggml_context * ctx,

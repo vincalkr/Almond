@@ -1089,6 +1089,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "HOST_MOE",
     "HOST_MOE_PUBLISH",
     "LOOP_MHC_COEF",
+    "EXT_MOE",
 
     "UNARY",
 
@@ -1106,7 +1107,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1209,6 +1210,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "host_moe(ticket, x)",
     "host_moe_publish(x, ids, w)",
     "loop_mhc_coef(logits)",
+    "ext_moe(x, ids, w)",
 
     "unary(x)",
 
@@ -1226,7 +1228,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6713,6 +6715,31 @@ struct ggml_tensor * ggml_host_moe(
     result->op     = GGML_OP_HOST_MOE;
     result->src[0] = ticket;
     result->src[1] = x;   // its shape only: the wait copies bell->out into the result
+    return result;
+}
+
+// ggml_ext_moe
+
+struct ggml_tensor * ggml_ext_moe(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * w,
+        int64_t               n_out,
+        ggml_ext_moe_fn       fn,
+        void                * user) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_nelements(w) == ggml_nelements(ids));
+    const int64_t nt = ids->ne[1];
+    GGML_ASSERT(ggml_nelements(x) == x->ne[0] * nt);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_out, nt);
+    void * params[2] = { (void *) fn, user };
+    ggml_set_op_params(result, params, sizeof(params));
+    result->op     = GGML_OP_EXT_MOE;
+    result->src[0] = x;
+    result->src[1] = ids;
+    result->src[2] = w;
     return result;
 }
 

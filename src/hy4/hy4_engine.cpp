@@ -4,6 +4,7 @@
 
 #include "hy4_attn.hpp"
 #include "hy4_engram.hpp"
+#include "hy4_pack.hpp"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -19,11 +20,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <map>
 #include <thread>
+#include <sys/stat.h>
 #include <tuple>
 #include <condition_variable>
 #include <mutex>
+#include <unordered_map>
+#include "hy4_exl3.hpp"
 
 #include <atomic>
 #include <fcntl.h>
@@ -67,6 +72,32 @@ struct Hy4Engine::Impl {
     std::map<std::string, ggml_tensor *> w;
     std::vector<int> dev;       // [layer] card of the layer's dense weights and KV
     std::vector<int> edev;      // [layer] card of its routed experts, or ng for the CPU
+    mutable std::vector<std::pair<ggml_tensor *, int>> pins;
+    std::map<std::string, void *> dense_lin;                      // --exl3-dense: name -> its ggml_ext_moe user
+    mutable std::map<std::pair<ggml_context *, int64_t>, std::pair<ggml_tensor *, ggml_tensor *>> ext_shared;
+    mutable std::vector<std::pair<ggml_tensor *, ggml_tensor *>> ext_ones;   // the dense ops' constant ids (0) / weights (1)
+
+    /// x [n_in, ...] times the weight `name`: from its EXL3 trellis when --exl3-dense keeps it there, else ggml_mul_mat
+    ggml_tensor * mm(ggml_context * c, const std::string & name, ggml_tensor * x) const {
+        auto it = dense_lin.find(name);
+        if (it == dense_lin.end()) return ggml_mul_mat(c, W(name), x);
+        const hy4p::PackLinear * l = hy4p::pack_linear(pack, name);
+        const int64_t n_in = x->ne[0], nt = ggml_nelements(x) / n_in;
+        // the ids / weights the op does not read: one pair per card and token count, not one per linear (each input
+        // is a host copy at every step)
+        const int card = l->layer >= 0 && l->layer < (int) dev.size() ? dev[(size_t) l->layer] : 0;
+        auto & pr = ext_shared[std::make_pair(c, nt * 16 + card)];
+        if (!pr.first) {
+            pr.first = ggml_new_tensor_2d(c, GGML_TYPE_I32, 1, nt);  ggml_set_input(pr.first);
+            pr.second = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, nt);  ggml_set_input(pr.second);
+            ext_ones.emplace_back(pr.first, pr.second);
+        }
+        ggml_tensor * ids = pr.first, * w = pr.second;
+        ggml_tensor * y = ggml_ext_moe(c, ggml_cont(c, ggml_reshape_2d(c, x, n_in, nt)), ids, w, l->out, hy4x::exl3_dense_fn(), it->second);
+        // the trellis lives on its layer's card: the node runs there whatever card its input comes from
+        if (l->layer >= 0 && l->layer < (int) dev.size()) pins.emplace_back(y, dev[(size_t) l->layer]);
+        return ggml_reshape_2d(c, y, l->out, nt);
+    }   // nodes to run on a given card (set after the scheduler's reset)
     std::vector<ggml_tensor *> kv;   // [layer] F16 [kv_lora + rope, rows]: n_ctx rows, a ring of r_swa on SWA layers
     std::vector<ggml_tensor *> itok;  // [layer] F32 [2 * idx_dim, r_tok]: the indexer's value | gate, a ring
     std::vector<ggml_tensor *> ipool; // [layer] F32 [idx_dim, n_ctx / kpool]: the pooled keys
@@ -278,7 +309,10 @@ struct Hy4Engine::Impl {
     }
     // indexer.attn_q_b, not indexer.attn_k: --fused-proj stacks attn_k into blk.L.attn_in_cat, and checking it left the
     // sparse layers without their indexer (full attention past 2,048 positions) from e4d4d56 to 2026-11-20
-    bool has_indexer(int64_t il) const { return W("blk." + std::to_string(il) + ".indexer.attn_q_b.weight") != nullptr; }
+    bool has_indexer(int64_t il) const {   // the query projection in the file, or kept in the pack's trellis (--exl3-dense)
+        const std::string n = "blk." + std::to_string(il) + ".indexer.attn_q_b.weight";
+        return W(n) != nullptr || hy4p::pack_linear(pack, n) != nullptr;
+    }
     int64_t n_top_max() const { return G.idx_topk / G.idx_kpool - G.idx_tail; }
     std::vector<std::pair<const uint8_t *, size_t>> cpu_ranges;   // the mapped weights the CPU reads
 
@@ -286,6 +320,7 @@ struct Hy4Engine::Impl {
     std::vector<uint8_t> meta;
 
     ~Impl() {
+        hy4p::pack_close(pack);   // the image's mapping (in model) outlives the descriptor; nothing reads it after this
         if (route_stats && !route_count.empty()) {
             if (std::FILE * f = std::fopen(route_stats, "w")) {
                 for (size_t l = 0; l < route_count.size(); ++l) {
@@ -299,7 +334,15 @@ struct Hy4Engine::Impl {
         if (prefetch.on)
             std::fprintf(stderr, "hy4: prefetch: %ld copies staged, %ld fallbacks\n", prefetch.copies, prefetch.fallbacks);
         if (eng_fd >= 0) ::close(eng_fd);
+        if (exl3) {
+            long dc = 0, bc = 0;
+            hy4x::exl3_stats(exl3, dc, bc);
+            hy4x::exl3_cache_stats(exl3);
+            if (o.verbose) std::fprintf(stderr, "hy4: --exl3-experts: %ld small calls, %ld batched calls\n", dc, bc);
+            hy4x::exl3_close(exl3);
+        }
         if (eng_ram) ::munmap(eng_ram - (eng_off & 4095ull), eng_ram_bytes);
+        for (auto & d : direct_bufs) ::munmap(d.first, d.second);
         host_moe_stop();
         if (std::getenv("HY4_STEP_STATS"))
             std::fprintf(stderr, "hy4: steps: Engram read %.2f s (waited %.2f s), compute %.2f s\n", st_read_us / 1e6,
@@ -363,6 +406,35 @@ struct Hy4Engine::Impl {
         return false;
     }
 
+    /// --exl3-dense: the trunk linears' trellis to their layer's card and the prompt scratch, before the expert cache
+    /// takes what is left of the cards
+    bool upload_dense(std::string & err) {
+    if (pack && o.exl3_dense) {   // --exl3-dense: the trunk linears' trellis to their layer's card, the prompt scratch reserved
+            struct U { Impl * p; std::string err; std::map<int, std::array<int64_t, 3>> mx; uint64_t bytes = 0; } u{ this, {}, {}, 0 };
+            hy4p::pack_linears(pack, [](const std::string & name, const hy4p::PackLinear & l, void * ud) {
+                U & u = *(U *) ud;
+                if (!u.err.empty() || l.layer < 0 || l.layer >= (int) u.p->dev.size()) return;
+                const int dev = u.p->o.gpus[(size_t) u.p->dev[(size_t) l.layer]];
+                hy4x::DenseHost h{ l.trellis, l.suh, l.svh, l.ki, l.nj, l.bits, l.cb, l.out };
+                void * user = hy4x::exl3_dense_upload(dev, h, u.err);
+                if (!user) return;
+                u.p->dense_lin[name] = user;
+                auto & m = u.mx[dev];
+                m[0] = std::max<int64_t>(m[0], (int64_t) l.ki * 16 * l.nj * 16);
+                m[1] = std::max<int64_t>(m[1], (int64_t) l.ki * 16);
+                m[2] = std::max<int64_t>(m[2], (int64_t) l.nj * 16);
+                u.bytes += l.bytes;
+            }, &u);
+            if (!u.err.empty()) { err = "--exl3-dense: " + u.err; return false; }
+            for (auto & [dev, m] : u.mx)
+                if (!hy4x::exl3_dense_reserve(dev, m[0], m[1], o.n_ubatch, err, m[2])) { err = "--exl3-dense: " + err; return false; }
+            if (o.verbose)
+                std::fprintf(stderr, "hy4: --exl3-dense: %zu linears in their trellis, %.2f GiB on the cards\n", dense_lin.size(), u.bytes / 1073741824.0);
+        }
+
+        return true;
+    }
+
     bool place(std::string & err) {
         const int NG = ng();
         // bytes per layer from the file
@@ -376,6 +448,20 @@ struct Hy4Engine::Impl {
                     if (t.name.find("_exps") != std::string::npos) exps[(size_t) l] += b; else dense[(size_t) l] += b;
                 } else if (t.name.rfind("output", 0) == 0) head += b;
             }
+        if (pack)            // --exl3-dense: the linears that stay in their trellis, on their layer's card
+            hy4p::pack_linears(pack, [](const std::string &, const hy4p::PackLinear & l, void * ud) {
+                auto & d = *(std::vector<uint64_t> *) ud;
+                if (l.layer >= 0 && l.layer < (int) d.size()) d[(size_t) l.layer] += l.bytes;
+            }, &dense);
+        if (!o.exl3_experts.empty()) {   // --exl3-experts: a layer on a card holds the pack's experts instead
+            std::string e2;
+            exl3 = hy4x::exl3_open(o.exl3_experts, e2);
+            if (!exl3) { err = "--exl3-experts: " + e2; return false; }
+            for (int64_t l = G.n_dense; l < n_trunk; ++l) {   // --exl3-cache: the cache takes what is left after the weights
+                xl_bytes = hy4x::exl3_layer_bytes(exl3, (int) l, (int) G.n_expert);
+                exps[(size_t) l] = o.exl3_cache ? 0 : xl_bytes + (64ull << 20);
+            }
+        }
         // each layer's caches: a full layer keeps n_ctx KV rows, a sliding one a ring of r_swa rows; an indexer layer
         // also its pooled keys and its ring of token rows (measured 2026-11-19: charging every layer a full layer's
         // KV left 20 expert layers in VRAM at 256K instead of what fits)
@@ -433,6 +519,7 @@ struct Hy4Engine::Impl {
             const int expert_cap = o.expert_layers_gpu < 0 ? (int) n_trunk : o.expert_layers_gpu;
             std::vector<int> best_dev, best_edev;
             int best = -1;
+            int64_t best_bal = INT64_MAX;
             std::vector<int64_t> cuts;
             if (NG == 1) cuts.push_back(n_trunk);
             else for (int64_t a = 0; a <= n_trunk; ++a) cuts.push_back(a);
@@ -446,6 +533,8 @@ struct Hy4Engine::Impl {
                     b[(size_t) g] -= (int64_t) (dense[(size_t) k] + kvb[(size_t) k]);
                 }
                 for (int g = 0; g < NG; ++g) ok = ok && b[(size_t) g] >= 0;
+                if (dmodel)        // --dfly reads these layers' caches on the last card
+                    for (int64_t t : dfly_tl) ok = ok && (t >= n_trunk || dv[(size_t) t] == NG - 1);
                 if (!ok) continue;
                 int n_exp = 0;
                 for (int64_t k = 0; k < n_trunk && n_exp < expert_cap; ++k) {
@@ -460,10 +549,39 @@ struct Hy4Engine::Impl {
                 // 2026-11-19, 64K: 13.6-14.7 tok/s with one to three such layers on card 0, 16.0-17.1 without), so a
                 // cut that leaves one on an earlier card is not taken
                 for (int64_t k = 0; k < n_trunk; ++k) ok = ok && (dv[(size_t) k] == NG - 1 || ev[(size_t) k] < NG);
-                if (ok && n_exp > best) { best = n_exp; best_dev = dv; best_edev = ev; }
+                // --exl3-cache: the experts take what is left, so among equal cuts the one that leaves the cards the most
+                // even room (each card caches its own layers' experts)
+                // ... and the last card (card 1 here sits on a PCIe x2 link, 3.3 GB/s) takes no more layers than it can
+                // hold whole, so its misses are few; the first card's misses cross x16
+                int64_t bal = NG > 1 ? std::llabs(b[0] - b[(size_t) NG - 1]) : 0;
+                if (o.exl3_cache && NG > 1 && xl_bytes) {
+                    int64_t nlast = 0;
+                    for (int64_t k = G.n_dense; k < n_trunk; ++k) nlast += dv[(size_t) k] == NG - 1;
+                    const int64_t room = b[(size_t) NG - 1] - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
+                    bal = room >= nlast * (int64_t) xl_bytes ? -nlast : INT64_MAX / 4 + nlast;   // the most layers that fit whole, else the fewest
+                }
+                if (ok && (n_exp > best || (o.exl3_cache && n_exp == best && bal < best_bal))) {
+                    best = n_exp; best_dev = dv; best_edev = ev; best_bal = bal;
+                }
             }
             if (best < 0) l = 0;
             else { dev = best_dev; edev = best_edev; }
+            // --exl3-cache with --dfly: the drafter needs trunk layers 25-41's caches on the last card, so that card
+            // takes 17 layers and cannot hold their experts whole; its misses then cross its x2 link. The experts of
+            // the first of those layers go to the first card's cache instead (x16), as many as the last card cannot
+            // hold whole; their dense part and caches stay (HY4_DFLY_EXPERTS_LAST=1 keeps the old placement)
+            if (best >= 0 && o.exl3_cache && dmodel && NG > 1 && xl_bytes && !std::getenv("HY4_DFLY_EXPERTS_LAST")) {
+                int64_t used = 0, nlast = 0;
+                for (int64_t k = 0; k < n_trunk; ++k)
+                    if (dev[(size_t) k] == NG - 1) { used += (int64_t) (dense[(size_t) k] + kvb[(size_t) k]); nlast += k >= G.n_dense; }
+                const int64_t room = budget[(size_t) NG - 1] - used - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
+                const int64_t whole = std::max<int64_t>(0, room / (int64_t) xl_bytes);
+                int64_t move = nlast - whole;
+                for (int64_t k = G.n_dense; k < n_trunk && move > 0; ++k)
+                    if (dev[(size_t) k] == NG - 1) { edev[(size_t) k] = 0; --move; }
+                if (o.verbose) std::fprintf(stderr, "hy4: --dfly: the experts of %lld of the last card's %lld layers on card 0\n",
+                                            (long long) (nlast - whole > 0 ? nlast - whole : 0), (long long) nlast);
+            }
         }
         if (l < n_trunk) {
             uint64_t ds = 0, es = 0;
@@ -507,6 +625,122 @@ struct Hy4Engine::Impl {
             std::memcpy(stage.data(), src + d, k);
             ggml_backend_tensor_set(t, stage.data(), off + d, k);
         }
+    }
+
+    /// --expert-readahead-gib: the mapped CPU expert weights in load (= layer) order; when the scheduler copies one of
+    /// them, a thread asks the kernel (MADV_WILLNEED) for the next ones up to the window, in large reads, instead of
+    /// the 4 KiB page faults the copy would take
+    struct Readahead {
+        struct R { const uint8_t * p; size_t n; int fd; uint64_t off; };
+        std::vector<R> r;
+        std::unordered_map<const void *, size_t> at;
+        std::map<std::string, int> fds;
+        uint64_t window = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        size_t want = 0, next = 0;       // ranges [next, want) still to read
+        bool stop = false;
+        std::vector<std::thread> th;
+        void add(const std::string & path, uint64_t off, const uint8_t * p, size_t n) {
+            auto it = fds.find(path);
+            if (it == fds.end()) it = fds.emplace(path, ::open(path.c_str(), O_RDONLY)).first;
+            if (it->second < 0) return;
+            at[p] = r.size();
+            r.push_back({ p, n, it->second, off });
+        }
+        /// buffered reads of 32 MiB by 8 threads: the pages land in the page cache, where the copy finds them
+        void start() {
+            for (int k = 0; k < 8; ++k)
+                th.emplace_back([this] {
+                    std::vector<uint8_t> buf((size_t) 32 << 20);
+                    std::unique_lock<std::mutex> lk(mu);
+                    for (;;) {
+                        cv.wait(lk, [this] { return stop || next < want; });
+                        if (stop) return;
+                        const R x = r[next++];
+                        lk.unlock();
+                        for (uint64_t d = 0; d < x.n; d += buf.size())
+                            if (::pread(x.fd, buf.data(), std::min<uint64_t>(buf.size(), x.n - d), (off_t) (x.off + d)) <= 0) break;
+                        lk.lock();
+                    }
+                });
+        }
+        void seen(const void * p) {
+            auto it = at.find(p);
+            if (it == at.end()) return;
+            const size_t i = it->second;
+            size_t j = i + 1;
+            for (uint64_t b = 0; j < r.size() && b < window; ++j) b += r[j].n;
+            std::lock_guard<std::mutex> lk(mu);
+            if (next <= i || next > j) next = i + 1;     // a new pass (or a jump): start after the one being copied
+            want = j;
+            cv.notify_all();
+        }
+        ~Readahead() {
+            { std::lock_guard<std::mutex> lk(mu); stop = true; }
+            cv.notify_all();
+            for (auto & t : th) t.join();
+            for (auto & f : fds) if (f.second >= 0) ::close(f.second);
+        }
+    } ra;
+    std::vector<uint8_t> ra_stage;
+    hy4x::Exl3Experts * exl3 = nullptr;   // --exl3-experts
+    uint64_t xl_bytes = 0;                // one layer's experts in the pack
+    static bool copy_readahead(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * g, void * ud) {
+        auto * p = (Impl *) ud;
+        p->ra.seen(src->data);
+        if (p->ra.at.count(src->data) && ggml_backend_buffer_is_host(src->buffer)) {
+            // a mapped tensor: copied through a heap buffer, since ROCm keeps the pages of a mapped source locked
+            // after the copy (see set_staged) and the RAM fills up
+            ggml_backend_synchronize(backend);
+            const size_t n = ggml_nbytes(src), CH = (size_t) 64 << 20;
+            if (p->ra_stage.size() < std::min(n, CH)) p->ra_stage.resize(std::min(n, CH));
+            for (size_t d = 0; d < n; d += CH) {
+                const size_t k = std::min(CH, n - d);
+                std::memcpy(p->ra_stage.data(), (const uint8_t *) src->data + d, k);
+                ggml_backend_tensor_set(dst, p->ra_stage.data(), d, k);
+            }
+            return true;
+        }
+        return p->prefetch.on ? copy_prefetch(backend, src, dst, g, ud) : false;
+    }
+
+    /// --ram-experts-gib: CPU weights copied into anonymous memory (pointer, length of the mapping)
+    std::vector<std::pair<void *, size_t>> direct_bufs;
+    uint64_t direct_bytes = 0;
+    double direct_s = 0;
+    /// Bytes [off, off + n) of a file into dst with parallel O_DIRECT reads of 64 MiB (buffered when O_DIRECT fails).
+    /// dst must be 4 KiB aligned and off a multiple of 4 KiB; the reads cover n rounded up to 4 KiB.
+    static bool direct_read(const std::string & path, uint64_t off, uint64_t n, uint8_t * dst) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        const bool direct = fd >= 0;
+        if (!direct) fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) { std::fprintf(stderr, "hy4: cannot open %s: %s\n", path.c_str(), std::strerror(errno)); return false; }
+        const uint64_t span = (n + 4095) & ~4095ull, piece = 64ull << 20;
+        std::atomic<uint64_t> next{0};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> th;
+        for (int k = 0; k < 16; ++k)
+            th.emplace_back([&] {
+                for (uint64_t at; (at = next.fetch_add(piece)) < span && !bad;) {
+                    const uint64_t len = std::min(piece, span - at);
+                    uint64_t done = 0;
+                    while (done < len) {
+                        const ssize_t r = ::pread(fd, dst + at + done, len - done, (off_t) (off + at + done));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) { if (r < 0) std::fprintf(stderr, "hy4: pread at %llu: %s\n", (unsigned long long) (off + at + done), std::strerror(errno)); break; }
+                        done += (uint64_t) r;
+                    }
+                    if (done < len && at + done < n) {
+                        std::fprintf(stderr, "hy4: %s: read %llu of %llu at %llu\n", path.c_str(), (unsigned long long) done,
+                                     (unsigned long long) len, (unsigned long long) (off + at));
+                        bad = true; return;
+                    }    // short only past the file's end, beyond n
+                }
+            });
+        for (auto & t : th) t.join();
+        ::close(fd);
+        return !bad;
     }
 
     std::vector<std::tuple<GgufModel *, size_t, const TensorInfo *>> released;
@@ -557,6 +791,7 @@ struct Hy4Engine::Impl {
                 if (n == "token_embd.weight") d = NG;
                 else if (l < 0) d = dev[(size_t) n_trunk - 1];
                 else d = n.find("_exps") != std::string::npos ? edev[(size_t) l] : dev[(size_t) l];
+                if (exl3 && l >= 0 && l < n_trunk && d < NG && n.find("_exps") != std::string::npos) continue;
                 auto type = d == NG ? (enum ggml_type) t.type : kept_type(t);
                 if (d == NG && ram_type != GGML_TYPE_COUNT && n.find("ffn_down_exps") != std::string::npos && t.type == ty::Q4_K)
                     type = ram_type;      // --ram-requant: the down experts kept in RAM, requantized (fewer bytes a token)
@@ -637,12 +872,41 @@ struct Hy4Engine::Impl {
                 wbuf.push_back(b);
                 continue;
             }
+            if (it.d == NG && o.ram_experts_gib > 0 && it.g->type == (enum ggml_type) it.t->type &&
+                it.t->name.find("_exps") != std::string::npos &&
+                (double) (direct_bytes + bytes) <= o.ram_experts_gib * 1073741824.0) {
+                // --ram-experts-gib: the bytes into anonymous memory with O_DIRECT, the mapping's pages released
+                const GgufFile & f = it.m->shard(it.shard);
+                const uint64_t off = f.data_start() + it.t->offset, base = off & ~4095ull, lead = off - base;
+                const size_t span = (size_t) ((lead + bytes + 4095) & ~4095ull);
+                void * p = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) { err = "cannot allocate " + it.t->name + " in RAM"; return false; }
+                const auto r0 = std::chrono::steady_clock::now();
+                if (!direct_read(f.path(), base, lead + bytes, (uint8_t *) p)) {
+                    ::munmap(p, span); err = "reading " + it.t->name + " failed"; return false;
+                }
+                direct_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
+                direct_bufs.emplace_back(p, span);
+                direct_bytes += bytes;
+                uint8_t * dst = (uint8_t *) p + lead;
+                release_pages(*it.m, it.shard, *it.t);
+                ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(dst, bytes);
+                ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_tensor_alloc(b, it.g, dst);
+                cpu_ranges.emplace_back(dst, bytes);
+                wbuf.push_back(b);
+                continue;
+            }
             if (it.d == NG) {
                 if (it.g->type != (enum ggml_type) it.t->type) { err = it.t->name + ": CPU tensor needs conversion"; return false; }
                 ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(const_cast<uint8_t *>(src), bytes);
                 ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 ggml_backend_tensor_alloc(b, it.g, const_cast<uint8_t *>(src));
                 cpu_ranges.emplace_back(src, bytes);
+                if (o.expert_readahead_gib > 0 && it.t->name.find("_exps") != std::string::npos) {
+                    const GgufFile & f = it.m->shard(it.shard);
+                    ra.add(f.path(), f.data_start() + it.t->offset, src, bytes);
+                }
                 wbuf.push_back(b);
                 continue;
             }
@@ -730,6 +994,34 @@ struct Hy4Engine::Impl {
         if (o.verbose)
             std::fprintf(stderr, "hy4: %.1f GiB of the file's pages released (%llu failed)\n", rel_bytes / 1073741824.0,
                          (unsigned long long) rel_fail);
+        if (!upload_dense(err)) return false;
+        if (exl3 && o.exl3_cache) {   // --exl3-cache: every MoE layer, a per-expert cache on its card
+            std::vector<std::pair<int, int>> ld;
+            std::map<int, size_t> budget;
+            for (int64_t l = G.n_dense; l < n_trunk; ++l) ld.emplace_back((int) l, o.gpus[(size_t) edev[(size_t) l]]);
+            for (int g = 0; g < NG; ++g)    // the compute buffers, allocated after this, and the reserve
+                budget[o.gpus[(size_t) g]] = ((size_t) o.reserve_mib + 512) << 20;
+            std::string e2;
+            if (!hy4x::exl3_load_cached(exl3, ld, (int) G.n_dense, o.exl3_profile, budget, o.exl3_prefetch, e2)) { err = "--exl3-cache: " + e2; return false; }
+        } else if (exl3) {    // --exl3-experts: the pack's experts for every layer whose experts are on a card
+            const auto x0 = std::chrono::steady_clock::now();
+            size_t xb = 0;
+            int nl = 0;
+            for (int64_t l = G.n_dense; l < n_trunk; ++l) {
+                if (edev[(size_t) l] >= NG) continue;
+                (void) hipSetDevice(o.gpus[(size_t) edev[(size_t) l]]);
+                std::string e2;
+                if (!hy4x::exl3_load_layer(exl3, (int) l, (int) G.n_expert, xb, e2)) { err = "--exl3-experts: " + e2; return false; }
+                ++nl;
+            }
+            if (o.verbose)
+                std::fprintf(stderr, "hy4: --exl3-experts: %d layers' experts from %s, %.1f GiB in %.1f s\n", nl,
+                             o.exl3_experts.c_str(), xb / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - x0).count());
+        }
+        if (o.verbose && direct_bytes)
+            std::fprintf(stderr, "hy4: --ram-experts-gib: %.1f GiB of CPU expert weights read into RAM with O_DIRECT in %.1f s\n",
+                         direct_bytes / 1073741824.0, direct_s);
         if (o.verbose)
             std::fprintf(stderr, "hy4: %.1f GiB of weights uploaded in %.1f s\n", up / 1073741824.0,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -883,7 +1175,7 @@ struct Hy4Engine::Impl {
             ggml_build_forward_expand(gf, poolc);
         }
         if (!sh.index) return nullptr;
-        ggml_tensor * iq = ggml_reshape_3d(c, ggml_mul_mat(c, W(b + "indexer.attn_q_b.weight"), qr), NI, NH, nt);
+        ggml_tensor * iq = ggml_reshape_3d(c, mm(c, b + "indexer.attn_q_b.weight", qr), NI, NH, nt);
         iq = idx_rope(c, iq, in.pos, in.pos4, base);
         ggml_tensor * pooled = ggml_view_3d(c, poolc, NI, sh.n_pool, 1, poolc->nb[1], poolc->nb[1] * sh.n_pool, 0);
         ggml_tensor * wts = ggml_scale(c, ggml_mul_mat(c, W(b + "indexer.proj.weight"), x), 1.0f / sqrtf((float) (NI * NH)));
@@ -1047,9 +1339,9 @@ struct Hy4Engine::Impl {
         }
         auto contig = [&](ggml_tensor * v) { return ggml_is_contiguous(v) ? v : cont(c, v); };   // one token: as is
         if (v_ik) v_ik = contig(v_ik);
-        ggml_tensor * qr = norm(c, v_qa ? contig(v_qa) : ggml_mul_mat(c, W(b + "attn_q_a.weight"), x),
+        ggml_tensor * qr = norm(c, v_qa ? contig(v_qa) : mm(c, b + "attn_q_a.weight", x),
                                 b + "attn_q_a_norm.weight");
-        ggml_tensor * q = ggml_reshape_3d(c, ggml_mul_mat(c, W(b + "attn_q_b.weight"), qr), qhead, H, nt);
+        ggml_tensor * q = ggml_reshape_3d(c, mm(c, b + "attn_q_b.weight", qr), qhead, H, nt);
         ggml_tensor * qn = ggml_view_3d(c, q, nope, H, nt, q->nb[1], q->nb[2], 0);
         ggml_tensor * qp = ggml_view_3d(c, q, R, H, nt, q->nb[1], q->nb[2], (size_t) nope * ggml_element_size(q));
         qp = rope(c, qp, in.pos, in.pos4, base);
@@ -1059,7 +1351,7 @@ struct Hy4Engine::Impl {
         qn = ggml_mul_mat(c, wkb, qn);                                              // [KR, nt, H]
         ggml_tensor * Q = ggml_concat(c, qn, qp, 0);                                // [khead, nt, H]
 
-        ggml_tensor * kvc = v_kv ? v_kv : ggml_mul_mat(c, W(b + "attn_kv_a_mqa.weight"), x);   // [KR + R, nt]
+        ggml_tensor * kvc = v_kv ? v_kv : mm(c, b + "attn_kv_a_mqa.weight", x);   // [KR + R, nt]
         ggml_tensor * lat = ggml_view_2d(c, kvc, KR, nt, kvc->nb[1], 0);
         ggml_tensor * kp = ggml_view_2d(c, kvc, R, nt, kvc->nb[1], (size_t) KR * ggml_element_size(kvc));
         lat = norm(c, cont(c, lat), b + "attn_kv_a_norm.weight");
@@ -1130,20 +1422,28 @@ struct Hy4Engine::Impl {
         A = ggml_mul_mat(c, wvb, ggml_permute(c, A, 0, 2, 1, 3));                   // [VD, nt, H]
         A = ggml_reshape_2d(c, cont(c, ggml_permute(c, A, 0, 2, 1, 3)), H * VD, nt);
         if (v_gate && !ggml_is_contiguous(v_gate)) v_gate = ggml_cont(c, v_gate);
-        A = ggml_mul(c, A, ggml_sigmoid(c, v_gate ? v_gate : ggml_mul_mat(c, W(b + "attn_gate.weight"), x)));
-        ggml_tensor * y = ggml_mul_mat(c, W(b + "attn_output.weight"), A);
+        A = ggml_mul(c, A, ggml_sigmoid(c, v_gate ? v_gate : mm(c, b + "attn_gate.weight", x)));
+        ggml_tensor * y = mm(c, b + "attn_output.weight", A);
         return norm(c, y, b + "post_attention_norm.weight");
     }
 
     /// The routed experts: x [LAT, 1, nt], ids [USED, nt], wts [1, USED, nt] -> [1, LAT, nt]
     ggml_tensor * experts(ggml_context * c, ggml_tensor * routed, ggml_tensor * ids, ggml_tensor * wts, const std::string & b) const {
-        return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts);
+        if (exl3) {
+            const int il = layer_of(b + "x");
+            if (void * u = il < 0 ? nullptr : o.exl3_cache ? hy4x::exl3_user_cached(exl3, il) : hy4x::exl3_user(exl3, il)) {
+                ggml_tensor * t = ggml_ext_moe(c, cont(c, routed), cont(c, ids), cont(c, wts), G.d_latent, hy4x::exl3_fn(), u);
+                if (edev[(size_t) il] != dev[(size_t) il] && edev[(size_t) il] < ng()) pins.emplace_back(t, edev[(size_t) il]);
+                return t;
+            }
+        }
+        return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts, o.swiglu_clamp);
     }
     static ggml_tensor * experts_w(ggml_context * c, ggml_tensor * wg, ggml_tensor * wu, ggml_tensor * wd, ggml_tensor * routed,
-                                   ggml_tensor * ids, ggml_tensor * wts) {
+                                   ggml_tensor * ids, ggml_tensor * wts, float clamp) {
         ggml_tensor * g = ggml_mul_mat_id(c, wg, routed, ids);
         ggml_tensor * u = ggml_mul_mat_id(c, wu, routed, ids);
-        ggml_tensor * d = ggml_mul_mat_id(c, wd, ggml_swiglu_split(c, g, u), ids);
+        ggml_tensor * d = ggml_mul_mat_id(c, wd, clamp > 0 ? ggml_swiglu_clamp(c, g, u, clamp) : ggml_swiglu_split(c, g, u), ids);
         d = ggml_mul(c, d, wts);                                                    // [LAT, USED, nt]
         return ggml_sum_rows(c, cont(c, ggml_permute(c, d, 1, 0, 2, 3)));
     }
@@ -1290,7 +1590,7 @@ struct Hy4Engine::Impl {
         g.x = ggml_new_tensor_3d(g.c, GGML_TYPE_F32, LAT, 1, nt);   ggml_set_input(g.x);
         g.ids = ggml_new_tensor_2d(g.c, GGML_TYPE_I32, K, nt);      ggml_set_input(g.ids);
         g.w = ggml_new_tensor_3d(g.c, GGML_TYPE_F32, 1, K, nt);     ggml_set_input(g.w);
-        ggml_tensor * s = experts_w(g.c, hm.sg, hm.su, hm.sd, g.x, g.ids, g.w);
+        ggml_tensor * s = experts_w(g.c, hm.sg, hm.su, hm.sd, g.x, g.ids, g.w, o.swiglu_clamp);
         g.out = ggml_cont(g.c, ggml_reshape_2d(g.c, s, LAT, nt));
         ggml_set_output(g.out);
         g.gf = ggml_new_graph(g.c);
@@ -1369,8 +1669,8 @@ struct Hy4Engine::Impl {
     ggml_tensor * ffn(ggml_context * c, ggml_cgraph * gf, ggml_tensor * x, int64_t il, int64_t nt) {
         const std::string b = "blk." + std::to_string(il) + ".";
         if (il < G.n_dense) {
-            ggml_tensor * g = ggml_mul_mat(c, W(b + "ffn_gate.weight"), x), * u = ggml_mul_mat(c, W(b + "ffn_up.weight"), x);
-            return ggml_mul_mat(c, W(b + "ffn_down.weight"), ggml_swiglu_split(c, g, u));
+            ggml_tensor * g = mm(c, b + "ffn_gate.weight", x), * u = mm(c, b + "ffn_up.weight", x);
+            return mm(c, b + "ffn_down.weight", ggml_swiglu_split(c, g, u));
         }
         const int64_t NE = G.n_expert, USED = G.n_used, LAT = G.d_latent;
         ggml_tensor * logits = ggml_mul_mat(c, W(b + "ffn_gate_inp.weight"), x);   // [NE, nt]
@@ -1399,11 +1699,11 @@ struct Hy4Engine::Impl {
             f_sg = rows(it->second.sg, G.d_expert);
             f_su = rows(it->second.su, G.d_expert);
         }
-        ggml_tensor * routed = f_rd ? f_rd : ggml_mul_mat(c, W(b + "ffn_routed_down.weight"), x);  // [LAT, nt]
+        ggml_tensor * routed = f_rd ? f_rd : mm(c, b + "ffn_routed_down.weight", x);  // [LAT, nt]
         auto shexp = [&]() {                    // the shared expert reads only x: nothing here comes from the experts
-            ggml_tensor * sg = f_sg ? f_sg : ggml_mul_mat(c, W(b + "ffn_gate_shexp.weight"), x);
-            ggml_tensor * su = f_su ? f_su : ggml_mul_mat(c, W(b + "ffn_up_shexp.weight"), x);
-            return ggml_mul_mat(c, W(b + "ffn_down_shexp.weight"), ggml_swiglu_split(c, sg, su));
+            ggml_tensor * sg = f_sg ? f_sg : mm(c, b + "ffn_gate_shexp.weight", x);
+            ggml_tensor * su = f_su ? f_su : mm(c, b + "ffn_up_shexp.weight", x);
+            return mm(c, b + "ffn_down_shexp.weight", ggml_swiglu_split(c, sg, su));
         };
         if (host_moe_layer(il, nt)) {
             // --host-moe, two ends: ring the bell as early as the expert input is ready, and wait for the answer only
@@ -1414,12 +1714,12 @@ struct Hy4Engine::Impl {
                                                          &hm.bell, (int32_t) il);
             ggml_tensor * sh = shexp();
             ggml_tensor * summed = ggml_host_moe(c, ticket, pub_x, &hm.bell);
-            ggml_tensor * moe = ggml_mul_mat(c, W(b + "ffn_routed_up.weight"), ggml_reshape_2d(c, summed, LAT, nt));
+            ggml_tensor * moe = mm(c, b + "ffn_routed_up.weight", ggml_reshape_2d(c, summed, LAT, nt));
             return ggml_add(c, moe, sh);
         }
         routed = ggml_reshape_3d(c, routed, LAT, 1, nt);
         ggml_tensor * summed = experts(c, routed, ids, wts, b);          // [1, LAT, nt]
-        ggml_tensor * moe = ggml_mul_mat(c, W(b + "ffn_routed_up.weight"), ggml_reshape_2d(c, summed, LAT, nt));
+        ggml_tensor * moe = mm(c, b + "ffn_routed_up.weight", ggml_reshape_2d(c, summed, LAT, nt));
         return ggml_add(c, moe, shexp());
     }
 
@@ -1488,14 +1788,14 @@ struct Hy4Engine::Impl {
             const int64_t T = dfly_tl[i];
             const std::string b = "dfly." + std::to_string(i) + ".";
             ggml_tensor * x = norm(c, h, b + "attn_norm.weight");
-            ggml_tensor * qr = norm(c, ggml_mul_mat(c, W(b + "attn_q_a.weight"), x), b + "attn_q_a_norm.weight");
-            ggml_tensor * q = ggml_reshape_3d(c, ggml_mul_mat(c, W(b + "attn_q_b.weight"), qr), qhead, H, nt);
+            ggml_tensor * qr = norm(c, mm(c, b + "attn_q_a.weight", x), b + "attn_q_a_norm.weight");
+            ggml_tensor * q = ggml_reshape_3d(c, mm(c, b + "attn_q_b.weight", qr), qhead, H, nt);
             ggml_tensor * qn = ggml_view_3d(c, q, nope, H, nt, q->nb[1], q->nb[2], 0);
             ggml_tensor * qp = ggml_view_3d(c, q, R, H, nt, q->nb[1], q->nb[2], (size_t) nope * ggml_element_size(q));
             qp = ggml_permute(c, rope(c, qp, in.pos, nullptr, base), 0, 2, 1, 3);       // [R, nt, H]
             qn = ggml_mul_mat(c, ggml_reshape_3d(c, W(b + "attn_k_b.weight"), nope, KR, H), ggml_permute(c, qn, 0, 2, 1, 3));
             ggml_tensor * Q = ggml_concat(c, qn, qp, 0);                                 // [KR + R, nt, H]
-            ggml_tensor * kvc = ggml_mul_mat(c, W(b + "attn_kv_a_mqa.weight"), x);
+            ggml_tensor * kvc = mm(c, b + "attn_kv_a_mqa.weight", x);
             ggml_tensor * lat = norm(c, cont(c, ggml_view_2d(c, kvc, KR, nt, kvc->nb[1], 0)), b + "attn_kv_a_norm.weight");
             ggml_tensor * kp = cont(c, ggml_view_2d(c, kvc, R, nt, kvc->nb[1], (size_t) KR * ggml_element_size(kvc)));
             kp = rope(c, ggml_reshape_3d(c, kp, R, 1, nt), in.pos, nullptr, base);
@@ -1521,11 +1821,11 @@ struct Hy4Engine::Impl {
             ggml_tensor * A = ggml_reshape_3d(c, attn, KR, H, nt);
             A = ggml_mul_mat(c, ggml_reshape_3d(c, W(b + "attn_v_b.weight"), KR, VD, H), ggml_permute(c, A, 0, 2, 1, 3));
             A = ggml_reshape_2d(c, cont(c, ggml_permute(c, A, 0, 2, 1, 3)), H * VD, nt);
-            A = ggml_mul(c, A, ggml_sigmoid(c, ggml_mul_mat(c, W(b + "attn_gate.weight"), x)));
-            h = ggml_add(c, h, norm(c, ggml_mul_mat(c, W(b + "attn_output.weight"), A), b + "post_proj_norm.weight"));
+            A = ggml_mul(c, A, ggml_sigmoid(c, mm(c, b + "attn_gate.weight", x)));
+            h = ggml_add(c, h, norm(c, mm(c, b + "attn_output.weight", A), b + "post_proj_norm.weight"));
             ggml_tensor * x2 = norm(c, h, b + "ffn_norm.weight");
-            ggml_tensor * g = ggml_mul_mat(c, W(b + "ffn_gate.weight"), x2), * u = ggml_mul_mat(c, W(b + "ffn_up.weight"), x2);
-            h = ggml_add(c, h, ggml_mul_mat(c, W(b + "ffn_down.weight"), ggml_swiglu_split(c, g, u)));
+            ggml_tensor * g = mm(c, b + "ffn_gate.weight", x2), * u = mm(c, b + "ffn_up.weight", x2);
+            h = ggml_add(c, h, mm(c, b + "ffn_down.weight", ggml_swiglu_split(c, g, u)));
         }
         ggml_tensor * hf = norm(c, h, "dfly.final_norm.weight");
         ggml_tensor * prev = cont(c, e0);
@@ -1659,6 +1959,8 @@ struct Hy4Engine::Impl {
     uint64_t eng_rb = 0;      // bytes of one row
     ggml_to_float_t eng_tofl = nullptr;   // the ggml type's dequantizer (nullptr for F8_E4M3)
     uint8_t * eng_ram = nullptr;   // the whole table in RAM (--engram ram, or auto when it fits)
+    hy4p::Pack * pack = nullptr;   // -m DIR: the EXL3 pack (the trunk image, the Engram rings)
+    float ring_scale = 1.0f;       // HY4_ENGRAM_RING_SCALE: the rings' rows times this (docs/hy4/EXL3_NATIVE_PLAN.md)
     size_t eng_ram_bytes = 0;
 
     static uint64_t mem_available() {
@@ -1740,6 +2042,11 @@ struct Hy4Engine::Impl {
     }
 
     bool open_engram(std::string & err) {
+        if (pack) {          // the pack's rings, mapped by its reader; rows decoded on the host as they are read
+            if (const char * sc = std::getenv("HY4_ENGRAM_RING_SCALE")) ring_scale = std::strtof(sc, nullptr);
+            if (o.verbose) std::fprintf(stderr, "hy4: Engram rows from the pack's rings (scale %g)\n", ring_scale);
+            return true;
+        }
         size_t which = 0;
         const TensorInfo * tt = model->find("per_layer_token_embd.weight", &which);
         if (!tt) { err = "no Engram table"; return false; }
@@ -1800,6 +2107,7 @@ struct Hy4Engine::Impl {
 
     /// Reads row `id` (dim bytes) into `out` as floats.
     bool read_row(int64_t id, int64_t dim, float * out, uint8_t * blk) {
+        if (pack) return hy4p::pack_engram_row(pack, (uint64_t) id, out, (int) dim, ring_scale);
         auto decode_row = [&](const uint8_t * r) {
             if (eng_tofl) eng_tofl(r, out, dim);
             else for (int64_t j = 0; j < dim; ++j) out[j] = hy4_f8_e4m3_to_float(r[j]);
@@ -1927,9 +2235,18 @@ struct Hy4Engine::Impl {
         ggml_init_params ip = { meta.size(), meta.data(), true };
         ggml_context * c = ggml_init(ip);
         Inputs in;
+        pins.clear();
+        ext_ones.clear(); ext_shared.clear();
         ggml_cgraph * gf = dfly ? build_dfly(c, sh, in) : draft ? build_draft(c, sh, in) : build(c, sh, in, all);
         ggml_backend_sched_reset(sched);
+        for (auto & [t, g] : pins) ggml_backend_sched_set_tensor_backend(sched, t, gpu[(size_t) g]);
         if (!ggml_backend_sched_alloc_graph(sched, gf)) { reader.join(); ggml_free(c); err = "graph allocation failed"; return false; }
+        for (auto & [ids, w] : ext_ones) {      // --exl3-dense: one expert (0) of weight 1 a token
+            std::vector<int32_t> z((size_t) ggml_nelements(ids), 0);
+            std::vector<float> one((size_t) ggml_nelements(w), 1.0f);
+            ggml_backend_tensor_set(ids, z.data(), 0, z.size() * 4);
+            ggml_backend_tensor_set(w, one.data(), 0, one.size() * 4);
+        }
 
         std::vector<int32_t> tok((size_t) nt), pos((size_t) nt);
         std::vector<int64_t> kidx((size_t) nt), kswa((size_t) nt), ktok((size_t) nt);
@@ -2134,7 +2451,20 @@ Hy4Engine::~Hy4Engine() = default;
 bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::string & err) {
     Impl & P = *p_;
     P.o = o;
-    try { P.model = std::make_unique<GgufModel>(GgufModel::open(gguf)); }
+    std::string path = gguf;
+    {   // -m DIR: Hy4-flash from the EXL3 pack directory (docs/hy4/EXL3_NATIVE_PLAN.md, phase A), the metadata from the
+        // MTP block's GGUF (--mtp-from), the routed experts from the same directory
+        struct stat st{};
+        if (::stat(gguf.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (o.mtp_from.empty()) { err = "-m DIR (an EXL3 pack) needs --mtp-from: the model's metadata come from it"; return false; }
+            P.pack = hy4p::pack_open(gguf, o.mtp_from, o.verbose, err, o.exl3_dense);
+            if (!P.pack) return false;
+            path = hy4p::pack_gguf_path(P.pack);
+            if (P.o.exl3_experts.empty()) P.o.exl3_experts = gguf;
+            if (o.exl3_dense) P.o.fused_proj = false;   // its concatenations are of Q8_0 tensors the image no longer has
+        }
+    }
+    try { P.model = std::make_unique<GgufModel>(GgufModel::open(path)); }
     catch (const std::exception & e) { err = e.what(); return false; }
     if (!(err = hy4_read_geometry(*P.model, P.G)).empty()) return false;
     P.L = hy4_engram_layout(P.G);
@@ -2243,8 +2573,11 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
         ggml_context * c = ggml_init(ip);
         Impl::Inputs in;
         const int64_t nt = std::min<int64_t>(P.o.n_ubatch, P.n_ctx);
+        P.pins.clear();
+        P.ext_ones.clear(); P.ext_shared.clear();
         ggml_cgraph * gf = P.build(c, P.shape(P.n_ctx - nt, nt), in);
         P.sched = ggml_backend_sched_new(P.all.data(), nullptr, (int) P.all.size(), GRAPH_NODES, false, true);
+        for (auto & [t, g] : P.pins) ggml_backend_sched_set_tensor_backend(P.sched, t, P.gpu[(size_t) g]);
         bool ok = ggml_backend_sched_reserve(P.sched, gf);
         // what the cards will have left once this step's compute buffers are in. The HIP runtime wants room of its own
         // for the graphs it captures and its cuBLAS workspaces, and when it cannot get it it dies inside
@@ -2287,6 +2620,14 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
     if (std::getenv("HY4_COPY_DEBUG"))
         ggml_backend_sched_set_copy_callback(P.sched, Impl::copy_diag, &P);
     if (o.prefetch_experts || std::getenv("HY4_PREFETCH")) P.prefetch_init();
+    if (o.expert_readahead_gib > 0 && !P.ra.r.empty()) {
+        P.ra.window = (uint64_t) (o.expert_readahead_gib * 1073741824.0);
+        P.ra.start();
+        ggml_backend_sched_set_copy_callback(P.sched, Impl::copy_readahead, &P);
+        if (o.verbose)
+            std::fprintf(stderr, "hy4: --expert-readahead-gib: %zu mapped expert tensors, %.1f GiB ahead\n", P.ra.r.size(),
+                         o.expert_readahead_gib);
+    }
     if (o.verbose) {
         std::fprintf(stderr, "hy4: compute buffers:");
         for (auto * b : P.all)
@@ -2481,6 +2822,7 @@ bool Hy4Engine::draft_chain(int64_t token, int n, std::vector<int64_t> & out, st
 
 int64_t Hy4Engine::n_past() const { return p_->n_past; }
 int64_t Hy4Engine::n_ctx() const { return p_->n_ctx; }
+int64_t Hy4Engine::n_ubatch() const { return p_->o.n_ubatch; }
 const Hy4Geometry & Hy4Engine::geometry() const { return p_->G; }
 const std::vector<int64_t> & Hy4Engine::history() const { return p_->hist; }
 

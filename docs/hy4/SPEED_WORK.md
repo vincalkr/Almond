@@ -701,3 +701,150 @@ Idea from project-maya issue #1167 (its tensor-parallel sums' spinning helpers t
 temperature 0, alternated, 2 runs each: the same 228 rounds and the same text in all four; decode 80.4 / 81.8 ms a round
 default against 83.3 / 83.4 passive (21.83 / 21.46 against 21.06 / 21.03 tok/s), prompt 418.5 / 444.8 against 445.2 /
 445.2 tok/s. Sleeping costs the wake-up each graph; the default stays.
+
+## The prompt path, profiled (2026-11-30)
+
+Maya-S (`local/hy4-local.json`'s flags, `--ppl` of 16,384 tokens at 8,192, steps of 1,024, rocprofv3 kernel trace):
+compute 27.8 s of 34.6 (`HY4_STEP_STATS`; Engram reads 0.07 s), and in the trace card 0 is busy 12.9 s and card 1
+10.7 s - 23.5 s, nearly all of the compute, but **one card at a time**: a step runs card 0's 22 layers, then card 1's 20,
+and the next step starts only when the step is read back. The largest kernels: `flash_attn_tile<576, 512>` (the
+generic tile kernel, no matrix cores) 6.7 s, the expert MMQ (IQ2 types) 6.4 s, hipBLAS GEMMs 3.0 s, Q8_0 get_rows
+1.4 s. So the two levers for prefill are (1) running the two cards at the same time on consecutive steps (pipeline
+parallelism as llama.cpp does with an asynchronous, multi-copy scheduler; the step function builds, computes and
+reads back one graph at a time today) - up to about 1.8x by the busy times; (2) a matrix-core attention kernel for
+the 576 / 512 MLA heads. Not done yet. (Under the profiler this run's ppl came out 38.59 against 40.35 without it;
+not looked into.)
+
+### Pipelining the two cards across prompt steps: tried, no gain (2026-11-30)
+
+Built (kept as `local/hy4-pf-pipeline-tried.patch`, not in the engine): `--pf-pipeline` launched a prompt's steps with
+`ggml_backend_sched_graph_compute_async`, set the inputs with asynchronous sets on each card's stream, read the
+logits / MTP states asynchronously and waited once at the end; the scheduler kept one copy (its parallel mode with four
+copies wanted 26 GB on card 0: the RAM experts' weights are split inputs) and got an option to copy weights in host
+memory with an asynchronous set on the destination card's stream instead of a host wait.
+
+| `--ppl` 16,384 tokens at 8,192 | without | `--pf-pipeline` |
+| --- | ---: | ---: |
+| Maya-S, compute | 27.8 s | 27.2-28.3 s |
+| `--exl3-cache`, compute | 33.8 s | 40.2 s |
+
+Why: the scheduler's split list for a Maya-S step (`GGML_SCHED_DEBUG=1`) is card 0, card 1, then for each of the five
+layers whose experts are in RAM (37-41, on card 1) three splits on **card 0** (the experts are offloaded to card 0, on
+PCIe x16, not to card 1 on x2) and one back on card 1 - so card 0 is busy until the end of every step and there is
+nothing for the next step to overlap. Under `--exl3-cache` there are no RAM layers, but every MoE layer's prompt call
+waits on the host for its routes, which serializes the cards again. A pipeline needs a step that leaves card 0 free
+before it ends: no expert offload to card 0 (all expert layers on the cards) and no host round trip inside the step.
+
+Found while measuring: **Hy4 runs are not repeatable here** with these flags. The main checkout's engine (built
+2026-11-29, before any of this work) gave ppl 40.3826 and 40.2536 on two runs of the same command (`--prefetch-experts`,
+Maya-S, 8,192); AGENTS.md says a Hy4 run repeats exactly since 2026-11-22. Not looked into. Under `--exl3-cache` one run
+of about six gave NaN (the others 43.27-43.34); also open.
+
+### Hy4 run-to-run differences: what is known (2026-12-01)
+
+Maya-S, `--ppl` of 16,384 tokens at 2,048, two runs each (ppl):
+
+| setting | run 1 | run 2 |
+| --- | ---: | ---: |
+| minimal flags (`--gpus 0,1 -t 12 --engram-place auto`) | 34.6903 | 34.6755 |
+| + `--prefetch-experts` / without | 34.17-34.21 | 34.19-34.25 |
+| `-t 1` | 34.7841 | 34.6807 |
+| one card (`--gpus 0`) | 34.4728 | 34.5538 |
+| `AMD_SERIALIZE_KERNEL=3 AMD_SERIALIZE_COPY=3` | 34.7067 | 34.6582 |
+| `GGML_CUDA_DISABLE_GRAPHS=1` | 34.5953 | 34.5738 |
+| `GGML_CUDA_DISABLE_FUSION=1` (and both) | 35.1979 (35.0562) | 35.1588 (34.9748) |
+| `ROCBLAS_DEFAULT_ATOMICS_MODE=0`, `ROCBLAS_USE_HIPBLASLT=0` | 34.70-34.72 | 34.64-34.71 |
+| compute buffers zeroed at allocation (diagnosis env in ggml-alloc.c) | 34.6725 | 34.6381 |
+| `HSA_ENABLE_SDMA=0` (three runs) | 34.4815 | **NaN, NaN** |
+
+- With the scheduler's eval callback on every node (a host wait after each node), the first 35,770 node outputs of
+  two runs hash the same; without it, hashing each layer's attention and FFN output after a step puts the first
+  difference in step 2, layer 11's FFN, with that layer's attention output equal - and marking a few MoE tensors as
+  graph outputs (which changes the allocation) moves the first difference (to step 1, layer 10's FFN) or hides it.
+- So: a result that depends on the timing between operations inside a step, around the MoE, and that turns into NaN
+  when copies run as blit kernels (`HSA_ENABLE_SDMA=0`) - the same setting `--exl3-cache` needs, which explains its
+  intermittent NaN. Not yet found: no ggml-cuda op uses a second stream here (GGML_CUDA_GRAPH_OPT is off), the
+  cross-card copy and the MUL_MAT_ID fallback are ordered. Next: the host-side copies that are not ordered with the
+  compute stream (the per-thread stream in ggml-cuda's buffer functions, the engine's own), and the RAM layers' offload.
+
+More (2026-12-01, same command, per-chunk ppl):
+- Chunk 1 is the same on every run (8.0505); the runs part from chunk 2 or 3.
+- A host wait after every node (`HY4_SYNC_OPS=*`, the scheduler's eval callback) does not make the runs equal (34.92 /
+  35.00); the earlier hash comparison stopped before the point where runs part, so it did not show otherwise.
+- Computing the RAM layers' experts on the CPU (`GGML_OP_OFFLOAD_MIN_BATCH=1000000`) and clearing the caches when a chunk
+  starts (`HY4_CLEAR_ON_RESET=1`) do not either.
+- So the cause is not the order of operations nor state carried between chunks but something inside a step that is not
+  repeatable by itself - a kernel whose result depends on more than its inputs. Ruled out so far: the routing argsort
+  (bitonic, deterministic), the MUL_MAT_ID fallback, the cross-card copy, hipBLAS atomics and hipBLASLt.
+
+### Hy4 run-to-run differences: the cause was the cards' undervolt (2026-12-02)
+
+Repeating the same 2,048-token chunk eight times in one process (`--ppl` on the chunk x8, Maya-S, minimal flags) and
+hashing each layer's attention and FFN parts after every step: the first difference came where a kernel's inputs hash the
+same and its output does not - the routed experts' sum (`MUL_MAT_ID`) in most steps, once the flash attention - in
+layers on both cards (4, 5, 9, 10, 16, 17, 21 on card 0; 22, 25, 26 on card 1), a different place every time. No change to
+the software removed it for good (a wait after every split, the split graph as a view, no HIP graphs, MMQ one block per
+tile without the stream-k fixup, the fixup buffer zeroed): runs that looked fixed (8 of 8 chunks equal) diverged on the
+next try.
+
+Both RX 7900 XTX had a -150 mV voltage offset (`OD_VDDGFX_OFFSET` in `pp_od_clk_voltage`, SCLK up to 3,000 MHz, MCLK
+1,300 MHz), and the kernel log showed a GPU reset of card 0000:03:00.0 the same day. With the offset at 0 mV:
+
+| Maya-S, minimal flags | runs |
+| --- | --- |
+| the same chunk x8 in one process (chunk ppl) | 8.0505 on all 16 chunks of two runs |
+| `--ppl` 16,384 tokens at 2,048 | 34.6852, 34.6852 |
+| the same with `HSA_ENABLE_SDMA=0` | NaN, 34.6852 |
+
+So the run-to-run differences above were silent compute errors from the undervolt, not the engine: with stock voltage a Hy4
+run repeats exactly, as AGENTS.md says. Measurements taken with the offset (the tables above, and the 2026-11-29/30
+pipeline and `--exl3-cache` numbers) carry that noise: their ppl spread (about +-0.1 at 16K) is the undervolt's.
+The NaN with `HSA_ENABLE_SDMA=0` stayed at stock voltage (2 runs of 4 NaN, and with the RAM layers' experts on the CPU
+1 of 4; always in the last chunk, every earlier chunk exact) - while the cards still had their overclock (SCLK 3,000 MHz,
+MCLK 1,300 MHz). With the clocks back at the factory values (2,500 / 1,250 MHz):
+
+| at factory voltage and clocks | runs |
+| --- | --- |
+| Maya-S, `--ppl` 16,384 at 2,048, `HSA_ENABLE_SDMA=0` | 34.6852 on 10 of 10 (every chunk the same) |
+| `--exl3-cache`, `--ppl` 16,384 at 8,192 (the EXL3.md command) | 43.3073 on 4 of 4 |
+
+So the NaN was the overclock too (blit copies load the cards differently from SDMA): no engine change. Hy4 needs the
+cards at their factory settings for exact and NaN-free runs; earlier `--exl3-cache` ppl spread (43.27-43.34) and its
+occasional NaN were this.
+
+### Hy4 ppl and the ubatch size (2026-12-03)
+
+Maya-S, `--ppl` 16,384 at 2,048 (`--gpus 0,1 -t 12 --engram-place auto`), cards at factory settings; KL against the
+clamped Q8_0 reference (`q8c-2048.bin`, EXL3.md):
+
+| `--ubatch` | ppl | KL from Q8_0 | top-1 agreement |
+| ---: | ---: | ---: | ---: |
+| 256 | 34.4213 | 0.46904 | 75.16% |
+| 512 | 34.6852 | | |
+| 1,024 | 35.1690 | 0.48128 | 75.24% |
+| 2,048 | 34.8874 | 0.47836 | 74.87% |
+
+Not the attention's step boundaries: the same numbers with `HY4_FULL_ATTENTION=1` (at 2,048 tokens the indexer never
+selects), the SWA ring is ubatch + window rows, the Engram n-grams read the earlier steps' tokens (`hist`), and forcing the
+RAM layers' experts onto card 0 (`GGML_OP_OFFLOAD_MIN_BATCH=1`) changes nothing. The KL moves by 2.5% and top-1
+agreement not at all, no size better across the board: a different step size gives the kernels other tiles and sum orders,
+and this 2-bit model is that sensitive to rounding (kernel fusion off alone moved its ppl 34.69 -> 35.20, table above).
+Compare runs at one ubatch; the ppl differences between quantizations or options here are only meaningful beyond about
+2%, or as KL against a reference.
+
+### Pipelining the prompt steps, second try: the host is the blocker (2026-12-03)
+
+`local/hy4-pf-pipeline-tried.patch` applied again, Maya-S, `--ppl` 16,384 at 8,192, steps of 1,024, cards at factory
+settings:
+
+| | without | `--pf-pipeline` |
+| --- | ---: | ---: |
+| RAM layers' experts offloaded to card 0 (default) | 35.0 s, ppl 40.3826 | 36.4 s, ppl 40.3826 |
+| RAM layers' experts on the CPU (`GGML_OP_OFFLOAD_MIN_BATCH=1000000`) | 41.4 s, ppl 40.3537 | 42.5 s |
+
+`HY4_STEP_STATS` with the pipeline: 34.2 s of the 42.0 inside `ggml_backend_sched_graph_compute_async` - the host does
+not return before the step ends. The five layers whose experts are in RAM (37-41) are the last of the step: on the CPU
+the host computes them inside the call; offloaded, the host copies their weights after a wait on card 0. Either way the
+host is busy to the end of each step, so the next step cannot be launched early. A pipeline would need those layers among
+card 0's (the start of the step), which the placement refuses on purpose (decode 13.6-14.7 tok/s with RAM layers on
+card 0 against 16.0-17.1, 2026-11-19), and card 1 has no room to hold its own 20 layers' experts whole. Reverted again.

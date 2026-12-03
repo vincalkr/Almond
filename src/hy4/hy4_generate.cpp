@@ -9,6 +9,7 @@
 #include "hy4_forward.hpp"
 #include "hy4_geometry.hpp"
 
+#include <sys/stat.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -37,7 +38,8 @@ struct Args {
     bool no_cache = false;               // rerun the whole prefix each step (the old path, for comparison)
     std::string ppl;                     // a file of token ids: perplexity over chunks of -c tokens
     std::string ppl_save, ppl_ref;       // the scored rows' top-64 log-probs to a file / KL and top-1 against such a file
-    bool serve = false;                  // the serve protocol on stdin/stdout (serve/server.py)
+    bool serve = false;
+    bool draft_auto = false;             // --draft-auto: the server picks DFly2 or MTP per round (with --dfly)                  // the serve protocol on stdin/stdout (serve/server.py)
     std::vector<int64_t> eos{ 120025 };  // <｜hy_end｜> (tokenizer.ggml.eos_token_id)
     bool cpu = false;                    // the CPU reference path (hy4_forward.cpp) instead of the engine
     Hy4EngineOptions eo;
@@ -100,6 +102,7 @@ int parse(int argc, char ** argv, Args & a) {
         } else if (!std::strcmp(s, "--no-kv-cache")) a.no_cache = true;
         else if (!std::strcmp(s, "--cpu")) a.cpu = true;
         else if (!std::strcmp(s, "--serve")) a.serve = true;
+        else if (!std::strcmp(s, "--draft-auto")) a.draft_auto = true;
         else if (!std::strcmp(s, "--vision")) {}           // serve/server.py: pictures come as GENI lines
         else if (!std::strcmp(s, "--vram-reserve-mib")) {  // (the encoder runs on the CPU: nothing to keep free)
             if (++i >= argc) return 2;
@@ -116,6 +119,7 @@ int parse(int argc, char ** argv, Args & a) {
         else if (!std::strcmp(s, "--dense-q8")) a.eo.dense_q8 = true;
         else if (!std::strcmp(s, "--mtp")) a.eo.mtp = true;
         else if (!std::strcmp(s, "--fused-hc")) a.eo.fused_hc = true;
+        else if (!std::strcmp(s, "--swiglu-clamp") && i + 1 < argc) a.eo.swiglu_clamp = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(s, "--fused-proj")) a.eo.fused_proj = true;
         else if (!std::strcmp(s, "--down-requant")) {
             if (++i >= argc) return 2;
@@ -142,6 +146,27 @@ int parse(int argc, char ** argv, Args & a) {
         else if (!std::strcmp(s, "--kv-q8")) a.eo.kv_q8 = true;
         else if (!std::strcmp(s, "--pin-experts")) a.eo.pin_experts = true;
         else if (!std::strcmp(s, "--prefetch-experts")) a.eo.prefetch_experts = true;
+        else if (!std::strcmp(s, "--exl3-cache")) {
+            a.eo.exl3_cache = true;
+        }
+        else if (!std::strcmp(s, "--exl3-prefetch")) a.eo.exl3_prefetch = true;
+        else if (!std::strcmp(s, "--exl3-dense")) a.eo.exl3_dense = true;
+        else if (!std::strcmp(s, "--exl3-profile")) {
+            if (++i >= argc) return 2;
+            a.eo.exl3_profile = argv[i];
+        }
+        else if (!std::strcmp(s, "--exl3-experts")) {
+            if (++i >= argc) return 2;
+            a.eo.exl3_experts = argv[i];
+        }
+        else if (!std::strcmp(s, "--expert-readahead-gib")) {
+            if (++i >= argc) return 2;
+            a.eo.expert_readahead_gib = std::atof(argv[i]);
+        }
+        else if (!std::strcmp(s, "--ram-experts-gib")) {
+            if (++i >= argc) return 2;
+            a.eo.ram_experts_gib = std::atof(argv[i]);
+        }
         else if (!std::strcmp(s, "--ram-requant")) {
             if (++i >= argc) return 2;
             a.eo.ram_requant = argv[i];
@@ -202,7 +227,7 @@ int parse(int argc, char ** argv, Args & a) {
         else if (!std::strcmp(s, "--help")) {
             std::printf("usage: almond-engine --hy4 -m <gguf> [--info] [--list-tensors]\n"
                         "       [--prompt-ids 1,2,3|@FILE -n 8 [--temp 0.9] [--top-p 1.0] [--seed 1]]\n"
-                        "       [--gpus 0,1] [-c 4096] [-t N] [--expert-layers-gpu N] [--ubatch 512] [--reserve-mib N] [--min-free-mib N] [--dense-q8] [--engram-place auto|ram|ssd] [--mtp [--mtp-n 1]] [--dfly DFLY.gguf [--mtp-n 5]] [--pin-experts] [--prefetch-experts]\n"
+                        "       [--gpus 0,1] [-c 4096] [-t N] [--expert-layers-gpu N] [--ubatch 512] [--reserve-mib N] [--min-free-mib N] [--dense-q8] [--engram-place auto|ram|ssd] [--mtp [--mtp-n 1]] [--dfly DFLY.gguf [--mtp-n 5]] [--pin-experts] [--prefetch-experts] [--ram-experts-gib N] [--expert-readahead-gib N] [--exl3-experts DIR [--exl3-cache [--exl3-profile F] [--exl3-prefetch]]]\n"
                         "       [--serve [--eos-ids 120025]]   serve/server.py's protocol on stdin/stdout\n"
                         "       [--cpu [--no-kv-cache]]   the CPU reference path\n");
             return 1;
@@ -262,15 +287,20 @@ int hy4_main(int argc, char ** argv) {
     if (rc) return rc == 1 ? 0 : 2;
     if (a.model.empty()) { std::fprintf(stderr, "hy4: -m <gguf> is required\n"); return 2; }
 
+    // -m DIR (an EXL3 pack): the shapes this file needs (vocabulary, n-grams) from the --mtp-from GGUF, which has the
+    // model's metadata; the engine builds and checks the trunk itself (src/hy4/hy4_pack.cpp)
+    struct stat st{};
+    const bool pack_dir = ::stat(a.model.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    if (pack_dir && a.eo.mtp_from.empty()) { std::fprintf(stderr, "hy4: -m DIR (an EXL3 pack) needs --mtp-from\n"); return 2; }
     std::unique_ptr<GgufModel> mp;
-    try { mp = std::make_unique<GgufModel>(GgufModel::open(a.model)); }
+    try { mp = std::make_unique<GgufModel>(GgufModel::open(pack_dir ? a.eo.mtp_from : a.model)); }
     catch (const std::exception & e) { std::fprintf(stderr, "hy4: open: %s\n", e.what()); return 1; }
     const GgufModel & m = *mp;
 
     Hy4Geometry G;
-    std::string e = hy4_read_geometry(m, G);
+    std::string e = hy4_read_geometry(m, G, pack_dir);
     if (!e.empty()) { std::fprintf(stderr, "hy4: geometry: %s\n", e.c_str()); return 1; }
-    e = hy4_check_tensors(m, G);
+    if (!pack_dir) e = hy4_check_tensors(m, G);
     if (!e.empty()) { std::fprintf(stderr, "hy4: tensors: %s\n", e.c_str()); return 1; }
     if (a.info) {
         report(m, G);
@@ -288,7 +318,7 @@ int hy4_main(int argc, char ** argv) {
         Hy4Sampling d;
         d.temp = a.temp < 0 ? 0.0f : a.temp;
         d.top_p = a.top_p < 0 ? 1.0f : a.top_p;
-        return hy4_serve(eng, a.eos, d, a.eo.mtp_n);
+        return hy4_serve(eng, a.eos, d, a.eo.mtp_n, 120120, a.draft_auto);
     }
     if (!a.ppl.empty()) {
         // perplexity: the file holds token ids (commas or whitespace); each chunk of n_ctx tokens starts an empty

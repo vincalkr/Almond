@@ -40,11 +40,14 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one
   card, 192K, q8_0 KV, MTP 3; `-vision` with its encoder); `local/qwen27-q8-local.json` the Q8_0 on two cards, 256K (with `--tp`, tensor parallel, docs/MODELS.md) (`./almond -m qwen27-q8`). Files in `models/qwen38-27b` (docs/MODELS.md, "Qwen3.8-27B").
 - Hy4-flash: `local/hy4-local.json` (`-vision` with its encoder and `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, the experts that
-  do not fit in VRAM read from RAM, the Engram table from the SSD or RAM, `--engram-place auto`); since 2026-11-29
-  peasantsmith's Maya-S (`models/hy4-maya-s`, measured faster and lower perplexity than IQ2_AH, whose files are
-  deleted) with Tencent's MTP block from `models/hy4-mtp` (`--mtp-from`), the tokenizer (extracted by
-  `tools/almond_tokenizer.py`) and the image encoder in `models/hy4-iq2ah`; images with
-  `build-vision-hy4/bin/almond-vision` (built against the PR's mtmd); docs/hy4/GGUF_NOTES.md.
+  do not fit in VRAM read from RAM, the Engram table from the SSD or RAM, `--engram-place auto`); since 2026-12-03
+  the EXL3 3.0 bpw pack alone (`models/hy4-exl3-3.0`, `-m DIR`: Almond builds the trunk from it with its linears made
+  Q8_0 at load, the routed experts from the pack through `--exl3-cache`, Engram from its rings; KL from Q8_0 0.328
+  against Maya-S's 0.535, whose files are deleted) with Tencent's MTP block from `models/hy4-mtp` (`--mtp-from`), the
+  DFly2 drafter (`--dfly`, `--draft-auto`), the tokenizer from the pack's own files (`tools/hy4/pack_tokenizer.py`) and
+  the image encoder in `models/hy4-iq2ah`; images with `build-vision-hy4/bin/almond-vision` (built against the PR's
+  mtmd), its text side the tensor-less `models/hy4-exl3-3.0/hy4-vocab.gguf` (`tools/hy4/vocab_gguf.py`);
+  docs/hy4/EXL3_NATIVE_PLAN.md, docs/hy4/GGUF_NOTES.md.
 - Inkling 2 Mini: `local/inkling-local.json` (`./almond serve --model inkling`, `./almond -m inkling`): Unsloth's
   UD-Q4_K_XL (17.6 GB) on card 0, 256K, q8_0 KV (192K with DSpark; until 2026-11-24 128K F16, the numbers below), on Almond's own engine `build-inkling/almond-inkling-native`
   (`src/inkling/native`, HIP, no ggml; docs/inkling/ENGINE.md): through the server 1,500 tok/s prefill at 5.7K and
@@ -95,7 +98,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `docs/MODELS.md`, `docs/ENGINE_PLAN.md`, `docs/ENGINE_REVIEW.md`; the state and what is open: `HANDOVER.md`.
 - Reproducibility: **a hy4 run repeats exactly** run to run since 2026-11-22 - the indexer's pool pick sorts instead of
   taking `ggml_top_k`'s tied keys as they come (`docs/hy4/SPEED_WORK.md`, "The cause is the pick, not the score
-  kernel"). The other engines do not: an expert's kernel depends on where it is served from, which depends on timing,
+  kernel"). Only with the cards at factory voltage and clocks: an undervolt (-150 mV) or overclock made
+  random kernels give different results and NaN (docs/hy4/SPEED_WORK.md, 2026-12-02). The other engines do not: an expert's kernel depends on where it is served from, which depends on timing,
   and `src/ds41/ds41_dense.cpp:741,744` and `src/qwen35/qwen35.cpp:1057` still pick through `ggml_top_k`. Compare
   quality with repeated runs, PPL on fixed documents or the Lucebox set in `local/eval-lucebox/`, not with a diff.
 - Keep the docs' style: plain words, measured numbers with what they were measured on, no claims without a

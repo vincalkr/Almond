@@ -1,0 +1,355 @@
+diff --git a/src/hy4/hy4_engine.cpp b/src/hy4/hy4_engine.cpp
+index c9096c9..ad6cc24 100644
+--- a/src/hy4/hy4_engine.cpp
++++ b/src/hy4/hy4_engine.cpp
+@@ -20,6 +20,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <cerrno>
++#include <deque>
+ #include <map>
+ #include <thread>
+ #include <tuple>
+@@ -2108,7 +2109,17 @@ struct Hy4Engine::Impl {
+     }
+ 
+     bool step(const int64_t * toks, int64_t nt, std::vector<float> & logits, std::string & err, bool all = false,
+-              bool draft = false, bool dfly = false) {
++              bool draft = false, bool dfly = false, int pipe = 0) {
++        // pipe (--pf-pipeline, a prompt's steps): 1 = launch without waiting and read the logits asynchronously into
++        // `logits`, 2 = the same without logits; pipe_flush() waits and collects. Inputs then go to the cards
++        // asynchronously on each card's own stream (a card may still be running the previous step)
++        auto seti = [&](ggml_tensor * t, const void * data, size_t off, size_t bytes) {
++            if (!t || !t->buffer || !bytes) return;
++            ggml_backend_t be = pipe ? ggml_backend_sched_get_tensor_backend(sched, t) : nullptr;
++            if (!be || ggml_backend_buffer_is_host(t->buffer)) { ggml_backend_tensor_set(t, data, off, bytes); return; }
++            pipe_keep.emplace_back((const uint8_t *) data, (const uint8_t *) data + bytes);
++            ggml_backend_tensor_set_async(be, t, pipe_keep.back().data(), off, bytes);
++        };
+         const int64_t first = n_past + (draft ? draft_off : 0), last = first + nt - 1, kp = G.idx_kpool;
+         Shape sh = shape(first, nt);
+         if (!draft && img_rows)
+@@ -2152,32 +2163,32 @@ struct Hy4Engine::Impl {
+             tok[(size_t) i] = toks[i] >= 0 ? (int32_t) toks[i] : 0; pos[(size_t) i] = t3[(size_t) (3 * i)];
+             kidx[(size_t) i] = p; kswa[(size_t) i] = p % r_swa; ktok[(size_t) i] = p % r_tok;
+         }
+-        set_in(in.tok, tok.data(), 0, tok.size() * 4);
+-        set_in(in.pos, pos.data(), 0, pos.size() * 4);
++        seti(in.tok, tok.data(), 0, tok.size() * 4);
++        seti(in.pos, pos.data(), 0, pos.size() * 4);
+         if (in.pos4) {          // t, h, w, then t again (the plane IMROPE gives the pairs past the sections)
+             std::vector<int32_t> p4((size_t) (4 * nt));
+             for (int64_t i = 0; i < nt; ++i)
+                 for (int k = 0; k < 4; ++k) p4[(size_t) (k * nt + i)] = t3[(size_t) (3 * i + (k == 3 ? 0 : k))];
+-            set_in(in.pos4, p4.data(), 0, p4.size() * 4);
++            seti(in.pos4, p4.data(), 0, p4.size() * 4);
+         }
+-        set_in(in.kidx, kidx.data(), 0, kidx.size() * 8);
+-        set_in(in.kidx_swa, kswa.data(), 0, kswa.size() * 8);
+-        set_in(in.kidx_tok, ktok.data(), 0, ktok.size() * 8);
++        seti(in.kidx, kidx.data(), 0, kidx.size() * 8);
++        seti(in.kidx_swa, kswa.data(), 0, kswa.size() * 8);
++        seti(in.kidx_tok, ktok.data(), 0, ktok.size() * 8);
+         if (in.kv_all) {
+             std::vector<int32_t> ka((size_t) n_kv);
+             for (int64_t i = 0; i < n_kv; ++i) ka[(size_t) i] = (int32_t) i;
+-            set_in(in.kv_all, ka.data(), 0, ka.size() * 4);
++            seti(in.kv_all, ka.data(), 0, ka.size() * 4);
+         }
+         if (in.dm_idx) {        // --dfly: the last rows' mask columns
+             std::vector<int64_t> di((size_t) in.dm_idx->ne[0]);
+             for (size_t i = 0; i < di.size(); ++i) di[i] = (first + nt - (int64_t) di.size() + (int64_t) i) % 8;
+-            set_in(in.dm_idx, di.data(), 0, di.size() * 8);
++            seti(in.dm_idx, di.data(), 0, di.size() * 8);
+         }
+         if (in.dtail) {         // the drafter's mask past the context (with the saved picks) or of every row
+             const int64_t n = in.dtail->ne[0], at = dfly_picks ? first : 0;
+             std::vector<float> dt((size_t) n);
+             for (int64_t i = 0; i < n; ++i) dt[(size_t) i] = at + i < first + nt ? 0.0f : -INFINITY;
+-            set_in(in.dtail, dt.data(), 0, dt.size() * 4);
++            seti(in.dtail, dt.data(), 0, dt.size() * 4);
+         }
+         const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+         {   // full layers: causal over the cache rows; SWA layers: the ring, row r holds the last position = r mod R
+@@ -2194,8 +2205,8 @@ struct Hy4Engine::Impl {
+                     ms[(size_t) (i * r_swa + r)] = q >= 0 && q <= pt && pt - q < G.swa ? zero : ninf;
+                 }
+             }
+-            set_in(in.mask, m.data(), 0, m.size() * 2);
+-            set_in(in.mask_swa, ms.data(), 0, ms.size() * 2);
++            seti(in.mask, m.data(), 0, m.size() * 2);
++            seti(in.mask_swa, ms.data(), 0, ms.size() * 2);
+         }
+         if (sh.n_new > 0) {     // the groups this ubatch completed: their members' ring rows, their index, first position
+             std::vector<int32_t> cells((size_t) (kp * sh.n_new)), npos((size_t) sh.n_new);
+@@ -2206,14 +2217,14 @@ struct Hy4Engine::Impl {
+                 rep[(size_t) k] = g;
+                 npos[(size_t) k] = pos3(g * kp, 0);     // the group's first member's position
+             }
+-            set_in(in.new_cells, cells.data(), 0, cells.size() * 4);
+-            set_in(in.new_rep, rep.data(), 0, rep.size() * 8);
+-            set_in(in.new_pos, npos.data(), 0, npos.size() * 4);
++            seti(in.new_cells, cells.data(), 0, cells.size() * 4);
++            seti(in.new_rep, rep.data(), 0, rep.size() * 8);
++            seti(in.new_pos, npos.data(), 0, npos.size() * 4);
+             if (in.new_pos4) {
+                 std::vector<int32_t> p4((size_t) (4 * sh.n_new));
+                 for (int64_t k = 0; k < sh.n_new; ++k)
+                     for (int j = 0; j < 4; ++j) p4[(size_t) (j * sh.n_new + k)] = pos3((sh.g_new + k) * kp, j == 3 ? 0 : j);
+-                set_in(in.new_pos4, p4.data(), 0, p4.size() * 4);
++                seti(in.new_pos4, p4.data(), 0, p4.size() * 4);
+             }
+         }
+         if (sh.index) {         // PR #32517's set_input_kpool for one sequence at positions 0..: pool g = 4g..4g+3
+@@ -2238,13 +2249,13 @@ struct Hy4Engine::Impl {
+             }
+             const bool want_base = in.mask_base && in.mask_base->buffer;
+             std::vector<float> base(want_base ? (size_t) ((n_kv + NS) * nt) : 0, -INFINITY), zeros(want_base ? (size_t) (NS * nt) : 0, 0.0f);
+-            set_in(in.pool_mask, pm.data(), 0, pm.size() * 4);
+-            set_in(in.pool_idx, pidx.data(), 0, pidx.size() * 4);
+-            set_in(in.tail, tail.data(), 0, tail.size() * 4);
+-            set_in(in.live, live.data(), 0, live.size() * 4);
+-            set_in(in.dump, dump.data(), 0, dump.size() * 4);
+-            set_in(in.mask_base, base.data(), 0, base.size() * 4);
+-            set_in(in.zeros, zeros.data(), 0, zeros.size() * 4);
++            seti(in.pool_mask, pm.data(), 0, pm.size() * 4);
++            seti(in.pool_idx, pidx.data(), 0, pidx.size() * 4);
++            seti(in.tail, tail.data(), 0, tail.size() * 4);
++            seti(in.live, live.data(), 0, live.size() * 4);
++            seti(in.dump, dump.data(), 0, dump.size() * 4);
++            seti(in.mask_base, base.data(), 0, base.size() * 4);
++            seti(in.zeros, zeros.data(), 0, zeros.size() * 4);
+         }
+         if (sh.img) {           // image rows replace the token embedding; no Engram delta there
+             std::vector<float> over((size_t) (G.n_embd * nt), 0.0f), sel((size_t) nt, 0.0f), val((size_t) nt, 1.0f);
+@@ -2254,16 +2265,16 @@ struct Hy4Engine::Impl {
+                     sel[(size_t) i] = 1.0f;
+                     val[(size_t) i] = 0.0f;
+                 }
+-            set_in(in.emb_over, over.data(), 0, over.size() * 4);
+-            set_in(in.emb_sel, sel.data(), 0, sel.size() * 4);
+-            set_in(in.eng_valid, val.data(), 0, val.size() * 4);
++            seti(in.emb_over, over.data(), 0, over.size() * 4);
++            seti(in.emb_sel, sel.data(), 0, sel.size() * 4);
++            seti(in.eng_valid, val.data(), 0, val.size() * 4);
+         }
+         if (in.hprev) {         // the trunk's state at first-1 (zeros before the start)
+             std::vector<float> hp((size_t) G.n_embd, 0.0f);
+             if (draft && !draft_h.empty()) hp = draft_h;
+             else if (first > 0 && (int64_t) hhist.size() >= first * G.n_embd)
+                 std::copy(hhist.begin() + (first - 1) * G.n_embd, hhist.begin() + first * G.n_embd, hp.begin());
+-            set_in(in.hprev, hp.data(), 0, hp.size() * 4);
++            seti(in.hprev, hp.data(), 0, hp.size() * 4);
+         }
+         {
+             const auto tj = std::chrono::steady_clock::now();
+@@ -2271,12 +2282,15 @@ struct Hy4Engine::Impl {
+             st_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tj).count();
+         }
+         if (!eng_err.empty()) { ggml_free(c); err = eng_err; return false; }
+-        for (size_t e = 0; e < in.eng.size() && e < rows.size(); ++e) set_in(in.eng[e], rows[e].data(), 0, rows[e].size() * 4);
++        for (size_t e = 0; e < in.eng.size() && e < rows.size(); ++e) seti(in.eng[e], rows[e].data(), 0, rows[e].size() * 4);
+ 
+         if (hm.mem) { hm.active = true; hm.cv.notify_all(); }
++        if (pipe && prefetch.on) ggml_backend_synchronize(gpu[0]);   // its staging is reused by this step
+         prefetch_first(nt);
+         const auto tc = std::chrono::steady_clock::now();
+-        const bool computed = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
++        const bool computed = (pipe ? ggml_backend_sched_graph_compute_async(sched, gf)
++                                    : ggml_backend_sched_graph_compute(sched, gf)) == GGML_STATUS_SUCCESS;
++        if (pipe) pipe_active = true;
+         st_comp_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc).count();
+         if (hm.mem) hm.active = false;
+         if (!computed) { ggml_free(c); err = "graph compute failed"; return false; }
+@@ -2309,6 +2323,25 @@ struct Hy4Engine::Impl {
+             const int64_t p = first + nt - in.dm_idx->ne[0] + i;
+             dm_pos[p % 8] = p;
+         }
++        if (pipe) {
++            if (pipe == 1) {
++                logits.resize((size_t) G.n_vocab * (all ? nt : 1));
++                ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched, in.logits), in.logits,
++                                              logits.data(), 0, logits.size() * 4);
++            }
++            if (in.h) {
++                pipe_h.emplace_back(first, std::vector<float>((size_t) (nt * G.n_embd)));
++                ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched, in.h), in.h,
++                                              pipe_h.back().second.data(), 0, (size_t) (nt * G.n_embd) * 4);
++            }
++            ggml_free(c);
++            rpos.resize((size_t) (3 * first));
++            rpos.insert(rpos.end(), t3.begin(), t3.end());
++            positions(nt, !img_yx ? nullptr : img_yx + 2 * img_at, t3, true);
++            n_past += nt;
++            hist.insert(hist.end(), toks, toks + nt);
++            return true;
++        }
+         logits.resize((size_t) G.n_vocab * (all ? nt : 1));
+         ggml_backend_tensor_get(in.logits, logits.data(), 0, logits.size() * 4);
+         if (route_stats && !draft) {
+@@ -2340,6 +2373,22 @@ struct Hy4Engine::Impl {
+         hist.insert(hist.end(), toks, toks + nt);
+         return true;
+     }
++
++    // --pf-pipeline: what the launched steps still owe
++    bool pipe_active = false;
++    std::deque<std::vector<uint8_t>> pipe_keep;                       // async inputs' bytes, alive until the wait
++    std::vector<std::pair<int64_t, std::vector<float>>> pipe_h;       // the trunk's states for the MTP history
++    void pipe_flush() {
++        if (!pipe_active) return;
++        ggml_backend_sched_synchronize(sched);
++        for (auto & [first, v] : pipe_h) {
++            hhist.resize((size_t) (first * G.n_embd));
++            hhist.insert(hhist.end(), v.begin(), v.end());
++        }
++        pipe_h.clear();
++        pipe_keep.clear();
++        pipe_active = false;
++    }
+ };
+ 
+ Hy4Engine::Hy4Engine() : p_(std::make_unique<Impl>()) {}
+@@ -2458,7 +2507,7 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
+         Impl::Inputs in;
+         const int64_t nt = std::min<int64_t>(P.o.n_ubatch, P.n_ctx);
+         ggml_cgraph * gf = P.build(c, P.shape(P.n_ctx - nt, nt), in);
+-        P.sched = ggml_backend_sched_new(P.all.data(), nullptr, (int) P.all.size(), GRAPH_NODES, false, true);
++        P.sched = ggml_backend_sched_new(P.all.data(), nullptr, (int) P.all.size(), GRAPH_NODES, false, true);   // one copy: the scheduler waits for a card before overwriting its inputs, which --pf-pipeline relies on
+         bool ok = ggml_backend_sched_reserve(P.sched, gf);
+         // what the cards will have left once this step's compute buffers are in. The HIP runtime wants room of its own
+         // for the graphs it captures and its cuBLAS workspaces, and when it cannot get it it dies inside
+@@ -2500,7 +2549,8 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
+     }
+     if (std::getenv("HY4_COPY_DEBUG"))
+         ggml_backend_sched_set_copy_callback(P.sched, Impl::copy_diag, &P);
+-    if (o.prefetch_experts || std::getenv("HY4_PREFETCH")) P.prefetch_init();
++    if (o.pf_pipeline) ggml_backend_sched_set_async_host_weights(P.sched, true);   // the RAM experts' copies stay on the cards' streams
++    if ((o.prefetch_experts || std::getenv("HY4_PREFETCH")) && !o.pf_pipeline) P.prefetch_init();
+     if (o.expert_readahead_gib > 0 && !P.ra.r.empty()) {
+         P.ra.window = (uint64_t) (o.expert_readahead_gib * 1073741824.0);
+         P.ra.start();
+@@ -2530,12 +2580,17 @@ bool Hy4Engine::decode(const int64_t * tokens, int64_t nt, std::vector<float> &
+     P.img_yx = rows ? yx : nullptr;
+     struct Reset { Impl & p; ~Reset() { p.img_rows = nullptr; p.img_yx = nullptr; p.img_at = 0; } } reset{ P };
+     if (P.n_past + nt > P.n_ctx) { err = "context full (" + std::to_string(P.n_ctx) + " tokens)"; return false; }
++    // --pf-pipeline: a prompt of several steps (text only) is launched step after step without waiting, so card 0
++    // starts a step while card 1 finishes the one before; the last step's logits are read when they all are done
++    const bool pipe = P.o.pf_pipeline && !rows && nt > P.o.n_ubatch && !P.hm.mem;
+     for (int64_t done = 0; done < nt;) {
+         const int64_t n = std::min<int64_t>(P.o.n_ubatch, nt - done);
+         P.img_at = done;
+-        if (!P.step(tokens + done, n, logits, err)) return false;
++        const int mode = !pipe ? 0 : done + n == nt ? 1 : 2;
++        if (!P.step(tokens + done, n, logits, err, false, false, false, mode)) { P.pipe_flush(); return false; }
+         done += n;
+     }
++    P.pipe_flush();
+     return true;
+ }
+ 
+@@ -2543,13 +2598,18 @@ bool Hy4Engine::decode_all(const int64_t * tokens, int64_t nt, std::vector<float
+     Impl & P = *p_;
+     if (P.n_past + nt > P.n_ctx) { err = "context full (" + std::to_string(P.n_ctx) + " tokens)"; return false; }
+     logits.clear();
++    const bool pipe = P.o.pf_pipeline && nt > P.o.n_ubatch && !P.hm.mem;
++    std::deque<std::vector<float>> parts;      // --pf-pipeline: every step's logits land here, read after the wait
+     std::vector<float> part;
+     for (int64_t done = 0; done < nt;) {
+         const int64_t n = std::min<int64_t>(P.o.n_ubatch, nt - done);
+-        if (!P.step(tokens + done, n, part, err, true)) return false;
+-        logits.insert(logits.end(), part.begin(), part.end());
++        std::vector<float> & dst = pipe ? parts.emplace_back() : part;
++        if (!P.step(tokens + done, n, dst, err, true, false, false, pipe ? 1 : 0)) { P.pipe_flush(); return false; }
++        if (!pipe) logits.insert(logits.end(), part.begin(), part.end());
+         done += n;
+     }
++    P.pipe_flush();
++    for (auto & p : parts) logits.insert(logits.end(), p.begin(), p.end());
+     return true;
+ }
+ 
+diff --git a/src/hy4/hy4_engine.hpp b/src/hy4/hy4_engine.hpp
+index 2b8c0f5..55598ef 100644
+--- a/src/hy4/hy4_engine.hpp
++++ b/src/hy4/hy4_engine.hpp
+@@ -40,6 +40,7 @@ struct Hy4EngineOptions {
+     double expert_readahead_gib = 0; ///< ask the kernel to read this many GiB of mapped CPU experts ahead of the one being copied (--expert-readahead-gib)
+     bool pin_experts = false;      ///< the CPU's mapped weights registered as pinned memory (--pin-experts)
+     bool prefetch_experts = false; ///< stage the RAM experts in device memory ahead of their split (--prefetch-experts)
++    bool pf_pipeline = false;      ///< --pf-pipeline: a prompt's steps launched without waiting, so the two cards overlap consecutive steps
+     bool kv_q8 = false;            ///< the full layers' KV rows as Q8_0 (--kv-q8)
+     bool fused_indexer = false;    ///< the indexer's scores through ggml_lightning_indexer (--fused-indexer)
+     /// Pick the pool groups with ggml_argsort_top_k rather than ggml_top_k.  On by default since 2026-11-22:
+diff --git a/src/hy4/hy4_generate.cpp b/src/hy4/hy4_generate.cpp
+index ddcbedf..130b113 100644
+--- a/src/hy4/hy4_generate.cpp
++++ b/src/hy4/hy4_generate.cpp
+@@ -142,6 +142,7 @@ int parse(int argc, char ** argv, Args & a) {
+         else if (!std::strcmp(s, "--kv-q8")) a.eo.kv_q8 = true;
+         else if (!std::strcmp(s, "--pin-experts")) a.eo.pin_experts = true;
+         else if (!std::strcmp(s, "--prefetch-experts")) a.eo.prefetch_experts = true;
++        else if (!std::strcmp(s, "--pf-pipeline")) a.eo.pf_pipeline = true;
+         else if (!std::strcmp(s, "--exl3-cache")) {
+             a.eo.exl3_cache = true;
+             setenv("HSA_ENABLE_SDMA", "0", 0);   // before the runtime starts: the cache's copies need blit kernels
+@@ -222,7 +223,7 @@ int parse(int argc, char ** argv, Args & a) {
+         else if (!std::strcmp(s, "--help")) {
+             std::printf("usage: almond-engine --hy4 -m <gguf> [--info] [--list-tensors]\n"
+                         "       [--prompt-ids 1,2,3|@FILE -n 8 [--temp 0.9] [--top-p 1.0] [--seed 1]]\n"
+-                        "       [--gpus 0,1] [-c 4096] [-t N] [--expert-layers-gpu N] [--ubatch 512] [--reserve-mib N] [--min-free-mib N] [--dense-q8] [--engram-place auto|ram|ssd] [--mtp [--mtp-n 1]] [--dfly DFLY.gguf [--mtp-n 5]] [--pin-experts] [--prefetch-experts] [--ram-experts-gib N] [--expert-readahead-gib N] [--exl3-experts DIR [--exl3-cache [--exl3-profile F]]]\n"
++                        "       [--gpus 0,1] [-c 4096] [-t N] [--expert-layers-gpu N] [--ubatch 512] [--reserve-mib N] [--min-free-mib N] [--dense-q8] [--engram-place auto|ram|ssd] [--mtp [--mtp-n 1]] [--dfly DFLY.gguf [--mtp-n 5]] [--pin-experts] [--prefetch-experts] [--ram-experts-gib N] [--expert-readahead-gib N] [--exl3-experts DIR [--exl3-cache [--exl3-profile F]]] [--pf-pipeline]\n"
+                         "       [--serve [--eos-ids 120025]]   serve/server.py's protocol on stdin/stdout\n"
+                         "       [--cpu [--no-kv-cache]]   the CPU reference path\n");
+             return 1;
+diff --git a/third_party/llama.cpp/ggml/include/ggml-backend.h b/third_party/llama.cpp/ggml/include/ggml-backend.h
+index 673d9a2..f03073a 100644
+--- a/third_party/llama.cpp/ggml/include/ggml-backend.h
++++ b/third_party/llama.cpp/ggml/include/ggml-backend.h
+@@ -366,6 +366,10 @@ extern "C" {
+ 
+     // Set a callback to be called when the inputs weights of a split are being copied
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
++    // Almond: weights in host memory copied to a split's backend with an asynchronous set on that backend's stream (it
++    // orders the copy after the backend's earlier work) instead of waiting on the host for the backend first; with one
++    // copy, the next graph's earlier splits can then run while this graph's later ones finish (hy4 --pf-pipeline)
++    GGML_API void                 ggml_backend_sched_set_async_host_weights(ggml_backend_sched_t sched, bool on);
+ 
+     //
+     // Meta backend
+diff --git a/third_party/llama.cpp/ggml/src/ggml-backend.cpp b/third_party/llama.cpp/ggml/src/ggml-backend.cpp
+index ff3f079..df7170a 100644
+--- a/third_party/llama.cpp/ggml/src/ggml-backend.cpp
++++ b/third_party/llama.cpp/ggml/src/ggml-backend.cpp
+@@ -967,6 +967,7 @@ struct ggml_backend_sched {
+     void * callback_eval_user_data;
+ 
+     ggml_backend_sched_copy_callback callback_copy;
++    bool async_host_weights;
+     void * callback_copy_user_data;
+ 
+     char * context_buffer;
+@@ -1825,6 +1826,12 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         return;
+     }
+ 
++    if (sched->async_host_weights && ggml_backend_sched_is_host_weight(input)) {
++        // stream-ordered on the split backend: after its earlier work, before this split's
++        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
++        return;
++    }
++
+     // wait for the split backend to finish using the input before overwriting it
+     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+@@ -2137,6 +2144,10 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
+     sched->callback_eval_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_async_host_weights(ggml_backend_sched_t sched, bool on) {
++    sched->async_host_weights = on;
++}
++
+ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_copy = callback;
