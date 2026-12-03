@@ -811,3 +811,23 @@ MCLK 1,300 MHz). With the clocks back at the factory values (2,500 / 1,250 MHz):
 So the NaN was the overclock too (blit copies load the cards differently from SDMA): no engine change. Hy4 needs the
 cards at their factory settings for exact and NaN-free runs; earlier `--exl3-cache` ppl spread (43.27-43.34) and its
 occasional NaN were this.
+
+### Hy4 ppl and the ubatch size (2026-12-03)
+
+Maya-S, `--ppl` 16,384 at 2,048 (`--gpus 0,1 -t 12 --engram-place auto`), cards at factory settings; KL against the
+clamped Q8_0 reference (`q8c-2048.bin`, EXL3_STRATA.md):
+
+| `--ubatch` | ppl | KL from Q8_0 | top-1 agreement |
+| ---: | ---: | ---: | ---: |
+| 256 | 34.4213 | 0.46904 | 75.16% |
+| 512 | 34.6852 | | |
+| 1,024 | 35.1690 | 0.48128 | 75.24% |
+| 2,048 | 34.8874 | 0.47836 | 74.87% |
+
+Not the attention's step boundaries: the same numbers with `HY4_FULL_ATTENTION=1` (at 2,048 tokens the indexer never
+selects), the SWA ring is ubatch + window rows, the Engram n-grams read the earlier steps' tokens (`hist`), and forcing the
+RAM layers' experts onto card 0 (`GGML_OP_OFFLOAD_MIN_BATCH=1`) changes nothing. The KL moves by 2.5% and top-1
+agreement not at all, no size better across the board: a different step size gives the kernels other tiles and sum orders,
+and this 2-bit model is that sensitive to rounding (kernel fusion off alone moved its ppl 34.69 -> 35.20, table above).
+Compare runs at one ubatch; the ppl differences between quantizations or options here are only meaningful beyond about
+2%, or as KL against a reference.
