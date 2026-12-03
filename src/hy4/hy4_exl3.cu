@@ -131,6 +131,7 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
     const int bz = int(blockIdx.z);
     const int g = (!FUSED_PRE || bz < num_groups) ? bz : (bz - num_groups);
     const GroupDesc gd = groups[g];
+    if (gd.rows <= 0) return;            // Almond: the decode step's grid is sized for one group a route; the rest are empty
     const Mat m = !FUSED_PRE ? gd.down : (bz >= num_groups ? gd.up : gd.gate);
     const int first = gd.first;
     const int rows = gd.rows < MAX_ROWS ? gd.rows : MAX_ROWS;
@@ -1247,6 +1248,9 @@ struct CCard {
     DevBuf<float> kz, kzd, kmid_scale, kparts;
     DevBuf<uint32_t> kmid;
     std::vector<k3::Mat> hmats;               // host side of kmats
+    std::vector<k3::GroupDesc> hgr;           // the step's groups (routes sorted by expert), rows and destinations
+    std::vector<int32_t> hrows, hdst2;
+    bool group = true;                        // HY4_EXL3_NO_GROUP=1: one group a route, as before 2026-12-03
     // the prompt path's host tables, kept until the next call (whose first wait covers this call's copies)
     std::vector<int32_t> hid, htok, hdst;
     std::vector<pf::PfGroup> hgroups, hup;
@@ -1347,6 +1351,31 @@ void card_loop(CCard * C) {
             }
             for (int p = 0; p < 3; ++p) C->hmats[(size_t) 3 * r + p] = rec_mat(rec, p);
         }
+        // routes sorted by expert: each expert's rows (tokens) in one group of up to 8, so a verify step of several
+        // tokens reads an expert's weights once (the kernel accumulates each row the same way, alone or in a group)
+        const int K = C->bell->k > 0 ? C->bell->k : 1;
+        C->hgr.assign((size_t) R, k3::GroupDesc{});
+        C->hrows.resize((size_t) R); C->hdst2.resize((size_t) R);
+        {
+            std::vector<int> ord((size_t) R);
+            for (int r = 0; r < R; ++r) ord[(size_t) r] = r;
+            if (C->group) std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return C->bell->ids[a] < C->bell->ids[b]; });
+            std::vector<k3::Mat> sm((size_t) 3 * R);
+            int ng = 0;
+            for (int s2 = 0; s2 < R; ++s2) {
+                const int r = ord[(size_t) s2];
+                for (int p = 0; p < 3; ++p) sm[(size_t) 3 * s2 + p] = C->hmats[(size_t) 3 * r + p];
+                C->hrows[(size_t) s2] = r / K;
+                C->hdst2[(size_t) s2] = r;
+                const bool same = C->group && s2 > 0 && C->bell->ids[ord[(size_t) s2 - 1]] == C->bell->ids[r] && C->hgr[(size_t) ng - 1].rows < 8;
+                if (same) C->hgr[(size_t) ng - 1].rows++;
+                else C->hgr[(size_t) ng++] = { sm[(size_t) 3 * s2], sm[(size_t) 3 * s2 + 1], sm[(size_t) 3 * s2 + 2], s2, 1 };
+            }
+            C->hmats.swap(sm);
+        }
+        (void) hipMemcpyAsync(C->kgroups.p, C->hgr.data(), (size_t) R * sizeof(k3::GroupDesc), hipMemcpyHostToDevice, C->copy);
+        (void) hipMemcpyAsync(C->krows.p, C->hrows.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
+        (void) hipMemcpyAsync(C->kdst.p, C->hdst2.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
         (void) hipMemcpyAsync(C->kmats.p, C->hmats.data(), (size_t) 3 * R * sizeof(k3::Mat), hipMemcpyHostToDevice, C->copy);
         (void) hipStreamSynchronize(C->copy);
         C->steps++;
@@ -1389,12 +1418,12 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         const int R = (int) routes;
         bell_publish<<<1, 64, 0, st>>>(C->bell, ids, R, (int) k, L->layer);
         bell_wait<<<1, 1, 0, st>>>(C->bell);
-        routes_to_groups<<<1, 64, 0, st>>>(C->kmats.p, R, (int) k, C->kgroups.p, C->krows.p, C->kdst.p);
-        launch_rdna_k3_grouped<true>(1, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
+        const int mr = nt > 1 && C->group ? 8 : 1;   // one token: every group has one row
+        launch_rdna_k3_grouped<true>(mr, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
                                      C->krows.p, nullptr, nullptr, C->kgroups.p, R, C->kz.p);
         middle_grouped_f16_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kz.p, C->kz.p + (size_t) MaxRoutes * kK3Parts * Dim,
                                                                       C->kmats.p, 0.0f, C->kmid.p, C->kmid_scale.p);
-        launch_rdna_k3_grouped<false>(1, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
+        launch_rdna_k3_grouped<false>(mr, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
                                       C->kmid.p, C->kmid_scale.p, C->kgroups.p, R, C->kzd.p);
         postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, C->kmats.p, C->kdst.p, C->kparts.p);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
@@ -1762,7 +1791,7 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             }
             std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d resident experts a layer\n", dev, kv.second, per);
         }
-        for (auto & C : x->ccards) { C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT"); C->th = std::thread(card_loop, C.get()); }
+        for (auto & C : x->ccards) { C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT"); C->group = !std::getenv("HY4_EXL3_NO_GROUP"); C->th = std::thread(card_loop, C.get()); }
         std::fprintf(stderr, "hy4: --exl3-experts cache: %zu layers, arena %.1f GiB read in %.1f s (%.1f GiB kept), %zu of %zu experts resident (%.1f%%), %.1f s in all\n",
                      ls.size(), ls.size() * NE * (double) kRec / 1073741824.0, read_s,
                      (ls.size() * NE * (double) kRec - (double) freed) / 1073741824.0, resident, total_slots,

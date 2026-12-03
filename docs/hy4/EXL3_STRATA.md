@@ -458,3 +458,37 @@ copies every non-resident expert once whatever its size: +34% at 1,024. Steps of
 (longer attention at 32K, the first layer of each step not prefetched) and vary more, so 1,024 stays. With steps 1 and
 3, `--exl3-cache`'s server prefill went from 286.6 to about 515 tok/s (1.8x), against Maya-S's 404 and the fork's
 1,177-1,187; the first decode request after start is slower (24.2 on code once).
+
+### Step 4: the drafter, where the rounds go (2026-12-03, factory settings)
+
+`hy4_serve.cpp` now logs each answer's drafting (stderr: rounds, drafts offered and accepted, tokens a round, ms a
+round and of it drafting). `--exl3-cache --exl3-prefetch`, `--ubatch 1024`, server at 32K, the LRU code prompt and the
+prose prompt, 512 tokens greedy:
+
+| drafter | code: tokens a round, ms a round, tok/s | prose: tokens a round, ms a round, tok/s |
+| --- | --- | --- |
+| MTP | 1.95, 71.3, 27.4 | 1.63, 67.9, 23.9 |
+| `--dfly`, 3 guesses | 3.61, 113.6, 31.7 | 1.86, 98.2, 18.9 |
+| `--dfly`, 5 guesses | 4.61, 157.4, 29.3 | 1.84, 129.4, 14.2 |
+| the fork, DFly2 auto (2..6) | 3.76 (376 of 468 drafts), ~100, 37.5 | 1.4 (229 of 652), 21.2 |
+
+Almond's DFly2 guesses as well as the fork's or better (4.61 tokens a round at 5) and drafting costs 6-8 ms; what costs
+is the check of the drafts: about 22 ms more for each token checked (71 -> 114 -> 157 ms for 2, 4, 6 tokens) against
+about 13 in the fork.
+
+First change, kept: the decode step's routes are grouped by expert (`card_loop` sorts them; up to 8 tokens of one expert
+in one group of Strata's grouped K3 kernel, which accumulates each row the same way alone or in a group, so the result is
+bit-identical; `HY4_EXL3_NO_GROUP=1` keeps one group a route). The same greedy text on MTP and DFly2-3, with and without.
+
+| ms a round, code / prose | one group a route | grouped by expert |
+| --- | ---: | ---: |
+| MTP | 71.3 / 67.9 (27.4 / 23.9 tok/s) | 70.9 / 66.4 (27.7 / 25.0 tok/s) |
+| `--dfly` 3 | 113.6 / 98.2 (31.7 / 18.9) | 109.0 / 90.1 (**33.0** / 20.6) |
+| `--dfly` 5 | 157.4 / 129.4 (29.3 / 14.2) | 175.1 / 112.3 (26.3 / 16.3) |
+
+Less than the duplicate reads suggested, so they were not the main cost. The placement is: `--dfly` keeps the 17 trunk
+layers its drafter reads (25-41) on card 1, which then holds 389 of each layer's 512 experts instead of 13 layers whole
+(512); its misses cross the x2 link (about 0.8 ms an expert) with card 1's host thread waiting on each round: 5,359-5,794
+copies and 4.9-8.2 s of host time on card 1 over the two answers, against none without `--dfly`. Card 0's misses take
+another 0.5-0.9 ms of host time per layer call. Those waits, not the drafter, are what the check costs; next: serve the
+drafter's layers without making card 1 miss, and switch between DFly2 and MTP by acceptance (DFly2 loses on prose).

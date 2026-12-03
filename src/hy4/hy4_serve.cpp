@@ -1,4 +1,5 @@
 // src/hy4/hy4_serve.cpp - see hy4_serve.hpp. The lines are those of src/qwen35/qwen35.cpp's serve().
+#include <optional>
 #include "hy4_serve.hpp"
 
 #include <algorithm>
@@ -306,7 +307,8 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         int produced = 0;
         std::string finish = "length";
         std::vector<int64_t> hist(eng.history());
-        int64_t offered = 0, accepted = 0;
+        int64_t offered = 0, accepted = 0, rounds = 0;
+        double draft_ms = 0;
         // emits one token; true when the turn goes on
         auto emit = [&](int64_t y) {
             say("T %lld\n", (long long) y);
@@ -324,7 +326,12 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
                 // --mtp: the block's guesses d1..dk after y, all run at once with y; each kept while the token
                 // sampled at its place is that guess (exact for any sampling), the rest cut from the cache
                 std::vector<int64_t> d;
+                ++rounds;
+                const auto td = std::chrono::steady_clock::now();
+                struct DraftTime { double & ms; std::chrono::steady_clock::time_point t; ~DraftTime() { ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); } };
+                std::optional<DraftTime> dt(DraftTime{ draft_ms, td });
                 if (!(eng.has_dfly() ? eng.dfly_draft(y, mtp_n, d, err) : eng.draft_chain(y, mtp_n, d, err))) { ok = false; break; }
+                dt.reset();
                 std::vector<int64_t> run{ y };
                 run.insert(run.end(), d.begin(), d.end());
                 if (!eng.decode_all(run.data(), (int64_t) run.size(), lg, err)) { ok = false; break; }
@@ -352,6 +359,10 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         }
         const double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         if (!ok) { eng.truncate(0); say("ERR %s\n", err.c_str()); continue; }
+        if (rounds)        // the drafter's side of the turn, for the log (stderr)
+            std::fprintf(stderr, "hy4: %s: %lld rounds, %lld of %lld drafts accepted (%.2f tokens a round), %.1f ms a round (%.1f drafting)\n",
+                         eng.has_dfly() ? "DFly2" : "MTP", (long long) rounds, (long long) accepted, (long long) offered,
+                         (double) (accepted + rounds) / (double) rounds, gen_ms / (double) rounds, draft_ms / (double) rounds);
         say("DONE %d %zu %.1f %.1f %s %lld %lld %zu\n", produced, ids.size(), pp_ms, gen_ms, finish.c_str(),
             (long long) accepted, (long long) offered, keep);
     }
