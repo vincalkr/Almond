@@ -105,6 +105,7 @@ build-vision-cuda12.bat
 /local/**/*.csv
 /local/*.patch
 core
+!include/almond/exl3/core/
 core.[0-9]*
 /local/ram-bench/*
 !/local/ram-bench/summary.txt
