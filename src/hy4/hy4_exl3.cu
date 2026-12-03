@@ -1977,7 +1977,7 @@ void dense_run(void * user, void * stream, int, const float * x, const int32_t *
     static const bool all_gemv = std::getenv("HY4_EXL3_DENSE_GEMV") != nullptr;   // diagnosis: fp32 GEMV for every step
     if ((nt <= 8 || all_gemv) && K::exl3_dense_mr_available()) {
         for (int64_t t0 = 0; t0 < nt; t0 += 8)
-            K::exl3_dense_gemv_multi(0, x + t0 * n_in, (long) n_in, L.tr, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb,
+            K::exl3_dense_gemv_multi(L.device, x + t0 * n_in, (long) n_in, L.tr, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb,
                                      (int) std::min<int64_t>(8, nt - t0), out + t0 * n_out, (long) n_out, st, 0, (int) n_out);
         return;
     }
@@ -2007,7 +2007,7 @@ void * exl3_dense_upload(int device, const DenseHost & h, std::string & err) {
     (void) hipMemcpy(su, h.suh, ib, hipMemcpyHostToDevice);
     (void) hipMemcpy(sv, h.svh, ob, hipMemcpyHostToDevice);
     L->tr = (const uint16_t *) t; L->suh = (const uint16_t *) su; L->svh = (const uint16_t *) sv;
-    almond::exl3::kernels::exl3_dense_mr_reserve_shape(0, h.ki, h.nj);
+    almond::exl3::kernels::exl3_dense_mr_reserve_shape(device, h.ki, h.nj);
     return L;
 }
 

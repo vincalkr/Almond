@@ -189,3 +189,20 @@ pair:
 
 No NaN: the one of the table above was the overclock. `--exl3-dense` is 2.2% closer to the Q8_0 and 30% slower on
 prompts (the W_hat decode of each of the 430 linears at each step); decode speed not measured yet.
+
+### Phase B through the server (2026-12-03, factory clocks)
+
+Two fixes before it ran at all: the dense GEMV kept one scratch for both cards (card 1 hung on its first 1-8 token
+step; now one per card), and the scheduler could run a dense node on the card that does not hold its trellis (illegal
+memory access with `--dfly`; each node is now pinned to its layer's card).
+
+`-m models/hy4-exl3-3.0 --exl3-dense --exl3-cache --exl3-prefetch --ubatch 1024 --dfly ... --mtp-n 3 --draft-auto`,
+`local/hy4-exl3-bench.py`, two server starts:
+
+| | decode code | decode prose | prefill 8.5K |
+| --- | ---: | ---: | ---: |
+| pack alone, `--exl3-dense` | 19.7 / 20.4 tok/s | 13.3 / 13.2 tok/s | 375 tok/s |
+| Maya-S trunk + EXL3 experts (same day) | 35.1 / 35.6 | 23.0 / 23.2 | 515 |
+
+Rounds take 127-160 ms against about 70-90 before: the 430 dense linears as separate custom-op nodes cost more than
+their Q8_0 matrices at decode. Not the default; the configuration stays on the Maya-S trunk.

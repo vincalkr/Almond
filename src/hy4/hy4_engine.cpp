@@ -86,6 +86,8 @@ struct Hy4Engine::Impl {
         ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, nt);  ggml_set_input(w);
         ext_ones.emplace_back(ids, w);
         ggml_tensor * y = ggml_ext_moe(c, ggml_cont(c, ggml_reshape_2d(c, x, n_in, nt)), ids, w, l->out, hy4x::exl3_dense_fn(), it->second);
+        // the trellis lives on its layer's card: the node runs there whatever card its input comes from
+        if (l->layer >= 0 && l->layer < (int) dev.size()) pins.emplace_back(y, dev[(size_t) l->layer]);
         return ggml_reshape_2d(c, y, l->out, nt);
     }   // nodes to run on a given card (set after the scheduler's reset)
     std::vector<ggml_tensor *> kv;   // [layer] F16 [kv_lora + rope, rows]: n_ctx rows, a ring of r_swa on SWA layers
