@@ -177,3 +177,15 @@ Caution: after these runs the cards were found undervolted (-150 mV) and overclo
 settings that gave NaN and run-to-run differences on 2026-12-02; when they were switched back is not known, so the NaN
 and the spread above are not attributed to the code. The 2,048-step speed (43 s against 35 s with Q8_0 linears) is the
 prompt path's cost still open: the W_hat decode runs for each linear at each step.
+
+Repeated with the cards back at factory settings (2,500 / 1,250 MHz, 0 mV), two runs each, every run identical to its
+pair:
+
+| `--ppl` 16,384 at 8,192 | KL from Q8_0 | top-1 | time |
+| --- | ---: | ---: | ---: |
+| `-m DIR`, dense linears as Q8_0 in the image, steps of 1,024 | 0.3282 | 81.90% | 36.9 s |
+| `-m DIR --exl3-dense`, steps of 1,024 | 0.3211 | 81.88% | 49.4 / 48.3 s |
+| `-m DIR --exl3-dense`, steps of 2,048 | 0.3201 | 81.78% | 48.1 / 47.3 s |
+
+No NaN: the one of the table above was the overclock. `--exl3-dense` is 2.2% closer to the Q8_0 and 30% slower on
+prompts (the W_hat decode of each of the 430 linears at each step); decode speed not measured yet.
