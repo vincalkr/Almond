@@ -4,7 +4,7 @@
 #   speed: through each server (local/hy4-exl3-bench.py): decode 512 greedy tokens on a code and a prose prompt with and
 #          without the drafter (Almond: MTP; Strata: DFly2), prefill at ~8K and ~64K tokens of real text
 #   quality: perplexity on the same ids, 2,048- and 8,192-token chunks, Almond's --ppl and the fork's HY4_PPL_CTX patch
-#            (a local measurement patch, see docs/hy4/EXL3_STRATA.md), top-64 saved for a KL between the two
+#            (a local measurement patch, see docs/hy4/EXL3.md), top-64 saved for a KL between the two
 #   bash local/hy4-exl3-measure.sh STRATA_DIR ALMOND_DIR OUT
 set -u
 S=$1; A=$2; OUT=$3; HERE=$(cd "$(dirname "$0")" && pwd)
