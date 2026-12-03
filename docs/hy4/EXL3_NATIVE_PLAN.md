@@ -245,3 +245,19 @@ its router entry are gone, and `local/fetch.sh hy4` downloads the pack. The imag
 no tensors; `almond-vision` opens it with `vocab_only`): a picture of a red square and a blue circle, greedy, gave the
 same answer word for word with Maya-S's shard and with it. Maya-S's files (`models/hy4-maya-s`, 109 GB) moved to the
 trash.
+
+## Start time: the trunk image saved on disk (2026-12-03)
+
+The pack's 8 GiB trunk image (linears made Q8_0 on the CPU) was rebuilt on every start. It is now saved beside the
+pack as `.almond-trunk-<key>.gguf`, the key a hash of the image's header (so of the flags that shape it) and of the
+pack's and MTP GGUF's names, sizes and times; a start reads it back when its size and header match, else rebuilds it
+(written to `.part`, renamed when complete; older images of the pack removed). `HY4_PACK_NO_SAVE=1` keeps it in memory
+only, as before. Server, `local/hy4-local.json`, factory clocks, time from launch to `/v1/models` answering:
+
+| start | image | experts' arena | upload | ready |
+| --- | --- | --- | --- | --- |
+| first (built, saved) | 189.2 s | 31.9 s | 34.8 s | 226.6 s |
+| second (read back) | 5.7 s | 29.6 s | 35.4 s | 44.3 s |
+
+The ggml message "not capturing this graph any more" is printed once when captures go off for the process
+(`tools/v41/ggml/graph-captures-off-said-once.patch`) instead of once per new graph.

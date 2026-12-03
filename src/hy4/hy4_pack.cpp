@@ -7,15 +7,20 @@
 
 #include "ggml.h"
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string>
 #include <memory>
 #include <omp.h>
 #include <vector>
@@ -43,8 +48,10 @@ struct Out {
     int fd;
     uint64_t at = 0;
     bool ok = true;
+    std::string * mem = nullptr;   // fd < 0: the bytes go here (the header, to key the image saved on disk)
     void put(const void * p, size_t n) {
         const auto * b = (const uint8_t *) p;
+        if (mem) { mem->append((const char *) b, n); at += n; return; }
         while (n && ok) {
             const ssize_t w = ::pwrite(fd, b, n, (off_t) at);
             if (w <= 0) { ok = false; return; }
@@ -94,6 +101,45 @@ std::vector<float> trellis_rows(const S::TrellisLinear & L, int64_t out) {
     for (int64_t o = 0; o < out; ++o)
         for (int64_t i = 0; i < in; ++i) v[(size_t) (o * in + i)] = h2f(r[(size_t) (i * wide + o)]);
     return v;
+}
+
+// FNV-1a 64
+uint64_t fnv(const void * p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const auto * b = (const uint8_t *) p;
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+// What the image's bytes come from besides its header: the pack's files and the metadata GGUF (name, size, mtime)
+uint64_t sources_key(const std::string & dir, const std::string & meta_gguf) {
+    std::vector<std::string> names;
+    if (DIR * d = ::opendir(dir.c_str())) {
+        while (const dirent * e = ::readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 12 && (n.compare(n.size() - 12, 12, ".safetensors") == 0 || n == "model.safetensors.index.json"))
+                names.push_back(dir + "/" + n);
+        }
+        ::closedir(d);
+    }
+    std::sort(names.begin(), names.end());
+    names.push_back(meta_gguf);
+    uint64_t h = fnv("hy4-trunk-image-v1", 18);
+    for (const auto & f : names) {
+        struct stat st{};
+        if (::stat(f.c_str(), &st) != 0) continue;
+        h = fnv(f.data(), f.size(), h);
+        const int64_t v[3] = { (int64_t) st.st_size, (int64_t) st.st_mtim.tv_sec, (int64_t) st.st_mtim.tv_nsec };
+        h = fnv(v, sizeof v, h);
+    }
+    return h;
+}
+
+// a saved image is used only when it starts with the very header this start would write and has the full size
+bool saved_image_ok(int fd, const std::string & header, uint64_t bytes) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || (uint64_t) st.st_size != bytes) return false;
+    std::string got(header.size(), '\0');
+    return ::pread(fd, got.data(), got.size(), 0) == (ssize_t) got.size() && got == header;
 }
 
 }  // namespace
@@ -228,44 +274,89 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
             kv["tokenizer.ggml.bos_token_id"] = b;
         }
 
-        // layout, then the image in a memfd
+        // layout; the image is saved next to the pack (`.almond-trunk-<key>.gguf`, key: the header's bytes and the
+        // sources' names, sizes and times) and read back on later starts; a memfd when the folder is not writable
+        // or HY4_PACK_NO_SAVE is set
         const uint64_t align = 32;
         uint64_t off = 0;
         for (auto & it : items) { it.offset = off; off += (it.bytes + align - 1) / align * align; }
-        P->fd = (int) ::memfd_create("hy4-pack", MFD_CLOEXEC);
-        if (P->fd < 0) { err = "memfd_create failed"; return nullptr; }
-        Out o{ P->fd };
-        o.num<uint32_t>(0x46554747u); o.num<uint32_t>(3);
-        o.num<uint64_t>(items.size()); o.num<uint64_t>(kv.size());
-        for (const auto & [k, v] : kv) { o.str(k); o.num<uint32_t>((uint32_t) v.type); put_value(o, v); }
-        for (const auto & it : items) {
-            o.str(it.name);
-            o.num<uint32_t>((uint32_t) it.shape.size());
-            for (auto d : it.shape) o.num<uint64_t>(d);
-            o.num<uint32_t>((uint32_t) it.type);
-            o.num<uint64_t>(it.offset);
-        }
-        o.pad(align);
-        const uint64_t data0 = o.at;
-        for (const auto & it : items) {
-            std::vector<uint8_t> buf(it.bytes);
-            const S::Tensor & t = *it.src;
-            if (t.type == S::kExl3) {
-                const int64_t in = (int64_t) it.shape[0], out = (int64_t) (it.bytes / ggml_row_size(GGML_TYPE_Q8_0, in));
-                const auto v = trellis_rows(*t.exl, out);
-                ggml_quantize_chunk(GGML_TYPE_Q8_0, v.data(), buf.data(), 0, out, in, nullptr);
-            } else {
-                // a reader tensor: rows of `stride` bytes (a vector is contiguous whatever its stride says)
-                const bool vec = t.cols == 1 || t.rows == 1;
-                const size_t rb = ggml_row_size((ggml_type) t.type, t.cols);
-                if (vec || t.stride == rb) std::memcpy(buf.data(), t.data, it.bytes);
-                else for (int r = 0; r < t.rows; ++r) std::memcpy(buf.data() + (size_t) r * rb, t.data + (size_t) r * t.stride, rb);
+        auto write_header = [&](Out & o) {
+            o.num<uint32_t>(0x46554747u); o.num<uint32_t>(3);
+            o.num<uint64_t>(items.size()); o.num<uint64_t>(kv.size());
+            for (const auto & [k, v] : kv) { o.str(k); o.num<uint32_t>((uint32_t) v.type); put_value(o, v); }
+            for (const auto & it : items) {
+                o.str(it.name);
+                o.num<uint32_t>((uint32_t) it.shape.size());
+                for (auto d : it.shape) o.num<uint64_t>(d);
+                o.num<uint32_t>((uint32_t) it.type);
+                o.num<uint64_t>(it.offset);
             }
-            o.at = data0 + it.offset;
-            o.put(buf.data(), buf.size());
-            if (!o.ok) { err = "writing the trunk image failed"; return nullptr; }
+            o.pad(align);
+        };
+        std::string header;
+        { Out h{ -1 }; h.mem = &header; write_header(h); }
+        const uint64_t total = header.size() + off;
+        const bool save = std::getenv("HY4_PACK_NO_SAVE") == nullptr;
+        char key[17];
+        std::snprintf(key, sizeof key, "%016llx", (unsigned long long) fnv(header.data(), header.size(), sources_key(dir, meta_gguf)));
+        const std::string saved = dir + "/.almond-trunk-" + key + ".gguf", tmp = saved + ".part";
+        if (save) {
+            const int fd = ::open(saved.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0 && saved_image_ok(fd, header, total)) {
+                P->fd = fd;
+                P->bytes = total;
+            } else if (fd >= 0) ::close(fd);
         }
-        P->bytes = data0 + off;
+        bool saving = false;
+        if (P->fd < 0 && save) {
+            P->fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            saving = P->fd >= 0;
+        }
+        if (P->fd < 0) P->fd = (int) ::memfd_create("hy4-pack", MFD_CLOEXEC);
+        if (P->fd < 0) { err = "memfd_create failed"; return nullptr; }
+        const bool reused = P->bytes != 0;
+        if (!reused) {
+            Out o{ P->fd };
+            o.put(header.data(), header.size());
+            const uint64_t data0 = o.at;
+            for (const auto & it : items) {
+                std::vector<uint8_t> buf(it.bytes);
+                const S::Tensor & t = *it.src;
+                if (t.type == S::kExl3) {
+                    const int64_t in = (int64_t) it.shape[0], out = (int64_t) (it.bytes / ggml_row_size(GGML_TYPE_Q8_0, in));
+                    const auto v = trellis_rows(*t.exl, out);
+                    ggml_quantize_chunk(GGML_TYPE_Q8_0, v.data(), buf.data(), 0, out, in, nullptr);
+                } else {
+                    // a reader tensor: rows of `stride` bytes (a vector is contiguous whatever its stride says)
+                    const bool vec = t.cols == 1 || t.rows == 1;
+                    const size_t rb = ggml_row_size((ggml_type) t.type, t.cols);
+                    if (vec || t.stride == rb) std::memcpy(buf.data(), t.data, it.bytes);
+                    else for (int r = 0; r < t.rows; ++r) std::memcpy(buf.data() + (size_t) r * rb, t.data + (size_t) r * t.stride, rb);
+                }
+                o.at = data0 + it.offset;
+                o.put(buf.data(), buf.size());
+                if (!o.ok) { err = "writing the trunk image failed"; if (saving) ::unlink(tmp.c_str()); return nullptr; }
+            }
+            P->bytes = data0 + off;
+            if (::ftruncate(P->fd, (off_t) P->bytes) != 0) { err = "sizing the trunk image failed"; if (saving) ::unlink(tmp.c_str()); return nullptr; }
+            if (saving) {   // complete on disk before it gets its name: a start cut short leaves only the .part
+                if (::fsync(P->fd) != 0 || ::rename(tmp.c_str(), saved.c_str()) != 0) {
+                    ::unlink(tmp.c_str());
+                    if (verbose) std::fprintf(stderr, "hy4: the trunk image could not be saved in %s (used from this start only)\n", dir.c_str());
+                } else {
+                    if (verbose) std::fprintf(stderr, "hy4: trunk image saved as %s\n", saved.c_str());
+                    // older images of this pack (other flags or files) are not kept: one image a pack
+                    if (DIR * d = ::opendir(dir.c_str())) {
+                        const std::string mine = saved.substr(dir.size() + 1);
+                        while (const dirent * e = ::readdir(d)) {
+                            const std::string n = e->d_name;
+                            if (n.rfind(".almond-trunk-", 0) == 0 && n != mine) ::unlinkat(::dirfd(d), n.c_str(), 0);
+                        }
+                        ::closedir(d);
+                    }
+                }
+            }
+        }
 
         // the Engram rings, by the GGUF's global row: module after module
         uint64_t base = 0;
@@ -275,8 +366,8 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
             base += e.table.ring->rows;
         }
         if (verbose)
-            std::fprintf(stderr, "hy4: --hy4 pack %s: %zu trunk tensors, %.2f GiB image, %zu linears kept in EXL3, %zu Engram rings, %.1f s\n",
-                         dir.c_str(), items.size(), P->bytes / 1073741824.0, P->linears.size(), P->rings.size(),
+            std::fprintf(stderr, "hy4: --hy4 pack %s: %zu trunk tensors, %.2f GiB image (%s), %zu linears kept in EXL3, %zu Engram rings, %.1f s\n",
+                         dir.c_str(), items.size(), P->bytes / 1073741824.0, reused ? "read back from disk" : (saving ? "built, saved" : "built"), P->linears.size(), P->rings.size(),
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } catch (const std::exception & e) {
         err = std::string("pack: ") + e.what();
