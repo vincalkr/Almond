@@ -9,6 +9,7 @@
 #include "hy4_forward.hpp"
 #include "hy4_geometry.hpp"
 
+#include <sys/stat.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -285,15 +286,20 @@ int hy4_main(int argc, char ** argv) {
     if (rc) return rc == 1 ? 0 : 2;
     if (a.model.empty()) { std::fprintf(stderr, "hy4: -m <gguf> is required\n"); return 2; }
 
+    // -m DIR (an EXL3 pack): the shapes this file needs (vocabulary, n-grams) from the --mtp-from GGUF, which has the
+    // model's metadata; the engine builds and checks the trunk itself (src/hy4/hy4_pack.cpp)
+    struct stat st{};
+    const bool pack_dir = ::stat(a.model.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    if (pack_dir && a.eo.mtp_from.empty()) { std::fprintf(stderr, "hy4: -m DIR (an EXL3 pack) needs --mtp-from\n"); return 2; }
     std::unique_ptr<GgufModel> mp;
-    try { mp = std::make_unique<GgufModel>(GgufModel::open(a.model)); }
+    try { mp = std::make_unique<GgufModel>(GgufModel::open(pack_dir ? a.eo.mtp_from : a.model)); }
     catch (const std::exception & e) { std::fprintf(stderr, "hy4: open: %s\n", e.what()); return 1; }
     const GgufModel & m = *mp;
 
     Hy4Geometry G;
-    std::string e = hy4_read_geometry(m, G);
+    std::string e = hy4_read_geometry(m, G, pack_dir);
     if (!e.empty()) { std::fprintf(stderr, "hy4: geometry: %s\n", e.c_str()); return 1; }
-    e = hy4_check_tensors(m, G);
+    if (!pack_dir) e = hy4_check_tensors(m, G);
     if (!e.empty()) { std::fprintf(stderr, "hy4: tensors: %s\n", e.c_str()); return 1; }
     if (a.info) {
         report(m, G);

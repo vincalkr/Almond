@@ -125,3 +125,22 @@ map, chat template and BOS id.
 geometry as the engine does and compares it with the Q8_0's: 42 layers, the same token map (0 entries differ), and all
 1,256 tensors present with the reference's names and shapes, none extra; values within Q8_0-of-EXL3 error except the
 12 indexer query projections (3-bit EXL3, 0.15-0.17 as measured above). Not run on the cards yet.
+
+### Phase A on the cards: the first run (2026-12-03, factory settings)
+
+`--hy4 -m models/hy4-exl3-3.0 --mtp-from models/hy4-mtp/Hy4-Flash-mtp-BF16.gguf` with the measurement flags of EXL3.md
+(`--exl3-cache --exl3-prefetch`, `--ubatch 1024`, `--engram-place ssd`), `--ppl` 16,384 at 8,192 against the Q8_0
+(`q8-8192.bin`). No Maya-S file is read. `hy4_generate.cpp` takes the shapes it needs from the `--mtp-from` GGUF when
+`-m` is a directory. The image build takes 187-190 s at load.
+
+| | KL from Q8_0 | top-1 | ppl |
+| --- | ---: | ---: | ---: |
+| the pack alone, Engram rings as they are (`HY4_ENGRAM_RING_SCALE` 1) | 0.3332 | 81.59% | 46.34 |
+| the pack alone, rings times 189 (the FP8 rows' RMS) | 0.3312 | 81.62% | 46.84 |
+| Maya-S's dense part + the pack's experts (the same day, the same flags) | 0.3208 | 81.76% | 43.31 |
+| Maya-S alone | 0.5354 | 75.20% | 40.38 |
+
+The ring scale barely matters (0.6% KL, through the norm's epsilon), so it stays 1. The pack alone is 3.9% further from
+the Q8_0 than with Maya-S's dense part: its dense linears are 5-bit EXL3 (0.034-0.046 from the Q8_0, step 2) quantized
+again to Q8_0 here, against Maya-S's higher-bit dense tensors. Phase B (those linears on EXL3 kernels, no Q8_0 on top)
+removes the second rounding; whether that closes the 3.9% is to be measured.
