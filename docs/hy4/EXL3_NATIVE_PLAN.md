@@ -73,3 +73,32 @@ expert). Relative L2 from the Q8_0, by kind:
 
 So the reader gives the graph everything it reads, by the GGUF's names and shapes; the EXL3 rows are the pack's own error
 (5 bits against the Q8_0's 8.5). Not checked yet: the Engram table rows (`decode_ring`) against the GGUF's, by hashed id.
+
+### Step 3 done: the Engram rows (2026-12-03, CPU only)
+
+`exl3_pack_check EXL3_DIR REF.gguf --engram GEOM.txt` (GEOM.txt: the GGUF's `ple.head_offsets` and
+`ple.head_vocab_sizes`): for each of the 4 modules and 16 heads, 64 random rows of the pack's ring (`decode_ring`)
+against the same rows of the Q8_0 GGUF's FP8 table `per_layer_token_embd` (96 x 660,006,416).
+
+- Rows and offsets match exactly: each module's ring has the GGUF's rows for its layer (164,994,380 / 164,999,008 /
+  165,004,086 / 165,008,942) and each head starts where the GGUF's head offset, rebased to the module, says.
+- The values match up to a scale: RMS-normalized, the pack's rows are 0.0353-0.0362 relative L2 from the GGUF's (the
+  pack's own `rfn_vs_target` is 0.032-0.041); their RMS is 0.0051-0.0055 times the FP8 rows'.
+
+Open before phase A uses the ring: which scale the graph expects. It RMS-normalizes each row (`engram_lookup_norm`), so
+the scale only matters through the norm's epsilon; the GGUF's FP8 rows are the converter's scaled copy, the pack's are
+in the checkpoint's own scale (its target is the source rows). To settle on the first GPU run: Engram from the ring as
+it is against the ring rescaled to the FP8 rows' RMS, by KL from the Q8_0.
+
+## Phase A: the loader (design, not written yet)
+
+- `--hy4 -m DIR` with a directory (or `--exl3-pack DIR`): `Hy4Engine::load` opens `strata::hy4x::Checkpoint` instead of
+  the GGUF; the geometry (`Hy4Geometry`) from the pack's `Config` and `Engram` (layers, heads, hash multipliers, vocab
+  sizes, offsets, token map) instead of the GGUF metadata.
+- Weights: for each name the graph's `W()` asks, the reader's tensor; trellis linears reconstructed to fp16 (`reconstruct`)
+  and quantized to Q8_0 into the card's buffer (the place `--dense-q8` fills from the GGUF), BF16 / F32 ones copied as the
+  GGUF path copies them; the routed experts as now (`--exl3-cache`).
+- Engram: the host gather reads ring rows through `decode_ring` (from the mapped `engram.layers.*.safetensors`, RAM or
+  SSD as `--engram-place` says) instead of FP8 rows.
+- Tokenizer and chat template: from the pack's `tokenizer.json` / `chat_template.jinja` (the server's tokenizer folder).
+- MTP: the separate block (`models/hy4-mtp`) as now; DFly2: Tencent's converted GGUF as now (phase C moves both).

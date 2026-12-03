@@ -4,8 +4,12 @@
 // the GGUF name it maps to, the shapes and the relative L2 error from the reference.
 //
 //   exl3_pack_check EXL3_DIR REF.gguf [LAYER ...]        (default layers: 0 1 2 11 41)
+//   exl3_pack_check EXL3_DIR REF.gguf --engram GEOM.txt  the Engram rows: for each module and head, random rows of the
+//       pack's ring (decode_ring) against the same rows of the GGUF's FP8 table; GEOM.txt holds the GGUF's
+//       ple.head_offsets and ple.head_vocab_sizes, one line each
 #include "almond/artifact/gguf_reader.hpp"
 #include "hy4_exl3.hpp"
+#include "../../../src/hy4/hy4_engram.hpp"   // Almond's FP8 decode (the path keeps the fork's hy4_exl3.hpp first)
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -13,6 +17,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -85,6 +92,65 @@ int main(int argc, char ** argv) {
     auto ref = almond::GgufModel::open(argv[2]);
     X::Checkpoint ck(argv[1]);
     std::printf("pack: %s\n", ck.timing().c_str());
+    if (argc >= 5 && std::string(argv[3]) == "--engram") {
+        std::ifstream g(argv[4]);
+        std::string l1, l2;
+        std::getline(g, l1); std::getline(g, l2);
+        std::vector<uint64_t> off, sz;
+        { std::istringstream a(l1); for (uint64_t v; a >> v;) off.push_back(v); }
+        { std::istringstream a(l2); for (uint64_t v; a >> v;) sz.push_back(v); }
+        size_t sh = 0;
+        const auto * t = ref.find("per_layer_token_embd.weight", &sh);
+        if (!t) { std::fprintf(stderr, "no Engram table in the reference\n"); return 1; }
+        const uint8_t * tab = ref.shard(sh).tensor_data(*t);
+        const int64_t dim = (int64_t) t->shape[0];
+        std::mt19937_64 rng(7);
+        const auto & en = ck.engram();
+        int flagged = 0;
+        for (size_t e = 0; e < en.size(); ++e) {
+            const S::Exl3Ring & R = *en[e].table.ring;
+            const int heads = S::EN;
+            uint64_t want = 0;
+            for (int j = 0; j < heads; ++j) want += sz[e * heads + j];
+            std::printf("== module %zu (layer %d): ring %zu rows x %d (K %d), GGUF %llu rows; dim %d / %lld\n", e, en[e].layer, R.rows,
+                        R.dim, R.K, (unsigned long long) want, R.dim, (long long) dim);
+            double ee = 0, ss = 0, ratio_sum = 0;
+            long ratio_n = 0;
+            for (int j = 0; j < heads; ++j) {
+                const uint64_t base_g = off[e * heads + j], n = sz[e * heads + j];
+                const uint64_t base_p = R.offsets[j];
+                if (base_g - off[e * heads] != base_p) { std::printf("  head %d: offset %llu in the pack, %llu in the GGUF (rebased)\n", j,
+                    (unsigned long long) base_p, (unsigned long long) (base_g - off[e * heads])); ++flagged; }
+                double he = 0, hs = 0;
+                for (int q = 0; q < 64; ++q) {
+                    const uint64_t r = rng() % n;
+                    std::vector<float> a((size_t) R.dim);
+                    X::decode_ring(R, (size_t) (base_p + r), a.data());
+                    const uint8_t * row = tab + (size_t) (base_g + r) * (size_t) dim;
+                    // the graph RMS-normalizes each row before it uses it (engram_lookup_norm): compare the rows
+                    // normalized, and report the ratio of their RMS
+                    std::vector<float> b((size_t) R.dim);
+                    double na = 0, nb = 0;
+                    for (int i = 0; i < R.dim; ++i) {
+                        b[(size_t) i] = almond::hy4::hy4_f8_e4m3_to_float(row[i]);
+                        na += (double) a[(size_t) i] * a[(size_t) i]; nb += (double) b[(size_t) i] * b[(size_t) i];
+                    }
+                    na = std::sqrt(na / R.dim) + 1e-30; nb = std::sqrt(nb / R.dim) + 1e-30;
+                    ratio_sum += na / nb; ++ratio_n;
+                    for (int i = 0; i < R.dim; ++i) {
+                        const double x = a[(size_t) i] / na, y = b[(size_t) i] / nb;
+                        he += (x - y) * (x - y); hs += y * y;
+                    }
+                }
+                ee += he; ss += hs;
+                if (std::sqrt(he / std::max(hs, 1e-30)) > 0.1) { std::printf("  head %d: rel L2 %.4f  <-- high\n", j, std::sqrt(he / std::max(hs, 1e-30))); ++flagged; }
+            }
+            std::printf("  64 rows a head: rel L2 %.5f from the GGUF's FP8 rows (each RMS-normalized); RMS ratio pack / GGUF %.4f\n",
+                        std::sqrt(ee / std::max(ss, 1e-30)), ratio_sum / std::max(ratio_n, 1L));
+        }
+        std::printf("%d flagged\n", flagged);
+        return flagged ? 1 : 0;
+    }
     int bad = 0, n = 0;
     auto check = [&](const S::Tensor & t, const std::string & name) {
         std::vector<float> a, b;
