@@ -211,3 +211,10 @@ Decode alone (`--prompt-ids` 69 tokens, `-n 128`, no drafter, same flags): pack 
 trunk 22.7, `--exl3-dense` 11.7. Each dense node had its own two dummy inputs (860 host copies a step); one pair per
 card and token count: 16.9 tok/s. A kernel trace of the `--exl3-dense` decode shows about 760 fp32 hipBLAS GEMMs a
 token that the Q8_0 run does not have: the next thing to find.
+
+Where the rest goes (rocprofv3 kernel trace, last 2 s of a 64-token decode, same flags): the EXL3 GEMV kernels
+(`rdna_dense_gemv_kernel` + postscale) take about 19 ms a token for the 3.24 GiB of trellis, about 18% of the cards'
+bandwidth: the trellis decode is compute-bound at one token. The Q8_0 linears' `mul_mat_vec_q` take about 8.3 ms a
+token. The wide linears (`nj >= 512`, the pre-Hadamard variant) average 115 us a call, the others 44 us. So
+`--exl3-dense` stays opt-in; the pack alone with its linears made Q8_0 at load (no `--exl3-dense`) decodes at 24.3 tok/s
+(Maya-S trunk 22.7) with KL 0.3282 (Maya-S 0.535).
