@@ -235,7 +235,22 @@ brings the routes to the host and runs exllamav3's group GEMM per expert.
 
 Found on the way: the GGUF has `hy_v4_flash.swiglu_clamp_exp` = 10.0 for every layer (the checkpoint's
 `swiglu_limit`), and Strata applies it to the routed experts (`silu(min(g, 10)) * clamp(u, -10, 10)`); Almond's Hy4
-graph does not (`ggml_swiglu_split`). Not measured yet whether it changes anything.
+graph does not (`ggml_swiglu_split`). Measured on 2026-12-03 (below): a small change, kept opt-in as `--swiglu-clamp 10`.
+
+`--swiglu-clamp L` (opt-in, default off): the routed experts' SwiGLU through `ggml_swiglu_clamp` (silu(min(g, L)) *
+clamp(u, -L, L)), in the graph's expert path and `--host-moe`'s card graph (not in `--host-moe`'s CPU experts nor in the
+EXL3 kernels). Maya-S and the Q8_0, `--ppl` 16,384 at 2,048 (the hy4-q8-ref.sh flags), cards at factory settings except
+the unclamped Q8_0 reference, which is the 2026-11-30 one (taken with the undervolt):
+
+| | ppl | KL from Q8_0 unclamped | KL from Q8_0 clamped | top-1 agreement (unclamped / clamped ref) |
+| --- | ---: | ---: | ---: | ---: |
+| Q8_0 unclamped / clamped | 38.0782 / 38.0760 | | | |
+| Maya-S unclamped | 34.1916 | 0.48005 | 0.47946 | 75.06% / 74.96% |
+| Maya-S `--swiglu-clamp 10` | 34.0173 | 0.47706 | 0.47657 | 74.98% / 74.90% |
+
+The clamp barely moves the Q8_0 (the activations reach the limit rarely) and lowers Maya-S's KL by 0.6% against either
+reference, with top-1 agreement 0.08 points lower: within what is worth a default change? Not on this alone; with the
+minimal flags (`--gpus 0,1 -t 12 --engram-place auto`) its ppl went the other way (34.6852 -> 34.8640). Left opt-in.
 
 ### The prompt path: Strata's batched WMMA MoE (2026-11-30)
 

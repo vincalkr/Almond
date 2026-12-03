@@ -1351,13 +1351,13 @@ struct Hy4Engine::Impl {
             if (void * u = il < 0 ? nullptr : o.exl3_cache ? hy4x::exl3_user_cached(exl3, il) : hy4x::exl3_user(exl3, il))
                 return ggml_ext_moe(c, cont(c, routed), cont(c, ids), cont(c, wts), G.d_latent, hy4x::exl3_fn(), u);
         }
-        return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts);
+        return experts_w(c, W(b + "ffn_gate_exps.weight"), W(b + "ffn_up_exps.weight"), W(b + "ffn_down_exps.weight"), routed, ids, wts, o.swiglu_clamp);
     }
     static ggml_tensor * experts_w(ggml_context * c, ggml_tensor * wg, ggml_tensor * wu, ggml_tensor * wd, ggml_tensor * routed,
-                                   ggml_tensor * ids, ggml_tensor * wts) {
+                                   ggml_tensor * ids, ggml_tensor * wts, float clamp) {
         ggml_tensor * g = ggml_mul_mat_id(c, wg, routed, ids);
         ggml_tensor * u = ggml_mul_mat_id(c, wu, routed, ids);
-        ggml_tensor * d = ggml_mul_mat_id(c, wd, ggml_swiglu_split(c, g, u), ids);
+        ggml_tensor * d = ggml_mul_mat_id(c, wd, clamp > 0 ? ggml_swiglu_clamp(c, g, u, clamp) : ggml_swiglu_split(c, g, u), ids);
         d = ggml_mul(c, d, wts);                                                    // [LAT, USED, nt]
         return ggml_sum_rows(c, cont(c, ggml_permute(c, d, 1, 0, 2, 3)));
     }
@@ -1504,7 +1504,7 @@ struct Hy4Engine::Impl {
         g.x = ggml_new_tensor_3d(g.c, GGML_TYPE_F32, LAT, 1, nt);   ggml_set_input(g.x);
         g.ids = ggml_new_tensor_2d(g.c, GGML_TYPE_I32, K, nt);      ggml_set_input(g.ids);
         g.w = ggml_new_tensor_3d(g.c, GGML_TYPE_F32, 1, K, nt);     ggml_set_input(g.w);
-        ggml_tensor * s = experts_w(g.c, hm.sg, hm.su, hm.sd, g.x, g.ids, g.w);
+        ggml_tensor * s = experts_w(g.c, hm.sg, hm.su, hm.sd, g.x, g.ids, g.w, o.swiglu_clamp);
         g.out = ggml_cont(g.c, ggml_reshape_2d(g.c, s, LAT, nt));
         ggml_set_output(g.out);
         g.gf = ggml_new_graph(g.c);

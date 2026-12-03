@@ -116,6 +116,7 @@ int parse(int argc, char ** argv, Args & a) {
         else if (!std::strcmp(s, "--dense-q8")) a.eo.dense_q8 = true;
         else if (!std::strcmp(s, "--mtp")) a.eo.mtp = true;
         else if (!std::strcmp(s, "--fused-hc")) a.eo.fused_hc = true;
+        else if (!std::strcmp(s, "--swiglu-clamp") && i + 1 < argc) a.eo.swiglu_clamp = std::strtof(argv[++i], nullptr);
         else if (!std::strcmp(s, "--fused-proj")) a.eo.fused_proj = true;
         else if (!std::strcmp(s, "--down-requant")) {
             if (++i >= argc) return 2;
