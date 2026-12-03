@@ -145,8 +145,8 @@ int parse(int argc, char ** argv, Args & a) {
         else if (!std::strcmp(s, "--prefetch-experts")) a.eo.prefetch_experts = true;
         else if (!std::strcmp(s, "--exl3-cache")) {
             a.eo.exl3_cache = true;
-            setenv("HSA_ENABLE_SDMA", "0", 0);   // before the runtime starts: the cache's copies need blit kernels
         }
+        else if (!std::strcmp(s, "--exl3-prefetch")) a.eo.exl3_prefetch = true;
         else if (!std::strcmp(s, "--exl3-profile")) {
             if (++i >= argc) return 2;
             a.eo.exl3_profile = argv[i];
@@ -223,7 +223,7 @@ int parse(int argc, char ** argv, Args & a) {
         else if (!std::strcmp(s, "--help")) {
             std::printf("usage: almond-engine --hy4 -m <gguf> [--info] [--list-tensors]\n"
                         "       [--prompt-ids 1,2,3|@FILE -n 8 [--temp 0.9] [--top-p 1.0] [--seed 1]]\n"
-                        "       [--gpus 0,1] [-c 4096] [-t N] [--expert-layers-gpu N] [--ubatch 512] [--reserve-mib N] [--min-free-mib N] [--dense-q8] [--engram-place auto|ram|ssd] [--mtp [--mtp-n 1]] [--dfly DFLY.gguf [--mtp-n 5]] [--pin-experts] [--prefetch-experts] [--ram-experts-gib N] [--expert-readahead-gib N] [--exl3-experts DIR [--exl3-cache [--exl3-profile F]]]\n"
+                        "       [--gpus 0,1] [-c 4096] [-t N] [--expert-layers-gpu N] [--ubatch 512] [--reserve-mib N] [--min-free-mib N] [--dense-q8] [--engram-place auto|ram|ssd] [--mtp [--mtp-n 1]] [--dfly DFLY.gguf [--mtp-n 5]] [--pin-experts] [--prefetch-experts] [--ram-experts-gib N] [--expert-readahead-gib N] [--exl3-experts DIR [--exl3-cache [--exl3-profile F] [--exl3-prefetch]]]\n"
                         "       [--serve [--eos-ids 120025]]   serve/server.py's protocol on stdin/stdout\n"
                         "       [--cpu [--no-kv-cache]]   the CPU reference path\n");
             return 1;

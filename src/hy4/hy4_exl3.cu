@@ -1267,6 +1267,17 @@ struct CCard {
     uint64_t tick = 0;
     bool adapt = true;
     double host_us = 0;
+    // --exl3-prefetch: two buffers that hold every non-resident expert of one layer; a prompt call copies the next
+    // layer's (on this card) into the other buffer while it computes, so its own copies were done during the layer before
+    uint8_t * pre[2] = { nullptr, nullptr };
+    int pre_cap = 0;                          // records a buffer holds
+    int pre_layer[2] = { -1, -1 };
+    uint64_t pre_tick[2] = { 0, 0 };          // C->tick when filled: a decode step in between may have moved slots
+    std::vector<int> pre_pos[2];              // expert -> record in the buffer, or -1
+    int pre_done[2] = { -1, -1 }, pre_free[2] = { -1, -1 };   // indices into evc / evf (a fresh event each record)
+    bool pre_freed[2] = { false, false };
+    std::vector<int> layers;                  // this card's layers, in order
+    double pf_wait_us = 0;
 };
 
 struct CLayer {
@@ -1348,6 +1359,25 @@ void card_loop(CCard * C) {
 }
 
 
+// copy every non-resident expert of layer Lx into prefetch buffer b (on C->copy, after the buffer's last reader)
+static void pre_fill(CCard * C, CLayer * Lx, int b) {
+    if (C->pre_freed[b]) (void) hipStreamWaitEvent(C->copy, C->evf[C->pre_free[b]], 0);
+    auto & pos = C->pre_pos[b];
+    pos.assign(512, -1);
+    int n = 0;
+    for (int e = 0; e < 512 && n < C->pre_cap; ++e)
+        if (Lx->slot_of[(size_t) e] < 0) {
+            pos[(size_t) e] = n;
+            (void) hipMemcpyAsync(C->pre[b] + (size_t) n * kRec, Lx->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice, C->copy);
+            ++n;
+        }
+    const int my = C->ev_next; C->ev_next = (C->ev_next + 1) % CCard::kEv;
+    (void) hipEventRecord(C->evc[my], C->copy);
+    C->pre_done[b] = my;
+    C->pre_layer[b] = Lx->layer;
+    C->pre_tick[b] = C->tick;
+}
+
 static void run_cached(void * user, void * stream, int, const float * x, const int32_t * ids, const float * w, float * out,
                        int64_t n_in, int64_t k, int64_t nt, int64_t n_out) {
     auto * L = (CLayer *) user;
@@ -1379,7 +1409,21 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     (void) hipMemcpyAsync(C->hid.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
     C->px16.need((size_t) (n_in * nt));
     f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, (__half *) C->px16.p, n_in * nt);
+    // --exl3-prefetch: this layer's non-resident experts from a prefetch buffer (filled now if the layer before
+    // did not), the next layer's copied into the other buffer meanwhile
+    int pb = -1;
+    if (C->pre[0] && L->arena) {
+        for (int b = 0; b < 2; ++b) if (C->pre_layer[b] == L->layer && C->pre_tick[b] == C->tick) pb = b;
+        if (pb < 0) { pb = 0; pre_fill(C, L, pb); }
+        auto it = std::find(C->layers.begin(), C->layers.end(), L->layer);
+        CLayer * Ln = nullptr;
+        for (++it; it != C->layers.end() && !Ln; ++it) if (C->by_layer[(size_t) *it]->arena) Ln = C->by_layer[(size_t) *it];
+        if (Ln) pre_fill(C, Ln, 1 - pb);
+        (void) hipStreamWaitEvent(st, C->evc[C->pre_done[pb]], 0);
+    }
+    const auto tw0 = std::chrono::steady_clock::now();
     (void) hipStreamSynchronize(st);
+    C->pf_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tw0).count();
     const int NE = 512;
     std::vector<int> cnt(NE + 1, 0);
     for (int64_t r = 0; r < routes; ++r) cnt[(size_t) C->hid[(size_t) r] + 1]++;
@@ -1415,10 +1459,15 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         const int slot = L->slot_of[(size_t) e];
         while (n > 0) {
             const int take = std::min(n, cap);
-            if (sl.empty() || sl.back().rows + take > cap || (slot < 0 && staged == half)) open_slice(f);
+            if (sl.empty() || sl.back().rows + take > cap || (pb < 0 && slot < 0 && staged == half)) open_slice(f);
             Slice & S = sl.back();
             const uint8_t * rec;
             if (slot >= 0) rec = L->slot_ptr[(size_t) slot];
+            else if (pb >= 0) {
+                const int q = C->pre_pos[pb][(size_t) e];
+                if (q < 0) { std::fprintf(stderr, "hy4: prefetch: layer %d expert %d not in buffer %d (holds layer %d)\n", L->layer, e, pb, C->pre_layer[pb]); std::abort(); }
+                rec = C->pre[pb] + (size_t) q * kRec; L->pf_misses++;
+            }
             else {
                 rec = C->pfst + (size_t) (S.half * half + staged) * kRec;
                 stage.emplace_back((int) C->hgroups.size(), e);
@@ -1479,10 +1528,15 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         (void) hipEventRecord(C->evf[my], st);
         C->free_of_half[h] = my;
         // one slice at a time: without this wait the pipelined slices gave NaN (a race not found yet, 2026-11-30)
-        if (!std::getenv("HY4_EXL3_PF_PIPELINE")) { (void) hipStreamSynchronize(st); (void) hipStreamSynchronize(C->copy); }
+        if (pb < 0 && !std::getenv("HY4_EXL3_PF_PIPELINE")) { (void) hipStreamSynchronize(st); (void) hipStreamSynchronize(C->copy); }
     }
     dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
     weighted_sum_f32<<<grid, 256, 0, st>>>(C->prows.p, w, (int) k, (int) n_out, out);
+    if (pb >= 0) {
+        const int my = C->ev_next; C->ev_next = (C->ev_next + 1) % CCard::kEv;
+        (void) hipEventRecord(C->evf[my], st);
+        C->pre_free[pb] = my; C->pre_freed[pb] = true;
+    }
     C->pf_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pt0).count();
     C->pf_stage_us += stage_us;
     (void) stage_us;
@@ -1498,6 +1552,7 @@ Exl3Experts::~Exl3Experts() {
         for (auto * p : C->slot_blocks) (void) hipFree(p);
         if (C->miss) (void) hipFree(C->miss);
         if (C->pfst) (void) hipFree(C->pfst);
+        for (int b = 0; b < 2; ++b) if (C->pre[b]) (void) hipFree(C->pre[b]);
         if (C->copy) (void) hipStreamDestroy(C->copy);
         if (C->bell) (void) hipHostFree((void *) C->bell);
     }
@@ -1505,13 +1560,12 @@ Exl3Experts::~Exl3Experts() {
 }
 
 bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & layer_dev, int first_moe,
-                      const std::string & profile, const std::map<int, size_t> & budget, std::string & err) {
+                      const std::string & profile, const std::map<int, size_t> & budget, bool prefetch, std::string & err) {
     try {
-        // the experts copied in by the card's host thread are read by kernels already queued behind the wait: with
-        // SDMA copies those kernels read stale data (measured: greedy text changing run to run), with the runtime's
-        // blit copies (HSA_ENABLE_SDMA=0) the text repeats and matches the run without adaptation
-        const char * sdma = std::getenv("HSA_ENABLE_SDMA");
-        if (!sdma || std::strcmp(sdma, "0") != 0) { err = "set HSA_ENABLE_SDMA=0 (the cache's copies must go through blit kernels)"; return false; }
+        // The copies go through SDMA (the runtime's default). Until 2026-12-03 the cache required blit copies
+        // (HSA_ENABLE_SDMA=0) after greedy text changed run to run with SDMA; that was measured with the cards
+        // undervolted and overclocked. At factory settings SDMA gives the exact ppl and the same greedy text on every
+        // run, and the blit copies are the ones that diverge or give NaN now and then (docs/hy4/EXL3_STRATA.md).
         const auto t0 = std::chrono::steady_clock::now();
         // the usage profile: one line per MoE layer from first_moe, 512 counts (Strata's data/hy4-expert-profile.txt)
         std::vector<std::vector<long>> prof;
@@ -1658,13 +1712,25 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             (void) hipMemGetInfo(&fr, &tot);
             const size_t want = budget.count(dev) ? budget.at(dev) : 0;
             const size_t room = fr > want ? fr - want : 0;
-            const int per = (int) std::min<size_t>(NE, room / kRec / (size_t) kv.second);
+            int per = (int) std::min<size_t>(NE, room / kRec / (size_t) kv.second);
+            if (per < NE && prefetch) {
+                // two buffers of NE - per records: per * layers + 2 * (NE - per) <= room
+                const int64_t slots = (int64_t) (room / kRec), nlay = kv.second;
+                per = (int) std::max<int64_t>(0, std::min<int64_t>(NE, nlay > 2 ? (slots - 2 * NE) / (nlay - 2) : 0));
+                C->pre_cap = NE - per;
+                for (int b = 0; b < 2; ++b) {
+                    if (hipMalloc(&C->pre[b], (size_t) C->pre_cap * kRec) != hipSuccess) { err = "prefetch buffers"; return false; }
+                }
+                std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, prompt prefetch buffers 2 x %d experts (%.2f GiB)\n", dev,
+                             C->pre_cap, 2.0 * C->pre_cap * kRec / 1073741824.0);
+            }
             for (auto & ld : layer_dev) {
                 if (ld.second != dev) continue;
                 CLayer * L = nullptr;
                 for (auto * q : ls) if (q->layer == ld.first) L = q;
                 L->card = C;
                 C->by_layer[(size_t) L->layer] = L;
+                C->layers.push_back(L->layer);
                 L->slot_of.assign(NE, -1);
                 std::vector<int> order(NE);
                 for (int e = 0; e < NE; ++e) order[(size_t) e] = e;
@@ -1715,7 +1781,7 @@ void exl3_cache_stats(Exl3Experts * x) {
     for (auto & C : x->ccards)
         std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time; "
                      "%ld prompt calls, %.2f s (%.2f s waiting for staged experts)\n",
-                     C->device, C->steps, C->misses, C->host_us / 1e3, C->pf_calls, C->pf_us / 1e6, C->pf_stage_us / 1e6);
+                     C->device, C->steps, C->misses, C->host_us / 1e3, C->pf_calls, C->pf_us / 1e6, (C->pf_stage_us + C->pf_wait_us) / 1e6);
     long h = 0, m = 0, pm2 = 0, sw = 0;
     for (auto & L : x->clayers) { h += L->hits; m += L->misses; pm2 += L->pf_misses; sw += L->swaps; }
     std::fprintf(stderr, "hy4: --exl3-experts cache: %ld experts swapped in\n", sw);
@@ -1842,7 +1908,7 @@ Exl3Experts * exl3_open(const std::string &, std::string & err) {
 }
 bool exl3_load_layer(Exl3Experts *, int, int, size_t &, std::string & err) { err = "no EXL3"; return false; }
 uint64_t exl3_layer_bytes(Exl3Experts *, int, int) { return 0; }
-bool exl3_load_cached(Exl3Experts *, const std::vector<std::pair<int, int>> &, int, const std::string &, const std::map<int, size_t> &, std::string & err) { err = "no EXL3"; return false; }
+bool exl3_load_cached(Exl3Experts *, const std::vector<std::pair<int, int>> &, int, const std::string &, const std::map<int, size_t> &, bool, std::string & err) { err = "no EXL3"; return false; }
 void * exl3_user_cached(Exl3Experts *, int) { return nullptr; }
 void exl3_cache_stats(Exl3Experts *) {}
 ggml_ext_moe_fn exl3_fn() { return nullptr; }

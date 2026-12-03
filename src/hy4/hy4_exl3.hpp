@@ -24,9 +24,11 @@ bool exl3_load_layer(Exl3Experts * x, int layer, int n_expert, size_t & bytes, s
 uint64_t exl3_layer_bytes(Exl3Experts * x, int layer, int n_expert);
 /// Every listed (layer, HIP device) from the pack with a per-expert VRAM cache: the 512 experts of each layer in
 /// pinned host RAM, the most-used ones (profile: lines of 512 counts from first_moe; empty = expert order) resident on
-/// the layer's card in what is left above budget[device] bytes, the rest copied in when a step routes to them.
+/// the layer's card in what is left above budget[device] bytes, the rest copied in when a step routes to them. prefetch (--exl3-prefetch):
+/// two buffers for every non-resident expert of a layer, taken from the resident slots; a prompt step copies the next
+/// layer's while the current one computes.
 bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & layer_dev, int first_moe,
-                      const std::string & profile, const std::map<int, size_t> & budget, std::string & err);
+                      const std::string & profile, const std::map<int, size_t> & budget, bool prefetch, std::string & err);
 void * exl3_user_cached(Exl3Experts * x, int layer);
 void exl3_cache_stats(Exl3Experts * x);
 /// The ggml_ext_moe function and its user pointer for a loaded layer.

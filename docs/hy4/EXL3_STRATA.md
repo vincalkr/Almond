@@ -401,3 +401,37 @@ Passthrough"). Card 1 (16:00.0) sits behind two chained chipset bridges (00:02.1
 second card behind one, x4; P2P would need card 1 in a slot wired to the CPU. The EXL3 pack's Engram tables,
 `chat_template.jinja`, `engram_quant.json` and `processor_config.json` were downloaded again (sha256 checked against
 the pack's SHA256SUMS): the new `serve_hy4.py` requires the chat template.
+
+### `--exl3-prefetch`, and the cache's copies through SDMA (2026-12-03, cards at factory settings)
+
+Step 1 of the plan to bring `--exl3-cache`'s prompt path closer to the fork's: a 1,024-token prompt step routes to nearly
+all 512 experts of a layer, so the experts a card does not hold can be copied for the next layer without knowing its
+routes. `--exl3-prefetch` (opt-in, with `--exl3-cache`) gives each card that has non-resident experts two buffers of
+`512 - resident` records (card 0: 2 x 293 experts, 1.46 GiB, taken from its resident slots: 219 a layer instead of 239);
+a prompt call copies every non-resident expert of the card's next layer into the other buffer on the copy stream while
+it computes, and reads its own from the buffer the layer before filled (a fresh event from the ring for every record, as
+the slice pipeline needed). The per-slice host waits of the staged path go.
+
+`--ppl` 16,384 at 8,192, steps of 1,024 (the flags of the tables above, `--engram-place ram`), two runs each:
+
+| copies | without `--exl3-prefetch` | with |
+| --- | --- | --- |
+| blit kernels (`HSA_ENABLE_SDMA=0`, required until now) | 51.4 s, 43.3073; NaN | 49.3 / 50.5 s, 43.3073 |
+| SDMA | 45.3 / 45.5 s, 43.3073 | **35.7 / 37.1 s, 43.3073** (35.3 s with the flag) |
+
+Overlapping the copies only pays with SDMA: blit copies are kernels on the same compute units. Greedy text through the
+server (32K, MTP, the LRU prompt, 400 tokens): SDMA + prefetch gave the same text on three runs, and so did SDMA
+alone, blit + prefetch and a second blit run; one blit run differed in two places. So the cache no longer requires
+`HSA_ENABLE_SDMA=0` (that requirement was measured on 2026-11-29/30 with the undervolt and overclock on) and
+`--exl3-cache` no longer sets it.
+
+Server, 32K, MTP, one run each, tok/s:
+
+| `--exl3-cache`, SDMA | without `--exl3-prefetch` | with |
+| --- | ---: | ---: |
+| prefill ~8.5K | 286.6 | **384.9** (+34%) |
+| decode, code / prose | 28.6 / 24.8 | 28.2 / 24.3 |
+
+The prefetch buffers cost card 0 twenty resident experts a layer: decode 1.5-2% lower. Not measured: contexts other than
+32K, the one-card placement. Next steps of the plan: the two cards on consecutive prompt steps (nothing in a prompt step
+waits on the host now but the routes' read-back per layer), and prompt steps of 2,048 tokens.

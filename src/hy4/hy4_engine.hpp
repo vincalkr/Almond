@@ -35,6 +35,7 @@ struct Hy4EngineOptions {
     std::string ram_requant;       ///< ffn_down_exps of the layers whose experts stay in RAM, requantized at load (--ram-requant)
     std::string down_requant;      ///< ffn_down_exps (Q4_K in the file) requantized for the cards: q3_k, iq3_s, iq3_xxs, q2_k       ///< with --dense-q8: the attention input's four projections as one product (--fused-proj)         ///< iHC through the vendored ggml's fused DeepSeek-V4 ops (--fused-hc)
     std::string exl3_experts;
+    bool exl3_prefetch = false;    ///< --exl3-prefetch: with --exl3-cache, a prompt step copies the next layer's non-resident experts while the current one computes
     bool exl3_cache = false;       ///< --exl3-cache: every MoE layer from the pack, the most-used experts resident per card, the rest from pinned RAM
     std::string exl3_profile;      ///< --exl3-profile: the usage profile that ranks them (Strata's data/hy4-expert-profile.txt format)      ///< routed experts of the layers on the cards from this EXL3 pack (--exl3-experts, Strata kernels)
     double ram_experts_gib = 0;    ///< up to this many GiB of the CPU's expert weights copied into RAM with O_DIRECT reads (--ram-experts-gib), the rest read through the mapping

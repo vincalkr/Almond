@@ -919,7 +919,7 @@ struct Hy4Engine::Impl {
             for (int g = 0; g < NG; ++g)    // the compute buffers, allocated after this, and the reserve
                 budget[o.gpus[(size_t) g]] = ((size_t) o.reserve_mib + 512) << 20;
             std::string e2;
-            if (!hy4x::exl3_load_cached(exl3, ld, (int) G.n_dense, o.exl3_profile, budget, e2)) { err = "--exl3-cache: " + e2; return false; }
+            if (!hy4x::exl3_load_cached(exl3, ld, (int) G.n_dense, o.exl3_profile, budget, o.exl3_prefetch, e2)) { err = "--exl3-cache: " + e2; return false; }
         } else if (exl3) {    // --exl3-experts: the pack's experts for every layer whose experts are on a card
             const auto x0 = std::chrono::steady_clock::now();
             size_t xb = 0;
