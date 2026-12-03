@@ -38,4 +38,18 @@ void * exl3_user(Exl3Experts * x, int layer);
 void exl3_stats(Exl3Experts * x, long & decode_calls, long & batch_calls);
 void exl3_close(Exl3Experts * x);
 
+/// --exl3-dense (with -m DIR): one dense trunk linear in its EXL3 trellis on a card, run through ggml_ext_moe as one
+/// expert of weight 1 a token: 1-8 tokens through the multi-row trellis GEMV, more through a reconstruction to fp16
+/// and a hipBLAS GEMM.
+struct DenseHost {
+    const uint16_t * trellis = nullptr, * suh = nullptr, * svh = nullptr;
+    int ki = 0, nj = 0, bits = 0, cb = 2, out = 0;
+};
+/// The linear uploaded to `device` (its ggml_ext_moe user pointer), nullptr and err when it cannot be.
+void * exl3_dense_upload(int device, const DenseHost & h, std::string & err);
+/// The scratch a device's prompt calls need, before any graph capture: the largest reconstruction (in * nj * 16
+/// values) and the largest prompt step (max_in * max_nt fp16 inputs); and the GEMV's workspace for each shape.
+bool exl3_dense_reserve(int device, int64_t max_recon, int64_t max_in, int64_t max_nt, std::string & err, int64_t max_wide);
+ggml_ext_moe_fn exl3_dense_fn();
+
 }  // namespace hy4x

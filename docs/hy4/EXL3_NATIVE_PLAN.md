@@ -144,3 +144,36 @@ The ring scale barely matters (0.6% KL, through the norm's epsilon), so it stays
 the Q8_0 than with Maya-S's dense part: its dense linears are 5-bit EXL3 (0.034-0.046 from the Q8_0, step 2) quantized
 again to Q8_0 here, against Maya-S's higher-bit dense tensors. Phase B (those linears on EXL3 kernels, no Q8_0 on top)
 removes the second rounding; whether that closes the 3.9% is to be measured.
+
+## Phase B: the dense linears from their trellis (2026-12-03/04)
+
+`--exl3-dense` (with `-m DIR`): the trunk's EXL3 linears (attention `q_a` / `q_b` / `kv_a_mqa` / `gate` / `output`, the
+indexer's query, layer 0's MLP, the shared expert, `ffn_routed_up` / `down`; 430 of them, 3.24 GiB) stay in their trellis
+on their layer's card, uploaded before the expert cache takes the rest; the image keeps the head, `attn_k_b` / `attn_v_b`
+and the unquantized tensors (2.50 GiB, built in 11 s instead of 190). The graph calls them through `mm()`: a
+`ggml_ext_moe` of one expert of weight 1 a token. 1-8 tokens run the multi-row trellis GEMV; a prompt step decodes the
+codebook values W_hat only (`exl3_decode_what`, added to `src/exl3/gpu/exl3.cu`) and computes
+`y = svh . H(W_hat^T . H(suh . x))` (W = diag(suh) H W_hat H diag(svh)) with one hipBLAS GEMM between two 128-block
+Hadamard kernels on the activations. `tools/hy4/exl3/dense_check.cpp` checks each against the CPU reference decode:
+relative L2 0.0002-0.0004 for 1, 4 and 1,024 tokens (q_a, kv_a with its 576 of 640 outputs, layer 0's ffn_down, the 3-bit
+indexer query).
+
+Found on the way: `has_indexer()` read the indexer's query projection from the file, so with it kept in the pack the
+12 indexer layers ran as full attention (KL 0.49); it now also looks in the pack. The fork's GPU reconstruction
+(`exl3_reconstruct_weight`, two `cudaMalloc` a call and single-thread Hadamard blocks) was the first prompt path: 75.7 s
+and an out-of-memory abort at 2,048-token steps; the rotation path replaced it.
+
+`--ppl` 16,384 at 8,192 against the Q8_0:
+
+| | KL | top-1 | time |
+| --- | ---: | ---: | ---: |
+| `-m DIR`, dense linears as Q8_0 in the image | 0.3332 | 81.59% | 35.0 s |
+| `-m DIR --exl3-dense`, prompt through the GPU reconstruction | 0.3198 | 81.68% | 75.7 s |
+| `-m DIR --exl3-dense`, rotation GEMM, steps of 2,048 | 0.3200 | 81.78% | 43.0 s |
+| `-m DIR --exl3-dense`, rotation GEMM, steps of 1,024 (three runs) | NaN; 0.3203; 0.3213 | 82.03 / 81.61% | 43.3 s |
+| Maya-S's dense part + the pack's experts | 0.3208 | 81.76% | |
+
+Caution: after these runs the cards were found undervolted (-150 mV) and overclocked (3,000 / 1,300 MHz) again, the
+settings that gave NaN and run-to-run differences on 2026-12-02; when they were switched back is not known, so the NaN
+and the spread above are not attributed to the code. The 2,048-step speed (43 s against 35 s with Q8_0 linears) is the
+prompt path's cost still open: the W_hat decode runs for each linear at each step.

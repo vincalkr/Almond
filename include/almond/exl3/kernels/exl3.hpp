@@ -44,6 +44,11 @@ void exl3_reconstruct_weight(const uint16_t* trellis, int ki, int nj, int bits, 
                              const uint16_t* suh, const uint16_t* svh, uint16_t* out, void* stream,
                              int frac = 0);
 
+// Almond: only the codebook values W_hat of a native-layout trellis, fp16 [ki*16][nj*16] (no Hadamard, no scales):
+// W = diag(suh) . H . W_hat . H . diag(svh) with H the 128-block Hadamard / sqrt(128), so a GEMM can rotate its inputs
+// and outputs instead of reconstructing W.  stream may be null; out must hold ki*16*nj*16 values.
+void exl3_decode_what(const uint16_t* trellis, int ki, int nj, int bits, int cb, uint16_t* out, void* stream, int frac = 0);
+
 // out[o][i] = in[i][o] (fp16, 32x32 tiles): the loader's requantization path needs the reconstructed weight
 // in the [out][in] form a block quant stores.  stream may be null.
 void exl3_transpose_f16(const uint16_t* in, uint16_t* out, int rows, int cols, void* stream);

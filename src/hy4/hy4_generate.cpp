@@ -150,6 +150,7 @@ int parse(int argc, char ** argv, Args & a) {
             a.eo.exl3_cache = true;
         }
         else if (!std::strcmp(s, "--exl3-prefetch")) a.eo.exl3_prefetch = true;
+        else if (!std::strcmp(s, "--exl3-dense")) a.eo.exl3_dense = true;
         else if (!std::strcmp(s, "--exl3-profile")) {
             if (++i >= argc) return 2;
             a.eo.exl3_profile = argv[i];

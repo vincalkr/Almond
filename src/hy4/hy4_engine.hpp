@@ -36,6 +36,7 @@ struct Hy4EngineOptions {
     std::string down_requant;      ///< ffn_down_exps (Q4_K in the file) requantized for the cards: q3_k, iq3_s, iq3_xxs, q2_k       ///< with --dense-q8: the attention input's four projections as one product (--fused-proj)         ///< iHC through the vendored ggml's fused DeepSeek-V4 ops (--fused-hc)
     std::string exl3_experts;
     bool exl3_prefetch = false;    ///< --exl3-prefetch: with --exl3-cache, a prompt step copies the next layer's non-resident experts while the current one computes
+    bool exl3_dense = false;       ///< --exl3-dense (with -m DIR): the trunk's dense EXL3 linears run from their trellis (docs/hy4/EXL3_NATIVE_PLAN.md, phase B)
     bool exl3_cache = false;       ///< --exl3-cache: every MoE layer from the pack, the most-used experts resident per card, the rest from pinned RAM
     std::string exl3_profile;      ///< --exl3-profile: the usage profile that ranks them (local/hy4-expert-profile.txt's format: a header, then 512 counts a MoE layer)      ///< routed experts of the layers on the cards from this EXL3 pack (--exl3-experts, the EXL3 kernels in src/exl3)
     double ram_experts_gib = 0;    ///< up to this many GiB of the CPU's expert weights copied into RAM with O_DIRECT reads (--ram-experts-gib), the rest read through the mapping

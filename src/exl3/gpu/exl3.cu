@@ -300,6 +300,11 @@ void exl3_reconstruct_weight(const uint16_t* trellis, int ki, int nj, int bits, 
     reconstruct_weight_impl<>(trellis, ki, nj, bits, cb, suh, svh, out, stream, frac);
 }
 
+void exl3_decode_what(const uint16_t* trellis, int ki, int nj, int bits, int cb, uint16_t* out, void* stream, int frac) {
+    decode_kernel<false><<<dim3(nj, ki), 256, 0, (cudaStream_t) stream>>>(trellis, ki, nj, 16 * bits + 8 * frac, bits, frac, cb,
+                                                                         out, nj * 16);
+}
+
 namespace {
 // Band8 admission, shared by the experimental entries and the normal entries' .layout routing:
 // the TAG must say Band8 (an untagged packed view is refused - the metadata is the contract),

@@ -16,6 +16,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hipblas/hipblas.h>
 
 #include <atomic>
 #include <chrono>
@@ -1925,6 +1926,116 @@ void exl3_stats(Exl3Experts * x, long & d, long & b) {
 }
 void exl3_close(Exl3Experts * x) { delete x; }
 
+// ---- --exl3-dense: the dense trunk linears in their trellis ----
+namespace {
+struct DenseLin {
+    int device = -1;
+    const uint16_t * tr = nullptr, * suh = nullptr, * svh = nullptr;   // device copies
+    int ki = 0, nj = 0, bits = 0, cb = 2, out = 0;
+};
+struct DenseDev {                    // a card's scratch for the prompt calls
+    __half * recon = nullptr; int64_t recon_n = 0;   // W_hat, fp16 [in][wide]
+    __half * x16 = nullptr;   int64_t x16_n = 0;     // H(suh . x), fp16 [nt][in]
+    float * y32 = nullptr;    int64_t y32_n = 0;     // W_hat^T H(suh . x), [nt][wide]
+    hipblasHandle_t blas = nullptr;
+};
+
+// one 128-block of a row through the Hadamard / sqrt(128), in shared memory
+__device__ __forceinline__ float had128(float v, float * sh) {
+    const int t = threadIdx.x;
+    for (int step = 1; step < 128; step <<= 1) {
+        sh[t] = v;
+        __syncthreads();
+        const float o = sh[t ^ step];
+        __syncthreads();
+        v = (t & step) ? (o - v) : (v + o);
+    }
+    return v * 0.08838834764831845f;
+}
+// x16[t][i] = H(suh . x[t])[i]: grid (in / 128, nt), 128 threads
+__global__ void dense_rot_in(const float * __restrict__ x, const uint16_t * __restrict__ suh, __half * __restrict__ y, int in) {
+    __shared__ float sh[128];
+    const int t = blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    const float v = x[(size_t) t * in + i] * __half2float(__ushort_as_half(suh[i]));
+    y[(size_t) t * in + i] = __float2half(had128(v, sh));
+}
+// out[t][o] = svh[o] . H(y32[t])[o] for o < n_out: grid (wide / 128, nt), 128 threads
+__global__ void dense_rot_out(const float * __restrict__ y, const uint16_t * __restrict__ svh, float * __restrict__ out, int wide, int n_out) {
+    __shared__ float sh[128];
+    const int t = blockIdx.y, o = blockIdx.x * 128 + threadIdx.x;
+    const float v = had128(y[(size_t) t * wide + o], sh);
+    if (o < n_out) out[(size_t) t * n_out + o] = v * __half2float(__ushort_as_half(svh[o]));
+}
+std::mutex dense_mu;
+std::map<int, DenseDev> dense_dev;
+
+void dense_run(void * user, void * stream, int, const float * x, const int32_t *, const float *, float * out,
+               int64_t n_in, int64_t, int64_t nt, int64_t n_out) {
+    const DenseLin & L = *(const DenseLin *) user;
+    hipStream_t st = (hipStream_t) stream;
+    namespace K = almond::exl3::kernels;
+    static const bool all_gemv = std::getenv("HY4_EXL3_DENSE_GEMV") != nullptr;   // diagnosis: fp32 GEMV for every step
+    if ((nt <= 8 || all_gemv) && K::exl3_dense_mr_available()) {
+        for (int64_t t0 = 0; t0 < nt; t0 += 8)
+            K::exl3_dense_gemv_multi(0, x + t0 * n_in, (long) n_in, L.tr, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb,
+                                     (int) std::min<int64_t>(8, nt - t0), out + t0 * n_out, (long) n_out, st, 0, (int) n_out);
+        return;
+    }
+    DenseDev & D = dense_dev[L.device];       // reserved at load, before any capture
+    const int64_t wide = (int64_t) L.nj * 16;
+    // W = diag(suh) H W_hat H diag(svh): y = svh . H(W_hat^T H(suh . x)), W_hat decoded, never W
+    K::exl3_decode_what(L.tr, L.ki, L.nj, L.bits, L.cb, (uint16_t *) D.recon, st);                     // fp16 [in][wide]
+    dense_rot_in<<<dim3((unsigned) (n_in / 128), (unsigned) nt), 128, 0, st>>>(x, L.suh, D.x16, (int) n_in);
+    // y32 (column-major wide x nt) = W_hat^T x16: W_hat is column-major wide x in (lda wide), x16 in x nt (ldb in)
+    const float a = 1.0f, b = 0.0f;
+    hipblasSetStream(D.blas, st);
+    hipblasGemmEx(D.blas, HIPBLAS_OP_N, HIPBLAS_OP_N, (int) wide, (int) nt, (int) n_in, &a, D.recon, HIPBLAS_R_16F, (int) wide,
+                  D.x16, HIPBLAS_R_16F, (int) n_in, &b, D.y32, HIPBLAS_R_32F, (int) wide, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    dense_rot_out<<<dim3((unsigned) (wide / 128), (unsigned) nt), 128, 0, st>>>(D.y32, L.svh, out, (int) wide, (int) n_out);
+}
+}  // namespace
+
+void * exl3_dense_upload(int device, const DenseHost & h, std::string & err) {
+    (void) hipSetDevice(device);
+    auto * L = new DenseLin{ device, nullptr, nullptr, nullptr, h.ki, h.nj, h.bits, h.cb, h.out };
+    const size_t tb = (size_t) h.ki * h.nj * 16 * h.bits * 2, ib = (size_t) h.ki * 16 * 2, ob = (size_t) h.nj * 16 * 2;
+    void * t = nullptr, * su = nullptr, * sv = nullptr;
+    if (hipMalloc(&t, tb) != hipSuccess || hipMalloc(&su, ib) != hipSuccess || hipMalloc(&sv, ob) != hipSuccess) {
+        err = "cannot allocate a dense EXL3 linear"; delete L; return nullptr;
+    }
+    (void) hipMemcpy(t, h.trellis, tb, hipMemcpyHostToDevice);
+    (void) hipMemcpy(su, h.suh, ib, hipMemcpyHostToDevice);
+    (void) hipMemcpy(sv, h.svh, ob, hipMemcpyHostToDevice);
+    L->tr = (const uint16_t *) t; L->suh = (const uint16_t *) su; L->svh = (const uint16_t *) sv;
+    almond::exl3::kernels::exl3_dense_mr_reserve_shape(0, h.ki, h.nj);
+    return L;
+}
+
+bool exl3_dense_reserve(int device, int64_t max_recon, int64_t max_in, int64_t max_nt, std::string & err, int64_t max_wide) {
+    std::lock_guard<std::mutex> lk(dense_mu);
+    (void) hipSetDevice(device);
+    DenseDev & D = dense_dev[device];
+    if (!D.blas && hipblasCreate(&D.blas) != HIPBLAS_STATUS_SUCCESS) { err = "hipblasCreate failed"; return false; }
+    if (max_recon > D.recon_n) {
+        if (D.recon) (void) hipFree(D.recon);
+        if (hipMalloc(&D.recon, (size_t) max_recon * 2) != hipSuccess) { err = "dense EXL3 scratch"; return false; }
+        D.recon_n = max_recon;
+    }
+    if (max_in * max_nt > D.x16_n) {
+        if (D.x16) (void) hipFree(D.x16);
+        if (hipMalloc(&D.x16, (size_t) (max_in * max_nt) * 2) != hipSuccess) { err = "dense EXL3 scratch"; return false; }
+        D.x16_n = max_in * max_nt;
+    }
+    if (max_wide * max_nt > D.y32_n) {
+        if (D.y32) (void) hipFree(D.y32);
+        if (hipMalloc(&D.y32, (size_t) (max_wide * max_nt) * 4) != hipSuccess) { err = "dense EXL3 scratch"; return false; }
+        D.y32_n = max_wide * max_nt;
+    }
+    return true;
+}
+
+ggml_ext_moe_fn exl3_dense_fn() { return &dense_run; }
+
 }  // namespace hy4x
 
 #else
@@ -1944,6 +2055,9 @@ ggml_ext_moe_fn exl3_fn() { return nullptr; }
 void * exl3_user(Exl3Experts *, int) { return nullptr; }
 void exl3_stats(Exl3Experts *, long & d, long & b) { d = b = 0; }
 void exl3_close(Exl3Experts *) {}
+void * exl3_dense_upload(int, const DenseHost &, std::string & err) { err = "no EXL3"; return nullptr; }
+bool exl3_dense_reserve(int, int64_t, int64_t, int64_t, std::string & err, int64_t) { err = "no EXL3"; return false; }
+ggml_ext_moe_fn exl3_dense_fn() { return nullptr; }
 }  // namespace hy4x
 
 #endif

@@ -13,7 +13,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <omp.h>
 #include <vector>
@@ -29,6 +31,7 @@ struct Pack {
     uint64_t bytes = 0;
     std::vector<uint64_t> ring_base;            // module -> first global Engram row
     std::vector<const S::Exl3Ring *> rings;
+    std::map<std::string, PackLinear> linears;  // --exl3-dense: the trunk linears kept in the trellis
 };
 
 namespace {
@@ -95,7 +98,7 @@ std::vector<float> trellis_rows(const S::TrellisLinear & L, int64_t out) {
 
 }  // namespace
 
-Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool verbose, std::string & err) {
+Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool verbose, std::string & err, bool dense_exl3) {
     auto P = std::make_unique<Pack>();
     const auto t0 = std::chrono::steady_clock::now();
     try {
@@ -110,6 +113,28 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
         std::vector<Item> items;
         auto add = [&](const std::string & name, const S::Tensor & t, std::vector<uint64_t> shape = {}) {
             if (!t.data && !t.exl) return;
+            // HY4_EXL3_DENSE_ONLY=a,b,...: a diagnosis, only the names that contain one of these stay in the pack
+            auto keep = [&](const std::string & nm) {
+                const char * f = std::getenv("HY4_EXL3_DENSE_ONLY");
+                if (!f) return true;
+                std::string all = f;
+                for (size_t a = 0; a <= all.size();) {
+                    const size_t b = all.find(',', a);
+                    const std::string part = all.substr(a, b == std::string::npos ? std::string::npos : b - a);
+                    if (!part.empty() && nm.find(part) != std::string::npos) return true;
+                    if (b == std::string::npos) break;
+                    a = b + 1;
+                }
+                return false;
+            };
+            if (dense_exl3 && t.type == S::kExl3 && name.rfind("blk.", 0) == 0 && keep(name)) {   // stays in the pack
+                const S::TrellisLinear & L = *t.exl;
+                PackLinear pl{ L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, L.out > 0 ? L.out : L.nj * 16,
+                               (uint64_t) L.ki * L.nj * L.words() * 2 + (uint64_t) (L.ki + L.nj) * 16 * 2,
+                               std::atoi(name.c_str() + 4) };
+                P->linears[name] = pl;
+                return;
+            }
             Item it{ name, {}, GGML_TYPE_F32, &t };
             int64_t in = t.cols, out = t.rows;
             if (t.type == S::kExl3) { in = t.exl->in(); out = t.exl->out > 0 ? t.exl->out : t.exl->nj * 16; it.type = GGML_TYPE_Q8_0; }
@@ -250,8 +275,8 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
             base += e.table.ring->rows;
         }
         if (verbose)
-            std::fprintf(stderr, "hy4: --hy4 pack %s: %zu trunk tensors, %.2f GiB image, %zu Engram rings, %.1f s\n", dir.c_str(),
-                         items.size(), P->bytes / 1073741824.0, P->rings.size(),
+            std::fprintf(stderr, "hy4: --hy4 pack %s: %zu trunk tensors, %.2f GiB image, %zu linears kept in EXL3, %zu Engram rings, %.1f s\n",
+                         dir.c_str(), items.size(), P->bytes / 1073741824.0, P->linears.size(), P->rings.size(),
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } catch (const std::exception & e) {
         err = std::string("pack: ") + e.what();
@@ -262,6 +287,16 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
 }
 
 std::string pack_gguf_path(const Pack * p) { return "/proc/self/fd/" + std::to_string(p->fd); }
+
+const PackLinear * pack_linear(const Pack * p, const std::string & name) {
+    if (!p) return nullptr;
+    auto it = p->linears.find(name);
+    return it == p->linears.end() ? nullptr : &it->second;
+}
+
+void pack_linears(const Pack * p, void (*fn)(const std::string &, const PackLinear &, void *), void * ud) {
+    if (p) for (const auto & [n, l] : p->linears) fn(n, l, ud);
+}
 
 bool pack_engram_row(const Pack * p, uint64_t id, float * out, int dim, float scale) {
     for (size_t e = p->rings.size(); e-- > 0;)
