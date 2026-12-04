@@ -155,3 +155,17 @@ production configuration does the same (with and without its MTP block the 11K p
 server warned of 444 MiB free at a request's start; 700: no warning, 8,367 expert slots). Through the server
 (`serve_qwen.py`, a 38-token question, 1,500 tokens, temperature 0): 133.7 tok/s, 889 of 1,837 drafts accepted.
 A prompt near 256K is not measured yet (the test text has 31K tokens).
+
+## Images, the encoder on demand (2026-12-04)
+
+As GLM, Inkling and Flash-Next: the encoder (Qwen4's mmproj BF16, `qwen3vl_merger` as Flash-Next's, 1,152 wide, out
+2048) runs on card 0 only while a request's pictures are encoded, in the expert cache's memory the engine lends it
+(`--vram-elastic`; the server's VLEND / VRECLAIM), with Flash-Next's precision settings (`f32_matmul`,
+`no_flash_attn`). Its text side is `models/qwen4-35b/Qwen4-35B-A3B-vocab.gguf` (`tools/qwen/vocab_gguf.py`: shard 1's
+metadata, no tensors, pre-tokenizer `qwen35`): build-vision's llama.cpp refuses "qwen4" (`local/fetch.sh
+qwen4-vision`). The encoder needs 1.58 GB at 300 image tokens (`almond-vision --measure`).
+
+Through the server (`local/qwen4-local.json`): a picture (llama.cpp's banner) described right in Italian, 322-token
+prompt 648 ms. Card 0 (rocm-smi): 25.13 GB after a text request, 25.13 GB (one sample 25.65 GB) while the picture was
+encoded, 25.13 GB after it and after the next text request. Text decode, 600 tokens: 128.5 / 136.5 tok/s before the
+picture, 136.9 / 140.2 after: the experts are back.

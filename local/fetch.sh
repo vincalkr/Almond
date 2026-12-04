@@ -101,7 +101,7 @@ files() {   # the files that make the item present
         qwen-vision)         echo "$M/qwen38-q4/mmproj-Qwen3.8-Flash-Next-BF16.gguf";;
         qwen4)               echo "$Q4_SHARDS"; echo "$M/qwen4-35b-pack/native_experts.txt";;
         qwen4-mtp)           echo "$M/qwen4-mtp/experts.bin"; echo "$M/qwen4-mtp/draft_vocab.bin";;
-        qwen4-vision)        echo "$Q4D/mmproj-BF16.gguf";;
+        qwen4-vision)        echo "$Q4D/mmproj-BF16.gguf"; echo "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
         qwen4-ngram-q8)      echo "$Q4D/Qwen4-35B-A3B-engram-Q8_0.gguf";;
         qwen4-q8)            echo "$Q4_Q8_SHARDS";;
         qwen27)              echo "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"; echo "$Q27/tokenizer";;
@@ -192,7 +192,11 @@ with open(sys.argv[1], "wb") as f:
                              "$PY" "$R/tools/qwen/mtp_rt.py" --gguf "$M/qwen4-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen4-mtp"
                              cp "$R/tools/qwen/data/draft_vocab.bin" "$M/qwen4-mtp/draft_vocab.bin"
                              gio trash "$M/qwen4-mtp-bf16" && echo "the 1.7 GB of BF16 tensors went to the trash";;
-        qwen4-vision)        get $Q4_REPO mmproj-BF16.gguf "$Q4D/mmproj-BF16.gguf";;
+        qwen4-vision)        get $Q4_REPO mmproj-BF16.gguf "$Q4D/mmproj-BF16.gguf"
+                             # almond-vision's text side: shard 1's metadata without tensors, pre-tokenizer qwen35 (its llama.cpp
+                             # predates "qwen4"); needs the model's shard 1 (the qwen4 item)
+                             [ "$DRY_RUN" = 1 ] || [ -s "$Q4D/Qwen4-35B-A3B-vocab.gguf" ] ||
+                                 "$PY" "$R/tools/qwen/vocab_gguf.py" "$(echo "$Q4_SHARDS" | head -1)" "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
         qwen4-ngram-q8)      get $Q4_REPO engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file "$Q4D/Qwen4-35B-A3B-engram-Q8_0.gguf";;
         qwen4-q8)            for f in $Q4_Q8_SHARDS; do get $Q4_REPO Q8_0/$(basename "$f") "$f"; done;;
         qwen-mtp)            [ -s "$M/qwen38-mtp/experts.bin" ] && { echo "have   qwen38-mtp"; return; }

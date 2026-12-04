@@ -23,7 +23,9 @@
     "--kv",
     "int8",
     "--vram-reserve-mib",
-    "700"
+    "700",
+    "--vision",
+    "--vram-elastic"
   ],
   "env": {
     "ALMOND_HIPBLASLT_TUNING": "local/hipblaslt/gfx1100-qwen4-hipblaslt-100500-local.txt",
@@ -48,5 +50,17 @@
   "loop_guard": true,
   "fit_max_tokens": true,
   "conversation_dir": "local/qwen4-slots",
-  "conversation_dir_gib": 16
+  "conversation_dir_gib": 16,
+  "vision": {
+    "exe": "build-vision/build/bin/almond-vision",
+    "mmproj": "models/qwen4-35b/mmproj-BF16.gguf",
+    "model": "models/qwen4-35b/Qwen4-35B-A3B-vocab.gguf",
+    "gpu": true,
+    "cuda_device": 0,
+    "on_demand": true,
+    "max_tokens": 300,
+    "threads": 12,
+    "f32_matmul": true,
+    "no_flash_attn": true
+  }
 }
