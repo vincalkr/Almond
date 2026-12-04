@@ -3880,6 +3880,9 @@ int qwen_main(int argc, char** argv) {
             try {
                 almond::qwen::GgufFile pg(o.ple_gguf);
                 if (const almond::qwen::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "qwen-ple";
+                // a file holding the table alone (Unsloth's engram/ tables for Qwen4-35B-A3B, a swapped shard 2): the
+                // projections are in the model's own shards, and its split numbering is not theirs
+                if (pg.tensors().size() == 1 && pg.tensors()[0].name == "per_layer_token_embd.weight") ple_only = true;
             } catch (const std::exception&) {}
             if (!ple_only &&
                 std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())

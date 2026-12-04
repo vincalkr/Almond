@@ -32,6 +32,46 @@ S.REASONING_LEVELS = [["off", "Off", "answers right away"], ["low", "Low", "shor
                       ["xhigh", "XHigh", "thorough (the default; high and max are the same)"]]
 S.REASONING_DEFAULT = "xhigh"
 
+
+
+def _template_source() -> str:
+    """The chat template the server will load (the config's "tokenizer" folder), or "" when it cannot be read."""
+    a = sys.argv
+    try:
+        cfg = json.loads(Path(a[a.index("--config") + 1]).read_text()) if "--config" in a else {}
+        tdir = Path(cfg.get("tokenizer") or "")
+        tdir = tdir if tdir.is_absolute() else ALMOND / tdir
+        return (tdir / "chat_template.jinja").read_text(encoding="utf-8")
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+# Qwen4-35B-A3B (its model card, "Thinking Control"; its template refuses any other level): xhigh, high (the default),
+# low, off; no medium, which maps to high, its nearest.  preserve_thinking is the template's own default (on).  The
+# template's effort line is "Reasoning effort is set to <level>." alone.  The sampling is the same as Flash-Next's.
+QWEN4 = "Supported efforts are xhigh, high, low and off" in _template_source()
+if QWEN4:
+    from serve import frontend as F  # noqa: E402
+    S.REASONING_LEVELS = [["off", "Off", "answers right away"], ["low", "Low", "short"],
+                          ["high", "High", "common tasks (the default)"],
+                          ["xhigh", "XHigh", "complex tasks where quality matters most"]]
+    S.REASONING_DEFAULT = "high"
+    F.EFFORT.update({"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh",
+                     "maximum": "xhigh"})
+
+    def _budget_effort_qwen4(tokens) -> dict:
+        """Anthropic's thinking budget -> Qwen4's levels: under 2K low, under 16K high, else xhigh."""
+        try:
+            n = int(tokens)
+        except (TypeError, ValueError):
+            return {}
+        return {"reasoning_effort": "low" if n < 2048 else "high" if n < 16384 else "xhigh"}
+
+    F.budget_effort = _budget_effort_qwen4
+    S.EFFORT_TEXT = {k: "Reasoning effort is set to %s." % k for k in ("low", "high", "xhigh")}
+    S.EFFORT_TEXT["medium"] = S.EFFORT_TEXT["high"]
+    S.HIGH_EFFORT, S.LOW_EFFORT = S.EFFORT_TEXT["high"], S.EFFORT_TEXT["low"]
+
 # The model card's sampling (Qwen/Qwen3.8-Flash-Next, "Best Practices"): thinking temperature 1.0, top_p 0.95, top_k
 # 20 (the configuration's); without thinking ("instruct mode") temperature 0.7, top_p 0.8, top_k 20, presence penalty
 # 1.5.  Without thinking those replace the configuration's; a request's own values and the chat's /set still win.

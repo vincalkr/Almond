@@ -169,3 +169,20 @@ Through the server (`local/qwen4-local.json`): a picture (llama.cpp's banner) de
 prompt 648 ms. Card 0 (rocm-smi): 25.13 GB after a text request, 25.13 GB (one sample 25.65 GB) while the picture was
 encoded, 25.13 GB after it and after the next text request. Text decode, 600 tokens: 128.5 / 136.5 tok/s before the
 picture, 136.9 / 140.2 after: the experts are back.
+
+## Thinking levels and sampling, per Qwen4's model card (2026-12-04)
+
+Qwen/Qwen4-35B-A3B's card ("Thinking Control", "Best Practices"): levels xhigh, high (the default), low, off
+(enable_thinking false); preserve_thinking on by default; sampling with thinking 1.0 / 0.95 / top_k 20 / presence 0,
+without it 0.7 / 0.8 / top_k 20 / presence 1.5 - the same as Flash-Next's, which serve_qwen.py already applies. The
+levels were Flash-Next's (medium, default xhigh), and Qwen4's template refuses medium. `serve_qwen.py` now takes
+Qwen4's when the configured template is Qwen4's ("Supported efforts are xhigh, high, low and off"): /health lists
+off / low / high / xhigh, default high; a client's medium is high, max xhigh; Anthropic's budget under 2K tokens low,
+under 16K high, else xhigh; the effort line is the template's own ("Reasoning effort is set to <level>."). Rendered:
+no level and medium / high give "high", off closes `<think></think>`. Through the server, "how many primes between 1
+and 50": every level answered 15; reasoning 63 characters at low, 96-232 at high / default, 261 at xhigh, none at off.
+
+The n-gram table is read: one 4,095-token chunk of `long-docs.txt`, PPL 5.4906 with the IQ4_NL table of the
+UD-Q4_K_XL's shard 2 (the configuration's), 5.5031 with Unsloth's Q8_0 table (`--ple-gguf
+models/qwen4-35b/Qwen4-35B-A3B-engram-Q8_0.gguf`; the engine now takes a file holding the table alone). One chunk: the
+Q8_0 table is not shown better; the configuration keeps the IQ4_NL one.
