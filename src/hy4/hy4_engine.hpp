@@ -23,6 +23,8 @@ struct Hy4EngineOptions {
     int64_t n_ubatch = 512;        ///< tokens per graph during the prompt
     int threads = 0;               ///< CPU threads for the experts in RAM; 0 = hardware threads / 2
     int64_t reserve_mib = 2048;    ///< VRAM left free per card for the compute buffers
+    std::vector<int64_t> reserve_mib_card; ///< --reserve-mib A,B: per card (in --gpus order); empty: reserve_mib on every card
+    int64_t reserve_of(int g) const { return g < (int) reserve_mib_card.size() ? reserve_mib_card[(size_t) g] : reserve_mib; }
     int64_t min_free_mib = 0;      ///< with the compute buffers in: least VRAM left per card, or the prompt step
                                    ///< halves (--min-free-mib); 0 = as it was, whatever the reserve leaves
     int expert_layers_gpu = -1;    ///< routed-expert layers in VRAM; -1 = as many as fit

@@ -481,7 +481,7 @@ struct Hy4Engine::Impl {
         for (int g = 0; g < NG; ++g) {
             size_t fr = 0, tot = 0;
             ggml_backend_cuda_get_device_memory(o.gpus[(size_t) g], &fr, &tot);
-            budget[(size_t) g] = (int64_t) fr - o.reserve_mib * 1048576;
+            budget[(size_t) g] = (int64_t) fr - o.reserve_of(g) * 1048576;
             if (o.verbose)
                 std::fprintf(stderr, "hy4: card %d: %.1f GiB free\n", o.gpus[(size_t) g], fr / 1073741824.0);
         }
@@ -557,7 +557,7 @@ struct Hy4Engine::Impl {
                 if (o.exl3_cache && NG > 1 && xl_bytes) {
                     int64_t nlast = 0;
                     for (int64_t k = G.n_dense; k < n_trunk; ++k) nlast += dv[(size_t) k] == NG - 1;
-                    const int64_t room = b[(size_t) NG - 1] - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
+                    const int64_t room = b[(size_t) NG - 1] - (int64_t) (((size_t) o.reserve_of(NG - 1) + 512) << 20) - (int64_t) (700ull << 20);
                     bal = room >= nlast * (int64_t) xl_bytes ? -nlast : INT64_MAX / 4 + nlast;   // the most layers that fit whole, else the fewest
                 }
                 if (ok && (n_exp > best || (o.exl3_cache && n_exp == best && bal < best_bal))) {
@@ -574,7 +574,7 @@ struct Hy4Engine::Impl {
                 int64_t used = 0, nlast = 0;
                 for (int64_t k = 0; k < n_trunk; ++k)
                     if (dev[(size_t) k] == NG - 1) { used += (int64_t) (dense[(size_t) k] + kvb[(size_t) k]); nlast += k >= G.n_dense; }
-                const int64_t room = budget[(size_t) NG - 1] - used - (int64_t) (((size_t) o.reserve_mib + 512) << 20) - (int64_t) (700ull << 20);
+                const int64_t room = budget[(size_t) NG - 1] - used - (int64_t) (((size_t) o.reserve_of(NG - 1) + 512) << 20) - (int64_t) (700ull << 20);
                 const int64_t whole = std::max<int64_t>(0, room / (int64_t) xl_bytes);
                 int64_t move = nlast - whole;
                 for (int64_t k = G.n_dense; k < n_trunk && move > 0; ++k)
@@ -1000,7 +1000,7 @@ struct Hy4Engine::Impl {
             std::map<int, size_t> budget;
             for (int64_t l = G.n_dense; l < n_trunk; ++l) ld.emplace_back((int) l, o.gpus[(size_t) edev[(size_t) l]]);
             for (int g = 0; g < NG; ++g)    // the compute buffers, allocated after this, and the reserve
-                budget[o.gpus[(size_t) g]] = ((size_t) o.reserve_mib + 512) << 20;
+                budget[o.gpus[(size_t) g]] = ((size_t) o.reserve_of(g) + 512) << 20;
             std::string e2;
             if (!hy4x::exl3_load_cached(exl3, ld, (int) G.n_dense, o.exl3_profile, budget, o.exl3_prefetch, e2)) { err = "--exl3-cache: " + e2; return false; }
         } else if (exl3) {    // --exl3-experts: the pack's experts for every layer whose experts are on a card
