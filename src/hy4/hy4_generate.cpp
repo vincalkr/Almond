@@ -127,7 +127,12 @@ int parse(int argc, char ** argv, Args & a) {
         }
         else if (!std::strcmp(s, "--reserve-mib")) {
             if (++i >= argc) return 2;
-            a.eo.reserve_mib = std::atoll(argv[i]);
+            a.eo.reserve_mib = std::atoll(argv[i]);            // N, or N,M,...: one per card in --gpus order
+            for (const char * q = argv[i]; q && *q; ) {
+                a.eo.reserve_mib_card.push_back(std::atoll(q));
+                q = std::strchr(q, ','); if (q) ++q;
+            }
+            if (a.eo.reserve_mib_card.size() < 2) a.eo.reserve_mib_card.clear();
         }
         else if (!std::strcmp(s, "--min-free-mib")) {     // keep room on the cards for what the HIP runtime takes itself
             if (++i >= argc) return 2;

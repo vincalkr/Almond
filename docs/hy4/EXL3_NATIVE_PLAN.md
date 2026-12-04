@@ -261,3 +261,20 @@ only, as before. Server, `local/hy4-local.json`, factory clocks, time from launc
 
 The ggml message "not capturing this graph any more" is printed once when captures go off for the process
 (`tools/v41/ggml/graph-captures-off-said-once.patch`) instead of once per new graph.
+
+## 256K context: the reserve per card (2026-12-04)
+
+At `-c 262144` with `--reserve-mib 2000` card 0 had 0.40 GiB free: the ubatch-1024 compute buffer (3.96 GiB) failed
+to allocate, the engine fell back to a 748 MiB one and a 33.5K prompt read at 110 tok/s. `--reserve-mib N,M` now takes
+one value per card (in `--gpus` order; one value is every card, as before). Server, 8.5K prompt, cards at 3000 / 1300
+MHz and 0 mV (not factory clocks):
+
+| reserve | experts resident (card 0 / card 1) | prefill | decode code | decode prose |
+| --- | --- | --- | --- | --- |
+| 32K, 2000 | 191 a layer x 31 / 512 x 10 | 522 tok/s | 34.0 | 22.4 |
+| 256K, 2000 | 191 x 31 / 512 x 10 | 110 tok/s (33.5K prompt) | - | - |
+| 256K, 5500 | 122 x 36 / 512 x 5 | 470.7 tok/s | 28.0 | 20.5 |
+| 256K, 5500,2000 | 144 x 31 / 512 x 10 | 513.3 tok/s | 30.1 | 21.3 |
+
+The served configuration is 256K with `--reserve-mib 5500,2000`. With the cards undervolted (-150 mV) the 256K
+prompt hung after 1.5-4.6K tokens.
