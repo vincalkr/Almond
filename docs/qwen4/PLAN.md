@@ -105,3 +105,29 @@ llama.cpp quantizes the activations to q8_1 for its MMVQ/MMQ products; over 40 l
 noise is the KL above, and the same drift shows on Flash-Next (llama.cpp's l_last against Almond's per-layer taps).
 So llama.cpp's Q8_0 is not a reference for Almond's KL: Almond's own Q8_0 is. Not checked against a float reference
 past layer 0 (the BF16 GGUF, 111 GB, does not fit beside the rest).
+
+## The prompt path (2026-12-04)
+
+`ALMOND_PREFILL_TIMING=1` at 11,019 tokens (card 0, `--kv int8`): 7,953 ms before. Each step, measured in turn:
+
+| change | GPU timeline | what moved |
+| --- | ---: | --- |
+| none (the qwen path's defaults) | 7,953 ms | |
+| `ALMOND_PF_GEMM=1 ALMOND_PF_SWITCH_MIN_T=4096` (Flash-Next's configuration) | 5,917 ms | GDN / QSA projections |
+| `local/hipblaslt/gfx1100-qwen4-hipblaslt-100500-local.txt` (tune_hipblaslt on Qwen4's shapes: Flash-Next's list with 2560 -> 2048, 10240 -> 8192, 320 -> 256, 6144 -> 4096, 12288 -> 8192, 640 -> 512, 1280 -> 1024; 29 of 33 kept) | 3,913 ms | experts gate/up 1,571 -> 510, down 707 -> 306, hc up 301 -> 58 |
+| `ALMOND_HIP_WMMA=1` (the int8-KV prompt attention on matrix cores, off by default on gfx11) | 3,498 ms | qsa attn 1,141 -> 404 |
+
+Quality of the matrix-core attention, KL from Almond's Q8_0 (fp16 KV) over the 8,188 positions above, `--kv int8`:
+FP32 attention 0.0281 (PPL 4.6223), matrix cores 0.0273 (PPL 4.6199): kept. `ALMOND_PA_FAST=1` (qsa attn 404 -> 247 ms)
+is not: against the matrix-core kernel on the 11K prompt, KLD 0.212 and the same top token at 87% of the positions.
+
+Through the one-shot binary with `local/qwen4-local.json`'s settings, the prompts of "First measurements", two runs:
+
+| prompt | prefill | decode |
+| --- | ---: | ---: |
+| 11,020 tokens | 3,141 / 3,133 tok/s | 86.5 / 86.6 tok/s |
+| 30,655 tokens | 3,685 / 3,694 tok/s | 88.1 / 88.3 tok/s |
+
+(llama.cpp: 3,420 / 3,732 and 3,736 / 3,855 prefill, 50 and 46-48 decode.) Those prompts wrap the text in a chat turn:
+their PPL is about 100 in llama.cpp too (98.9 at -c 2048, the special tokens parsed), so they measure speed, not
+quality.
