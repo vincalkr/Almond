@@ -15,13 +15,15 @@
     "--prefill",
     "auto:32768",
     "--spec",
-    "2",
+    "4",
+    "--mtp",
+    "models/qwen4-mtp",
     "--max-context",
     "262144",
     "--kv",
     "int8",
     "--vram-reserve-mib",
-    "400"
+    "700"
   ],
   "env": {
     "ALMOND_HIPBLASLT_TUNING": "local/hipblaslt/gfx1100-qwen4-hipblaslt-100500-local.txt",

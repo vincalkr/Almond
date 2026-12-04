@@ -67,7 +67,7 @@ desc() {
         qwen-mtp)            echo "Qwen MTP draft block (the BF16 checkpoint's mtp.* tensors, 5.2 GB read, kept 0.8 GB)";;
         qwen-vision)         echo "Qwen image encoder (mmproj BF16)                                                     0.9 GB";;
         qwen4)               echo "Qwen4-35B-A3B UD-Q4_K_XL (Unsloth Dynamic), n-gram table IQ4_NL in shard 2       36.2 GB";;
-        qwen4-mtp)           echo "Qwen4-35B-A3B MTP block Q8_0 (Unsloth)                                            2.0 GB";;
+        qwen4-mtp)           echo "Qwen4-35B-A3B MTP draft block (the BF16 checkpoint's mtp.* tensors, 1.7 GB read, kept 0.3 GB)";;
         qwen4-vision)        echo "Qwen4-35B-A3B image encoder (mmproj BF16)                                         0.9 GB";;
         qwen4-ngram-q8)      echo "Qwen4-35B-A3B n-gram table Q8_0 (Unsloth engram/), in place of the IQ4_NL one   21.8 GB";;
         qwen4-q8)            echo "Qwen4-35B-A3B Q8_0 (Unsloth): the KL reference for measurements, no configuration 60.0 GB";;
@@ -99,8 +99,8 @@ files() {   # the files that make the item present
         qwen)                echo "$QWEN_Q4_SHARDS"; echo "$M/qwen38-q4-pack/native_experts.txt";;
         qwen-mtp)            echo "$M/qwen38-mtp/experts.bin"; echo "$M/qwen38-mtp/draft_vocab.bin";;
         qwen-vision)         echo "$M/qwen38-q4/mmproj-Qwen3.8-Flash-Next-BF16.gguf";;
-        qwen4)               echo "$Q4_SHARDS";;
-        qwen4-mtp)           echo "$Q4D/mtp-Qwen4-35B-A3B-Q8_0.gguf";;
+        qwen4)               echo "$Q4_SHARDS"; echo "$M/qwen4-35b-pack/native_experts.txt";;
+        qwen4-mtp)           echo "$M/qwen4-mtp/experts.bin"; echo "$M/qwen4-mtp/draft_vocab.bin";;
         qwen4-vision)        echo "$Q4D/mmproj-BF16.gguf";;
         qwen4-ngram-q8)      echo "$Q4D/Qwen4-35B-A3B-engram-Q8_0.gguf";;
         qwen4-q8)            echo "$Q4_Q8_SHARDS";;
@@ -169,8 +169,29 @@ fetch() {
         qwen)                for f in $QWEN_Q4_SHARDS; do get $QWEN_Q4_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
                              [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen38-q4-pack/native_experts.txt" ] ||
                                  "$PY" "$R/tools/qwen/iq_pack.py" --gguf "$(echo "$QWEN_Q4_SHARDS" | head -1)" --out "$M/qwen38-q4-pack" --compat-bf16;;
-        qwen4)               for f in $Q4_SHARDS; do get $Q4_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done;;
-        qwen4-mtp)           get $Q4_REPO MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf "$Q4D/mtp-Qwen4-35B-A3B-Q8_0.gguf";;
+        qwen4)               for f in $Q4_SHARDS; do get $Q4_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
+                             [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-pack/native_experts.txt" ] ||
+                                 "$PY" "$R/tools/qwen/iq_pack.py" --gguf "$(echo "$Q4_SHARDS" | head -1)" --out "$M/qwen4-35b-pack" --compat-bf16
+                             # the expert profile local/qwen4-local.json starts from (STRP v1: every (layer, expert), expert-major, the
+                             # engine's write_expert_profile format); the server refines it as it runs (--expert-profile-save)
+                             [ "$DRY_RUN" = 1 ] || [ -s "$R/local/qwen4-expert-profile.bin" ] || "$PY" -c '
+import struct, sys
+L, E = 40, 256
+pairs = [(l, e) for e in range(E) for l in range(L)]
+rank = [0] * (L * E)
+for r, (l, e) in enumerate(pairs): rank[l * E + e] = r
+with open(sys.argv[1], "wb") as f:
+    f.write(b"STRP" + struct.pack("<5I", 1, L, E, len(pairs), len(pairs)))
+    for l, e in pairs: f.write(struct.pack("<2H", l, e))
+    f.write(struct.pack("<%di" % len(rank), *rank))' "$R/local/qwen4-expert-profile.bin";;
+        qwen4-mtp)           [ -s "$M/qwen4-mtp/experts.bin" ] && { echo "have   qwen4-mtp"; return; }
+                             [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen4-35B-A3B mtp.* tensors (1.7 GB of range reads)"; return; }
+                             # as qwen-mtp: the checkpoint's 31 mtp.* tensors (SHA256-checked), Q2_0 experts, the engine's layout
+                             "$PY" "$R/tools/qwen/mtp_fetch.py" fetch --model qwen4 --out "$M/qwen4-mtp-bf16"
+                             "$PY" "$R/tools/qwen/mtp_pack.py" --src "$M/qwen4-mtp-bf16" --experts q2_0 --out "$M/qwen4-mtp-bf16/mtp-q2_0.gguf"
+                             "$PY" "$R/tools/qwen/mtp_rt.py" --gguf "$M/qwen4-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen4-mtp"
+                             cp "$R/tools/qwen/data/draft_vocab.bin" "$M/qwen4-mtp/draft_vocab.bin"
+                             gio trash "$M/qwen4-mtp-bf16" && echo "the 1.7 GB of BF16 tensors went to the trash";;
         qwen4-vision)        get $Q4_REPO mmproj-BF16.gguf "$Q4D/mmproj-BF16.gguf";;
         qwen4-ngram-q8)      get $Q4_REPO engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file "$Q4D/Qwen4-35B-A3B-engram-Q8_0.gguf";;
         qwen4-q8)            for f in $Q4_Q8_SHARDS; do get $Q4_REPO Q8_0/$(basename "$f") "$f"; done;;

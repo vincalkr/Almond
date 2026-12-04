@@ -131,3 +131,27 @@ Through the one-shot binary with `local/qwen4-local.json`'s settings, the prompt
 (llama.cpp: 3,420 / 3,732 and 3,736 / 3,855 prefill, 50 and 46-48 decode.) Those prompts wrap the text in a chat turn:
 their PPL is about 100 in llama.cpp too (98.9 at -c 2048, the special tokens parsed), so they measure speed, not
 quality.
+
+## MTP drafter and 256K (2026-12-04)
+
+The draft block is the checkpoint's own: Qwen/Qwen4-35B-A3B at 849378c8 carries the same 31 `mtp.*` tensors as
+Flash-Next, so `tools/qwen/mtp_fetch.py --model qwen4` reads them (1.7 GB of range reads from 3 shards; their SHA256
+recorded from two independent fetches that agreed on all 31), `mtp_pack.py` packs them with Q2_0 experts and
+`mtp_rt.py` (now sized from the tensors) lays them out: `models/qwen4-mtp`, 0.3 GB; `local/fetch.sh qwen4-mtp`.
+The draft vocabulary is Flash-Next's (`tools/qwen/data/draft_vocab.bin`: the same tokenizer).
+
+The one-shot binary, card 0, 262,144 context, int8 KV, greedy, 256 tokens:
+
+| prompt | `--spec 2` (suffix drafts) | `--spec 4 --mtp models/qwen4-mtp` |
+| --- | --- | --- |
+| 11,020 tokens | 90.3 tok/s, 1.32 tokens a round | 133.7 tok/s, 2.64 tokens a round (55% of drafts) |
+| 30,655 tokens | 94.2 tok/s, 1.43 tokens a round | 129.7 tok/s, 2.67 tokens a round (56%) |
+
+Without MTP two runs give the same 256 tokens; with it the text departs at token 21 / 152 (both summaries read
+right): the 6-row verify window sums in another order than the 4-row one, so a near-tie can turn. Flash-Next's
+production configuration does the same (with and without its MTP block the 11K prompt's answers differ from token 1).
+
+`local/qwen4-local.json`: 262,144 context, `--spec 4 --mtp models/qwen4-mtp`, `--vram-reserve-mib 700` (at 400 the
+server warned of 444 MiB free at a request's start; 700: no warning, 8,367 expert slots). Through the server
+(`serve_qwen.py`, a 38-token question, 1,500 tokens, temperature 0): 133.7 tok/s, 889 of 1,837 drafts accepted.
+A prompt near 256K is not measured yet (the test text has 31K tokens).
