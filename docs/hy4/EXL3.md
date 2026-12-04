@@ -540,3 +540,7 @@ and in the buffer). Same ppl (46.5762, two runs each), card 0's prompt calls 19.
 run-to-run spread. What is left of the wait (the routes' read-back and the grouping on the host, about 1.4 s of 37)
 would need the grouping and the launches' shapes on the card; at most about 4%, not done. The same runs show the
 Engram reads from the SSD waiting 2.2-3.4 s (`--engram-place ssd`).
+
+The same server configuration with `--engram-place ram` (the four Engram tables, 38 GB, read into RAM): prefill ~8.5K
+503 / 552 tok/s, decode code 28.6 / prose 20.6 tok/s, against 490 / 550 and 28.5-29.3 / 20.5-20.6 from the SSD. No
+gain (the tables are mostly in the page cache, and the reads overlap the step), so the configuration keeps `ssd`.
