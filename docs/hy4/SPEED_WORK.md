@@ -141,8 +141,9 @@ the 13 RAM layers reading ~1.0 GB a round at the RAM's bandwidth, and the host w
   for the guess it just made is the estimate of that guess being accepted, so the chain stops where the running
   estimate drops under the bar, and every fourth round drafts anyway so a quiet stretch cannot lock the gate shut.
   `HY4_MTP_STATS=1` prints the histogram of the chains offered and of where they die, which is how the bar gets set.
-  Built 2026-11-22 and **not measured**: neither the speed, nor the KL 0.00000 that greedy ought to show against a
-  run without the gate.  Off by default (`mtp_adaptive_pct = 0`) until it is.
+  Measured 2026-12-04 on the EXL3 256K server configuration (DFly2 + MTP 3, `--draft-auto`, factory clocks, two runs
+  each, code / prose tok/s): without the gate 28.5-29.3 / 20.5-20.6, `--mtp-adaptive 30` 27.9-28.0 / 20.5-20.6,
+  `--mtp-adaptive 50` 26.1-28.3 / 19.1-19.8. No gain, so it stays off (`mtp_adaptive_pct = 0`).
 - With a quality cost (measured, off): `--ram-requant q3_k` +5-7% at KL 0.012.
 - Not worth it (measured): hot-expert cache in the ~2 GB left (top 60 experts of a RAM layer cover 14.7% of its
   picks); a smaller `--reserve-mib` (an expert layer is ~1.3 GB); DFly2 (`--dfly`, ~2 tokens a round, never faster
