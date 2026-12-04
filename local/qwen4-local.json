@@ -17,7 +17,7 @@
     "--spec",
     "2",
     "--max-context",
-    "131072",
+    "262144",
     "--kv",
     "int8",
     "--vram-reserve-mib",
