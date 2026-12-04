@@ -524,3 +524,19 @@ probes. Against the fork (37.5 / 19.2-21.1): code 5% short, prose 10-20% ahead.
 Where `--exl3-cache` stands after steps 1, 3 and 4 (server, 32K, factory settings): prefill ~8.5K about 515 tok/s (fork
 1,177-1,187, Maya-S 404), decode with `--dfly 3 --draft-auto` 35.1-35.6 code / 23.0-23.2 prose (fork 37.5 / 19.2-21.1,
 Maya-S with MTP 30.3 / 26.2), KL from Q8_0 about 0.3 (Maya-S 0.5).
+
+### The prompt path's host wait per layer, measured (2026-12-04, factory settings)
+
+`--ppl` 16,384 at 8,192, steps of 1,024, the 256K configuration's flags (`--exl3-cache --exl3-prefetch`,
+`--reserve-mib 5500,2000`, `--engram-place ssd`) under a rocprofv3 kernel trace: 36.6 s, card 0 busy 17.1 s, card 1
+6.9 s. Inside a step the host costs card 0 about 2.0 s: in each of its 464 prompt calls the card sits idle 4.35 ms
+on average between the input's conversion and the first expert kernel, while the host issued the next layer's
+prefetch (one copy per non-resident expert, about 370 a layer) and then read back this layer's routes and grouped
+them. The rest of the idle time is the two cards taking turns (one busy at a time, the step boundaries).
+
+The prefetch now copies each run of consecutive non-resident experts in one call (they are consecutive in the arena
+and in the buffer). Same ppl (46.5762, two runs each), card 0's prompt calls 19.07-19.21 -> 18.46-18.60 s, compute
+28.03-28.21 -> 27.43-27.59 s (-2%); server, 256K, prefill ~8.5K two runs: 494 / 538 -> 490 / 550 tok/s, inside the
+run-to-run spread. What is left of the wait (the routes' read-back and the grouping on the host, about 1.4 s of 37)
+would need the grouping and the launches' shapes on the card; at most about 4%, not done. The same runs show the
+Engram reads from the SSD waiting 2.2-3.4 s (`--engram-place ssd`).

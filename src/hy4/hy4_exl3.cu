@@ -1398,13 +1398,21 @@ static void pre_fill(CCard * C, CLayer * Lx, int b) {
     if (C->pre_freed[b]) (void) hipStreamWaitEvent(C->copy, C->evf[C->pre_free[b]], 0);
     auto & pos = C->pre_pos[b];
     pos.assign(512, -1);
-    int n = 0;
-    for (int e = 0; e < 512 && n < C->pre_cap; ++e)
-        if (Lx->slot_of[(size_t) e] < 0) {
-            pos[(size_t) e] = n;
-            (void) hipMemcpyAsync(C->pre[b] + (size_t) n * kRec, Lx->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice, C->copy);
-            ++n;
-        }
+    // one copy per run of consecutive non-resident experts: they are consecutive in the arena and in the buffer, and
+    // one call per expert (about 370 a layer) kept the host busy ~4 ms while card 0 waited for the layer's groups
+    int n = 0, run_e = -1, run_n = 0;
+    auto flush = [&]() {
+        if (run_n) (void) hipMemcpyAsync(C->pre[b] + (size_t) (n - run_n) * kRec, Lx->arena + (size_t) run_e * kRec,
+                                         (size_t) run_n * kRec, hipMemcpyHostToDevice, C->copy);
+        run_n = 0;
+    };
+    for (int e = 0; e < 512 && n < C->pre_cap; ++e) {
+        if (Lx->slot_of[(size_t) e] >= 0) { flush(); continue; }
+        if (!run_n) run_e = e;
+        pos[(size_t) e] = n;
+        ++n; ++run_n;
+    }
+    flush();
     const int my = C->ev_next; C->ev_next = (C->ev_next + 1) % CCard::kEv;
     (void) hipEventRecord(C->evc[my], C->copy);
     C->pre_done[b] = my;
