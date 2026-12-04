@@ -59,6 +59,7 @@ struct Hy4Engine::Impl {
     EngramLayout L;
     Hy4EngineOptions o;
     int64_t n_trunk = 0, n_ctx = 0, n_past = 0;
+    int64_t hiw = 0;    // the highest position written to the rings (sliding KV, indexer tokens) since n_past was last 0
     std::vector<int64_t> hist;
 
     std::vector<ggml_backend_t> gpu;
@@ -685,6 +686,22 @@ struct Hy4Engine::Impl {
     } ra;
     std::vector<uint8_t> ra_stage;
     hy4x::Exl3Experts * exl3 = nullptr;   // --exl3-experts
+    bool kv_lent = false;                  // --kv-lend: the full layers' KV tails registered with the expert cache
+    /// --kv-lend: before rows [0, rows) of the KV caches are read or written
+    void kv_need(int64_t rows) {
+        if (!o.kv_lend || !exl3 || !o.exl3_cache) return;
+        if (!kv_lent) {
+            kv_lent = true;
+            for (int64_t l = 0; l < n_trunk && l < (int64_t) kv.size(); ++l)
+                if (kv[(size_t) l] && !is_swa(l) && kv[(size_t) l]->data)
+                    hy4x::exl3_kv_lend(exl3, o.gpus[(size_t) dev[(size_t) l]], kv[(size_t) l]->data, kv[(size_t) l]->nb[1],
+                                       kv[(size_t) l]->ne[1]);
+            const int64_t a = hy4x::exl3_kv_need(exl3, rows);
+            if (o.verbose) std::fprintf(stderr, "hy4: --kv-lend: %lld expert slots in the KV rows not reached yet\n", (long long) a);
+            return;
+        }
+        hy4x::exl3_kv_need(exl3, rows);
+    }
     uint64_t xl_bytes = 0;                // one layer's experts in the pack
     static bool copy_readahead(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * g, void * ud) {
         auto * p = (Impl *) ud;
@@ -2378,8 +2395,10 @@ struct Hy4Engine::Impl {
 
         if (hm.mem) { hm.active = true; hm.cv.notify_all(); }
         prefetch_first(nt);
+        kv_need(sh.n_kv);
         const auto tc = std::chrono::steady_clock::now();
         const bool computed = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
+        hiw = std::max(hiw, first + nt);
         st_comp_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc).count();
         if (hm.mem) hm.active = false;
         if (!computed) { ggml_free(c); err = "graph compute failed"; return false; }
@@ -2675,6 +2694,11 @@ bool Hy4Engine::decode_all(const int64_t * tokens, int64_t nt, std::vector<float
 void Hy4Engine::truncate(int64_t n) {
     Impl & P = *p_;
     n = std::max<int64_t>(0, std::min(n, P.n_past));
+    // the sliding layers keep their KV in a ring of r_swa rows and the indexer its token rows in a ring of r_tok: a
+    // longer context written since has overwritten the rows the kept prefix's last positions need. Keeping such a
+    // prefix gave garbage after every long prompt (2026-12-04); it is computed again instead.
+    if (n > 0 && (n - P.G.swa + P.r_swa <= P.hiw || n - 2 * P.G.idx_kpool + P.r_tok <= P.hiw)) n = 0;
+    if (n == 0) P.hiw = 0;
     P.n_past = n;
     P.hist.resize((size_t) n);
     if (!P.hhist.empty()) P.hhist.resize((size_t) (n * P.G.n_embd));
@@ -2707,6 +2731,7 @@ bool Hy4Engine::save(const std::string & path, int64_t & tokens, uint64_t & byte
               std::fwrite(P.hhist.data(), 4, (size_t) h.n_hh, f) == (size_t) h.n_hh;
     // ring layers: the whole ring (a sliding layer's ring holds only its window)
     std::vector<uint8_t> buf;
+    if (ok) P.kv_need(pad_to(h.n_past, KV_PAD));    // --kv-lend: the restored rows are the KV's again
     for (size_t l = 0; ok && l < P.kv.size(); ++l) {
         ggml_tensor * parts[3] = { P.kv[l], P.itok[l], P.ipool[l] };
         for (int k = 0; k < 3 && ok; ++k) {
@@ -2767,6 +2792,7 @@ bool Hy4Engine::restore(const std::string & path, int64_t & tokens, uint64_t & b
     std::fclose(f);
     if (!ok) { P.n_past = 0; P.hist.clear(); P.hhist.clear(); P.rpos.clear(); P.next_pos = 0; err = "the session file is cut short"; return false; }
     P.n_past = h.n_past;
+    P.hiw = h.n_past;
     P.hist = std::move(hist);
     P.rpos = std::move(rp);
     P.recompute_next_pos();

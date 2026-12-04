@@ -1237,6 +1237,10 @@ struct CLayer;
 
 struct CCard {
     int device = -1;
+    // --kv-lend: resident slots in the tail rows of this card's KV caches that the context has not reached; a slot
+    // whose first row the context reaches is given back (zeroed), and taken again when the context is shorter
+    struct BSlot { struct CLayer * L; int idx; int64_t first_row; bool alive; };
+    std::vector<BSlot> bslots;
     hipStream_t copy = nullptr;
     HBell * bell = nullptr;
     uint8_t * miss = nullptr;                 // kMissSlots records (decode)
@@ -1329,7 +1333,7 @@ void card_loop(CCard * C) {
                 for (size_t q = 0; q < L->slot_used.size(); ++q)
                     if (L->slot_used[q] < best && L->slot_used[q] + guard < C->tick) { best = L->slot_used[q]; v = q; }
                 if (best == UINT64_MAX) goto miss_slot;   // every slot read too recently: a miss slot this time
-                L->slot_of[(size_t) L->slot_e[v]] = -1;
+                if (L->slot_e[v] >= 0) L->slot_of[(size_t) L->slot_e[v]] = -1;
                 L->slot_of[(size_t) e] = (int) v;
                 L->slot_e[v] = e;
                 L->slot_used[v] = C->tick;
@@ -1807,6 +1811,56 @@ void * exl3_user_cached(Exl3Experts * x, int layer) {
     return nullptr;
 }
 
+bool exl3_kv_lend(Exl3Experts * x, int device, void * base, size_t row_bytes, int64_t rows) {
+    CCard * C = nullptr;
+    for (auto & c : x->ccards) if (c->device == device) C = c.get();
+    if (!C || !base || !row_bytes) return false;
+    std::vector<CLayer *> ls;                 // the card's layers that copy experts in (not every expert resident)
+    for (int l : C->layers) if (C->by_layer[(size_t) l]->arena) ls.push_back(C->by_layer[(size_t) l]);
+    if (ls.empty()) return false;
+    const size_t total = row_bytes * (size_t) rows;
+    size_t rr = 0;
+    for (auto & b : C->bslots) rr += b.L != nullptr;   // round-robin continues across the card's caches
+    for (size_t k = 0; (k + 1) * kRec + row_bytes * 256 <= total; ++k) {   // the first 256 rows are never lent
+        const size_t off = total - (k + 1) * kRec;
+        CLayer * L = ls[(rr++) % ls.size()];
+        L->slot_ptr.push_back((uint8_t *) base + off);
+        L->slot_e.push_back(-1);
+        L->slot_used.push_back(0);
+        C->bslots.push_back({ L, (int) L->slot_ptr.size() - 1, (int64_t) (off / row_bytes), true });
+    }
+    return true;
+}
+
+int64_t exl3_kv_need(Exl3Experts * x, int64_t rows) {
+    int64_t alive = 0;
+    int prev = 0;
+    (void) hipGetDevice(&prev);
+    for (auto & C : x->ccards) {
+        bool changed = false, synced = false;
+        for (auto & b : C->bslots) {
+            const bool want = b.first_row >= rows;
+            if (b.alive && !want) {
+                if (!synced) { (void) hipSetDevice(C->device); (void) hipStreamSynchronize(C->copy); synced = true; }
+                CLayer * L = b.L;
+                if (L->slot_e[(size_t) b.idx] >= 0) L->slot_of[(size_t) L->slot_e[(size_t) b.idx]] = -1;
+                L->slot_e[(size_t) b.idx] = -1;
+                L->slot_used[(size_t) b.idx] = UINT64_MAX;          // never chosen again while dead
+                (void) hipMemset(L->slot_ptr[(size_t) b.idx], 0, kRec); // the KV rows read as padding stay finite
+                b.alive = false; changed = true;
+            } else if (!b.alive && want) {
+                b.L->slot_e[(size_t) b.idx] = -1;
+                b.L->slot_used[(size_t) b.idx] = 0;
+                b.alive = true; changed = true;
+            }
+            alive += b.alive;
+        }
+        if (changed) { C->pre_layer[0] = C->pre_layer[1] = -1; }
+    }
+    (void) hipSetDevice(prev);
+    return alive;
+}
+
 void exl3_cache_stats(Exl3Experts * x) {
     for (auto & C : x->ccards)
         std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time; "
@@ -2051,6 +2105,8 @@ uint64_t exl3_layer_bytes(Exl3Experts *, int, int) { return 0; }
 bool exl3_load_cached(Exl3Experts *, const std::vector<std::pair<int, int>> &, int, const std::string &, const std::map<int, size_t> &, bool, std::string & err) { err = "no EXL3"; return false; }
 void * exl3_user_cached(Exl3Experts *, int) { return nullptr; }
 void exl3_cache_stats(Exl3Experts *) {}
+bool exl3_kv_lend(Exl3Experts *, int, void *, size_t, int64_t) { return false; }
+int64_t exl3_kv_need(Exl3Experts *, int64_t) { return 0; }
 ggml_ext_moe_fn exl3_fn() { return nullptr; }
 void * exl3_user(Exl3Experts *, int) { return nullptr; }
 void exl3_stats(Exl3Experts *, long & d, long & b) { d = b = 0; }

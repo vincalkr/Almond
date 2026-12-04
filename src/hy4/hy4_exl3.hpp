@@ -31,6 +31,12 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                       const std::string & profile, const std::map<int, size_t> & budget, bool prefetch, std::string & err);
 void * exl3_user_cached(Exl3Experts * x, int layer);
 void exl3_cache_stats(Exl3Experts * x);
+/// --kv-lend: the tail of a KV cache on `device` (rows of row_bytes) becomes resident expert slots of that card's layers
+/// until the context reaches it; false when the card has no layer that copies experts in.
+bool exl3_kv_lend(Exl3Experts * x, int device, void * base, size_t row_bytes, int64_t rows);
+/// Before a step that reads KV rows [0, rows): gives back the lent slots that start below `rows` (zeroed), takes back
+/// the ones above it; the lent slots alive.
+int64_t exl3_kv_need(Exl3Experts * x, int64_t rows);
 /// The ggml_ext_moe function and its user pointer for a loaded layer.
 ggml_ext_moe_fn exl3_fn();
 void * exl3_user(Exl3Experts * x, int layer);
