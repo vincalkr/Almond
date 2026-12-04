@@ -352,6 +352,24 @@ def _config():
 _init = S.Service.__init__
 
 
+_PLACEMENT_FLAGS = {"--reserve-mib": 1, "--min-free-mib": 1, "--exl3-prefetch": 0, "--kv-lend": 0, "--exl3-profile": 1,
+                    "--mtp-n": 1, "--draft-auto": 0, "--layer-split": 1, "--gpus": 1, "--engram-place": 1, "--vision": 0,
+                    "-c": 1, "--ubatch": 1}
+
+
+def _conv_fingerprint(args) -> str:
+    """The engine arguments that shape a saved conversation's rows, hashed (placement and speed flags left out)."""
+    keep, i = [], 0
+    while i < len(args):
+        a = str(args[i])
+        if a in _PLACEMENT_FLAGS:
+            i += 1 + _PLACEMENT_FLAGS[a]
+            continue
+        keep.append(a)
+        i += 1
+    return "cfg-" + hashlib.sha256("\0".join(keep).encode()).hexdigest()[:12]
+
+
 def _init_hy4_disk(self, *args, **kw):
     _init(self, *args, **kw)
     cfg = _config()
@@ -359,6 +377,10 @@ def _init_hy4_disk(self, *args, **kw):
     self.hy4_disk = None
     if d:
         d = Path(d) if os.path.isabs(d) else ALMOND / d
+        # one sub-folder per model and flags that shape the cache's contents: a conversation saved by another
+        # configuration (another pack, another quantization) was resumed here as if it were this one's, and its
+        # rows turned every answer after it into garbage. Placement and speed flags do not change the rows.
+        d = d / _conv_fingerprint(cfg.get("args") or [])
         self.hy4_disk = Disk(d, int(float(cfg.get("conversation_dir_gib", 16)) * 2**30))
         print(f"[almond] conversations on disk: {d}", file=sys.stderr, flush=True)
 

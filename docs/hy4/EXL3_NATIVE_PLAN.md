@@ -278,3 +278,25 @@ MHz and 0 mV (not factory clocks):
 
 The served configuration is 256K with `--reserve-mib 5500,2000`. With the cards undervolted (-150 mV) the 256K
 prompt hung after 1.5-4.6K tokens.
+
+## Garbage after a long prompt: the rings were reused (2026-12-04, factory clocks)
+
+Every answer after a long prompt (8.5K, then a new short conversation) came out as garbage, at 32K as at 256K, with
+or without the conversation disk. The server keeps the prefix a new prompt shares with the context (the chat
+template's first tokens) and `truncate()` kept those rows; but the sliding layers keep their KV in a ring of `r_swa`
+rows and the indexer its token rows in a ring of `r_tok`, and the long prompt had overwritten the rows the kept
+positions need. `truncate()` now computes the prefix again (n = 0) when a position written since (`hiw`) reached the
+ring rows of the kept prefix's last `swa` (or `2 * kpool`) positions; a conversation that only grows keeps its prefix as
+before. The same server sequence (decode, prefill 8.5K, decode) at 32K: before, the answers after the prompt were
+garbage; after, code and prose as in the first answers, 30.5 / 23.3 tok/s.
+
+The conversation disk (`local/hy4-slots`) also resumed a conversation by its tokens alone, so a file saved by another
+configuration (Maya-S, IQ2_AH, or a broken run) was read into this one. `serve_hy4.py` now keeps each configuration's
+conversations in a sub-folder named by a hash of the engine arguments that shape the rows (placement and speed flags
+left out); older files stay where they were and are no longer read.
+
+`--kv-lend` (opt-in, with `--exl3-cache`): the full layers' KV rows the context has not reached hold extra resident
+expert slots on their card (413 on card 0 at 256K), given back (zeroed) when the context reaches them. Text correct
+across the sequence above; speed at 256K, 5500,2000, decode code / prose: 30.3 / 20.5 before the prompt, 27.1 / 21.2
+after, against 30.1 / 21.3 without it - no gain measured (the lent slots start empty and fill as decode misses), so
+it stays off.
