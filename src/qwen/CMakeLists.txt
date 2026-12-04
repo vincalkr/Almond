@@ -6,6 +6,17 @@ include(cmake/hip_backend.cmake)
 set(_qwen_gpu_runtime_target qwen_hip_runtime)
 set(_qwen_ggml_common ${PROJECT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/ggml)   # llama.cpp's block layouts and codebook grids, and the trellis types
 
+# the model shape the kernels are compiled for (core/geometry.hpp): flash_next (the default, build-hip-fused) or
+# qwen4_35b (Qwen4-35B-A3B: ./build.sh's build-qwen4). Directory-wide, and PUBLIC on qwen_core for generate.cpp (compiled at the top level).
+set(ALMOND_QWEN_GEOMETRY "flash_next" CACHE STRING "qwen path's compiled model shape: flash_next or qwen4_35b")
+set_property(CACHE ALMOND_QWEN_GEOMETRY PROPERTY STRINGS flash_next qwen4_35b)
+if(ALMOND_QWEN_GEOMETRY STREQUAL "qwen4_35b")
+  add_compile_definitions(ALMOND_QWEN_GEOMETRY_QWEN4_35B=1)   # every target here, the CPU kernels too
+  set(ALMOND_QWEN_GEOMETRY_DEF ALMOND_QWEN_GEOMETRY_QWEN4_35B=1)
+elseif(NOT ALMOND_QWEN_GEOMETRY STREQUAL "flash_next")
+  message(FATAL_ERROR "ALMOND_QWEN_GEOMETRY must be flash_next or qwen4_35b, not ${ALMOND_QWEN_GEOMETRY}")
+endif()
+
 add_library(qwen_warnings INTERFACE)
 target_compile_options(qwen_warnings INTERFACE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
@@ -25,6 +36,9 @@ target_include_directories(qwen_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # same struct layouts
 target_compile_definitions(qwen_core PUBLIC ALMOND_HAVE_DFLASH2=1 ALMOND_VERIFY_MAX_T=16 ALMOND_Q6K_EXPERTS=1)
 target_link_libraries(qwen_core PUBLIC qwen_plan qwen_warnings ${_qwen_gpu_runtime_target})
+if(ALMOND_QWEN_GEOMETRY_DEF)
+  target_compile_definitions(qwen_core PUBLIC ${ALMOND_QWEN_GEOMETRY_DEF})
+endif()
 
 add_library(qwen_kernels STATIC
   kernels/cuda/dequant_s2.cu kernels/cuda/s2_gemv.cu kernels/cuda/s_gemv.cu kernels/cuda/s_gemv_pair.cu

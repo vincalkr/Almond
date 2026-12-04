@@ -29,7 +29,8 @@ namespace almond::qwen::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+constexpr int G = (int) (almond::qwen::core::kCompiledGeometry.n_head / almond::qwen::core::kCompiledGeometry.n_head_kv);   // query heads per KV head (24 / 2 Flash-Next, 16 / 2 Qwen4-35B)
+static_assert(G % 4 == 0 && G <= 16, "whole float4s of head weights, at most 16 heads a KV head");
 static_assert(HD == almond::qwen::core::kCompiledGeometry.head_dim && G == almond::qwen::core::kCompiledGeometry.n_head / almond::qwen::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
 #ifndef D1_CH
 #define D1_CH 32

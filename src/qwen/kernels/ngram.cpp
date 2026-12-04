@@ -63,6 +63,25 @@ PleConsts ple_artifact_consts() {
     return c;
 }
 
+std::string ple_consts_from_gguf(const almond::qwen::GgufFile& f, PleConsts& out) {
+    const char* keys[3] = {"qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_vocab_sizes", "qwen4exp.ple.head_offsets"};
+    const int want[3] = {NGRAM_SIZE, PLE_N_HEADS, PLE_N_HEADS};
+    uint64_t* dst[3] = {out.mult, out.vocab, out.offset};
+    for (int k = 0; k < 3; ++k) {
+        const MetaValue* v = f.get(keys[k]);
+        if (v == nullptr || v->type != MetaType::ARRAY || v->items.size() != (size_t) want[k])
+            return std::string(keys[k]) + " is missing or not " + std::to_string(want[k]) + " numbers";
+        for (int i = 0; i < want[k]; ++i) dst[k][i] = v->items[(size_t) i].u;
+    }
+    uint64_t sum = 0;
+    for (int i = 0; i < PLE_N_HEADS; ++i) {
+        if (out.offset[i] != sum || out.vocab[i] == 0) return "qwen4exp.ple.head_offsets is not the running sum of head_vocab_sizes";
+        sum += out.vocab[i];
+    }
+    if (sum > 0xFFFFFFFFull) return "the PLE table has more rows than a 32-bit row index";
+    return {};
+}
+
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
     // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,

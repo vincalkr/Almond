@@ -40,6 +40,7 @@ table stay unchanged.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -166,10 +167,45 @@ class Model:
                 if t.name in self.where:
                     raise ValueError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, mm, p)
+        split_merged(self.where, self.files[0].metadata)
+        # an MTP block inside the model file (Qwen4-35B-A3B: blk.40, with blk.40.nextn.*) is not part of the trunk the
+        # pack serves: its tensors stay out (the drafter is packed on its own)
+        mtp = {n.split(".")[1] for n in self.where if n.startswith("blk.") and ".nextn." in n}
+        for n in [n for n in self.where if n.startswith("blk.") and n.split(".")[1] in mtp]:
+            del self.where[n]
 
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
         return tensor_bytes(mm, g, t)
+
+
+# A qwen4exp GGUF from a newer converter (Qwen4-35B-A3B: llama.cpp's conversion/qwen4exp.py _SHARED_INPUT_MERGES) writes
+# matmuls that read one input as one weight [a | b] along the output rows; the parts are the same bytes at an offset.
+# The engine's reader splits them the same way (src/qwen/include/almond/qwen/artifact/gguf_reader.hpp, split_merged).
+MERGED = ((".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight"),
+          (".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight"),
+          (".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight"),
+          (".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight"))
+
+
+def split_merged(where: dict, meta: dict) -> None:
+    if meta.get("general.architecture") != "qwen4exp":
+        return
+    hc, vdim = int(meta.get("qwen4exp.hyper_connection.count", 0)), int(meta.get("qwen4exp.ssm.inner_size", 0))
+    for name in [n for n in where if any(n.endswith(m[0]) for m in MERGED)]:
+        merged, pa, pb = next(m for m in MERGED if name.endswith(m[0]))
+        g, t, mm, p = where.pop(name)
+        rows = int(t.shape[1])
+        rows_b = vdim if pb == ".attn_gate.weight" else rows // 2 if pb == ".ssm_alpha.weight" else hc
+        size = t.expected_bytes()
+        if len(t.shape) != 2 or not 0 < rows_b < rows or size is None or size % rows:
+            raise ValueError(f"cannot split the merged tensor {name} ({t.type_name})")
+        rb = size // rows
+        stem = name[:-len(merged)]
+        a = dataclasses.replace(t, name=stem + pa, shape=[t.shape[0], rows - rows_b])
+        b = dataclasses.replace(t, name=stem + pb, shape=[t.shape[0], rows_b], offset=t.offset + (rows - rows_b) * rb)
+        where[a.name] = (g, a, mm, p)
+        where[b.name] = (g, b, mm, p)
 
 
 def check_split(files) -> None:
@@ -433,7 +469,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
+    # an MTP block inside the model file (Qwen4-35B-A3B: blk.40.nextn.*, with experts of its own) is not a trunk
+    # layer: its experts stay out of the trunk's table
+    mtp_layers = {int(n.split(".")[1]) for n in T if n.startswith("blk.") and ".nextn." in n}
+    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight") and int(n.split(".")[1]) not in mtp_layers]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)

@@ -541,6 +541,8 @@ struct Options {
     float top_p = 0.95f;
     float temperature = 1.0f;
     std::string dump_logits;          // one line of logits per generated position
+    std::string dump_prompt_logits;   // the prompt path's logits, every prompt position (KL / PPL measurements)
+    std::string dump_prompt_taps;     // every layer's output (mean of the streams) at every prompt row: bisection
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
     ///
@@ -1000,6 +1002,11 @@ void usage() {
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
+                 "  --dump-prompt-logits PATH  the prompt path's logits at every prompt position (int32 n_vocab,\n"
+                 "                       int32 rows, then rows of float32; row i predicts token i + 1): the head\n"
+                 "                       run on each final row the prompt path reports, for KL / perplexity\n"
+                 "  --dump-prompt-taps PATH  every layer's output, the mean of the streams, at every prompt row\n"
+                 "                       (int32 rows, int32 layers, int32 n_embd, then floats row-major): bisection\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
                  "  --dump-layers PATH   write R after EVERY layer, per position: the C1 bisection ladder\n"
@@ -2726,7 +2733,7 @@ static double ple_direct_rows_per_s(almond::qwen::kernels::PleTable& t) {
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
     std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<float> out(kTok * almond::qwen::kernels::NG_N_EMBD);
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -3025,6 +3032,8 @@ int qwen_main(int argc, char** argv) {
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
+        else if (a == "--dump-prompt-logits") o.dump_prompt_logits = next("--dump-prompt-logits");
+        else if (a == "--dump-prompt-taps") o.dump_prompt_taps = next("--dump-prompt-taps");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
             if (!almond::qwen::program::logits_selection::parse_stride(next("--logits-stride"), o.logits_stride)) {
@@ -4149,7 +4158,7 @@ int qwen_main(int argc, char** argv) {
         if (why.empty()) {
             nib::set_layers(nib::plan_layers(almond::qwen::kernels::cpu::expert_layout(), why));
             if (why.empty() && !nib::any_on())
-                why = "no layer of this pack is IQ2_S / IQ3_XXS / IQ3_S at 2560 x 640 among ALMOND_EXPERT_NIBBLE_FMTS "
+                why = "no layer of this pack is IQ2_S / IQ3_XXS / IQ3_S at the nibble layout's 2560 x 640 among ALMOND_EXPERT_NIBBLE_FMTS "
                       "and outside ALMOND_EXPERT_NIBBLE_SKIP";
             if (why.empty()) (void) almond::qwen::prefill::Prefill::nibble_prompt_check(why);
         }
@@ -4872,6 +4881,23 @@ int qwen_main(int argc, char** argv) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = almond::qwen::kernels::ple_artifact_consts();
+        // a native model's own hash constants (Qwen4-35B-A3B's head vocab sizes are not Flash-Next's); a file
+        // without the keys keeps the transcribed ones above
+        if (!o.native_shards.empty()) {
+            try {
+                const almond::qwen::GgufFile meta(o.native_shards.front());
+                if (meta.get("qwen4exp.ple.head_vocab_sizes") != nullptr) {
+                    const std::string perr = almond::qwen::kernels::ple_consts_from_gguf(meta, ss.ple.consts);
+                    if (!perr.empty()) {
+                        std::fprintf(stderr, "qwen generate: %s\n", perr.c_str());
+                        return 1;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "qwen generate: reading the PLE constants: %s\n", e.what());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -17802,6 +17828,63 @@ int qwen_main(int argc, char** argv) {
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
 #endif
+        // --dump-prompt-logits: the decode's own head (lm_head_mix + the native head) on every final row the prompt path
+        // reports, one row at a time on the main stream, then the previous handler (the MTP drafter's prompt)
+        std::FILE* prompt_dump = nullptr;
+        if (!o.dump_prompt_logits.empty()) {
+            prompt_dump = std::fopen(o.dump_prompt_logits.c_str(), "wb");
+            const int32_t ph[2] = {(int32_t) n_vocab, (int32_t) n_batched};
+            if (prompt_dump == nullptr || std::fwrite(ph, sizeof ph, 1, prompt_dump) != 1) {
+                std::fprintf(stderr, "qwen generate: cannot write %s\n", o.dump_prompt_logits.c_str());
+                return 1;
+            }
+            auto prev = std::move(prefill.on_chunk);
+            prefill.on_chunk = [&, prev = std::move(prev)](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "--dump-prompt-logits: the prompt chunk failed"; return false; }
+                std::vector<float> row((size_t) n_vocab);
+                almond::qwen::core::BlockBuffers bb = ss.block;
+                for (int64_t t = 0; t < T; ++t) {
+                    bb.R = const_cast<float*>(R_rows) + (size_t) t * (size_t) (g.hc * g.n_embd);
+                    const bool ok = native_head.loaded()
+                        ? almond::qwen::core::lm_head_mix(wt, g, bb, main_cs, e) && native_head.run(bb.mixed, d_logits, main_cs, e)
+                        : almond::qwen::core::lm_head(wt, g, bb, d_logits, main_cs, e);
+                    if (!ok) return false;
+                    if (cudaMemcpyAsync(row.data(), d_logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, (cudaStream_t) main_cs) != cudaSuccess ||
+                        cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+                        e = "--dump-prompt-logits: copying the logits failed";
+                        return false;
+                    }
+                    if (std::fwrite(row.data(), 4, row.size(), prompt_dump) != row.size()) {
+                        e = "--dump-prompt-logits: writing failed";
+                        return false;
+                    }
+                }
+                (void) p0;
+                return !prev || prev(R_rows, T, p0, e);
+            };
+        }
+        std::FILE* taps_dump = nullptr;
+        if (!o.dump_prompt_taps.empty()) {
+            taps_dump = std::fopen(o.dump_prompt_taps.c_str(), "wb");
+            const int32_t th[3] = {(int32_t) n_batched, (int32_t) g.n_layers, (int32_t) g.n_embd};
+            if (taps_dump == nullptr || std::fwrite(th, sizeof th, 1, taps_dump) != 1) {
+                std::fprintf(stderr, "qwen generate: cannot write %s\n", o.dump_prompt_taps.c_str());
+                return 1;
+            }
+            std::vector<int> all((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l) all[(size_t) l] = (int) l;
+            prefill.set_taps(all, 0, n_batched);
+            prefill.on_taps = [&](const float* taps, int64_t rows, int64_t, std::string& e) -> bool {
+                std::vector<float> h((size_t) rows * (size_t) g.n_layers * (size_t) g.n_embd);
+                if (cudaDeviceSynchronize() != cudaSuccess ||
+                    cudaMemcpy(h.data(), taps, h.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    std::fwrite(h.data(), 4, h.size(), taps_dump) != h.size()) {
+                    e = "--dump-prompt-taps: copying or writing the taps failed";
+                    return false;
+                }
+                return true;
+            };
+        }
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
             kvg_started = true;
             kvg_start(xcache.slots());
@@ -17811,6 +17894,12 @@ int qwen_main(int argc, char** argv) {
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "qwen generate: %s\n", err.c_str());
             return 1;
+        }
+        if (taps_dump != nullptr) std::fclose(taps_dump);
+        if (prompt_dump != nullptr) {
+            std::fclose(prompt_dump);
+            std::fprintf(stderr, "qwen generate: prompt logits (%lld rows) written to %s\n", (long long) n_batched,
+                         o.dump_prompt_logits.c_str());
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {

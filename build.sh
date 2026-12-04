@@ -38,6 +38,11 @@ cmake -S . -B build-hip-fused "${COMMON[@]}" \
     -DALMOND_GGML_DIR="$PWD/third_party/llama.cpp" -DALMOND_GGML_PREBUILT="$PWD/third_party/llama.cpp/build-hip" \
     -DALMOND_DSV41_HC_MIX=ON -DALMOND_DSV41_FQ_OP=ON
 cmake --build build-hip-fused -j "$JOBS"
+echo "=== engine for Qwen4-35B-A3B (build-qwen4: src/qwen compiled for its shape, ALMOND_QWEN_GEOMETRY=qwen4_35b)"
+cmake -S . -B build-qwen4 "${COMMON[@]}" \
+    -DALMOND_GGML_DIR="$PWD/third_party/llama.cpp" -DALMOND_GGML_PREBUILT="$PWD/third_party/llama.cpp/build-hip" \
+    -DALMOND_DSV41_HC_MIX=ON -DALMOND_DSV41_FQ_OP=ON -DALMOND_QWEN_GEOMETRY=qwen4_35b
+cmake --build build-qwen4 --target ds41_generate -j "$JOBS"
 echo "=== image encoder for GLM and Qwen (tools/glm/vision: llama.cpp's mtmd at the engine's pinned commit + GLM-5.3's tower)"
 # the pinned llama.cpp the GLM engine's build fetched, copied and patched (tools/vision/glm5next_patch.py, idempotent)
 VL=build-vision/llama.cpp
