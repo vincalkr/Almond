@@ -29,6 +29,10 @@ GLM_SRC_REPO=peasantsmith/GLM-5.3-Flash-Maya-GGUF
 QWEN_REPO=ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF
 QWEN_Q4_REPO=unsloth/Qwen3.8-Flash-Next-GGUF
 QWEN_Q4_SHARDS=$(for i in 1 2 3 4; do echo "$M/qwen38-q4/Qwen3.8-Flash-Next-UD-Q4_K_XL-0000$i-of-00004.gguf"; done)
+Q4_REPO=unsloth/Qwen4-35B-A3B-GGUF
+Q4D=$M/qwen4-35b
+Q4_SHARDS=$(for i in 1 2; do echo "$Q4D/Qwen4-35B-A3B-UD-Q4_K_XL-0000$i-of-00002.gguf"; done)
+Q4_Q8_SHARDS=$(for i in 1 2; do echo "$Q4D/Qwen4-35B-A3B-Q8_0-0000$i-of-00002.gguf"; done)
 Q27_REPO=ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF
 Q27_Q8_REPO=unsloth/Qwen3.8-27B-GGUF
 Q27=$M/qwen38-27b
@@ -49,7 +53,7 @@ HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
 HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
+       qwen4 qwen4-mtp qwen4-vision qwen4-ngram-q8 qwen4-q8 qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
        inkling inkling-q8 inkling-dspark inkling-vision whisper tts)
 desc() {
     case $1 in
@@ -62,6 +66,11 @@ desc() {
         qwen)                echo "Qwen3.8-Flash-Next UD-Q4_K_XL (Unsloth Dynamic 3.1) + its pack: two cards      111 GB";;
         qwen-mtp)            echo "Qwen MTP draft block (the BF16 checkpoint's mtp.* tensors, 5.2 GB read, kept 0.8 GB)";;
         qwen-vision)         echo "Qwen image encoder (mmproj BF16)                                                     0.9 GB";;
+        qwen4)               echo "Qwen4-35B-A3B UD-Q4_K_XL (Unsloth Dynamic), n-gram table IQ4_NL in shard 2       36.2 GB";;
+        qwen4-mtp)           echo "Qwen4-35B-A3B MTP draft block (the BF16 checkpoint's mtp.* tensors, 1.7 GB read, kept 0.3 GB)";;
+        qwen4-vision)        echo "Qwen4-35B-A3B image encoder (mmproj BF16)                                         0.9 GB";;
+        qwen4-ngram-q8)      echo "Qwen4-35B-A3B n-gram table Q8_0 (Unsloth engram/), in place of the IQ4_NL one   21.8 GB";;
+        qwen4-q8)            echo "Qwen4-35B-A3B Q8_0 (Unsloth): the KL reference for measurements, no configuration 60.0 GB";;
         qwen27)              echo "Qwen3.8-27B dense, GSQ-RCO IQ3_S + MTP block (ISTA-DASLab), one card           12.1 GB";;
         qwen27-q8)           echo "Qwen3.8-27B dense, Q8_0 + MTP block (unsloth), two cards                       29.0 GB";;
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
@@ -90,6 +99,11 @@ files() {   # the files that make the item present
         qwen)                echo "$QWEN_Q4_SHARDS"; echo "$M/qwen38-q4-pack/native_experts.txt";;
         qwen-mtp)            echo "$M/qwen38-mtp/experts.bin"; echo "$M/qwen38-mtp/draft_vocab.bin";;
         qwen-vision)         echo "$M/qwen38-q4/mmproj-Qwen3.8-Flash-Next-BF16.gguf";;
+        qwen4)               echo "$Q4_SHARDS"; echo "$M/qwen4-35b-pack/native_experts.txt";;
+        qwen4-mtp)           echo "$M/qwen4-mtp/experts.bin"; echo "$M/qwen4-mtp/draft_vocab.bin";;
+        qwen4-vision)        echo "$Q4D/mmproj-BF16.gguf"; echo "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
+        qwen4-ngram-q8)      echo "$Q4D/Qwen4-35B-A3B-engram-Q8_0.gguf";;
+        qwen4-q8)            echo "$Q4_Q8_SHARDS";;
         qwen27)              echo "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"; echo "$Q27/tokenizer";;
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
@@ -155,6 +169,36 @@ fetch() {
         qwen)                for f in $QWEN_Q4_SHARDS; do get $QWEN_Q4_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
                              [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen38-q4-pack/native_experts.txt" ] ||
                                  "$PY" "$R/tools/qwen/iq_pack.py" --gguf "$(echo "$QWEN_Q4_SHARDS" | head -1)" --out "$M/qwen38-q4-pack" --compat-bf16;;
+        qwen4)               for f in $Q4_SHARDS; do get $Q4_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
+                             [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-pack/native_experts.txt" ] ||
+                                 "$PY" "$R/tools/qwen/iq_pack.py" --gguf "$(echo "$Q4_SHARDS" | head -1)" --out "$M/qwen4-35b-pack" --compat-bf16
+                             # the expert profile local/qwen4-local.json starts from (STRP v1: every (layer, expert), expert-major, the
+                             # engine's write_expert_profile format); the server refines it as it runs (--expert-profile-save)
+                             [ "$DRY_RUN" = 1 ] || [ -s "$R/local/qwen4-expert-profile.bin" ] || "$PY" -c '
+import struct, sys
+L, E = 40, 256
+pairs = [(l, e) for e in range(E) for l in range(L)]
+rank = [0] * (L * E)
+for r, (l, e) in enumerate(pairs): rank[l * E + e] = r
+with open(sys.argv[1], "wb") as f:
+    f.write(b"STRP" + struct.pack("<5I", 1, L, E, len(pairs), len(pairs)))
+    for l, e in pairs: f.write(struct.pack("<2H", l, e))
+    f.write(struct.pack("<%di" % len(rank), *rank))' "$R/local/qwen4-expert-profile.bin";;
+        qwen4-mtp)           [ -s "$M/qwen4-mtp/experts.bin" ] && { echo "have   qwen4-mtp"; return; }
+                             [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen4-35B-A3B mtp.* tensors (1.7 GB of range reads)"; return; }
+                             # as qwen-mtp: the checkpoint's 31 mtp.* tensors (SHA256-checked), Q2_0 experts, the engine's layout
+                             "$PY" "$R/tools/qwen/mtp_fetch.py" fetch --model qwen4 --out "$M/qwen4-mtp-bf16"
+                             "$PY" "$R/tools/qwen/mtp_pack.py" --src "$M/qwen4-mtp-bf16" --experts q2_0 --out "$M/qwen4-mtp-bf16/mtp-q2_0.gguf"
+                             "$PY" "$R/tools/qwen/mtp_rt.py" --gguf "$M/qwen4-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen4-mtp"
+                             cp "$R/tools/qwen/data/draft_vocab.bin" "$M/qwen4-mtp/draft_vocab.bin"
+                             gio trash "$M/qwen4-mtp-bf16" && echo "the 1.7 GB of BF16 tensors went to the trash";;
+        qwen4-vision)        get $Q4_REPO mmproj-BF16.gguf "$Q4D/mmproj-BF16.gguf"
+                             # almond-vision's text side: shard 1's metadata without tensors, pre-tokenizer qwen35 (its llama.cpp
+                             # predates "qwen4"); needs the model's shard 1 (the qwen4 item)
+                             [ "$DRY_RUN" = 1 ] || [ -s "$Q4D/Qwen4-35B-A3B-vocab.gguf" ] ||
+                                 "$PY" "$R/tools/qwen/vocab_gguf.py" "$(echo "$Q4_SHARDS" | head -1)" "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
+        qwen4-ngram-q8)      get $Q4_REPO engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file "$Q4D/Qwen4-35B-A3B-engram-Q8_0.gguf";;
+        qwen4-q8)            for f in $Q4_Q8_SHARDS; do get $Q4_REPO Q8_0/$(basename "$f") "$f"; done;;
         qwen-mtp)            [ -s "$M/qwen38-mtp/experts.bin" ] && { echo "have   qwen38-mtp"; return; }
                              [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen3.8-Flash-Next mtp.* tensors (5.2 GB of range reads)"; return; }
                              # the checkpoint's 31 mtp.* tensors (HTTP ranges of 28 shards, SHA256-checked), packed with
@@ -260,7 +304,8 @@ fit() {   # why an item does not fit this machine, or nothing
         hy4-iq3m-e4)         cards=2; ram=120;;
         hy4-q4m-e4)          cards=2; ram=120;;   # 98 GB of weights besides the 33 GiB IQ4_NL Engram table
         hy4)                 cards=2; ram=120;;   # the 52.3 GiB pinned expert arena
-        inkling-q8)          cards=2;;            # 27.8 GB of weights
+        inkling-q8)          cards=2;;
+        qwen4-q8)            cards=2;;            # 60 GB of weights            # 27.8 GB of weights
     esac
     [ "$CARDS" -lt $cards ] && { echo "needs $cards cards of 24 GB"; return; }
     [ "$RAM_GB" -lt $ram ] && { echo "needs ~128 GB of RAM"; return; }

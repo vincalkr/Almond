@@ -33,18 +33,25 @@ import urllib.request
 # #214: a fixed commit of the checkpoint (its `sha` from https://huggingface.co/api/models/Qwen/Qwen3.8-Flash-Next
 # on 2026-09-30), so every install reads the same tensors; ALMOND_MTP_REVISION overrides it (e.g. main).  When the
 # repository no longer has it, reading stops (resolve_repo) unless ALMOND_ALLOW_UNPINNED=1.
-PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
+# --model qwen4 (read before the URLs are built): Qwen/Qwen4-35B-A3B's checkpoint, the same 31 mtp.* tensor names
+MODEL = "qwen4" if any(a in ("--model=qwen4",) for a in sys.argv) or \
+    any(sys.argv[i] == "--model" and i + 1 < len(sys.argv) and sys.argv[i + 1] == "qwen4" for i in range(len(sys.argv))) \
+    else "flash-next"
+CHECKPOINT = {"flash-next": "Qwen/Qwen3.8-Flash-Next", "qwen4": "Qwen/Qwen4-35B-A3B"}[MODEL]
+PINNED_REVISION = {"flash-next": "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+                   # Qwen/Qwen4-35B-A3B's `sha` on 2026-12-04
+                   "qwen4": "849378c8db0d4537b7c6731738147378729d8920"}[MODEL]
 REVISION = os.environ.get("ALMOND_MTP_REVISION") or PINNED_REVISION
 # #495: HF_ENDPOINT (a mirror, e.g. https://hf-mirror.com) serves the same revision; the SHA256 checks below still apply
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
-REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
-PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # SHA256's revision
+REPO = HF_ENDPOINT + "/%s/resolve/%s/" % (CHECKPOINT, REVISION)
+PINNED = HF_ENDPOINT + "/%s/resolve/%s/" % (CHECKPOINT, PINNED_REVISION)   # SHA256's revision
 # ALMOND_SOURCE=modelscope (setup's --source): the same checkpoint from ModelScope.  It serves the repository's current
 # files, not a pinned revision, so REPO and PINNED are one URL here: every tensor is still checked against the pinned
 # revision's SHA256 below, so a tensor that differs from it is caught, not used.
 if (os.environ.get("ALMOND_SOURCE") or "").strip().lower() in ("ms", "modelscope"):
     MS_ENDPOINT = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
-    REPO = PINNED = MS_ENDPOINT + "/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
+    REPO = PINNED = MS_ENDPOINT + "/models/%s/resolve/master/" % CHECKPOINT
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
@@ -115,6 +122,73 @@ SHA256 = {
     "mtp.pre_fc_norm_hidden.weight":
         "b933b44559879449b1baf2af8385c5c237347307e3fd452394870cb53e6eab6d",
 }
+# Qwen4-35B-A3B's tensors at its PINNED_REVISION (filled from two independent fetches that agree)
+SHA256_QWEN4 = {
+    "mtp.fc_embedding.weight":
+        "70f96a0336b4c0cece6023eeb0a07f769a4d4f58cfb9382ec7e9b540067c3d6d",
+    "mtp.fc_hidden.weight":
+        "ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef",
+    "mtp.hyper_connection_mixer.hc_norm.weight":
+        "d747b5de24a603b4918bb5b6daa8b5236bafd1363b36370120f302422456d748",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
+        "c38fa0bdbc371f51903512a37092129ebd11895f962300fa0e42eefc8f1e0ca1",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
+        "c97337519b1166ac5c4c2841012e90334124a3dd25006b6f6d6871ded3505fa6",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight":
+        "6effd459ffc0f565c551fbabb2a909112039e5d13102817cc75986ffe1ea5943",
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight":
+        "7e4573127f90aefbd8af066839412d537accf3783aee557be9ca00975d260769",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight":
+        "594b37816c2f9710092e19ee337eff519cc2febb5499b4b869802f631e10aad6",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight":
+        "967b805cdd2de89b042e204113b581fafe6d3c38176d18755f707000fbb771b1",
+    "mtp.layers.0.mlp.experts.down_proj":
+        "772978567a3673a27bbd0194b16c4284cfa5d0bce07a96e8b19858bd435ce587",
+    "mtp.layers.0.mlp.experts.gate_up_proj":
+        "a47dff67896701c5c77c9406c62c10e986e6c0015d1d4a54ccd66c769ad9f16c",
+    "mtp.layers.0.mlp.gate.weight":
+        "6609f8ff9cbd38a474877644e545193b62e499bac755394e7560f3217ec0c995",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight":
+        "36583a890c2f1cfcfde018ef19f6abd9f30faa74fa0de1d657358631481c37a7",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight":
+        "85b6518f00c852fdebc97311a665dbe00b9dce6eb6806da585ea94d150cd5840",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight":
+        "412163d39d3a3a5478ec2a5437fcb790ff20e7a477a7b323f6cc1557ac6c3214",
+    "mtp.layers.0.mlp.shared_expert_gate.weight":
+        "259ca31c02743d7419d0cddfe632a5d8b833161e9ad092f7c594ee3fa711b356",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight":
+        "7cec61d5d9f34d1f80a71cafacda2bcda9bc02fe0350f1504910fcf769974aa3",
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight":
+        "33945a3748daa4be8bcc3ffcbe7638f69118667853f8df183cd6fa8984ad8d6d",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight":
+        "e2a5061497877c5f3bda9cf489edc18d915e88fe9241c51bde7cc1ecf4853a36",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight":
+        "0869ca39a61a806d9968774af15dc24bdcb8c45b7e4dd84085567a50c00c3d26",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight":
+        "c0ed62e9e93c0b02837e36f49bd4ebcb58a56a484d5cc433d5704318162ca3f0",
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight":
+        "a6d027a303e9701b66dd861344281f93b2541a603855cc953d14da5742fcb2a8",
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight":
+        "7f150fe6de78fa0ad811a1b1d8907f708c500456cdcd3cfdb9d5a08a6d245e13",
+    "mtp.layers.0.self_attn.k_norm.weight":
+        "447c0aa09255a433b40a4255994b69135e8d8aec3bfd0d07c2470d3e3c7557ed",
+    "mtp.layers.0.self_attn.k_proj.weight":
+        "288f64fc07d45affd4bfe8bdab6843a43c1cc42d36a8760d6fb92c4ac00feead",
+    "mtp.layers.0.self_attn.o_proj.weight":
+        "8988fdad0629d5f8ab2317bfc7a67e2ebe4289c4fd8d6eb5f5a3a7765efac69c",
+    "mtp.layers.0.self_attn.q_norm.weight":
+        "4ecf26611badd07daf29c5cf21093c6a5809f35fde22c8f73a9368c936daeb4c",
+    "mtp.layers.0.self_attn.q_proj.weight":
+        "6ceb720865ab39bbe1f7475cb4719a408e8be9b351f08fad5637528f7b1fe0c3",
+    "mtp.layers.0.self_attn.v_proj.weight":
+        "7caf41ab1d263fea405f217d46b09a6022ebeb448165a466b1f30be6ef27eee0",
+    "mtp.pre_fc_norm_embedding.weight":
+        "e7c52316fffec91d620987adaf10916646ff87b3a520473053646e3fa80afbad",
+    "mtp.pre_fc_norm_hidden.weight":
+        "21eddf1ff38bbfa236e81e30973ba9953d4a11247455f11db7e2afea8c8e4d02",
+}
+if MODEL == "qwen4":
+    SHA256 = SHA256_QWEN4
 
 
 # Hugging Face answers a /resolve/ address with a redirect to a signed CDN address (valid for about an hour).  Every range of a
@@ -473,6 +547,8 @@ def main():
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--model", choices=["flash-next", "qwen4"], default="flash-next",
+                    help="the checkpoint: Qwen/Qwen3.8-Flash-Next (default) or Qwen/Qwen4-35B-A3B")
     a = ap.parse_args()
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
         bad = verify(a.out)

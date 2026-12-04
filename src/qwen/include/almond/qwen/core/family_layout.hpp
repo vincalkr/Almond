@@ -48,7 +48,7 @@ inline bool geometry_from_gguf(const almond::qwen::GgufFile& meta, ModelGeometry
     num("attention.key_length", key_length);
     num("attention.value_length", value_length);
     num("expert_count", g.n_expert);
-    top_k = 10;
+    top_k = ModelGeometry{}.n_expert_used;
     num("expert_used_count", top_k);
     g.n_expert_used = top_k;
     num("expert_feed_forward_length", g.n_ff);
@@ -65,6 +65,7 @@ inline bool geometry_from_gguf(const almond::qwen::GgufFile& meta, ModelGeometry
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        num("nextn_predict_layers", g.n_mtp_layers);   // Qwen4-35B-A3B: one MTP block in the file, after the trunk
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
@@ -124,7 +125,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {

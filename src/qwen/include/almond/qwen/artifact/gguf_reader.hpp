@@ -394,6 +394,19 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     return v;
 }
 
+// Bytes of one row of `ne0` values of ggml type `t`, or 0 for a type this reader does not size (the block size and
+// block bytes of ggml's type table).
+inline uint64_t ggml_row_bytes(uint32_t t, uint64_t ne0) {
+    struct B { uint32_t t, blck, bytes; };
+    static const B tab[] = {{0, 1, 4},     {1, 1, 2},      {30, 1, 2},     {2, 32, 18},    {3, 32, 20},
+                            {6, 32, 22},   {7, 32, 24},    {8, 32, 34},    {20, 32, 18},   {10, 256, 84},
+                            {11, 256, 110}, {12, 256, 144}, {13, 256, 176}, {14, 256, 210}, {16, 256, 66},
+                            {17, 256, 74}, {18, 256, 98},  {21, 256, 110}, {22, 256, 82},  {23, 256, 136}};
+    for (const B& b : tab)
+        if (b.t == t) return ne0 % b.blck ? 0 : ne0 / b.blck * b.bytes;
+    return 0;
+}
+
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
@@ -405,6 +418,8 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
+    /// The tensors the file's directory lists (`tensors()` may hold more: a merged weight split into its parts)
+    uint64_t file_tensor_count() const { return n_file_tensors_; }
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
@@ -507,6 +522,8 @@ private:
             t.offset = c.read<uint64_t>();
             tensors_.push_back(std::move(t));
         }
+        n_file_tensors_ = tensors_.size();
+        split_merged();
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
@@ -522,6 +539,54 @@ private:
         }
     }
 
+    // A qwen4exp GGUF from a newer converter (Qwen4-35B-A3B: llama.cpp's conversion/qwen4exp.py
+    // _SHARED_INPUT_MERGES) writes matmuls that read one input as one weight [a | b] along the output rows:
+    // attn_qkv_gate = [attn_qkv | attn_gate], hc_{attn,ffn}_down_inject = [hc_*_down | hc_*_inject],
+    // ssm_beta_alpha = [ssm_beta | ssm_alpha].  Rows are contiguous, so each part is the same bytes at an offset:
+    // the merged tensor is replaced by its two parts under the names the engine reads.  The split points come from
+    // the file's own metadata (the GDN value width, the stream count), not from a compiled shape.
+    void split_merged() {
+        const MetaValue* arch = get("general.architecture");
+        if (arch == nullptr || arch->s != "qwen4exp") return;
+        auto num = [&](const char* key) -> uint64_t {
+            const MetaValue* v = get(std::string("qwen4exp.") + key);
+            return v != nullptr && v->is_num() ? v->u : 0;
+        };
+        const uint64_t hc = num("hyper_connection.count"), vdim = num("ssm.inner_size");
+        struct Rule { const char* merged; const char* a; const char* b; };
+        static const Rule rules[] = {{".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight"},
+                                     {".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight"},
+                                     {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight"},
+                                     {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight"}};
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 64);
+        for (TensorInfo& t : tensors_) {
+            const Rule* rule = nullptr;
+            for (const Rule& r : rules)
+                if (t.name.size() > std::strlen(r.merged) && t.name.ends_with(r.merged)) rule = &r;
+            if (rule == nullptr) { out.push_back(std::move(t)); continue; }
+            if (t.shape.size() != 2) throw std::runtime_error("GGUF: merged tensor " + t.name + " is not 2-D");
+            const uint64_t rows = t.shape[1];
+            uint64_t rows_b = 0;
+            if (std::strcmp(rule->b, ".attn_gate.weight") == 0) rows_b = vdim;
+            else if (std::strcmp(rule->b, ".ssm_alpha.weight") == 0) rows_b = rows / 2;
+            else rows_b = hc;
+            const uint64_t rb = ggml_row_bytes(t.type, t.shape[0]);
+            if (rows_b == 0 || rows_b >= rows || rb == 0)
+                throw std::runtime_error("GGUF: cannot split the merged tensor " + t.name + " (" + t.type_name() + ")");
+            const std::string stem = t.name.substr(0, t.name.size() - std::strlen(rule->merged));
+            TensorInfo a = t, b = t;
+            a.name = stem + rule->a;
+            a.shape[1] = rows - rows_b;
+            b.name = stem + rule->b;
+            b.shape[1] = rows_b;
+            b.offset = t.offset + (rows - rows_b) * rb;
+            out.push_back(std::move(a));
+            out.push_back(std::move(b));
+        }
+        tensors_ = std::move(out);
+    }
+
     std::string path_;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
@@ -533,6 +598,7 @@ private:
     int fd_ = -1;
 #endif
     std::vector<TensorInfo> tensors_;
+    uint64_t n_file_tensors_ = 0;
     std::map<std::string, MetaValue> meta_;
 };
 
@@ -623,7 +689,7 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
-            tensors += g.tensors().size();
+            tensors += g.file_tensor_count();
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
@@ -728,6 +794,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+    // an MTP block inside the file (Qwen4-35B-A3B: blk.40.nextn.*) is counted in block_count; the trunk is the rest
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || (int64_t) v->u < 0 || (int64_t) v->u >= g.n_layers)
+            return p + "nextn_predict_layers is not smaller than " + p + "block_count";
+        g.n_mtp_layers = (int64_t) v->u;
+        g.n_layers -= g.n_mtp_layers;
+    }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -766,7 +839,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // one entry a layer, the in-file MTP layers included or not (only the trunk's are checked)
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) (g.n_layers + g.n_mtp_layers)) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

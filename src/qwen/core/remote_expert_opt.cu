@@ -1,3 +1,4 @@
+#include "almond/qwen/core/geometry.hpp"
 #include "almond/qwen/core/remote_expert_opt.hpp"
 #include "almond/qwen/core/remote_experts.hpp"
 #include "almond/qwen/core/on_device.hpp"
@@ -12,7 +13,7 @@
 namespace almond::qwen::core {
 namespace {
 constexpr int64_t H = almond::qwen::kernels::cpu::H;
-constexpr int K = 10, MAXT = almond::qwen::kernels::kWindowMaxT, CAP = MAXT * K;   // (a window's rows)
+constexpr int K = (int) almond::qwen::core::kCompiledGeometry.n_expert_used, MAXT = almond::qwen::kernels::kWindowMaxT, CAP = MAXT * K;   // (a window's rows)
 struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; };
 
 bool check(cudaError_t status, std::string& err) {

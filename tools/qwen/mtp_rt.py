@@ -24,7 +24,7 @@ from _paths import add_gguf_py  # noqa: E402
 add_gguf_py()
 import gguf  # noqa: E402
 
-H, FF, NE = 2560, 640, 512
+H, FF, NE = 2560, 640, 512   # Flash-Next's; main() takes the GGUF's own (Qwen4-35B-A3B: 2048, 512, 256)
 BLOB = 3 * (H * FF * 18 // 64)
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
@@ -69,7 +69,10 @@ def main() -> int:
     tens = {t.name: t for t in r.tensors}
     gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
     dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+    global H, FF, NE, BLOB
+    NE, H, FF = int(gu.shape[0]), int(dn.shape[1]), int(gu.shape[1]) // 2
+    BLOB = 3 * (H * FF * 18 // 64)
+    assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
     with open(out / "experts.bin", "wb") as f:
         for e in range(NE):
             f.write(blob_of(gu[e], dn[e]))

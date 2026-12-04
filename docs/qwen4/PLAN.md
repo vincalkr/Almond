@@ -1,0 +1,171 @@
+# Qwen4-35B-A3B on `src/qwen` (plan, 2026-12-04)
+
+Qwen4-35B-A3B (Apache 2.0, released 2026-12-03/04) is the architecture of Qwen3.8-Flash-Next (`qwen4exp` in
+llama.cpp: Gated DeltaNet with Qwen Sparse Attention every fourth layer, hyper-connections, the PLE n-gram table, an
+MTP block) at a smaller shape. `src/qwen` runs Flash-Next with most dimensions fixed at compile time
+(`core::kCompiledGeometry`, `geometry_unsupported` refuses any other shape), so the work is to make the kernels run a
+second compiled shape without changing Flash-Next's.
+
+## The two shapes (Qwen/Qwen4-35B-A3B `config.json` against `core::ModelGeometry`'s defaults)
+
+| field | Flash-Next | Qwen4-35B-A3B |
+| --- | ---: | ---: |
+| n_embd | 2560 | 2048 |
+| n_layers | 48 | 40 |
+| ssm_v_heads (value_dim) | 48 (6144) | 32 (4096) |
+| ssm conv channels | 10240 | 8192 |
+| n_head / n_head_kv | 24 / 2 | 16 / 2 |
+| hc_lr | 320 | 256 |
+| n_expert / used | 512 / 10 | 256 / 8 |
+| n_ff = n_ff_shexp | 640 | 512 |
+| PLE layers, embed dim | (Flash-Next's) | [2], 2048 |
+| same | state 128, k_heads 16, head_dim 256, n_rot 64, indexer 4 x 128, block 4, top-k 2048, hc 4, eps 1e-6, vocab 248320 | |
+
+## The n-gram (PLE) table
+
+Same hash as Flash-Next (ngram_size 3, 8 heads per n-gram, 16 heads, conv 4), on layer 2 only. What changes is
+`kernels/ngram.hpp`'s shape: a row is n_embd / 16 = 128 values (Flash-Next 160), so an IQ4_NL row is 72 bytes (90) and
+the table about 160 M rows (11.52 GB / 72; to be read from the file). The hash constants (`ngram_vocab_size_base`
+10M, `split_ngram_parts` 128) are checked against the new GGUF's metadata, not assumed. Unsloth ships the table as
+IQ4_NL (in the Q4_K_XL's shard 2), Q5_1, Q8_0 and BF16 (`engram/`); every one is a format `ple_formats()` reads, at
+160 values a row today. Q8_0 (21.8 GB) fits in RAM: measure it against IQ4_NL (KL from Q8_0, tok/s).
+
+Read from the UD-Q4_K_XL GGUF (2026-12-04): `per_layer_token_embd.weight` IQ4_NL [128, 160,003,584] alone in shard
+2; `ple.layers` [1], `ple.layer_multipliers` and `ngram_size` the same values as Flash-Next's file; the head vocab
+sizes start at 10,000,019 (Flash-Next 20,000,003), read from `ple.head_vocab_sizes` / `ple.head_offsets`.
+
+Other facts of the file: `block_count` 41 = 40 layers + the MTP block in the file (`blk.40.nextn.*`,
+`nextn_predict_layers` 1); experts Q4_K / Q5_K / Q6_K (24 layers gate/up Q4_K, 17 Q5_K), shared experts and
+attention Q8_0 (the first layer Q5_K), the indexer and PLE projections BF16, `output.weight` Q6_K; attention
+`attn_qkv_gate` [2048, 12288] on the 30 GDN layers.
+
+## Approach
+
+- Kernels that fix a dimension take it from a geometry tag (template parameter) and are instantiated for both
+  shapes; the host picks the instance from the file's `ModelGeometry`. Flash-Next's instances are the same code with
+  the same constants: its output must stay identical (the 64-token one-shot check of docs/MODELS.md and PPL on
+  `local/glm-ref/doc.txt`).
+- `geometry_unsupported` accepts either compiled shape.
+- Files: `models/qwen4-35b` (`local/fetch.sh qwen4`, `qwen4-mtp`, `qwen4-vision`, `qwen4-q8` for KL). With UD-Q4_K_XL
+  the trunk and the experts (about 24.7 GB with shard 1) fit across two cards or one card with experts in RAM; the
+  n-gram table (IQ4_NL, 11.5 GB, shard 2) is read from the SSD or RAM as Flash-Next's.
+- Reference: upstream llama.cpp's `llama-server` on the same GGUF (prefill / decode tok/s, KL from Q8_0).
+
+## Status
+
+- [x] fetch.sh items
+- [x] tensor types and metadata of the GGUF read
+- [x] the qwen path compiled for either shape (`ALMOND_QWEN_GEOMETRY`, `build-qwen4`); Flash-Next's 64-token check unchanged
+- [x] pack (`tools/qwen/iq_pack.py`: merged tensors split, the in-file MTP block left out)
+- [ ] MTP drafter
+- [ ] prompt path tuned for 2048 x 512
+- [ ] configuration, router entry, measurements
+
+## First measurements (2026-12-04, UD-Q4_K_XL, greedy, the same token ids to both)
+
+Prompts: slices of `local/glm-ref/long-docs.txt` (tokens 1000-12000 and 1000-31635) in a "Summarize" chat turn, 256
+tokens generated; each engine fresh. llama.cpp master 1579b02 (with #33626), HIP, `-ngl 999 -fa on -c 40960
+-ot per_layer_token_embd=CPU` on cards 0 and 1, through `/completion`, two runs a size. Almond `build-qwen4`, card 0
+only, experts in VRAM (8,589 slots of 10,240) and RAM, `--spec 2` (no MTP yet: suffix drafts only), `--kv int8`,
+one run a size; no other engine on the cards during these runs.
+
+| prompt | llama.cpp prefill | Almond prefill | llama.cpp decode | Almond decode |
+| --- | ---: | ---: | ---: | ---: |
+| 11,020 tokens | 3,420 / 3,732 tok/s | 1,328 tok/s | 50.2 / 50.5 tok/s | 75.8 tok/s (1.17 tokens a round) |
+| 30,655 tokens | 3,736 / 3,855 tok/s | 1,443 tok/s | 45.6 / 47.9 tok/s | 89.0 tok/s (1.45 tokens a round) |
+
+Decode: ahead with the suffix drafts (75.8 / 1.17 = 65 tok/s a verify round). Prefill: 2.6x behind; Flash-Next's
+prompt-path tuning (hipBLASLt table, gemm picks by shape, the 2560 x 640 expert fast paths) does not cover
+2048 x 512 yet.
+
+## KL from Q8_0 (2026-12-04)
+
+The text: the first 60,000 bytes of `local/glm-ref/long-docs.txt`, 4 chunks of 4,096 tokens (llama.cpp's tokens, from
+its `--kl-divergence-base` file), scored on positions 2048-4094 of each chunk as `llama-perplexity` does: 8,188
+positions. Almond's rows from `--dump-prompt-logits` (new, opt-in: the decode's head on every final row the prompt
+path reports); the KL computed against llama.cpp's stored log-probabilities, or between two Almond dumps.
+
+| reference -> candidate | mean KLD | median | 99% | PPL ref -> cand |
+| --- | ---: | ---: | ---: | --- |
+| llama.cpp Q8_0 -> llama.cpp UD-Q4_K_XL | 0.0289 | 0.0098 | 0.246 | 4.6345 -> 4.6358 |
+| Almond Q8_0 -> Almond UD-Q4_K_XL | 0.0280 | 0.0083 | 0.275 | 4.6564 -> 4.6236 |
+| llama.cpp Q8_0 -> Almond Q8_0 (same weights) | 0.1635 | 0.1389 | 0.523 | 4.6345 -> 4.6564 |
+
+The quantization costs the same in both engines. The two engines disagree on the same weights, and the disagreement
+is llama.cpp's arithmetic: layer 0 of the 4-token prompt "The capital of France" against a float64 computation from
+the GGUF's own weights (Almond's tensors from `ALMOND_PREFILL_DUMP_GDN`, llama.cpp's from llama-debug):
+
+| tensor | Almond vs exact | llama.cpp vs exact |
+| --- | ---: | ---: |
+| the attention half's hyper-connection mix | 1e-4 | - |
+| `attn_qkv` product | 1.4e-4 | 2.7-3.1e-3 with its q8_1 activations (emulated) |
+| GDN conv output, value part | 0.9-1.2e-4 | 0.85-1.5e-2 |
+
+llama.cpp quantizes the activations to q8_1 for its MMVQ/MMQ products; over 40 layers and the expert choice that
+noise is the KL above, and the same drift shows on Flash-Next (llama.cpp's l_last against Almond's per-layer taps).
+So llama.cpp's Q8_0 is not a reference for Almond's KL: Almond's own Q8_0 is. Not checked against a float reference
+past layer 0 (the BF16 GGUF, 111 GB, does not fit beside the rest).
+
+## The prompt path (2026-12-04)
+
+`ALMOND_PREFILL_TIMING=1` at 11,019 tokens (card 0, `--kv int8`): 7,953 ms before. Each step, measured in turn:
+
+| change | GPU timeline | what moved |
+| --- | ---: | --- |
+| none (the qwen path's defaults) | 7,953 ms | |
+| `ALMOND_PF_GEMM=1 ALMOND_PF_SWITCH_MIN_T=4096` (Flash-Next's configuration) | 5,917 ms | GDN / QSA projections |
+| `local/hipblaslt/gfx1100-qwen4-hipblaslt-100500-local.txt` (tune_hipblaslt on Qwen4's shapes: Flash-Next's list with 2560 -> 2048, 10240 -> 8192, 320 -> 256, 6144 -> 4096, 12288 -> 8192, 640 -> 512, 1280 -> 1024; 29 of 33 kept) | 3,913 ms | experts gate/up 1,571 -> 510, down 707 -> 306, hc up 301 -> 58 |
+| `ALMOND_HIP_WMMA=1` (the int8-KV prompt attention on matrix cores, off by default on gfx11) | 3,498 ms | qsa attn 1,141 -> 404 |
+
+Quality of the matrix-core attention, KL from Almond's Q8_0 (fp16 KV) over the 8,188 positions above, `--kv int8`:
+FP32 attention 0.0281 (PPL 4.6223), matrix cores 0.0273 (PPL 4.6199): kept. `ALMOND_PA_FAST=1` (qsa attn 404 -> 247 ms)
+is not: against the matrix-core kernel on the 11K prompt, KLD 0.212 and the same top token at 87% of the positions.
+
+Through the one-shot binary with `local/qwen4-local.json`'s settings, the prompts of "First measurements", two runs:
+
+| prompt | prefill | decode |
+| --- | ---: | ---: |
+| 11,020 tokens | 3,141 / 3,133 tok/s | 86.5 / 86.6 tok/s |
+| 30,655 tokens | 3,685 / 3,694 tok/s | 88.1 / 88.3 tok/s |
+
+(llama.cpp: 3,420 / 3,732 and 3,736 / 3,855 prefill, 50 and 46-48 decode.) Those prompts wrap the text in a chat turn:
+their PPL is about 100 in llama.cpp too (98.9 at -c 2048, the special tokens parsed), so they measure speed, not
+quality.
+
+## MTP drafter and 256K (2026-12-04)
+
+The draft block is the checkpoint's own: Qwen/Qwen4-35B-A3B at 849378c8 carries the same 31 `mtp.*` tensors as
+Flash-Next, so `tools/qwen/mtp_fetch.py --model qwen4` reads them (1.7 GB of range reads from 3 shards; their SHA256
+recorded from two independent fetches that agreed on all 31), `mtp_pack.py` packs them with Q2_0 experts and
+`mtp_rt.py` (now sized from the tensors) lays them out: `models/qwen4-mtp`, 0.3 GB; `local/fetch.sh qwen4-mtp`.
+The draft vocabulary is Flash-Next's (`tools/qwen/data/draft_vocab.bin`: the same tokenizer).
+
+The one-shot binary, card 0, 262,144 context, int8 KV, greedy, 256 tokens:
+
+| prompt | `--spec 2` (suffix drafts) | `--spec 4 --mtp models/qwen4-mtp` |
+| --- | --- | --- |
+| 11,020 tokens | 90.3 tok/s, 1.32 tokens a round | 133.7 tok/s, 2.64 tokens a round (55% of drafts) |
+| 30,655 tokens | 94.2 tok/s, 1.43 tokens a round | 129.7 tok/s, 2.67 tokens a round (56%) |
+
+Without MTP two runs give the same 256 tokens; with it the text departs at token 21 / 152 (both summaries read
+right): the 6-row verify window sums in another order than the 4-row one, so a near-tie can turn. Flash-Next's
+production configuration does the same (with and without its MTP block the 11K prompt's answers differ from token 1).
+
+`local/qwen4-local.json`: 262,144 context, `--spec 4 --mtp models/qwen4-mtp`, `--vram-reserve-mib 700` (at 400 the
+server warned of 444 MiB free at a request's start; 700: no warning, 8,367 expert slots). Through the server
+(`serve_qwen.py`, a 38-token question, 1,500 tokens, temperature 0): 133.7 tok/s, 889 of 1,837 drafts accepted.
+A prompt near 256K is not measured yet (the test text has 31K tokens).
+
+## Images, the encoder on demand (2026-12-04)
+
+As GLM, Inkling and Flash-Next: the encoder (Qwen4's mmproj BF16, `qwen3vl_merger` as Flash-Next's, 1,152 wide, out
+2048) runs on card 0 only while a request's pictures are encoded, in the expert cache's memory the engine lends it
+(`--vram-elastic`; the server's VLEND / VRECLAIM), with Flash-Next's precision settings (`f32_matmul`,
+`no_flash_attn`). Its text side is `models/qwen4-35b/Qwen4-35B-A3B-vocab.gguf` (`tools/qwen/vocab_gguf.py`: shard 1's
+metadata, no tensors, pre-tokenizer `qwen35`): build-vision's llama.cpp refuses "qwen4" (`local/fetch.sh
+qwen4-vision`). The encoder needs 1.58 GB at 300 image tokens (`almond-vision --measure`).
+
+Through the server (`local/qwen4-local.json`): a picture (llama.cpp's banner) described right in Italian, 322-token
+prompt 648 ms. Card 0 (rocm-smi): 25.13 GB after a text request, 25.13 GB (one sample 25.65 GB) while the picture was
+encoded, 25.13 GB after it and after the next text request. Text decode, 600 tokens: 128.5 / 136.5 tok/s before the
+picture, 136.9 / 140.2 after: the experts are back.

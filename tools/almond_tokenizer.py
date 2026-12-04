@@ -113,13 +113,16 @@ GPT4O_PATTERN = (
 # pre type -> the pattern list llama.cpp applies, in order.  The `pre` string in GGUF metadata selects it.
 PRE_PATTERNS = {
     "qwen35": [QWEN35_PATTERN],
+    # Qwen4 (tokenizer.ggml.pre "qwen4"): the same BPE vocabulary and the same pattern (Qwen/Qwen4-35B-A3B
+    # tokenization_qwen4.py pat_str, through tiktoken)
+    "qwen4": [QWEN35_PATTERN],
     "joyai-llm": JOYAI_LLM_PATTERNS,
     "hy_v4": JOYAI_LLM_PATTERNS,     # Hy4-flash: llama.cpp PR #32517 groups LLAMA_VOCAB_PRE_TYPE_HY_V4 with JOYAI_LLM
     "glm4": [GLM4_PATTERN],
     "glm5": [GLM4_PATTERN],
     "inkling2": [GPT4O_PATTERN],
 }
-IGNORE_MERGES = {"glm4", "glm5", "inkling2"}
+IGNORE_MERGES = {"glm4", "glm5", "inkling2", "qwen4"}   # qwen4: tiktoken-encoded (llama.cpp #33626)
 
 
 class Tokenizer:

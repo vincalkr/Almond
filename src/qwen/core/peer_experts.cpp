@@ -1,4 +1,5 @@
 // src/core/peer_experts.cpp - see include/almond/qwen/core/peer_experts.hpp.
+#include "almond/qwen/core/geometry.hpp"
 #include "almond/qwen/core/peer_experts.hpp"
 
 #include "almond/qwen/core/device.hpp"   // primary_device() (ALMOND_PRIMARY_DEVICE)
@@ -27,7 +28,7 @@ bool peer_portable() { return g_peer_portable; }
 namespace {
 
 constexpr int64_t H = almond::qwen::kernels::cpu::H;
-constexpr int64_t CAP = almond::qwen::kernels::kWindowMaxT * 10;   // entries per layer: a window's rows x top-10
+constexpr int64_t CAP = almond::qwen::kernels::kWindowMaxT * (int) almond::qwen::core::kCompiledGeometry.n_expert_used;   // entries per layer: a window's rows x top-k
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
