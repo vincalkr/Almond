@@ -60,6 +60,9 @@ struct Hy4Engine::Impl {
     Hy4EngineOptions o;
     int64_t n_trunk = 0, n_ctx = 0, n_past = 0;
     int64_t hiw = 0;    // the highest position written to the rings (sliding KV, indexer tokens) since n_past was last 0
+    // the rings as they were at the end of the last prompt (mark()): a next request that keeps that prompt as its prefix
+    // takes them back instead of reading the whole prompt again (the answer, its thinking above all, overwrote them)
+    int64_t snap_pos = 0, snap_hiw = 0;
     std::vector<int64_t> hist;
 
     std::vector<ggml_backend_t> gpu;
@@ -101,6 +104,7 @@ struct Hy4Engine::Impl {
     }   // nodes to run on a given card (set after the scheduler's reset)
     std::vector<ggml_tensor *> kv;   // [layer] F16 [kv_lora + rope, rows]: n_ctx rows, a ring of r_swa on SWA layers
     std::vector<ggml_tensor *> itok;  // [layer] F32 [2 * idx_dim, r_tok]: the indexer's value | gate, a ring
+    std::vector<ggml_tensor *> kv_snap, itok_snap;   // copies of the sliding rings and of itok taken by mark()
     std::vector<ggml_tensor *> ipool; // [layer] F32 [idx_dim, n_ctx / kpool]: the pooled keys
     int64_t r_swa = 0, r_tok = 0;
     // --fused-proj: per layer, the row offsets of attn_q_a / attn_kv_a_mqa / attn_gate / indexer.attn_k (-1 when the
@@ -470,9 +474,10 @@ struct Hy4Engine::Impl {
         auto kv_of = [&](int64_t l) -> uint64_t {
             uint64_t b = is_swa(l) ? (uint64_t) (G.kv_lora + G.d_rope) * 2 * r_swa_rows
                                    : (uint64_t) ggml_row_size(o.kv_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, G.kv_lora + G.d_rope) * (uint64_t) n_ctx;
+            if (is_swa(l)) b *= 2;                                                       // and its copy (mark())
             if (model_has_indexer(l))
                 b += (uint64_t) ggml_row_size(GGML_TYPE_F32, G.idx_dim) * ((uint64_t) n_ctx / G.idx_kpool) +
-                     (uint64_t) 2 * G.idx_dim * 4 * (uint64_t) (o.n_ubatch + 2 * G.idx_kpool);
+                     (uint64_t) 2 * 2 * G.idx_dim * 4 * (uint64_t) (o.n_ubatch + 2 * G.idx_kpool);
             return b;
         };
         std::vector<uint64_t> kvb((size_t) n_trunk);
@@ -1046,10 +1051,12 @@ struct Hy4Engine::Impl {
         kv.assign((size_t) n_alloc, nullptr);
         itok.assign((size_t) n_alloc, nullptr);
         ipool.assign((size_t) n_alloc, nullptr);
+        kv_snap.assign((size_t) n_alloc, nullptr);
+        itok_snap.assign((size_t) n_alloc, nullptr);
         r_swa = pad_to(o.n_ubatch + G.swa, KV_PAD);      // a ubatch never overwrites a row its own tokens still see
         r_tok = o.n_ubatch + 2 * G.idx_kpool;            // the current group's members, up to kpool-1 back
         for (int d = 0; d < NG; ++d) {
-            ggml_init_params ip = { (size_t) (4 * n_alloc + 1) * ggml_tensor_overhead(), nullptr, true };
+            ggml_init_params ip = { (size_t) (6 * n_alloc + 1) * ggml_tensor_overhead(), nullptr, true };
             ggml_context * c = ggml_init(ip);
             int cnt = 0;
             for (int64_t l = 0; l < n_alloc; ++l)
@@ -1058,10 +1065,12 @@ struct Hy4Engine::Impl {
                     kv[(size_t) l] = ggml_new_tensor_2d(c, o.kv_q8 && !is_swa(l) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16,
                                                         G.kv_lora + G.d_rope, is_swa(l) ? r_swa : n_ctx);
                     ggml_set_name(kv[(size_t) l], ("kv-" + std::to_string(l)).c_str());
+                    if (is_swa(l)) kv_snap[(size_t) l] = ggml_dup_tensor(c, kv[(size_t) l]);
                     if (has_indexer(l)) {
                         itok[(size_t) l] = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2 * G.idx_dim, r_tok);
                         ipool[(size_t) l] = ggml_new_tensor_2d(c, GGML_TYPE_F32, G.idx_dim, n_ctx / G.idx_kpool);
                         ggml_set_name(itok[(size_t) l], ("itok-" + std::to_string(l)).c_str());
+                        itok_snap[(size_t) l] = ggml_dup_tensor(c, itok[(size_t) l]);
                         ggml_set_name(ipool[(size_t) l], ("ipool-" + std::to_string(l)).c_str());
                     }
                     if (std::find(dfly_tl.begin(), dfly_tl.end(), l) != dfly_tl.end()) {
@@ -2697,8 +2706,22 @@ void Hy4Engine::truncate(int64_t n) {
     // the sliding layers keep their KV in a ring of r_swa rows and the indexer its token rows in a ring of r_tok: a
     // longer context written since has overwritten the rows the kept prefix's last positions need. Keeping such a
     // prefix gave garbage after every long prompt (2026-12-04); it is computed again instead.
-    if (n > 0 && (n - P.G.swa + P.r_swa <= P.hiw || n - 2 * P.G.idx_kpool + P.r_tok <= P.hiw)) n = 0;
+    // The copy mark() took at the end of the last prompt serves a prefix of that prompt whose rows it still holds.
+    auto lost = [&](int64_t keep, int64_t w) { return keep - P.G.swa + P.r_swa <= w || keep - 2 * P.G.idx_kpool + P.r_tok <= w; };
+    if (n > 0 && lost(n, P.hiw)) {
+        if (n > P.snap_pos && P.snap_pos > 0) n = P.snap_pos;   // the first tokens of the answer: read again
+        if (n > 0 && n <= P.snap_pos && !lost(n, P.snap_hiw)) {
+            for (size_t l = 0; l < P.kv.size(); ++l) {
+                if (P.kv_snap[l]) ggml_backend_tensor_copy(P.kv_snap[l], P.kv[l]);
+                if (P.itok_snap[l]) ggml_backend_tensor_copy(P.itok_snap[l], P.itok[l]);
+            }
+            P.hiw = P.snap_hiw;
+            if (std::getenv("HY4_RING_DEBUG")) std::fprintf(stderr, "hy4: rings taken back from the end of the last prompt (keep %lld)\n", (long long) n);
+        }
+        else n = 0;
+    }
     if (n == 0) P.hiw = 0;
+    P.snap_pos = std::min(P.snap_pos, n);   // what is computed after n differs from what the copy saw
     P.n_past = n;
     P.hist.resize((size_t) n);
     if (!P.hhist.empty()) P.hhist.resize((size_t) (n * P.G.n_embd));
@@ -2793,6 +2816,7 @@ bool Hy4Engine::restore(const std::string & path, int64_t & tokens, uint64_t & b
     if (!ok) { P.n_past = 0; P.hist.clear(); P.hhist.clear(); P.rpos.clear(); P.next_pos = 0; err = "the session file is cut short"; return false; }
     P.n_past = h.n_past;
     P.hiw = h.n_past;
+    P.snap_pos = 0;
     P.hist = std::move(hist);
     P.rpos = std::move(rp);
     P.recompute_next_pos();
@@ -2844,6 +2868,16 @@ bool Hy4Engine::draft_chain(int64_t token, int n, std::vector<int64_t> & out, st
     P.draft_h.clear();
     if (out.empty()) { err = "context full"; return false; }
     return true;
+}
+
+void Hy4Engine::mark() {
+    Impl & P = *p_;
+    for (size_t l = 0; l < P.kv.size(); ++l) {
+        if (P.kv_snap[l]) ggml_backend_tensor_copy(P.kv[l], P.kv_snap[l]);
+        if (P.itok_snap[l]) ggml_backend_tensor_copy(P.itok[l], P.itok_snap[l]);
+    }
+    P.snap_pos = P.n_past;
+    P.snap_hiw = P.hiw;
 }
 
 int64_t Hy4Engine::n_past() const { return p_->n_past; }

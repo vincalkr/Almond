@@ -115,6 +115,8 @@ public:
 
     /// Drops the cache back to `n` tokens (0 = empty); the next decode continues from there.
     void truncate(int64_t n);
+    /// Copies the sliding and indexer rings: call at the end of a prompt, so a next request keeping it as prefix resumes.
+    void mark();
 
     int64_t n_past() const;
     int64_t n_ctx() const;

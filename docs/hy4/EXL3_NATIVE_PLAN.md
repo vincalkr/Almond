@@ -300,3 +300,19 @@ expert slots on their card (413 on card 0 at 256K), given back (zeroed) when the
 across the sequence above; speed at 256K, 5500,2000, decode code / prose: 30.3 / 20.5 before the prompt, 27.1 / 21.2
 after, against 30.1 / 21.3 without it - no gain measured (the lent slots start empty and fill as decode misses), so
 it stays off.
+
+### The rings copied at the end of each prompt (2026-12-05)
+
+With the fix above, a chat recomputed its whole prompt on most turns: the client sends the history back without the
+thinking, so the common prefix ends where the last prompt ended, and the answer (more than about 1,000 tokens past it)
+had overwritten the rings. Larger rings would slow every token (the sliding layers read their whole ring). Instead the
+engine copies the sliding rings and the indexer's token rings at the end of each prompt (`Hy4Engine::mark()`, called by
+the server; device to device, about 1.8 MB per sliding layer and 1 MB per indexer layer, counted in the placement
+budget), and a request that keeps that prompt as its prefix takes them back; a prefix that runs a few tokens into the
+answer is cut back to the prompt's end.
+
+Checked at factory clocks, 256K configuration without the drafters (their verification batches tokens differently in
+the two runs, which changes the numerics by itself), greedy: a prompt answered with 3,000 tokens and then a second
+question, against the same prompt answered with 1 token and the same second question. Both resumed 79 tokens from
+the cache, the first through the copy (`HY4_RING_DEBUG=1`: "rings taken back"); the 300-token answers are identical
+byte for byte. With the drafters on, the answers part after about 290 characters at a near tie, both coherent.

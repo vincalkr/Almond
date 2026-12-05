@@ -306,6 +306,7 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
             say("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu\n", ids.size(), pp_ms, keep);
             continue;
         }
+        eng.mark();
         const auto t1 = std::chrono::steady_clock::now();
         int produced = 0;
         std::string finish = "length";
