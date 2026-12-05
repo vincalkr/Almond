@@ -544,3 +544,21 @@ Engram reads from the SSD waiting 2.2-3.4 s (`--engram-place ssd`).
 The same server configuration with `--engram-place ram` (the four Engram tables, 38 GB, read into RAM): prefill ~8.5K
 503 / 552 tok/s, decode code 28.6 / prose 20.6 tok/s, against 490 / 550 and 28.5-29.3 / 20.5-20.6 from the SSD. No
 gain (the tables are mostly in the page cache, and the reads overlap the step), so the configuration keeps `ssd`.
+
+### Why the fork's prefill is twice as fast: where the experts run (2026-12-05, factory settings)
+
+The same 8,192 tokens (`p16k.ids`' first half), one prompt, each engine on its own:
+
+- Strata (2026-12-01, `--gpu 0 --peer 1`, prompt steps of 2,048): 6.59 s. Its experts are spread **per expert**, not
+  per layer: card 0 holds 178 experts of every MoE layer, card 1 216 of every layer, and the rest stay in RAM, where
+  the CPU (AVX-512, 12 threads) computes them. Routes of the prompt: 42.0% on card 0, 40.8% on card 1, 17.2% on the
+  CPU; every layer runs on all three at once, only the activations cross card 1's x2 link, and no expert is copied
+  during the prompt (12 MiB moved in all).
+- Almond (`--exl3-cache --exl3-prefetch`, steps of 1,024): compute 14.7 s. Card 1 holds 12 whole layers, card 0 the
+  other 29 with 143 experts of each and copies the other ~370 into its prefetch buffer every layer and step; in the
+  kernel trace card 0 is busy 7.7 s and card 1 3.5 s of about 15 s, one card at a time.
+
+So the gap is the placement, not single kernels: the fork's three workers share every layer, Almond's cards take
+turns and card 0 streams experts. (rocprofv3 recorded no kernels of the fork's process, only its copies; its own
+counters above are what it reports.) Bringing Almond there means expert parallelism across card 0, card 1 and the
+CPU inside each MoE layer - a new placement for `--exl3-cache`, not done.
