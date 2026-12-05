@@ -39,7 +39,7 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   greedy, prose level).
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one
   card, 192K, q8_0 KV, MTP 3; `-vision` with its encoder); `local/qwen27-q8-local.json` the Q8_0 on two cards, 256K (with `--tp`, tensor parallel, docs/MODELS.md) (`./almond -m qwen27-q8`). Files in `models/qwen38-27b` (docs/MODELS.md, "Qwen3.8-27B").
-- Hy4-flash: `local/hy4-local.json` (`-vision` with its encoder and `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, the experts that
+- Hy4-flash: `local/hy4-local.json` (128K; `local/hy4-256k-local.json` 256K, `./almond -m hy4-256k`; `-vision` with its encoder and `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, the experts that
   do not fit in VRAM read from RAM, the Engram table from the SSD or RAM, `--engram-place auto`); since 2026-12-03
   the EXL3 3.0 bpw pack alone (`models/hy4-exl3-3.0`, `-m DIR`: Almond builds the trunk from it with its linears made
   Q8_0 at load, the routed experts from the pack through `--exl3-cache`, Engram from its rings; KL from Q8_0 0.328

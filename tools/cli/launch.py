@@ -168,6 +168,10 @@ def pick_config(o: dict) -> str:
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
         if m == "inkling" and ink_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
             return twin
+        hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
+            whole(ROOT / "models/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf")
+        if m == "hy4" and hy4_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
+            return twin
         return o["config"]
     vision = (ROOT / "build-vision/build/bin/almond-vision").exists()
     if m == "glm":

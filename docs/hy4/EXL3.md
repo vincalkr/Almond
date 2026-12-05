@@ -587,3 +587,12 @@ Prompt steps of 512 at 256K (`--ubatch 512`, `--reserve-mib 3500,1500`; factory 
 GiB, card 0 30 layers with 177 resident experts each, card 1 11; prefill ~8.5K 361 / 387 tok/s, decode code 31.9 /
 prose 21.3 tok/s (one run each), against 490-550 and 28.5-29.3 / 20.5-20.6 with steps of 1,024. A trade (prompt
 -25%, decode +3-10%), so the configuration keeps 1,024.
+
+### Two profiles: 128K by default, 256K on request (2026-12-05, factory settings)
+
+`local/hy4-local.json` (and `-vision`) now runs at 128K with `--reserve-mib 3500,2000`: the compute buffers there are
+2.1 / 1.9 GiB (4.0 / 3.5 at 256K), so card 0 keeps 177 resident experts a layer instead of 143. Server, prefill ~8.5K
+505 / 564 tok/s, decode code 32.2 / prose 21.8 tok/s, against 490-550 and 28.5-29.3 / 20.5-20.6 at 256K; a 34K prompt
+400 tok/s with the full 1,024-token steps. (`3500` is the lowest reserve measured to work: at `2700` card 0 kept 0.33
+GiB and the prompts failed.) The 256K configuration is `local/hy4-256k-local.json` (`-vision`), model
+`hy4-flash-256k`, `./almond -m hy4-256k`, a router entry of its own.
