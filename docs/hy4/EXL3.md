@@ -562,3 +562,13 @@ So the gap is the placement, not single kernels: the fork's three workers share 
 turns and card 0 streams experts. (rocprofv3 recorded no kernels of the fork's process, only its copies; its own
 counters above are what it reports.) Bringing Almond there means expert parallelism across card 0, card 1 and the
 CPU inside each MoE layer - a new placement for `--exl3-cache`, not done.
+
+Before building that placement, the copies were counted (same trace): during Almond's 8K prompt the host-to-card
+copies take 7.5 s of about 15, as long as card 0's kernels (7.7 s), so card 0's layers are bound by copying their
+non-resident experts in. Splitting experts per expert across the cards does not change how many experts are copied:
+the two cards hold about 10,300 experts either way (card 1's 12 whole layers, or about 190 of every layer), so about
+260-370 a layer still come over PCIe each step; it only lets card 1 compute beside card 0 (card 1 busy 3.5 s). The
+fork copies few because it holds 41.2 GB of experts on the cards against Almond's 27.4 GB: its trunk is 4.7 GB (EXL3
+dense trellis, not Q8_0: Almond's 8 GB image), its context 32K, its reserves 0.5 / 1.7 GB, and it reads prompts in
+steps of 2,048 (half the steps, half the copies). So the per-expert placement was not built; the levers are the
+memory card 0 gives the experts and the step size.
