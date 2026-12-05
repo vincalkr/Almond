@@ -582,3 +582,8 @@ Prompt steps of 2,048 at 256K (`--ubatch 2048`, `--reserve-mib 9500,4000` so the
 factory settings): card 0 takes 34 layers with 81 resident experts each, card 1 7; prefill ~8.5K 502 / 544 tok/s,
 decode code 21.1 / prose 17.5 tok/s, against 490-550 and 28.5-29.3 / 20.5-20.6 with steps of 1,024. Half the steps,
 but the larger buffers leave half the resident experts, so the copies stay; not kept.
+
+Prompt steps of 512 at 256K (`--ubatch 512`, `--reserve-mib 3500,1500`; factory settings): compute buffers 2.1 / 1.8
+GiB, card 0 30 layers with 177 resident experts each, card 1 11; prefill ~8.5K 361 / 387 tok/s, decode code 31.9 /
+prose 21.3 tok/s (one run each), against 490-550 and 28.5-29.3 / 20.5-20.6 with steps of 1,024. A trade (prompt
+-25%, decode +3-10%), so the configuration keeps 1,024.
