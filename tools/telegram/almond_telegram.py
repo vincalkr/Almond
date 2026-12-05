@@ -88,7 +88,7 @@ COMMANDS_NOTE = ("\nThe user's own commands in this chat (typed by the user, not
 
 def md_html(text: str) -> str:
     """The model's Markdown as Telegram's HTML: code blocks, `code`, **bold**, *italic* / _italic_, [links](url),
-    # headings (bold), - bullets (•); the rest escaped.  A table stays as text in a code block."""
+    # headings (bold), - bullets (•); the rest escaped.  A table's rows become bullets (Telegram has no tables)."""
     import html
     import re
     out, pos = [], 0
@@ -109,11 +109,7 @@ def _md_inline(t: str) -> str:
         codes.append("<code>" + html.escape(m.group(1)) + "</code>")
         return f"\x00{len(codes) - 1}\x00"
     t = re.sub(r"`([^`\n]+)`", keep, t)
-    lines = []
-    for line in t.split("\n"):
-        if re.match(r"^\s*\|.*\|\s*$", line):             # a table row: monospaced
-            lines.append("<code>" + html.escape(line) + "</code>")
-            continue
+    def fmt(line):
         line = html.escape(line, quote=False)
         line = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", line)
         line = re.sub(r"^(\s*)[-*]\s+", r"\1• ", line)
@@ -122,7 +118,37 @@ def _md_inline(t: str) -> str:
         line = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", line)
         line = re.sub(r"(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])", r"<i>\1</i>", line)
         line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', line)
-        lines.append(line)
+        return line
+
+    # a table (Telegram has none): its header and |---| rows go, each other row becomes a bullet, the first cell
+    # in bold and the others after it separated by dashes, so it reads on a phone's width
+    row = re.compile(r"^\s*\|.*\|\s*$")
+    sep = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+    src = t.split("\n")
+    lines = []
+    i = 0
+    while i < len(src):
+        line = src[i]
+        if row.match(line):
+            j = i
+            while j < len(src) and row.match(src[j]):
+                j += 1
+            block = src[i:j]
+            if len(block) > 1 and sep.match(block[1]):
+                block = block[2:]                              # the header and its rule
+            for r in block:
+                if sep.match(r):
+                    continue
+                cells = [c.strip() for c in r.strip().strip("|").split("|")]
+                cells = [c for c in cells if c]
+                if not cells:
+                    continue
+                first = re.sub(r"^\*\*(.+)\*\*$", r"\1", cells[0])
+                lines.append("• <b>" + fmt(first) + "</b>" + "".join(" — " + fmt(c) for c in cells[1:]))
+            i = j
+            continue
+        lines.append(fmt(line))
+        i += 1
     t = "\n".join(lines)
     return re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m.group(1))], t)
 
