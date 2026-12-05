@@ -577,3 +577,8 @@ The EXL3 trunk at 256K (`--exl3-dense` added to the 256K server configuration, f
 layers with 162 resident experts each (143 without), card 1 11 whole layers; prefill ~8.5K 382 / 416 tok/s (two
 runs), decode code 21.3 / prose 16.4 tok/s, against 490-550 and 28.5-29.3 / 20.5-20.6 with the Q8_0 trunk. The 19
 more resident experts a layer do not pay for the slower EXL3 linears; not kept.
+
+Prompt steps of 2,048 at 256K (`--ubatch 2048`, `--reserve-mib 9500,4000` so the 7.6 / 7.0 GiB compute buffers fit;
+factory settings): card 0 takes 34 layers with 81 resident experts each, card 1 7; prefill ~8.5K 502 / 544 tok/s,
+decode code 21.1 / prose 17.5 tok/s, against 490-550 and 28.5-29.3 / 20.5-20.6 with steps of 1,024. Half the steps,
+but the larger buffers leave half the resident experts, so the copies stay; not kept.
