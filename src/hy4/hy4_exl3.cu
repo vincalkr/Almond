@@ -595,7 +595,8 @@ __global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
     constexpr int kWarps = 16;
     constexpr int kChunk = 16;
     constexpr int kWords16 = 48; // 16 * 3 uint16 words per K3 tile
-    __shared__ __half2 sh_a[kChunk][16 * ROW_TILES][STG_SLOTS];
+    // STG_SLOTS 12 (the default; HY4_PF_RMTILE=0 the 9 of before): rows 48 bytes apart, so a lane reads its eight pairs as two 16-byte loads
+    alignas(16) __shared__ __half2 sh_a[kChunk][16 * ROW_TILES][STG_SLOTS];
 
     const int lane = int(threadIdx.x) & 31, wave = int(threadIdx.x) >> 5;
     const int lo = lane & 15, hi = lane >> 4;
@@ -664,11 +665,26 @@ __global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
                     for (int rt = 0; rt < ROW_TILES; ++rt) {
                         uint32_t aw[8];
                         const int m = rt * 16 + lo;
+                        if constexpr (STG_SLOTS % 4 == 0) {
+                            const uint4 q0 = *reinterpret_cast<const uint4*>(&sh_a[k + step][m][0]);
+                            const uint4 q1 = *reinterpret_cast<const uint4*>(&sh_a[k + step][m][4]);
+                            aw[0] = q0.x; aw[1] = q0.y; aw[2] = q0.z; aw[3] = q0.w;
+                            aw[4] = q1.x; aw[5] = q1.y; aw[6] = q1.z; aw[7] = q1.w;
+                        } else {
 #pragma unroll
-                        for (int pair = 0; pair < 8; ++pair)
-                            aw[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
+                            for (int pair = 0; pair < 8; ++pair)
+                                aw[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
+                        }
                         const h16_vec a = __builtin_bit_cast(h16_vec, aw);
-                        acc[rt] = wmma_f16(a, b, acc[rt]);
+                        if constexpr (STG_SLOTS % 4 == 0) {
+                            // the matrix op at a higher wave priority (the order of the sums does not change)
+                            __builtin_amdgcn_s_setprio(1);
+                            acc[rt] = wmma_f16(a, b, acc[rt]);
+                            __builtin_amdgcn_s_setprio(0);
+                            __builtin_amdgcn_sched_barrier(0);
+                        } else {
+                            acc[rt] = wmma_f16(a, b, acc[rt]);
+                        }
                     }
                 }
             }
@@ -841,7 +857,18 @@ inline void launch_wmma_moe_batch(
     auto run_proj = [&](int proj, const uint16_t* in_ptr, const int32_t* r_ptr, uint16_t* h_out) {
         pf_gather_h128_f16_kernel<true><<<dim3(unsigned(F / 128), unsigned(max_rows), unsigned(batch_count)), 32, 0, st>>>(
             in_ptr, r_ptr, nullptr, sc.wmma_x, F, groups_dev, proj);
-        if (band8) {
+        static const bool rmtile = [] { const char * e = std::getenv("HY4_PF_RMTILE"); return !(e && *e == '0'); }();
+        if (band8 && rmtile) {
+            if (rt == 1)
+                pf_routed_wmma_k3_kernel<1, true, 12, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else if (rt == 2)
+                pf_routed_wmma_k3_kernel<2, true, 12, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else
+                pf_routed_wmma_k3_kernel<4, true, 12, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+        } else if (band8) {
             if (rt == 1)
                 pf_routed_wmma_k3_kernel<1, true, 9, true><<<wmma_grid, 512, 0, st>>>(
                     sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);

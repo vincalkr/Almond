@@ -596,3 +596,17 @@ prose 21.3 tok/s (one run each), against 490-550 and 28.5-29.3 / 20.5-20.6 with 
 400 tok/s with the full 1,024-token steps. (`3500` is the lowest reserve measured to work: at `2700` card 0 kept 0.33
 GiB and the prompts failed.) The 256K configuration is `local/hy4-256k-local.json` (`-vision`), model
 `hy4-flash-256k`, `./almond -m hy4-256k`, a router entry of its own.
+
+### Two of the fork's rmtile changes in the prompt kernel (2026-12-05, factory settings)
+
+The fork's commit 1904926 ("Optimize Qwen EXL3 RDNA3 prefill", ideas from adelj88/rmtile) changes its
+`routed_wmma_kernel`, which Hy4's prompt path here does not use; two of its ideas apply to Hy4's own
+`pf_routed_wmma_k3_kernel` (`src/hy4/hy4_exl3.cu`): the input tile's rows 12 pairs apart (48 bytes, 16-byte aligned)
+so each lane reads its eight pairs as two 16-byte loads instead of eight, and each WMMA at wave priority 1
+(`s_setprio`) with a `sched_barrier` after it. Neither changes the order of any sum. Not ported: the DPP / permlane
+exchanges in place of the lane shuffles, the Qwen attention and the q8_0 dequant.
+
+`--ppl` 16,384 at 8,192, the 128K configuration's flags, two runs each: ppl 46.5762 in all four runs; compute 26.95 /
+27.01 s before, 26.62 / 26.63 s with them (-1.3%). Server, 128K configuration, prefill ~8.5K, six requests each:
+499.7-567.2 tok/s before, 517.8-573.2 with them, inside the spread. On by default (identical results, measured
+faster); `HY4_PF_RMTILE=0` gives the kernel of before.
