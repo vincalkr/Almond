@@ -501,6 +501,32 @@ class Chat:
         w[0].set()
         return True
 
+    def hear(self, media: dict) -> str | None:
+        """A voice message's transcript (shown in the chat), None when there is none."""
+        if (media.get("file_size") or 0) > 20 * 2**20:
+            self.bot.send(self.id, "over 20 MB, the most a bot can download from Telegram")
+            return None
+        data = self.bot.download(media["file_id"])
+        with tempfile.TemporaryDirectory(prefix="almond-tg-") as d:
+            f = Path(d) / (Path(media.get("file_name") or "voice.ogg").name)
+            f.write_bytes(data)
+            try:
+                text, _ = A.transcribe(self.api, f)
+            except Exception as e:
+                self.bot.send(self.id, f"the audio could not be transcribed: {e} (local/fetch.sh whisper, ./build.sh)")
+                return None
+        if not text.strip():
+            self.bot.send(self.id, "🎤 (no speech heard)", quiet=True)
+            return None
+        self.bot.send(self.id, f"🎤 {text}", quiet=True)
+        return text
+
+    def voice_answer(self, media: dict):
+        """A voice message while a question waits: its transcript is the answer (it would wait behind the question)."""
+        text = self.hear(media)
+        if text and self.waiting:
+            self.answer(text)
+
     def voice(self, media: dict, caption: str):
         """A voice message, an audio file or a round video: transcribed by whisper.cpp (A.transcribe: here on the CPU,
         else the server's /v1/audio/transcriptions), the transcript shown, then a turn with it."""
@@ -890,6 +916,9 @@ class Bridge:
             c.answer(text)                      # a typed answer to ask_user
             return
         media = m.get("voice") or m.get("audio") or m.get("video_note")
+        if media and c.waiting and c.waiting[3]:
+            threading.Thread(target=c.voice_answer, args=(media,), daemon=True).start()   # spoken answer to ask_user
+            return
         if media:
             c.inbox.put(("voice", (media, text)))
         elif m.get("document") and (m["document"].get("mime_type") or "").startswith("audio/"):
