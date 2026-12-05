@@ -572,3 +572,8 @@ fork copies few because it holds 41.2 GB of experts on the cards against Almond'
 dense trellis, not Q8_0: Almond's 8 GB image), its context 32K, its reserves 0.5 / 1.7 GB, and it reads prompts in
 steps of 2,048 (half the steps, half the copies). So the per-expert placement was not built; the levers are the
 memory card 0 gives the experts and the step size.
+
+The EXL3 trunk at 256K (`--exl3-dense` added to the 256K server configuration, factory settings): card 0 takes 30
+layers with 162 resident experts each (143 without), card 1 11 whole layers; prefill ~8.5K 382 / 416 tok/s (two
+runs), decode code 21.3 / prose 16.4 tok/s, against 490-550 and 28.5-29.3 / 20.5-20.6 with the Q8_0 trunk. The 19
+more resident experts a layer do not pay for the slower EXL3 linears; not kept.
