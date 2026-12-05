@@ -75,7 +75,10 @@ TG_NOTE = """
 You are reached through Telegram: the user reads you on the phone. Keep answers short; simple Markdown is shown \
 formatted (bold, italic, `code`, code blocks, lists, links), no tables; the user \
 approves each write, edit and command with buttons. Files the user sends are saved in the working directory \
-(telegram-files/) and their path comes with the message; send_file sends one back to the phone."""
+(telegram-files/) and their path comes with the message; send_file sends one back to the phone.
+Never run anything that asks for a password (sudo, pkexec, su, a polkit or keyring prompt): it waits on the \
+computer's screen, which the user cannot reach from the phone, and the command hangs. When a step needs root, do \
+the rest, then give the user the exact root commands in a code block to run at the computer."""
 
 
 COMMANDS = [("new", "a new conversation"), ("model", "the models, or switch: /model NAME"),
