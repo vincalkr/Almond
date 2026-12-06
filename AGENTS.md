@@ -94,6 +94,9 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `tools/v41/ggml/`) into `third_party/llama.cpp/build-hip`, the engine into `build-hip-fused`, GLM's image encoder
   into `build-vision`. HIP only.
 - Server tests: `.venv/bin/python -m unittest discover -s serve -p "test_*.py" -t .` (no GPU or model needed).
+  Faster, one process per test file (no pytest-xdist in the venv; 644 tests, 35 files, 2026-12-06):
+  `ls serve/test_*.py | xargs -P 16 -I{} sh -c 'f=$(basename {} .py); .venv/bin/python -m unittest serve.$f >/dev/null 2>&1 && echo "OK $f" || echo "FAIL $f"'`
+  (a FAIL file: run `.venv/bin/python -m unittest serve.<file>` alone to read its output).
 - How the engines work and every measured number: `docs/ds4/V41_EXACT_FAST.md`, `docs/ds4/AMD_HIP_NOTES.md`,
   `docs/MODELS.md`, `docs/ENGINE_PLAN.md`, `docs/ENGINE_REVIEW.md`; the state and what is open: `HANDOVER.md`.
 - Reproducibility: **a hy4 run repeats exactly** run to run since 2026-11-22 - the indexer's pool pick sorts instead of
