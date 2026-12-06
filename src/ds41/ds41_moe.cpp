@@ -76,6 +76,7 @@ void ds41_map_count(int64_t layer, int64_t expert, int source) {
 }
 
 bool ds41_expert_map(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_map_mu);   // a layer's counters made meanwhile (the periodic writer's thread)
     std::vector<almond::ExpertMapLayer> ls;
     for (int l = 0; l < kMapLayers; ++l) {
         if (g_map[l].empty()) continue;

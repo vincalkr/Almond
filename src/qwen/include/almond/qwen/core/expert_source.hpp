@@ -1157,7 +1157,8 @@ private:
     std::atomic<uint64_t> stage_fence_waits_{0};      ///< refills that had to wait for a queued copy
     std::atomic<int64_t> ram_reads_{0};
     std::vector<uint32_t> map_n_[3];
-    std::function<bool(int64_t, int64_t)> map_res_;                  ///< ALMOND_EXPERT_MAP: routes per (layer, expert) by source
+    std::function<bool(int64_t, int64_t)> map_res_;
+    std::mutex map_mu_;                               ///< the counters' first allocation against the map's writer                  ///< ALMOND_EXPERT_MAP: routes per (layer, expert) by source
     std::atomic<uint64_t> file_read_bytes_{0};
     // ---- the Linux I/O path (set_io_prefetch)
     bool io_pf_ = false;

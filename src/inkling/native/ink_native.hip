@@ -3116,7 +3116,11 @@ bool image_rows(const std::string & file, const std::vector<std::string> & ikeys
 static bool ink_expert_map(const Model & m, const std::string & path) {
     if (!m.map_cnt) return false;
     std::vector<uint32_t> h((size_t) m.n_phys * m.n_exp);
-    if (hipMemcpy(h.data(), m.map_cnt, h.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    // its own non-blocking stream: a copy on the null stream would wait for (and hold up) the decode's kernels
+    static hipStream_t ms = nullptr;
+    if (!ms && hipStreamCreateWithFlags(&ms, hipStreamNonBlocking) != hipSuccess) return false;
+    if (hipMemcpyAsync(h.data(), m.map_cnt, h.size() * sizeof(uint32_t), hipMemcpyDeviceToHost, ms) != hipSuccess ||
+        hipStreamSynchronize(ms) != hipSuccess) return false;
     std::vector<almond::ExpertMapLayer> ls((size_t) m.n_phys);
     for (int l = 0; l < m.n_phys; ++l) {
         ls[(size_t) l].layer = l;
@@ -3352,7 +3356,8 @@ int serve(Model & m, Runner & run, const std::vector<int> & eos, const Sampling 
         if (drafted > 0) say("INFO dspark drafted=%lld accepted=%lld\n", drafted, accepted);
         const double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         say("DONE %d %zu %.1f %.1f %s 0 0 %zu\n", produced, ids.size(), pp_ms, gen_ms, finish.c_str(), keep);
-        if (const char * mp = std::getenv("ALMOND_EXPERT_MAP")) ink_expert_map(m, mp);   // after the answer
+        if (const char * mp = almond::expert_map_path())   // after the answer, then every 2 s
+            almond::expert_map_live([&m, p = std::string(mp)] { return ink_expert_map(m, p); });
     }
     return 0;
 }

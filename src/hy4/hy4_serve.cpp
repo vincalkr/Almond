@@ -1,5 +1,6 @@
 // src/hy4/hy4_serve.cpp - see hy4_serve.hpp. The lines are those of src/qwen35/qwen35.cpp's serve().
 #include <optional>
+#include "../../include/almond/core/expert_map.hpp"
 #include "hy4_serve.hpp"
 
 #include <algorithm>
@@ -389,7 +390,8 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
                          (double) (accepted + rounds) / (double) rounds, gen_ms / (double) rounds, draft_ms / (double) rounds);
         say("DONE %d %zu %.1f %.1f %s %lld %lld %zu\n", produced, ids.size(), pp_ms, gen_ms, finish.c_str(),
             (long long) accepted, (long long) offered, keep);
-        if (const char * mp = std::getenv("ALMOND_EXPERT_MAP")) eng.expert_map(mp);   // after the answer: off its path
+        if (const char * mp = almond::expert_map_path())   // after the answer, then every 2 s off the decode path
+            almond::expert_map_live([&eng, p = std::string(mp)] { return eng.expert_map(p); });
     }
     return 0;
 }

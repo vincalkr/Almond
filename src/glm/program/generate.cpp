@@ -14,6 +14,7 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
+#include "../../../include/almond/core/expert_map.hpp"
 #include "almond/glm/core/expert_cache.hpp"
 #include "almond/glm/platform/env_alias.hpp"
 #include "almond/glm/core/expert_source.hpp"
@@ -2347,9 +2348,9 @@ static int glm_pack_generate(const Options& o) {
                     (long long) prompt.size(), prompt_ms, decode_ms, finish,
                     (unsigned long long) (model.spec_hits_ - hits0), (unsigned long long) (model.spec_steps_ - spec0),
                     reuse, (unsigned long long) d_hits, (unsigned long long) (d_hits + d_miss));
-        if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) {   // after the answer: off its path
+        if (const char* mp = almond::expert_map_path()) {   // after the answer: off its path
             std::fflush(stdout);
-            model.expert_map(mp);
+            almond::expert_map_live([&model, p = std::string(mp)] { return model.expert_map(p); });
         }
         std::fflush(stdout);
         if (pause_req.load() && std::strcmp(finish, "cancel") == 0) pause_snapshot(prompt, emitted, pause_keep.load());
@@ -2667,9 +2668,9 @@ static int glm_pack_generate(const Options& o) {
                     (unsigned long long) (model.spec_hits_ - g.spec_hits0 + g.mtp_acc),
                     (unsigned long long) (model.spec_steps_ - g.spec_steps0 + g.mtp_drafts), g.reuse,
                     (unsigned long long) d_hits, (unsigned long long) (d_hits + d_miss));
-        if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) {   // after the answer: off its path
+        if (const char* mp = almond::expert_map_path()) {   // after the answer: off its path
             std::fflush(stdout);
-            model.expert_map(mp);
+            almond::expert_map_live([&model, p = std::string(mp)] { return model.expert_map(p); });
         }
         if (mtp_rows && g.mtp_steps > 0)
             std::fprintf(stderr, "glm multi mtp: request %d: %llu of %llu drafts accepted (%.1f%%) in %llu verify steps, "

@@ -4682,8 +4682,7 @@ void FileExpertSource::map_count(int source, int64_t layer, int64_t expert) {
     if (source < 0 || source > 2 || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
     auto& v = map_n_[source];
     if (v.empty()) {   // first use (the source's threads may race here once: a lost count, never a bad index)
-        static std::mutex mu;
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<std::mutex> lk(map_mu_);
         for (auto& w : map_n_)
             if (w.empty()) w.assign((size_t) (n_layers_ * n_expert_), 0);
     }
@@ -4691,6 +4690,7 @@ void FileExpertSource::map_count(int source, int64_t layer, int64_t expert) {
 }
 
 bool FileExpertSource::expert_map(const std::string& path) {
+    std::lock_guard<std::mutex> lk(map_mu_);   // the counters made meanwhile (the periodic writer's thread)
     if (map_n_[0].empty() && map_n_[1].empty() && map_n_[2].empty()) return false;
     std::vector<almond::ExpertMapLayer> ls;
     for (int64_t l = 0; l < n_layers_; ++l) {

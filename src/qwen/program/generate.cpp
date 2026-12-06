@@ -1,3 +1,4 @@
+#include "../../../include/almond/core/expert_map.hpp"
 #include "almond/qwen/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `qwen generate`.
 //
@@ -7797,7 +7798,7 @@ int qwen_main(int argc, char** argv) {
             return 1;
         }
         drive.d.cache = &xcache;
-        if (std::getenv("ALMOND_EXPERT_MAP"))   // the map's "resident": what this cache holds when it is written
+        if (almond::expert_map_path())   // the map's "resident": what this cache holds when it is written
             src.set_map_resident([&xcache](int64_t l, int64_t e) { return xcache.slot_of(l, e) >= 0; });
         drive.d.cache_stream = main_cs;
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
@@ -17401,7 +17402,8 @@ int qwen_main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
-            if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) src.expert_map(mp);   // after the answer
+            if (const char* mp = almond::expert_map_path())   // after the answer, then every 2 s
+                almond::expert_map_live([&src, p = std::string(mp)] { return src.expert_map(p); });
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

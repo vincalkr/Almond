@@ -23,6 +23,7 @@
 // while decoding.
 //
 // Load the real model only through tools/ds4/memguard.sh (RAM cap + the shared GPU lock).
+#include "../../include/almond/core/expert_map.hpp"
 #include "ds41_dense.hpp"
 #include "ds41_moe.hpp"
 #include "ds41_conv_reuse.hpp"
@@ -2329,7 +2330,8 @@ int ds41_main(int argc, char ** argv) {
             std::printf("DONE %d %d %.1f %.1f %s 0 0 %d %lld %lld 0 %lld 0 %d\n", gen, total, prompt_ms, dec_ms, finish, reused,
                         (long long) st.hits, (long long) st.lookups(), (long long) st.file_tier, total - reused);
             std::fflush(stdout);
-            if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) ds41_expert_map(mp);   // after the answer
+            if (const char* mp = almond::expert_map_path())   // after the answer, then every 2 s
+                almond::expert_map_live([p = std::string(mp)] { return ds41_expert_map(p); });
             // after DONE (the client has its answer): this turn's boundary to disk.  The snapshot tensors still hold
             // the prompt's end and the rows before it are final (the decode only wrote positions past it); only the
             // rows a record of this conversation does not have yet are copied, the files are written in the background.
