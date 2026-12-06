@@ -10,6 +10,7 @@
 // initialise the driver - accidental or otherwise.  Compiled with `DS4_MOE_CUDA` it is the full three-tier
 // implementation.  `tools/ds4/cmake/ds4_moe.cmake` builds both.
 #include "ds41_moe.hpp"
+#include "almond/core/expert_map.hpp"
 #include "ds41_transcode.hpp"
 #include "almond/kernels/cpu/expert_layout.hpp"
 
@@ -49,6 +50,47 @@
 #include "almond/prefill/moe_mmq.hpp"
 #endif
 #endif
+
+// ALMOND_EXPERT_MAP: routes per (layer, expert) by where they were served from - this card's VRAM cache, the peer
+// card, the GPU reading pinned RAM over PCIe, a file-tier read staged to the card, the CPU - for ./almond --monitor
+namespace {
+constexpr int kMapLayers = 128, kMapExperts = 1024, kMapSources = 5;
+std::vector<uint32_t> g_map[kMapLayers];
+std::mutex g_map_mu;
+int g_map_ne = 0;
+std::function<bool(int64_t, int64_t)> g_map_res;   // (layer, expert) held in this card's VRAM cache now
+}  // namespace
+
+void ds41_map_resident(std::function<bool(int64_t, int64_t)> f) { g_map_res = std::move(f); }
+
+void ds41_map_experts(int n_expert) { g_map_ne = std::min(n_expert, kMapExperts); }
+
+void ds41_map_count(int64_t layer, int64_t expert, int source) {
+    if (layer < 0 || layer >= kMapLayers || expert < 0 || expert >= kMapExperts) return;
+    auto& v = g_map[layer];
+    if (v.empty()) {
+        std::lock_guard<std::mutex> lk(g_map_mu);
+        if (v.empty()) v.assign((size_t) kMapSources * kMapExperts, 0);
+    }
+    ++v[(size_t) source * kMapExperts + (size_t) expert];
+}
+
+bool ds41_expert_map(const std::string& path) {
+    std::vector<almond::ExpertMapLayer> ls;
+    for (int l = 0; l < kMapLayers; ++l) {
+        if (g_map[l].empty()) continue;
+        almond::ExpertMapLayer L;
+        L.layer = l;
+        if (g_map_res) {
+            L.resident.resize((size_t) g_map_ne);
+            for (int e = 0; e < g_map_ne; ++e) L.resident[(size_t) e] = g_map_res(l, e) ? '1' : '0';
+        }
+        for (int s = 0; s < kMapSources; ++s) L.n.push_back(g_map[l].data() + (size_t) s * kMapExperts);
+        ls.push_back(std::move(L));
+    }
+    return !ls.empty() && g_map_ne > 0 &&
+           almond::write_expert_map(path, "ds41", g_map_ne, {"vram", "peer", "ram", "file", "cpu"}, ls);
+}
 
 namespace cpu = almond::kernels::cpu;
 
@@ -1539,6 +1581,8 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     return false;
 #else
     Gpu& gp = *(im_->gpu = std::unique_ptr<Gpu>(new Gpu()));
+    if (almond::expert_map_on())
+        ds41_map_resident([g = &gp](int64_t l, int64_t e) { return g->cache && g->cache->slot_of(l, e) >= 0; });
     gp.arena.blob = im_->blob;
     gp.arena.n_layers = geom.n_layers;
     gp.arena.n_experts = geom.n_experts;
@@ -3930,6 +3974,7 @@ bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const
     for (int j = 0; j < NE; ++j) {
         const int c = cls[ent_u[j]];
         if (c == HIT) ++st.hits; else if (c == PCIE) ++st.pcie; else ++st.cpu;
+        if (almond::expert_map_on()) ds41_map_count(layer, ue[ent_u[j]], c == HIT ? 0 : c == PCIE ? 2 : 4);
     }
     st.prefetched_useful = npf;
     st.wall_ms = now_ms() - t0;
@@ -4562,6 +4607,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         if (fg_vic[b] >= 0) arena_check_swap(im, layer, ue[fg_u[b]], fg_slot[b]);
     for (int j = 0; j < NE; ++j) {
         const int c = cls[ent_u[j]];
+        if (almond::expert_map_on())
+            ds41_map_count(layer, ue[ent_u[j]], c == HIT ? 0 : c == PEERC ? 1 : c == PCIE ? 2 : c == FILEG ? 3 : 4);
         if (c == PEERC) continue;   // the peer's rows: counted in PeerGpu::rows
         if (c == HIT) ++st.hits; else if (c == PCIE || c == FILEG) ++st.pcie; else ++st.cpu;
     }
@@ -6461,6 +6508,7 @@ bool Ds41FileBlobs::open(std::string& err) {
     }
     auto routed_l = [&](int64_t l) { return !G.experts[(size_t) l].gu_type.empty(); };
     const int64_t NL = (int64_t) layers.size(), NE = G.n_expert, D = G.n_embd, FF = G.n_ff;
+    ds41_map_experts((int) NE);
     g_ = Ds41MoeGeom();
     g_.n_embd = D;
     g_.n_ff = FF;

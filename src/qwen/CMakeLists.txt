@@ -89,6 +89,7 @@ add_library(qwen_engine STATIC core/layer.cpp core/session.cpp core/expert_sourc
   core/dflash2.cpp core/conversation_snapshot.cpp core/conversation_state.cpp core/conversation_memory.cpp
   core/peer_experts.cpp core/arch_defaults.cpp core/nv_defaults.cpp core/vmm.cpp core/conversation_file.cpp)
 target_include_directories(qwen_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(qwen_engine PRIVATE ${CMAKE_SOURCE_DIR}/include)   # almond/core/expert_map.hpp
 target_link_libraries(qwen_engine PUBLIC qwen_core qwen_kernels qwen_kernels_cpu ${_qwen_gpu_runtime_target})
 
 add_library(qwen_prefill STATIC prefill/gemm.cu prefill/kernels.cu prefill/prefill.cpp prefill/wmma_gemm.cu)

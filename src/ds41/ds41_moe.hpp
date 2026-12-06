@@ -51,6 +51,7 @@
 #include <map>
 #include <memory>
 #include <limits>
+#include <functional>
 #include <string>
 #include <utility>
 #include <mutex>
@@ -569,3 +570,10 @@ bool ds41_moe_cpu_expert(const cpu::NativeFmt& f, int64_t n_embd, int64_t n_ff, 
                         const float* x, float* out, cpu::ExpertPool& pool);
 
 }  // namespace almond::v41
+
+/// ALMOND_EXPERT_MAP (almond/core/expert_map.hpp): the experts per layer, a route counted by source (0 VRAM, 1 the peer
+/// card, 2 pinned RAM over PCIe, 3 a file-tier read, 4 the CPU), and the counts so far written to `path`.
+void ds41_map_experts(int n_expert);
+void ds41_map_count(int64_t layer, int64_t expert, int source);
+void ds41_map_resident(std::function<bool(int64_t, int64_t)> held);
+bool ds41_expert_map(const std::string& path);

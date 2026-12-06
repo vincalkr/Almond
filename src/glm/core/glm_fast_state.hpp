@@ -843,6 +843,8 @@ struct Glm5Model::FastState {
     std::atomic<uint64_t> processed{0};  // ... and the service thread has consumed
     // stats (written by the service thread, read by anyone)
     std::atomic<uint64_t> hits{0}, misses{0}, miss_layers{0}, ram_hits{0}, disk_reads{0}, promotions{0};
+    // ALMOND_EXPERT_MAP: routes per key (il * n_expert + e) by source - VRAM, RAM tier, disk, CPU lane (empty without it)
+    std::vector<uint32_t> map_n[4];
     std::atomic<uint64_t> disk_skips{0};   // ALMOND_GLM_DISK_SKIP_W / _FROM: disk-only experts left out
     int disk_skip_from = 8;                // ... at route rank >= this (8: none)
     float disk_skip_w = 0.0f;              // ... or of a smaller weight share than this (0: none)

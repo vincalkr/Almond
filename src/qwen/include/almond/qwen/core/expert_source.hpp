@@ -199,6 +199,11 @@ public:
     /// A blob pointer that stays valid (not recycled) for as long as the source is open: for a copy that runs
     /// asynchronously long after the call (the adaptive tier's swap-ins).  Defaults to `blob`.
     virtual const uint8_t* blob_stable(int64_t layer, int64_t expert) { return blob(layer, expert); }
+    /// ALMOND_EXPERT_MAP: one route of (layer, expert) served from `source` (0 VRAM, 1 RAM, 2 file); the RAM and
+    /// file ones the source counts itself in `blob`, the VRAM hits the expert cache's driver reports here.
+    virtual void map_count(int source, int64_t layer, int64_t expert) { (void) source; (void) layer; (void) expert; }
+    /// ALMOND_EXPERT_MAP: the counts so far to `path` (almond/core/expert_map.hpp); false without them.
+    virtual bool expert_map(const std::string& path) { (void) path; return false; }
     /// The pieces (up to 3) a blob consists of when the source can hand them out where they already are - the GGUF
     /// mapped in place keeps an expert's gate, up and down in three tensors - so the caller can copy each straight to
     /// its destination instead of `blob_stable` assembling a staging copy first.  0: not available for this
@@ -860,6 +865,10 @@ public:
     /// CS-T per-tier counters: blobs served from the RAM copy, and the bytes read from the mapped files (the blobs
     /// `file_reads` counts, plus the prompt path's copies of them).
     int64_t ram_reads() const { return ram_reads_.load(std::memory_order_relaxed); }
+    void map_count(int source, int64_t layer, int64_t expert) override;
+    /// ALMOND_EXPERT_MAP: what tells the map which experts the VRAM cache holds now (none: not written).
+    void set_map_resident(std::function<bool(int64_t, int64_t)> held) { map_res_ = std::move(held); }
+    bool expert_map(const std::string& path) override;
     uint64_t file_read_bytes() const { return file_read_bytes_.load(std::memory_order_relaxed); }
     /// Of those, the bytes `blob` read (decode windows, adaptive swaps; the rest are the prompt path's copies), and
     /// the time spent reading the files, summed over threads.
@@ -1147,6 +1156,8 @@ private:
     void stage_free_events();
     std::atomic<uint64_t> stage_fence_waits_{0};      ///< refills that had to wait for a queued copy
     std::atomic<int64_t> ram_reads_{0};
+    std::vector<uint32_t> map_n_[3];
+    std::function<bool(int64_t, int64_t)> map_res_;                  ///< ALMOND_EXPERT_MAP: routes per (layer, expert) by source
     std::atomic<uint64_t> file_read_bytes_{0};
     // ---- the Linux I/O path (set_io_prefetch)
     bool io_pf_ = false;

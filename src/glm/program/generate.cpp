@@ -2347,6 +2347,10 @@ static int glm_pack_generate(const Options& o) {
                     (long long) prompt.size(), prompt_ms, decode_ms, finish,
                     (unsigned long long) (model.spec_hits_ - hits0), (unsigned long long) (model.spec_steps_ - spec0),
                     reuse, (unsigned long long) d_hits, (unsigned long long) (d_hits + d_miss));
+        if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) {   // after the answer: off its path
+            std::fflush(stdout);
+            model.expert_map(mp);
+        }
         std::fflush(stdout);
         if (pause_req.load() && std::strcmp(finish, "cancel") == 0) pause_snapshot(prompt, emitted, pause_keep.load());
         // this machine's expert usage, for the next start's warm-up (after DONE: the client is not kept waiting)
@@ -2663,6 +2667,10 @@ static int glm_pack_generate(const Options& o) {
                     (unsigned long long) (model.spec_hits_ - g.spec_hits0 + g.mtp_acc),
                     (unsigned long long) (model.spec_steps_ - g.spec_steps0 + g.mtp_drafts), g.reuse,
                     (unsigned long long) d_hits, (unsigned long long) (d_hits + d_miss));
+        if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) {   // after the answer: off its path
+            std::fflush(stdout);
+            model.expert_map(mp);
+        }
         if (mtp_rows && g.mtp_steps > 0)
             std::fprintf(stderr, "glm multi mtp: request %d: %llu of %llu drafts accepted (%.1f%%) in %llu verify steps, "
                                  "%.2f tokens a step\n", g.rid, (unsigned long long) g.mtp_acc,

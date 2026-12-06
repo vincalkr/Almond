@@ -1,4 +1,5 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+#include "almond/core/expert_map.hpp"
 #include "almond/qwen/core/expert_source.hpp"
 #include "almond/qwen/core/expert_nibble.hpp"
 #include "almond/qwen/core/foresight_swap.hpp"
@@ -4644,6 +4645,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         result = resident_blob(index);
         if (result != nullptr) {
             ram_reads_.fetch_add(1, std::memory_order_relaxed);
+            if (almond::expert_map_on()) map_count(1, layer, expert);
             from_files = false;
         } else if (!override_.empty() && override_[index] != nullptr) {
             result = override_[index];
@@ -4670,9 +4672,43 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             }
         }
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (result != nullptr && almond::expert_map_on()) map_count(complement_ready_ ? 2 : 1, layer, expert);
     }
     if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
+}
+
+void FileExpertSource::map_count(int source, int64_t layer, int64_t expert) {
+    if (source < 0 || source > 2 || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
+    auto& v = map_n_[source];
+    if (v.empty()) {   // first use (the source's threads may race here once: a lost count, never a bad index)
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& w : map_n_)
+            if (w.empty()) w.assign((size_t) (n_layers_ * n_expert_), 0);
+    }
+    ++v[(size_t) (layer * n_expert_ + expert)];
+}
+
+bool FileExpertSource::expert_map(const std::string& path) {
+    if (map_n_[0].empty() && map_n_[1].empty() && map_n_[2].empty()) return false;
+    std::vector<almond::ExpertMapLayer> ls;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        almond::ExpertMapLayer L;
+        L.layer = (int) l;
+        if (map_res_) {
+            L.resident.resize((size_t) n_expert_);
+            for (int64_t e = 0; e < n_expert_; ++e) L.resident[(size_t) e] = map_res_(l, e) ? '1' : '0';
+        }
+        bool any = false;
+        for (auto& v : map_n_) {
+            const uint32_t* p = v.empty() ? nullptr : v.data() + (size_t) (l * n_expert_);
+            for (int64_t e = 0; p != nullptr && e < n_expert_ && !any; ++e) any = p[e] != 0;
+            L.n.push_back(p);
+        }
+        if (any) ls.push_back(std::move(L));
+    }
+    return !ls.empty() && almond::write_expert_map(path, "qwen", (int) n_expert_, {"vram", "ram", "file"}, ls);
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
@@ -4791,6 +4827,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
                                     : d.is_hit[(size_t) i] != 0)) {
             if (graph_hits) ++d.cache_hits;
+            if (graph_hits && almond::expert_map_on()) d.src->map_count(0, d.layers, e);   // else expert_hit_run
             // The GPU owns this row and `hit_out` is zeroed, so the CPU's contribution is zero - but
             // `y_miss` is a REUSED pinned buffer, so the row must be written, not merely skipped.
             std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
@@ -5159,6 +5196,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;
+                if (kind[i] == 0 && almond::expert_map_on()) d.src->map_count(0, d.layers, e);
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
@@ -5353,6 +5391,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 slot = cand;
             } else {
                 ++d.cache_hits;
+                if (almond::expert_map_on()) d.src->map_count(0, d.layers, e);
             }
             d.is_hit[(size_t) i] = 1;
             d.h_slot[(size_t) d.n_hits] = slot;

@@ -2729,6 +2729,27 @@ def ordered_gpus(cfg: dict, scores=None) -> list[int]:
     return out
 
 
+_EXPERT_MAP = {"path": None, "mtime": None, "data": None}
+
+
+def read_expert_map(path: str | None) -> dict | None:
+    """ALMOND_EXPERT_MAP: the file the engine writes after each request (per layer and expert, the routes served from
+    VRAM and from RAM, the experts resident now); read again only when it changed."""
+    if not path:
+        return None
+    try:
+        mt = os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+    if _EXPERT_MAP["path"] != path or _EXPERT_MAP["mtime"] != mt:
+        try:
+            data = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return _EXPERT_MAP["data"] if _EXPERT_MAP["path"] == path else None
+        _EXPERT_MAP.update(path=path, mtime=mt, data=data)
+    return _EXPERT_MAP["data"]
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -3568,7 +3589,8 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now,
-                "errors": self.hw_errors.snapshot() if getattr(self, "hw_errors", None) else None}
+                "errors": self.hw_errors.snapshot() if getattr(self, "hw_errors", None) else None,
+                "expert_map": read_expert_map(os.environ.get("ALMOND_EXPERT_MAP"))}
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -6610,6 +6632,9 @@ def main() -> int:
             ap.error("--engine almond needs --config")
         vision = None
         env = child_env(cfg)
+        if env.get("ALMOND_EXPERT_MAP"):    # the engine's expert map (opt-in): one absolute path for it and /metrics
+            env["ALMOND_EXPERT_MAP"] = os.environ["ALMOND_EXPERT_MAP"] = os.path.abspath(
+                os.path.join(cfg.get("cwd") or ".", env["ALMOND_EXPERT_MAP"]))
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())

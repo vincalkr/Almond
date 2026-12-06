@@ -278,8 +278,11 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         const auto & h = eng.history();
         size_t common = 0;
         while (common < h.size() && common < ids.size() && h[common] == ids[common]) ++common;
-        const size_t keep = std::min(common, ids.size() - 1);
-        eng.truncate((int64_t) keep);
+        // truncate() may keep less than asked: a prefix whose ring rows (sliding window, indexer tokens) a longer context
+        // has overwritten is dropped and read again. The prompt goes on from where the engine really is; reading it from
+        // the asked point instead ran the new tokens on an empty cache, the conversation before them lost (2026-12-06).
+        eng.truncate((int64_t) std::min(common, ids.size() - 1));
+        const size_t keep = (size_t) eng.n_past();
         if (keep > 0) say("RESUME %zu\n", keep);
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<float> lg;
@@ -386,6 +389,7 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
                          (double) (accepted + rounds) / (double) rounds, gen_ms / (double) rounds, draft_ms / (double) rounds);
         say("DONE %d %zu %.1f %.1f %s %lld %lld %zu\n", produced, ids.size(), pp_ms, gen_ms, finish.c_str(),
             (long long) accepted, (long long) offered, keep);
+        if (const char * mp = std::getenv("ALMOND_EXPERT_MAP")) eng.expert_map(mp);   // after the answer: off its path
     }
     return 0;
 }

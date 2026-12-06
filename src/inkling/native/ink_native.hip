@@ -12,6 +12,7 @@
 //
 // --score: the token ids of a text (whitespace separated); every token is fed in order, and the mean negative
 // log-likelihood of the second half's next tokens gives a PPL (the same rule as almond-inkling --score).
+#include "../../../include/almond/core/expert_map.hpp"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -536,7 +537,9 @@ __global__ void k_control(float * x, const float * m, const float * f, const flo
 }
 // router: sigmoid, top-k of sigmoid + bias, weights = sigmoids normalised times scale; one block of n_exp threads
 // (a multiple of 32, at most 256). Ties go to the lower index, as a stable sort would.
-__global__ void k_route(const float * logits, const float * bias, int n_exp, int k, float scale, int * ids, float * w) {
+// cnt (ALMOND_EXPERT_MAP, else nullptr): the layer's n_exp route counters, one added per pick
+__global__ void k_route(const float * logits, const float * bias, int n_exp, int k, float scale, int * ids, float * w,
+                        unsigned * cnt) {
     logits += (size_t) blockIdx.x * n_exp; ids += (size_t) blockIdx.x * k; w += (size_t) blockIdx.x * k;
     __shared__ float p[256];
     __shared__ float bv[8];
@@ -571,6 +574,7 @@ __global__ void k_route(const float * logits, const float * bias, int n_exp, int
         for (int j = 0; j < k; ++j) sum += p[pick[j]];
         sum = fmaxf(sum, 1e-20f);
         for (int j = 0; j < k; ++j) { ids[j] = pick[j]; w[j] = p[pick[j]] / sum * scale; }
+        if (cnt) for (int j = 0; j < k; ++j) atomicAdd(&cnt[pick[j]], 1u);
     }
 }
 // experts gate_up: out[j][2*F] = (W[id_j] . x) * scale[id_j]; grid (rows/8, k)
@@ -2008,6 +2012,7 @@ struct Layer {
 };
 
 struct Model {
+    unsigned * map_cnt = nullptr;   // ALMOND_EXPERT_MAP: routes per (physical layer, expert), on the card
     Gguf g;
     int C = 2304, H = 24, Hkv = 8, D = 128, n_phys = 24, n_exp = 128, k_exp = 8, F = 1152, nrel = 16, swa = 1024,
         ext = 1024, block = 6, core0 = 6, core1 = 18, passes = 3, rank = 64, vocab = 200058, vocab_pad = 201024;
@@ -2061,6 +2066,10 @@ struct Model {
         out_res_q = f32("output_res_query.weight");
         head = mat("output.weight");
         L.resize(n_phys);
+        if (almond::expert_map_on()) {   // before any graph is captured: the router writes into it
+            CK(hipMalloc(&map_cnt, (size_t) n_phys * n_exp * sizeof(unsigned)));
+            CK(hipMemset(map_cnt, 0, (size_t) n_phys * n_exp * sizeof(unsigned)));
+        }
         for (int i = 0; i < n_phys; ++i) {
             Layer & l = L[i];
             const std::string b = "blk." + std::to_string(i) + ".";
@@ -2515,7 +2524,8 @@ struct Runner {
         } else {
             mmv(T, {MV{&l.router, t1, rl, 0}});
         }
-        hipLaunchKernelGGL(k_route, dim3(T), dim3(m.n_exp), 0, st, rl, l.probs_b, m.n_exp, m.k_exp, m.wscale, ids, wts);
+        hipLaunchKernelGGL(k_route, dim3(T), dim3(m.n_exp), 0, st, rl, l.probs_b, m.n_exp, m.k_exp, m.wscale, ids, wts,
+                           m.map_cnt ? m.map_cnt + (size_t) ip * m.n_exp : nullptr);
         float * h2 = pool[pool_i++];
         if (T <= MMV_T) {   // one token, or a few (each entry its own expert row reads, as the decode)
             if (l.gu_type == T_NVFP4 && C % 64 == 0)   // 4 rows a wave, each x load used for all four
@@ -3102,6 +3112,21 @@ bool image_rows(const std::string & file, const std::vector<std::string> & ikeys
     }
     return true;
 }
+// ALMOND_EXPERT_MAP: every expert is in card 0's VRAM; the map shows which ones the router picks
+static bool ink_expert_map(const Model & m, const std::string & path) {
+    if (!m.map_cnt) return false;
+    std::vector<uint32_t> h((size_t) m.n_phys * m.n_exp);
+    if (hipMemcpy(h.data(), m.map_cnt, h.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    std::vector<almond::ExpertMapLayer> ls((size_t) m.n_phys);
+    for (int l = 0; l < m.n_phys; ++l) {
+        ls[(size_t) l].layer = l;
+        ls[(size_t) l].card = 0;
+        ls[(size_t) l].resident.assign((size_t) m.n_exp, '1');
+        ls[(size_t) l].n.push_back(h.data() + (size_t) l * m.n_exp);
+    }
+    return almond::write_expert_map(path, "inkling", m.n_exp, {"vram"}, ls);
+}
+
 int serve(Model & m, Runner & run, const std::vector<int> & eos, const Sampling & defaults, int n_draft, float draft_tmax) {
     std::vector<int> hist;                 // the tokens in the cache
     std::deque<Runner::Ckpt> ckpts;        // prompt-end checkpoints, the newest last
@@ -3327,6 +3352,7 @@ int serve(Model & m, Runner & run, const std::vector<int> & eos, const Sampling 
         if (drafted > 0) say("INFO dspark drafted=%lld accepted=%lld\n", drafted, accepted);
         const double gen_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         say("DONE %d %zu %.1f %.1f %s 0 0 %zu\n", produced, ids.size(), pp_ms, gen_ms, finish.c_str(), keep);
+        if (const char * mp = std::getenv("ALMOND_EXPERT_MAP")) ink_expert_map(m, mp);   // after the answer
     }
     return 0;
 }

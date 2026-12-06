@@ -2891,6 +2891,8 @@ const std::vector<int64_t> & Hy4Engine::history() const { return p_->hist; }
 namespace almond::hy4 {
 bool Hy4Engine::has_dfly() const { return p_->dmodel != nullptr; }
 
+bool Hy4Engine::expert_map(const std::string & path) { return p_->exl3 && hy4x::exl3_expert_map(p_->exl3, path); }
+
 bool Hy4Engine::dfly_draft(int64_t token, int n, std::vector<int64_t> & out, std::string & err) {
     Impl & P = *p_;
     out.clear();

@@ -75,6 +75,10 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `models/qwen38-mtp` (`tools/qwen/mtp_fetch.py`, `mtp_pack.py`, `mtp_rt.py`); `local/fetch.sh qwen`. The GSQ-RCO
   IQ3_S configurations (one card) were removed on 2026-11-25 to keep one Qwen3.8-Flash profile; their numbers stay in
   docs/MODELS.md.
+- `./almond --monitor`: the running server's state, hardware, a minute of history, the last requests, the kernel's
+  hardware errors since the start and (opt-in, `ALMOND_EXPERT_MAP` in a configuration's `env`) the map of where each
+  layer's experts were served from (VRAM, the other card, RAM, file, CPU); Textual UI, `--plain` the old text;
+  docs/MONITOR.md.
 - `./almond-bench`: quality benchmarks against the router (MMLU-Pro, GPQA, MATH-500, HumanEval+/MBPP+, IFEval,
   BFCL graded without a judge, Arena-Hard with a judge model, KL divergence from logit dumps), Textual UI;
   `./almond-bench fetch` downloads the missing datasets into `local/bench/data` (`--update` newer revisions; a

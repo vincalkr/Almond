@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <mutex>
 #include <thread>
@@ -1328,7 +1329,12 @@ struct CLayer {
     long swaps = 0;
     struct Exl3Experts * owner = nullptr;
     long hits = 0, misses = 0, pf_misses = 0;
+    // ALMOND_EXPERT_MAP: the routes each expert took from a resident VRAM slot / copied from pinned RAM (empty without
+    // it); read by exl3_expert_map while the card thread adds to them (a count off by one in a snapshot is fine)
+    std::vector<uint32_t> n_vram, n_ram;
 };
+
+static const bool g_expert_map = std::getenv("ALMOND_EXPERT_MAP") != nullptr;
 
 // the card's host thread: one published step at a time
 void card_loop(CCard * C) {
@@ -1351,6 +1357,7 @@ void card_loop(CCard * C) {
             const int e = C->bell->ids[r];
             const uint8_t * rec;
             const int sl = L->slot_of[(size_t) e];
+            if (g_expert_map) (sl >= 0 ? L->n_vram : L->n_ram)[(size_t) e]++;
             if (sl >= 0) { rec = L->slot_ptr[(size_t) sl]; L->hits++; L->slot_used[(size_t) sl] = C->tick; }
             else if (C->adapt && !L->slot_ptr.empty()) {
                 // the expert takes the layer's least recently read slot (not one this step reads): the stream reads
@@ -1526,6 +1533,7 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     for (int e = 0; e < NE; ++e) {
         int f = cnt[(size_t) e], n = cnt[(size_t) e + 1] - f;
         const int slot = L->slot_of[(size_t) e];
+        if (g_expert_map && n > 0) (slot >= 0 ? L->n_vram : L->n_ram)[(size_t) e] += (uint32_t) n;
         while (n > 0) {
             const int take = std::min(n, cap);
             if (sl.empty() || sl.back().rows + take > cap || (pb < 0 && slot < 0 && staged == half)) open_slice(f);
@@ -1801,6 +1809,7 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 C->by_layer[(size_t) L->layer] = L;
                 C->layers.push_back(L->layer);
                 L->slot_of.assign(NE, -1);
+                if (g_expert_map) { L->n_vram.assign(NE, 0); L->n_ram.assign(NE, 0); }
                 std::vector<int> order(NE);
                 for (int e = 0; e < NE; ++e) order[(size_t) e] = e;
                 const int pi = L->layer - first_moe;
@@ -1894,6 +1903,30 @@ int64_t exl3_kv_need(Exl3Experts * x, int64_t rows) {
     }
     (void) hipSetDevice(prev);
     return alive;
+}
+
+bool exl3_expert_map(Exl3Experts * x, const std::string & path) {
+    if (!g_expert_map || x->clayers.empty()) return false;
+    const std::string tmp = path + ".tmp";
+    FILE * f = std::fopen(tmp.c_str(), "w");
+    if (!f) return false;
+    std::fprintf(f, "{\"engine\":\"hy4\",\"time\":%lld,\"experts\":512,\"sources\":[\"vram\",\"ram\"],\"layers\":[",
+                 (long long) std::time(nullptr));
+    bool first = true;
+    for (auto & L : x->clayers) {
+        if (L->n_vram.empty()) continue;
+        std::fprintf(f, "%s{\"layer\":%d,\"card\":%d,\"resident\":\"", first ? "" : ",", L->layer, L->card ? L->card->device : -1);
+        for (int v : L->slot_of) std::fputc(v >= 0 ? '1' : '0', f);
+        std::fputs("\",\"vram\":[", f);
+        for (size_t e = 0; e < L->n_vram.size(); ++e) std::fprintf(f, e ? ",%u" : "%u", L->n_vram[e]);
+        std::fputs("],\"ram\":[", f);
+        for (size_t e = 0; e < L->n_ram.size(); ++e) std::fprintf(f, e ? ",%u" : "%u", L->n_ram[e]);
+        std::fputs("]}", f);
+        first = false;
+    }
+    std::fputs("]}\n", f);
+    const bool ok = std::fclose(f) == 0;
+    return ok && std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 void exl3_cache_stats(Exl3Experts * x) {
@@ -2140,6 +2173,7 @@ uint64_t exl3_layer_bytes(Exl3Experts *, int, int) { return 0; }
 bool exl3_load_cached(Exl3Experts *, const std::vector<std::pair<int, int>> &, int, const std::string &, const std::map<int, size_t> &, bool, std::string & err) { err = "no EXL3"; return false; }
 void * exl3_user_cached(Exl3Experts *, int) { return nullptr; }
 void exl3_cache_stats(Exl3Experts *) {}
+bool exl3_expert_map(Exl3Experts *, const std::string &) { return false; }
 bool exl3_kv_lend(Exl3Experts *, int, void *, size_t, int64_t) { return false; }
 int64_t exl3_kv_need(Exl3Experts *, int64_t) { return 0; }
 ggml_ext_moe_fn exl3_fn() { return nullptr; }

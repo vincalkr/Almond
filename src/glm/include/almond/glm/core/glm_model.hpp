@@ -136,6 +136,9 @@ public:
         double pool_gb = 0, ram_gb = 0;
     };
     FastStats fast_stats() const;
+    /// ALMOND_EXPERT_MAP: every MoE layer's routes per expert by source (VRAM, RAM, disk, CPU) and the experts in VRAM
+    /// now, both parts, to `path` (almond/core/expert_map.hpp); false without the variable or the fast path.
+    bool expert_map(const std::string& path) const;
     /// What a part holds on its GPU, in bytes (generate's VRAM lines, the Monitor's map of a GPU): the device's total
     /// and free memory now, its PCI address (the server finds the GPU NVML numbers by it), the dense weights, the
     /// sequence state (the DSA latent cache, KDA states, indexer keys; kv_ram: KV streaming's pinned copy in RAM), the

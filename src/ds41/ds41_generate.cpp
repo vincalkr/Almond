@@ -2329,6 +2329,7 @@ int ds41_main(int argc, char ** argv) {
             std::printf("DONE %d %d %.1f %.1f %s 0 0 %d %lld %lld 0 %lld 0 %d\n", gen, total, prompt_ms, dec_ms, finish, reused,
                         (long long) st.hits, (long long) st.lookups(), (long long) st.file_tier, total - reused);
             std::fflush(stdout);
+            if (const char* mp = std::getenv("ALMOND_EXPERT_MAP")) ds41_expert_map(mp);   // after the answer
             // after DONE (the client has its answer): this turn's boundary to disk.  The snapshot tensors still hold
             // the prompt's end and the rows before it are final (the decode only wrote positions past it); only the
             // rows a record of this conversation does not have yet are copied, the files are written in the background.

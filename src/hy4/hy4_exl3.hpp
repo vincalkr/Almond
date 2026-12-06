@@ -31,6 +31,10 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                       const std::string & profile, const std::map<int, size_t> & budget, bool prefetch, std::string & err);
 void * exl3_user_cached(Exl3Experts * x, int layer);
 void exl3_cache_stats(Exl3Experts * x);
+/// ALMOND_EXPERT_MAP set: every cached layer's routes per expert since the start, served from a resident VRAM slot or
+/// copied from pinned RAM, and which experts are resident now, as JSON to `path` (written beside it, then renamed);
+/// false without the variable or without a cached layer.
+bool exl3_expert_map(Exl3Experts * x, const std::string & path);
 /// --kv-lend: the tail of a KV cache on `device` (rows of row_bytes) becomes resident expert slots of that card's layers
 /// until the context reaches it; false when the card has no layer that copies experts in.
 bool exl3_kv_lend(Exl3Experts * x, int device, void * base, size_t row_bytes, int64_t rows);

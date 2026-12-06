@@ -87,6 +87,7 @@ add_library(glm_engine STATIC core/layer.cpp core/session.cpp core/expert_source
   core/glm_model.cu core/glm_fast_path.cu core/glm_prefill.cu core/glm_multi.cu core/glm_rows.cu
   core/glm_window.cu core/glm_dflash.cu core/glm_mtp.cu core/glm_mtp_rows.cu)
 target_include_directories(glm_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(glm_engine PRIVATE ${CMAKE_SOURCE_DIR}/include)   # almond/core/expert_map.hpp
 target_link_libraries(glm_engine PUBLIC glm_core glm_kernels glm_kernels_cpu ${_glm_gpu_runtime_target})
 target_compile_definitions(glm_engine PRIVATE ALMOND_HIP_PREFILL_FUSED=1)
 

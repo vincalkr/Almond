@@ -107,6 +107,8 @@ public:
     /// reads the trunk's KV rows and indexer picks of layers 25..41; check them as with draft_chain.
     bool dfly_draft(int64_t token, int n, std::vector<int64_t> & out, std::string & err);
     bool has_dfly() const;
+    /// ALMOND_EXPERT_MAP: the routed experts' sources so far to that file (hy4x::exl3_expert_map); false without it.
+    bool expert_map(const std::string & path);
 
     /// The conversation in the cache to a file (tokens, the caches' used rows, the MTP states) and back; `bytes` is
     /// the file's size. restore() refuses a file of another model geometry or context layout.

@@ -8,7 +8,7 @@ from rich.markup import escape
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Footer, Header, ProgressBar, Sparkline, Static
 
 ERRORS = (OSError, RuntimeError, ValueError, http.client.HTTPException)
@@ -114,7 +114,84 @@ def errors_text(e: dict | None) -> str:
     return "\n".join(lines)
 
 
-SERIES = (("tok_s", "decode tok/s"), ("gpu_util", "GPU %"), ("gpu_pcie_rx_mb", "PCIe MB/s to the GPU"),
+def _sub(a: list, b: list | None) -> list:
+    return [x - y for x, y in zip(a, b)] if b and len(b) == len(a) else list(a)
+
+
+COLORS = {"vram": (40, 200, 90), "peer": (60, 170, 220), "ram": (235, 150, 40), "file": (220, 50, 60),
+          "disk": (220, 50, 60), "cpu": (190, 80, 220)}
+NAMES = {"vram": "VRAM", "peer": "other card's VRAM", "ram": "RAM", "file": "file / SSD", "disk": "disk / SSD",
+         "cpu": "CPU"}
+ON_CARD = ("vram", "peer")
+
+
+def expert_map_text(mp: dict | None, prev: dict | None, width: int) -> Text:
+    """The engine's expert map (ALMOND_EXPERT_MAP): one row per layer, each cell a group of experts in the colour of
+    the source most of its routes were served from, brighter the more it was routed to; `prev` given: only what came
+    since then."""
+    if not mp or not mp.get("layers"):
+        return Text.from_markup(
+            "[dim]no expert map: the engine writes one with ALMOND_EXPERT_MAP set (its config's \"env\", e.g. "
+            "\"ALMOND_EXPERT_MAP\": \"local/expert-map.json\"), after each request (hy4, GLM, Qwen, DeepSeek, Inkling; a dense model - Qwen3.8-27B, SenseNova - has no experts)[/]")
+    import math
+    srcs = mp.get("sources") or ["vram", "ram"]
+    pl = {x["layer"]: x for x in (prev or {}).get("layers") or []}
+    ne = int(mp.get("experts") or 512)
+    group = 1
+    while ne / group > max(16, width - 34):
+        group *= 2
+    rows, peak, tot = [], 1, {k: 0 for k in srcs}
+    for L in mp["layers"]:
+        P = pl.get(L["layer"]) or {}
+        per = {k: _sub(L.get(k) or [0] * ne, P.get(k)) for k in srcs}
+        for k in srcs:
+            tot[k] += sum(per[k])
+        cells = []
+        for i in range(0, ne, group):
+            c = {k: sum(per[k][i:i + group]) for k in srcs}
+            cells.append(c)
+            peak = max(peak, sum(c.values()))
+        rows.append((L, per, cells))
+    out = Text()
+    all_ = sum(tot.values())
+    out.append(f"{'since the last request' if prev else 'since the start'}: {all_:,} routes - "
+               + ", ".join(f"{NAMES.get(k, k)} {100 * tot[k] / max(1, all_):.1f}%" for k in srcs)
+               + f"; a cell = {group} experts\n", style="bold")
+    out.append("layer card resident on-card% ", style="dim")
+    for k in srcs:
+        out.append("█", style="rgb({},{},{})".format(*COLORS.get(k, (200, 200, 200))))
+        out.append(f" {NAMES.get(k, k)}  ", style="dim")
+    out.append("(brighter: routed to more)\n", style="dim")
+    for L, per, cells in rows:
+        on = sum(sum(per[k]) for k in srcs if k in ON_CARD)
+        t = sum(sum(v) for v in per.values())
+        res = L.get("resident") or ""
+        pct = f"{100 * on / t:9.1f}" if t else "        -"
+        card = L.get("card", -1)
+        out.append(f"{L['layer']:>5} {card if card is not None and card >= 0 else '-':>4} "
+                   f"{res.count('1') if res else '-':>8} {pct} ",
+                   style="" if not t or on / t > .9 else "yellow")
+        for c in cells:
+            n = sum(c.values())
+            if not n:
+                out.append("·", style="rgb(70,70,70)")
+                continue
+            k = .25 + .75 * math.log1p(n) / math.log1p(peak)
+            r, g, b = COLORS.get(max(c, key=c.get), (200, 200, 200))
+            out.append("█", style=f"rgb({int(r * k)},{int(g * k)},{int(b * k)})")
+        out.append("\n")
+    hot = []
+    for L, per, _ in rows:
+        off = [sum(per[k][e] for k in srcs if k not in ON_CARD) for e in range(ne)]
+        hot += [(n, L["layer"], e) for e, n in enumerate(off) if n]
+    hot.sort(reverse=True)
+    if hot:
+        out.append("most routed to from off the cards: ", style="bold")
+        out.append(", ".join(f"L{l}/e{e} {n}" for n, l, e in hot[:12]) + "\n")
+    return out
+
+
+SERIES = (("prefill_tok_s_mean", "prefill tok/s"), ("tok_s", "decode tok/s"), ("gpu_util", "GPU %"), ("gpu_pcie_rx_mb", "PCIe MB/s to the GPU"),
           ("disk_read_mb", "disk read MB/s"), ("cpu", "CPU %"))
 
 
@@ -133,13 +210,20 @@ class MonitorApp(App):
     .graph Sparkline { height: 2; }
     #reqs { height: 1fr; border: round $primary-darken-1; }
     #idle { padding: 1 2; }
+    #experts { height: 1fr; border: round $primary-darken-1; display: none; }
+    #experts.on { display: block; }
+    #reqs.off { display: none; }
     """
-    BINDINGS = [Binding("q", "quit", "Quit"), Binding("p", "pause", "Pause"), Binding("r", "refresh_now", "Refresh")]
+    BINDINGS = [Binding("q", "quit", "Quit"), Binding("p", "pause", "Pause"), Binding("r", "refresh_now", "Refresh"),
+                Binding("e", "experts", "Experts / requests"), Binding("c", "since", "Since start / last request")]
 
     def __init__(self, api, sessions_text=None, interval: float = 1.0):
         super().__init__()
         self.api, self.sessions_text, self.interval, self.paused = api, sessions_text, interval, False
         self.last_sessions = 0.0
+        self.map_prev = self.map_cur = None          # the expert map before the last one, and the last one
+        self.map_since_start = True
+        self.last_map = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -161,6 +245,8 @@ class MonitorApp(App):
                       "VRAM exp", "RAM exp", "file exp", "file MB", "secs")
         t.border_title = "requests"
         yield t
+        with VerticalScroll(id="experts"):
+            yield Static("", id="expmap")
         yield Static("", id="sessions", classes="box")
         yield Footer()
 
@@ -169,12 +255,30 @@ class MonitorApp(App):
         self.query_one("#hardware").border_title = "hardware"
         self.query_one("#errors").border_title = "hardware errors since the start"
         self.query_one("#sessions").border_title = "conversation caches on disk"
+        self.query_one("#experts").border_title = "experts: where each layer's routes were served from (e)"
         self.set_interval(self.interval, self.tick)
         self.tick()
 
     def action_pause(self):
         self.paused = not self.paused
         self.sub_title = "paused" if self.paused else ""
+
+    def action_experts(self):
+        on = not self.query_one("#experts").has_class("on")
+        self.query_one("#experts").set_class(on, "on")
+        self.query_one("#reqs").set_class(on, "off")
+        self.draw_map()
+
+    def action_since(self):
+        self.map_since_start = not self.map_since_start
+        self.draw_map()
+
+    def draw_map(self):
+        if not self.query_one("#experts").has_class("on"):
+            return
+        prev = None if self.map_since_start else self.map_prev
+        self.query_one("#expmap", Static).update(
+            expert_map_text(self.map_cur, prev, self.query_one("#experts").size.width or self.size.width))
 
     def action_refresh_now(self):
         self.tick(force=True)
@@ -224,7 +328,7 @@ class MonitorApp(App):
         for key, label in SERIES:
             data = _hist(hist, key)
             self.query_one(f"#s_{key}", Sparkline).data = data
-            now = hw.get(key) if key != "tok_s" else (m.get("live") or {}).get("tok_s")
+            now = (m.get("live") or {}).get(key) if key in ("tok_s", "prefill_tok_s_mean") else hw.get(key)
             self.query_one(f"#l_{key}", Static).update(
                 f"{label} [b]{_f(now, 1)}[/] [dim]max {_f(max(data), 1)}[/]")
         t = self.query_one("#reqs", DataTable)
@@ -233,6 +337,8 @@ class MonitorApp(App):
         for r in m.get("requests") or []:
             hit = "-" if r.get("hit_rate") is None else f"{100 * r['hit_rate']:.0f}%"
             read, pms = r.get("prompt_read"), r.get("prompt_ms")
+            if read is None and r.get("prompt_tokens") is not None:   # an engine that does not say: what was not reused
+                read = r["prompt_tokens"] - (r.get("reused") or 0)
             pf = read / (pms / 1000) if read and pms else None
             off, acc = r.get("drafts_offered"), r.get("drafts_accepted")
             dr = f"{100 * acc / off:.0f}%" if off and acc is not None else "-"
@@ -242,6 +348,13 @@ class MonitorApp(App):
                       _f(r.get("file_mb")), _f(r.get("duration_s"), 1))
         if t.row_count:
             t.move_cursor(row=min(row, t.row_count - 1))
+        mp = m.get("expert_map")
+        sig = lambda x: sum(sum(v) for L in (x or {}).get("layers") or [] for v in L.values() if isinstance(v, list))
+        if mp and sig(mp) != sig(self.map_cur):
+            self.map_prev, self.map_cur = self.map_cur, mp
+        elif not mp:
+            self.map_prev = self.map_cur = None
+        self.draw_map()
         if self.sessions_text and time.time() - self.last_sessions > 10:     # a walk of the disk: not every second
             self.last_sessions = time.time()
             try:

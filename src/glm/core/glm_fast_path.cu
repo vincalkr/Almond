@@ -16,6 +16,7 @@
 // slot while it is overwritten: the device is parked in that layer's wait kernel, the layer's
 // resident experts are excluded, and every other layer's slots are untouched.
 #include "glm_fast_state.hpp"
+#include "almond/core/expert_map.hpp"
 #include "almond/glm/core/expert_cache.hpp"
 #include "almond/glm/core/glm_model.hpp"
 #include "almond/glm/kernels/glm_fast.hpp"
@@ -1001,6 +1002,8 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
     F->lp.assign((size_t) NL, FastState::LayerPool{});
     F->slot_of.assign((size_t) NL * g.n_expert, -1);
+    if (almond::expert_map_on())
+        for (auto& v : F->map_n) v.assign((size_t) NL * g.n_expert, 0);
     if (n_moe > 0) {
         // the scratch slots: a fetched expert that found no spare lands here (8 = one per routed entry)
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
@@ -3498,7 +3501,7 @@ bool Glm5Model::save_usage() {
             u = F->usage;
         }
         const int NE = m->g_.n_expert;
-        for (int il = m->l0_; il < m->lt_; ++il) {
+        for (int il = m->l0_; il < m->l1_; ++il) {
             std::string line = std::to_string(il);
             bool any = false;
             for (int e = 0; e < NE; ++e) {
@@ -4120,6 +4123,28 @@ void Glm5Model::set_read_chunks(int n) {
         if (m->fast_ != nullptr) m->fast_->read_chunks = n > 0 ? std::min(16, n) : 0;
 }
 
+bool Glm5Model::expert_map(const std::string& path) const {
+    std::vector<almond::ExpertMapLayer> ls;
+    int ne = 0;
+    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        const FastState* F = m->fast_;
+        if (F == nullptr || F->map_n[0].empty() || F->lp.empty()) continue;
+        ne = (int) (F->slot_of.size() / F->lp.size());
+        for (int il = m->l0_; il < m->l1_; ++il) {
+            if (!F->L[(size_t) il].moe) continue;
+            almond::ExpertMapLayer L;
+            L.layer = il;
+            L.card = m->dev_;
+            const size_t k0 = (size_t) il * (size_t) ne;
+            L.resident.resize((size_t) ne);
+            for (int e = 0; e < ne; ++e) L.resident[(size_t) e] = F->slot_of[k0 + (size_t) e] >= 0 ? '1' : '0';
+            for (auto& v : F->map_n) L.n.push_back(v.data() + k0);
+            ls.push_back(std::move(L));
+        }
+    }
+    return !ls.empty() && almond::write_expert_map(path, "glm", ne, {"vram", "ram", "disk", "cpu"}, ls);
+}
+
 Glm5Model::FastStats Glm5Model::fast_stats() const {
     FastStats s;
     for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
@@ -4341,6 +4366,8 @@ void Glm5Model::fast_service() {
                 if (++F->usage[(size_t) key] >= (1u << 30))
                     for (auto& u : F->usage) u >>= 1;
                 const bool resident = (((miss | fetch | cpu | skip) >> i) & 1u) == 0;
+                if (!F->map_n[0].empty() && !((skip >> i) & 1u))
+                    ++F->map_n[resident ? 0 : ((fetch >> i) & 1u) ? 1 : ((miss >> i) & 1u) ? 2 : 3][(size_t) key];
                 if (resident) {
                     const int s = F->slot_of[(size_t) key];
                     if (s >= 0) P.tick[(size_t) s] = F->clock;
