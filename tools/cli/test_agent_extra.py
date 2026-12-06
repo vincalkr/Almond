@@ -163,6 +163,28 @@ class DocIndex(unittest.TestCase):
             self.assertEqual(idx.drop(d / "docs"), 1)
             self.assertEqual(idx.roots(), [])
 
+    def test_by_meaning(self):
+        import doc_index as D
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from serve import embed
+        if not embed.available():
+            self.skipTest("EmbeddingGemma 2 is not there (local/fetch.sh embedding)")
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "docs").mkdir()
+            (d / "docs" / "car.md").write_text("The car needs new tyres before the winter.\n")
+            (d / "docs" / "bread.md").write_text("Bread is made of flour, water and yeast.\n")
+            idx = D.Index(d / "i.sqlite")
+            idx.embedder = embed.Embedder(threads=8)
+            try:
+                idx.add(d / "docs")
+                self.assertEqual(idx.missing_vectors(d / "docs"), 0)
+                r = idx.search("gomme dell'automobile per l'inverno", 2)   # no word in common
+                self.assertTrue(r[0]["path"].endswith("car.md"))
+                self.assertEqual(idx.bm25("gomme dell'automobile", 2), [])
+            finally:
+                idx.embedder.stop()
+
     def test_chunks_overlap(self):
         import doc_index as D
         text = "\n".join(f"line {i} " + "x" * 90 for i in range(100))

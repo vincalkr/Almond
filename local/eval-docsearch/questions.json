@@ -1,0 +1,262 @@
+[
+ {
+  "question": "quanto è più veloce Almond rispetto alla PR di llama.cpp nel generare testo con Hy4?",
+  "answers": [
+   {
+    "file": "docs/hy4/GGUF_NOTES.md",
+    "contains": "14.9 tok/s | 10.4 tok/s"
+   }
+  ]
+ },
+ {
+  "question": "perché l'attenzione con la cache quantizzata a 8 bit spreca tempo a convertire K e V in mezza precisione?",
+  "answers": [
+   {
+    "file": "docs/MODELS.md",
+    "contains": "dequantize_block_q8_0_f16"
+   }
+  ]
+ },
+ {
+  "question": "il processo del motore è stato ucciso dal kernel perché ha esaurito la memoria",
+  "answers": [
+   {
+    "file": "docs/hy4/GGUF_NOTES.md",
+    "contains": "anon-rss:86120808kB"
+   }
+  ]
+ },
+ {
+  "question": "cosa ha aggiunto il progetto Strata nelle ultime versioni per la speculazione ad albero?",
+  "answers": [
+   {
+    "file": "docs/ENGINES_WATCH.md",
+    "contains": "Tree-8 CUDA graphs"
+   }
+  ]
+ },
+ {
+  "question": "da quando il motore di Inkling sa leggere le fotografie?",
+  "answers": [
+   {
+    "file": "docs/inkling/ENGINE.md",
+    "contains": "## Step 9, images"
+   }
+  ]
+ },
+ {
+  "question": "quale temperatura consiglia DeepSeek per la sua API nel cloud?",
+  "answers": [
+   {
+    "file": "docs/MODELS.md",
+    "contains": "`deepseek-flash`"
+   }
+  ]
+ },
+ {
+  "question": "un errore faceva girare i livelli sparsi senza il selettore delle posizioni",
+  "answers": [
+   {
+    "file": "docs/hy4/GGUF_NOTES.md",
+    "contains": "**A bug from e4d4d56 to here.**"
+   }
+  ]
+ },
+ {
+  "question": "pagine di memoria piccole invece di quelle grandi per evitare che la scheda video si blocchi",
+  "answers": [
+   {
+    "file": "docs/ENGINES_WATCH.md",
+    "contains": "4 KiB pages, not transparent huge pages"
+   }
+  ]
+ },
+ {
+  "question": "come passano le informazioni da un giro del ciclo al successivo?",
+  "answers": [
+   {
+    "file": "docs/inkling/ENGINE.md",
+    "contains": "Loop messages (passes 1 and 2)"
+   }
+  ]
+ },
+ {
+  "question": "quanto si risparmia prestando la cache degli esperti durante i turni dell'agente?",
+  "answers": [
+   {
+    "file": "docs/SPEED_LEVERS.md",
+    "contains": "reclaimed in 0.22-0.35 s"
+   }
+  ]
+ },
+ {
+  "question": "a cosa serve il file di taratura della libreria per le moltiplicazioni di matrici?",
+  "answers": [
+   {
+    "file": "docs/HIPBLASLT_TUNING.md",
+    "contains": "Its heuristic does not always pick the fastest kernel"
+   }
+  ]
+ },
+ {
+  "question": "sovrapporre le copie degli esperti ai calcoli per rendere più veloce la lettura del prompt",
+  "answers": [
+   {
+    "file": "docs/hy4/SPEED_WORK.md",
+    "contains": "Overlap the offload copies with compute"
+   }
+  ]
+ },
+ {
+  "question": "quale versione quantizzata di Hy4 era consigliata come predefinita e perché?",
+  "answers": [
+   {
+    "file": "docs/hy4/GGUF_NOTES.md",
+    "contains": "Recommendation: keep `local/hy4-local.json` (IQ2_AH)"
+   }
+  ]
+ },
+ {
+  "question": "una revisione del codice del motore fatta senza modificare niente",
+  "answers": [
+   {
+    "file": "docs/ENGINE_REVIEW.md",
+    "contains": "Revisione in sola lettura"
+   }
+  ]
+ },
+ {
+  "question": "dove vengono calcolati gli esperti di DeepSeek: memoria della scheda, seconda scheda o processore?",
+  "answers": [
+   {
+    "file": "docs/ds4/V41_EXACT_FAST.md",
+    "contains": "| card 1's VRAM | `--peer-device 1`"
+   }
+  ]
+ },
+ {
+  "question": "alcune forme in bf16 davano risultati infiniti con la nuova versione della libreria",
+  "answers": [
+   {
+    "file": "docs/HIPBLASLT_TUNING.md",
+    "contains": "finite=false relative_l2=inf"
+   }
+  ]
+ },
+ {
+  "question": "usare i core matriciali per l'attenzione del prompt quando la cache è a 8 bit",
+  "answers": [
+   {
+    "file": "docs/inkling/ENGINE.md",
+    "contains": "## Step 12, the prompt attention on the matrix cores"
+   }
+  ]
+ },
+ {
+  "question": "da dove viene il blocco che predice più token alla volta usato con Hy4?",
+  "answers": [
+   {
+    "file": "docs/hy4/GGUF_NOTES.md",
+    "contains": "publishes it in the Maya repository"
+   },
+   {
+    "file": "docs/hy4/EXL3_NATIVE_PLAN.md",
+    "contains": "Tencent's block from the Maya repository"
+   },
+   {
+    "file": "docs/MODELS.md",
+    "contains": "publishes in the Maya repository"
+   }
+  ]
+ },
+ {
+  "question": "il modello leggeva i numeri una cifra alla volta e sbagliava i comandi",
+  "answers": [
+   {
+    "file": "docs/inkling/NOTES.md",
+    "contains": "every Inkling prompt was split with qwen35's rule"
+   }
+  ]
+ },
+ {
+  "question": "valori di campionamento di Qwen con e senza ragionamento",
+  "answers": [
+   {
+    "file": "docs/MODELS.md",
+    "contains": "| presence penalty | 0 | 1.5 |"
+   }
+  ]
+ },
+ {
+  "question": "una tabella sulla scheda per lanciare gli esperti senza aspettare il processore",
+  "answers": [
+   {
+    "file": "docs/SPEED_LEVERS.md",
+    "contains": "device-side residency table"
+   }
+  ]
+ },
+ {
+  "question": "l'obiettivo di avere un solo motore senza codice di terzi incluso",
+  "answers": [
+   {
+    "file": "docs/ENGINE_PLAN.md",
+    "contains": "one engine of Almond's own, no vendored part"
+   }
+  ]
+ },
+ {
+  "question": "perché il modello che propone le bozze non aiuta a temperatura 1?",
+  "answers": [
+   {
+    "file": "docs/inkling/NOTES.md",
+    "contains": "The cause is the draft sampling, not the rollback"
+   }
+  ]
+ },
+ {
+  "question": "cosa mostra ALMOND_EXPERT_MAP?",
+  "answers": [
+   {
+    "file": "docs/MONITOR.md",
+    "contains": "ALMOND_EXPERT_MAP"
+   }
+  ]
+ },
+ {
+  "question": "a cosa serve GGML_CUDA_FA_Q8_SPLITK?",
+  "answers": [
+   {
+    "file": "docs/MODELS.md",
+    "contains": "GGML_CUDA_FA_Q8_SPLITK"
+   }
+  ]
+ },
+ {
+  "question": "dove si imposta ALMOND_HIPBLASLT_TUNING?",
+  "answers": [
+   {
+    "file": "docs/HIPBLASLT_TUNING.md",
+    "contains": "ALMOND_HIPBLASLT_TUNING"
+   }
+  ]
+ },
+ {
+  "question": "cosa cambia con HY4_PF_RMTILE=0?",
+  "answers": [
+   {
+    "file": "docs/hy4/EXL3.md",
+    "contains": "HY4_PF_RMTILE"
+   }
+  ]
+ },
+ {
+  "question": "a cosa serve `--kv-gpu 1` per Inkling?",
+  "answers": [
+   {
+    "file": "docs/inkling/ENGINE.md",
+    "contains": "--kv-gpu 1"
+   }
+  ]
+ }
+]

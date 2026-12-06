@@ -18,6 +18,8 @@
                                  local/sensenova-local.json, tools/qwen/serve/serve_qwen.py
   ./almond serve --whisper       POST /v1/audio/transcriptions and /translations (whisper.cpp large-v3-turbo on the
                                  CPU, serve/audio.py); with --router for every model; local/fetch.sh whisper
+  ./almond serve --embed         POST /v1/embeddings (EmbeddingGemma 2 on the CPU; serve/embed.py); local/fetch.sh
+                                 embedding
   ./almond serve --tts           POST /v1/audio/speech (Piper, it_IT-paola-medium, on the CPU; serve/speech.py);
                                  local/fetch.sh tts
   ./almond serve --ctx 1m        the context window (tokens, or 128k / 256k / 1m), in a copy of the configuration
@@ -105,6 +107,8 @@ def parse(argv: list) -> tuple:
             o[key[2:]] = val
         elif a == "--router":
             o["router"] = True
+        elif a == "--embed":        # /v1/embeddings (serve/embed.py): EmbeddingGemma 2 on the CPU
+            os.environ["ALMOND_EMBED_MODEL"] = str(ROOT / "models" / "embedding" / "embeddinggemma-2-Q8_0.gguf")
         elif a == "--tts":          # text to speech (serve/speech.py): Piper's Italian voice, on the CPU
             os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
         elif a == "--whisper":      # speech to text (serve/audio.py): the env reaches the router's children too

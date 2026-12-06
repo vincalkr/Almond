@@ -225,11 +225,17 @@ waits, each sent to the same server over 127.0.0.1, and a batch left in progress
   4321 with the tool, it called `fake__add` and answered 5555.
 - `/index DIR` (again: only the files that changed; `/index drop DIR`, `/index` lists them) puts a folder's text
   files and PDFs (pdftotext) in `local/doc-index.sqlite`, and the agent's `search_docs` (`--tools search_docs`) finds
-  the passages that share the most words with a query: BM25 through SQLite's FTS5, no model or GPU
-  (`tools/cli/doc_index.py`). Words, not meanings: accents do not count and a long word also finds the words that
-  start with its first five letters ("perplessità" finds "perplexity"). Checked with Inkling 2 Mini on `docs/`
-  (17 files): asked in Italian for Inkling's prefill at 256K before and after `--pf-wq8`, it searched and answered
-  394.5 -> 542.4 tok/s, and 501 -> 661 through the server, naming docs/inkling/ENGINE.md.
+  the passages nearest a query by meaning: EmbeddingGemma 2 (Q8_0, 310 MB, `local/fetch.sh embedding`) on the CPU
+  through upstream llama.cpp's llama-server, which `serve/embed.py` starts at the first use. Without that model, by
+  words (BM25 through SQLite's FTS5). A folder indexed before the model was there is read again by the next `/index`.
+  `tools/cli/eval_docsearch.py` measures it on 28 Italian questions over `docs/` (mostly English;
+  `local/eval-docsearch/questions.json`, each tied to a phrase of the passage that answers it). On 2026-12-06 (20
+  files, indexed in 82 s with 16 threads) the answer was in the first 5 passages for 17/28 by meaning and 7/28 by
+  words, in the first 10 for 21 and 10. Merging the words' results in (reciprocal rank fusion) gave the same 17 and 21
+  with one first place less, also on the 5 questions that name a flag or a variable, so the search is by meaning
+  alone. EmbeddingGemma 2 was chosen over Qwen3-Embedding-0.6B on an earlier set of 25 of these questions
+  (2026-12-01): 17/25 against 11/25 in the first 5, 7,900 against 3,600 characters a second, 10 against 29 ms a
+  query, although Qwen3's published multilingual MTEB is higher (64.33 against 61.36).
 - `ALMOND_NOTIFY=telegram,desktop` (either): a message on Telegram (the bot of `local/telegram.json`, to its first
   allowed user) or the desktop (`notify-send`) when an agent's background job ends, when an agent's turn took
   `ALMOND_NOTIFY_AFTER` seconds or more (120; its answer's start), and when a server batch ends
@@ -424,6 +430,15 @@ hold the chat model) and its large-v3-turbo model (F16, 1.6 GB, `models/whisper/
 Measured on this machine (16 of 24 CPU threads, 2026-11-29): 11 s of English speech in 2.55 s, 110 s in 10.3 s, 1.9
 GB of RAM while it runs; an Italian sentence from espeak-ng detected as Italian and transcribed word for word, its
 numbers written as digits ("alle 9", "320 grammi").
+
+## Embeddings
+
+`./almond serve --embed` (or `"embed_model"` in a configuration, `--embed-model FILE`; off by default): OpenAI's
+`POST /v1/embeddings` with EmbeddingGemma 2 on the CPU (`serve/embed.py`): 768 numbers a text, normalized;
+`dimensions` 128 / 256 / 512 (its Matryoshka sizes, cut and normalized again); `encoding_format` float or base64;
+`"almond_task": "query"` or `"document"` adds the model's task prefix (`task: search result | query: ...`, `title:
+none | text: ...`), else the texts go as they are. The model runs in upstream llama.cpp's llama-server, started on a
+free 127.0.0.1 port at the first request. `local/fetch.sh embedding` downloads it (310 MB, Apache-2.0).
 
 ## Text to speech
 

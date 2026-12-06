@@ -3349,7 +3349,9 @@ class Chat:
                     say(f"{RED}no folder {d}{RESET}")
                     return True
                 t0 = time.time()
-                say(f"{DIM}indexing {d} ...{RESET}")
+                if idx.embedder is not None and idx.missing_vectors(d):
+                    idx.forget_unvectored(d)        # indexed before the embedding model: read again with it
+                say(f"{DIM}indexing {d} ({'by meaning (EmbeddingGemma 2, CPU) and words' if idx.embedder else 'words only: local/fetch.sh embedding adds the search by meaning'}) ...{RESET}")
                 r = idx.add(d, progress=lambda n: say(f"{DIM}  {n} files read ...{RESET}"))
                 say(f"{DIM}{d}: {r['files']} files in the index ({r['read']} read, {r['unchanged']} unchanged, "
                     f"{r['removed']} gone) in {time.time() - t0:.1f} s{RESET}")

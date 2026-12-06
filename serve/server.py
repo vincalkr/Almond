@@ -67,6 +67,7 @@ from serve.responses import ResponsesError, error_body as responses_error_body  
 from serve import batches as batch_api  # noqa: E402
 from serve import audio as audio_api  # noqa: E402
 from serve import speech as speech_api  # noqa: E402
+from serve import embed as embed_api  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -3034,6 +3035,7 @@ class Service:
         self.batches = None                           # (serve() starts its worker: serve/batches.py)
         self.transcriber = None                       # --whisper-model: /v1/audio/* (serve/audio.py; off when None)
         self.speaker = None                           # --tts-voice: /v1/audio/speech (serve/speech.py; off when None)
+        self.embedder = None                          # --embed-model: /v1/embeddings (serve/embed.py; off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -5271,6 +5273,46 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(data)
 
+        def _embeddings(self, req):
+            """serve/embed.py: OpenAI's /v1/embeddings with EmbeddingGemma 2 on the CPU, when the server has
+            --embed-model.  "dimensions": 128 / 256 / 512 / 768 (its Matryoshka sizes, cut and normalized again);
+            "almond_task": "query" or "document" adds the model's task prefix (else the texts go as they are)."""
+            if svc.embedder is None:
+                return self._json(501, {"error": {"type": "invalid_request_error", "message":
+                                  "embeddings are off (start the server with --embed-model FILE, \"embed_model\" in "
+                                  "the config, or ./almond serve --embed)"}})
+            texts = req.get("input")
+            if isinstance(texts, str):
+                texts = [texts]
+            if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
+                raise ValueError("input: a string or a list of strings (token ids are not supported)")
+            if len(texts) > 2048:
+                raise ValueError("input: at most 2048 texts")
+            dim = req.get("dimensions")
+            if dim is not None and dim not in (128, 256, 512, 768):
+                raise ValueError("dimensions: 128, 256, 512 or 768 (the model's Matryoshka sizes)")
+            if req.get("encoding_format", "float") not in ("float", "base64"):
+                raise ValueError("encoding_format: float or base64")
+            task = req.get("almond_task")
+            if task not in (None, "query", "document"):
+                raise ValueError("almond_task: query or document")
+            try:
+                vecs = (svc.embedder.query(texts) if task == "query" else
+                        svc.embedder.documents(texts) if task == "document" else svc.embedder.raw(texts))
+            except (OSError, RuntimeError) as e:
+                return self._json(503, {"error": {"type": "server_error", "message": f"the embedding model: {e}"}})
+            if dim:
+                vecs = [[x / (math.sqrt(sum(y * y for y in v[:dim])) or 1.0) for x in v[:dim]] for v in vecs]
+            data = []
+            for i, v in enumerate(vecs):
+                emb = v
+                if req.get("encoding_format") == "base64":
+                    emb = base64.b64encode(struct.pack(f"<{len(v)}f", *v)).decode()
+                data.append({"object": "embedding", "index": i, "embedding": emb})
+            n = svc.embedder.last_tokens
+            self._json(200, {"object": "list", "data": data, "model": svc.embedder.model.stem,
+                             "usage": {"prompt_tokens": n, "total_tokens": n}})
+
         def _speech(self, req):
             """serve/speech.py: text to speech with Piper on the CPU, when the server has --tts-voice."""
             if svc.speaker is None:
@@ -5395,6 +5437,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/v1/audio/speech":
                     self._speech(req)
+                    return
+                if path == "/v1/embeddings":
+                    self._embeddings(req)
                     return
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
@@ -6613,6 +6658,10 @@ def main() -> int:
                     help="enable POST /v1/audio/speech with this Piper voice (.onnx; the others in its folder by name), "
                          "run on the CPU (serve/speech.py; also \"tts_voice\" in the config, env ALMOND_TTS_VOICE; "
                          "default: off)")
+    ap.add_argument("--embed-model", default=os.environ.get("ALMOND_EMBED_MODEL") or None, metavar="FILE",
+                    help="enable POST /v1/embeddings with this embedding GGUF (EmbeddingGemma 2), run on the CPU by "
+                         "llama.cpp's llama-server (serve/embed.py; also \"embed_model\" in the config, env "
+                         "ALMOND_EMBED_MODEL; default: off)")
     ap.add_argument("--whisper-cli", default=None, metavar="FILE",
                     help="whisper.cpp's whisper-cli (default third_party/whisper.cpp/build/bin/whisper-cli)")
     ap.add_argument("--describe", action="store_true",
@@ -6820,6 +6869,14 @@ def main() -> int:
         except ValueError as e:
             raise SystemExit(f"[almond] speech to text: {e} (./local/fetch.sh whisper, then ./build.sh)")
         print(f"[almond] speech to text on: {wmodel}, {svc.transcriber.threads} CPU threads", flush=True)
+    emodel = a.embed_model or cfg.get("embed_model")
+    if emodel:
+        try:
+            svc.embedder = embed_api.Embedder(ROOT / emodel if not os.path.isabs(emodel) else emodel)
+        except ValueError as e:
+            raise SystemExit(f"[almond] embeddings: {e} (./local/fetch.sh embedding)")
+        print(f"[almond] embeddings on: {svc.embedder.model.name}, {svc.embedder.threads} CPU threads "
+              "(llama-server starts at the first request)", flush=True)
     tvoice = a.tts_voice or cfg.get("tts_voice")
     if tvoice:
         try:

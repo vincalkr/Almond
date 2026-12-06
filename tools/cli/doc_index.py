@@ -1,18 +1,22 @@
-"""tools/cli/doc_index.py - a local search over your documents for the agent (its search_docs tool, /index in the chat):
-BM25 through SQLite's FTS5, in local/doc-index.sqlite.  No model and no GPU: words, not meanings (a query finds the
-passages that share its words; "auto" does not find "macchina").  Standard library only, plus pdftotext for PDFs
-when it is installed.
+"""tools/cli/doc_index.py - a local search over your documents for the agent (its search_docs tool, /index in the chat),
+in local/doc-index.sqlite: by meaning with EmbeddingGemma 2 on the CPU (serve/embed.py) when its model is in
+models/embedding, else by words (BM25 through SQLite's FTS5).  Standard library and numpy, plus pdftotext for PDFs.
+
+Measured with tools/cli/eval_docsearch.py (28 Italian questions over docs/, 20 mostly English files, 2026-12-06): the
+passage that answers in the first 5 for 17/28 by meaning against 7/28 by BM25; in the first 10, 21 against 10.  Merging
+BM25 in (reciprocal rank fusion) gave the same 17 and 21 and one first place less, also on the 5 questions that name
+a flag or a variable exactly, so the search is by meaning alone.
 
 Each indexed folder's text files (and PDFs) are cut into passages of about CHUNK characters on line ends, with one
-passage of overlap at most OVERLAP characters; a folder indexed again reads only the files that changed.
-Accents do not count (citta finds città), and a word of six letters or more also finds the words that start with its
-first five (an approximation of stemming that works for Italian and English alike: "prenotazioni" finds
-"prenotazione").
+passage of overlap at most OVERLAP characters; a folder indexed again reads only the files that changed.  BM25:
+accents do not count (citta finds città), and a word of six letters or more also finds the words that start with its
+first five ("prenotazioni" finds "prenotazione").
 """
 from __future__ import annotations
 
 import os
 import re
+import struct
 import shutil
 import sqlite3
 import subprocess
@@ -29,6 +33,10 @@ SKIP_EXT = {".gguf", ".bin", ".safetensors", ".pt", ".onnx", ".so", ".o", ".a", 
             ".db", ".iso", ".jsonl"}
 
 
+def _pack(v) -> bytes:
+    return struct.pack(f"<{len(v)}f", *v)
+
+
 class Index:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -38,7 +46,9 @@ class Index:
             CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, root TEXT, mtime REAL, size INTEGER);
             CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(text, path UNINDEXED, line UNINDEXED,
                 tokenize = 'unicode61 remove_diacritics 2');
+            CREATE TABLE IF NOT EXISTS vecs (path TEXT, line INTEGER, vec BLOB, PRIMARY KEY (path, line));
         """)
+        self.embedder, self._matrix = None, None
 
     # ---- building
     @staticmethod
@@ -101,11 +111,17 @@ class Index:
                     continue
                 text = self.read(f)
                 self.db.execute("DELETE FROM chunks WHERE path = ?", (key,))
+                self.db.execute("DELETE FROM vecs WHERE path = ?", (key,))
                 if text is None or not text.strip():
                     self.db.execute("DELETE FROM files WHERE path = ?", (key,))
                     continue
+                parts = list(self.chunks(text))
                 self.db.executemany("INSERT INTO chunks (text, path, line) VALUES (?, ?, ?)",
-                                    [(c, key, ln) for ln, c in self.chunks(text)])
+                                    [(c, key, ln) for ln, c in parts])
+                if self.embedder is not None and parts:
+                    vs = self.embedder.documents([c for _, c in parts])
+                    self.db.executemany("INSERT OR REPLACE INTO vecs VALUES (?, ?, ?)",
+                                        [(key, ln, _pack(v)) for (ln, _), v in zip(parts, vs)])
                 self.db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (key, str(root), st.st_mtime,
                                                                                     st.st_size))
                 added += 1
@@ -114,9 +130,11 @@ class Index:
         gone = [p for p in known if p not in seen]
         for p in gone:
             self.db.execute("DELETE FROM chunks WHERE path = ?", (p,))
+            self.db.execute("DELETE FROM vecs WHERE path = ?", (p,))
             self.db.execute("DELETE FROM files WHERE path = ?", (p,))
         self.db.execute("INSERT OR REPLACE INTO roots VALUES (?, ?)", (str(root), time.time()))
         self.db.commit()
+        self._matrix = None
         n = self.db.execute("SELECT COUNT(*) FROM files WHERE root = ?", (str(root),)).fetchone()[0]
         return {"root": str(root), "read": added, "unchanged": kept, "removed": len(gone), "files": n}
 
@@ -125,10 +143,26 @@ class Index:
         paths = [p for (p,) in self.db.execute("SELECT path FROM files WHERE root = ?", (root,))]
         for p in paths:
             self.db.execute("DELETE FROM chunks WHERE path = ?", (p,))
+            self.db.execute("DELETE FROM vecs WHERE path = ?", (p,))
+        self._matrix = None
         self.db.execute("DELETE FROM files WHERE root = ?", (root,))
         self.db.execute("DELETE FROM roots WHERE root = ?", (root,))
         self.db.commit()
         return len(paths)
+
+    def missing_vectors(self, root: Path) -> int:
+        """Passages of a folder without a vector (indexed before the embedding model was there): /index again."""
+        root = str(root.resolve()).rstrip("/") + "/%"
+        return self.db.execute("SELECT COUNT(*) FROM chunks WHERE path LIKE ? AND NOT EXISTS (SELECT 1 FROM vecs v "
+                               "WHERE v.path = chunks.path AND v.line = chunks.line)", (root,)).fetchone()[0]
+
+    def forget_unvectored(self, root: Path):
+        """Mark a folder's files without vectors as changed, so the next add() reads them again with the model."""
+        root = str(root.resolve())
+        self.db.execute("UPDATE files SET mtime = -1 WHERE root = ? AND EXISTS (SELECT 1 FROM chunks c WHERE "
+                        "c.path = files.path AND NOT EXISTS (SELECT 1 FROM vecs v WHERE v.path = c.path AND "
+                        "v.line = c.line))", (root,))
+        self.db.commit()
 
     def roots(self) -> list[tuple[str, int, float]]:
         return [(r, self.db.execute("SELECT COUNT(*) FROM files WHERE root = ?", (r,)).fetchone()[0], t)
@@ -147,6 +181,37 @@ class Index:
         return " OR ".join(terms)
 
     def search(self, text: str, k: int = 8, under: str | None = None) -> list[dict]:
+        """By meaning when the model and the folder's vectors are there, else BM25."""
+        k = max(1, min(int(k), 30))
+        return (self.dense(text, k, under) if self.embedder is not None else []) or self.bm25(text, k, under)
+
+    def dense(self, text: str, k: int, under: str | None = None) -> list[dict]:
+        import numpy as np
+        if self._matrix is None:
+            rows = self.db.execute("SELECT path, line, vec FROM vecs").fetchall()
+            if not rows:
+                return []
+            self._matrix = ([(p, ln) for p, ln, _ in rows],
+                            np.stack([np.frombuffer(v, dtype=np.float32) for _, _, v in rows]))
+        keys, m = self._matrix
+        q = np.asarray(self.embedder.query([text])[0], dtype=np.float32)
+        if q.shape[0] != m.shape[1]:
+            return []                           # vectors of another model: BM25
+        sims = m @ q
+        prefix = str(Path(under).resolve()).rstrip("/") + "/" if under else None
+        out = []
+        for i in np.argsort(-sims):
+            p, ln = keys[i]
+            if prefix and not p.startswith(prefix):
+                continue
+            t = self.db.execute("SELECT text FROM chunks WHERE path = ? AND line = ?", (p, ln)).fetchone()
+            if t:
+                out.append({"path": p, "line": ln, "text": t[0], "score": float(sims[i])})
+            if len(out) >= k:
+                break
+        return out
+
+    def bm25(self, text: str, k: int = 8, under: str | None = None) -> list[dict]:
         q = self.query(text)
         if not q:
             return []
