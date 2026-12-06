@@ -586,10 +586,8 @@ void load(Model& m) {
 void alloc_slots(Model& m) {
     const Hp& h = m.hp;
     const int ng = (int) m.gpu.size();
-    if (m.o.batch > 1 && ng > 1) {
-        // on a layer split over two cards the batched step gave single wrong tokens now and then (Qwen3.8-27B Q8_0,
-        // 2026-11-30; not with the same engine on one card): off there until that is found
-        std::fprintf(stderr, "qwen35: --batch runs on one card only (not on a layer split or --tp): one request at a time\n");
+    if (m.o.batch > 1 && m.o.tp) {
+        std::fprintf(stderr, "qwen35: --batch is not available with --tp: one request at a time\n");
         m.o.batch = 0;
     }
     if (m.o.batch > 1) {   // each slot's state, on its layer's card; fewer slots when they do not fit
@@ -830,12 +828,14 @@ ggml_tensor* attn_block(Model& m, ggml_context* c, ggml_cgraph* gf, Layer& l, gg
     if (in.nseq > 0) {   // --batch: token i is slot i's; its K/V go to the slot's cells, it attends to them only
         const int N = in.nseq;
         const int64_t sc = l.k_slot->ne[1];
-        ggml_build_forward_expand(gf, ggml_set_rows(c, ggml_reshape_2d(c, l.k_slot, h.kv_dim(), sc * N),
-                                                    ggml_reshape_2d(c, k, h.kv_dim(), n), in.kv_idx));
-        ggml_build_forward_expand(gf, ggml_set_rows(c, ggml_reshape_2d(c, l.v_slot, h.kv_dim(), sc * N),
-                                                    ggml_reshape_2d(c, v, h.kv_dim(), n), in.kv_idx));
-        ggml_tensor* kk = ggml_permute(c, ggml_view_4d(c, l.k_slot, D, h.n_head_kv, n_kv, N, hrow, row, row * sc, 0), 0, 2, 1, 3);
-        ggml_tensor* vv = ggml_permute(c, ggml_view_4d(c, l.v_slot, D, h.n_head_kv, n_kv, N, hrow, row, row * sc, 0), 0, 2, 1, 3);
+        // the attention reads the cache through the set_rows results, so the graph orders it after this step's rows
+        // are written (a view of the cache tensor itself has no edge to them)
+        ggml_tensor* ks = ggml_set_rows(c, ggml_reshape_2d(c, l.k_slot, h.kv_dim(), sc * N), ggml_reshape_2d(c, k, h.kv_dim(), n),
+                                        in.kv_idx);
+        ggml_tensor* vs = ggml_set_rows(c, ggml_reshape_2d(c, l.v_slot, h.kv_dim(), sc * N), ggml_reshape_2d(c, v, h.kv_dim(), n),
+                                        in.kv_idx);
+        ggml_tensor* kk = ggml_permute(c, ggml_view_4d(c, ks, D, h.n_head_kv, n_kv, N, hrow, row, row * sc, 0), 0, 2, 1, 3);
+        ggml_tensor* vv = ggml_permute(c, ggml_view_4d(c, vs, D, h.n_head_kv, n_kv, N, hrow, row, row * sc, 0), 0, 2, 1, 3);
         ggml_tensor* qq = ggml_permute(c, ggml_reshape_4d(c, q, D, h.n_head, 1, N), 0, 2, 1, 3);   // [D, 1, H, N]
         ggml_tensor* o = ggml_flash_attn_ext(c, qq, kk, vv, in.mask, 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
         o = ggml_reshape_2d(c, o, D * h.n_head, n);
@@ -1176,6 +1176,11 @@ Built& batch_graph(Model& m, Graphs& G, int n_kv, bool want_logits) {
     ggml_tensor* hn = rms(c, x, m.out_norm, m.hp.eps);
     head_outputs(c, b.gf, b, ggml_mul_mat(c, m.output, hn), N, want_logits, false);
     G.alloc(4, &b);
+    // On a layer split each card's part of the step is synchronized once it has run (an eval callback that asks
+    // for no node does just that).  Without it the second card now and then read the first card's output before the
+    // copy had landed: single wrong tokens in a slot, Qwen3.8-27B on cards 0 and 1, 2026-11-30.
+    if (m.gpu.size() > 1)
+        ggml_backend_sched_set_eval_callback(b.sched, [](ggml_tensor*, bool, void*) { return false; }, nullptr);
     return b;
 }
 
