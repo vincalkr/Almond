@@ -97,7 +97,7 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
 On a terminal the last line is a status bar: the prompt's reading, the answer's speed, idle the context, the
 conversation's cache hit and reused tokens, the thinking level and the model; what a single request did is in /tokens.
 
-  ./almond --monitor   the same as /stats, refreshed every second (Ctrl+C leaves)
+  ./almond --monitor   the same as /stats, refreshed every second, as a Textual app (q leaves; --plain: text)
 
 Shift+Enter (Alt+Enter where the terminal sends Shift+Enter as Enter) or a line ending in \\ goes on to the next; \"\"\" starts and ends a block of several lines.  Ctrl+C stops the answer and
 returns to the prompt; Ctrl+D (or /quit) leaves.  It speaks Almond's OpenAI API (the router's, ./almond serve --router,
@@ -4428,7 +4428,9 @@ def main() -> int:
     ap.add_argument("--ctx", type=ctx_arg, default=None, metavar="TOKENS",
                     help="the context window of the models this starts (default: each configuration's); a server "
                          "already running keeps its own")
-    ap.add_argument("--monitor", action="store_true", help="what the server's monitor shows, refreshed every second")
+    ap.add_argument("--monitor", action="store_true",
+                    help="what the server's monitor shows, refreshed every second (a Textual app in a terminal)")
+    ap.add_argument("--plain", action="store_true", help="with --monitor: the old text, not the Textual app")
     ap.add_argument("--sessions", action="store_true",
                     help="the engines' conversation caches on disk, per model (local/*-slots, ...: state files named "
                          "by a hash of their prompt, which a server reuses by itself when a conversation comes back; "
@@ -4496,6 +4498,13 @@ def main() -> int:
     if a.monitor:                       # a look, never a start: nothing is loaded for it
         if not api.up():
             raise SystemExit(f"almond: nothing answers at {a.url} (./almond serve --router, or ./almond, starts it)")
+        if TTY and not a.plain:
+            try:
+                import monitor_tui
+            except ImportError:         # no textual in this Python: the text one
+                monitor_tui = None
+            if monitor_tui:
+                return monitor_tui.run(api, sessions_text)
         run_monitor(api)
         return 0
     if not api.up():

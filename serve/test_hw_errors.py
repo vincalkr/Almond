@@ -1,0 +1,50 @@
+import subprocess
+import unittest
+
+from serve import hw_errors as he
+
+
+class Classify(unittest.TestCase):
+    def test_kinds(self):
+        self.assertEqual(he.classify("kernel: amdgpu 0000:03:00.0: amdgpu: ring gfx_0.0.0 timeout, signaled seq=1"), "gpu")
+        self.assertEqual(he.classify("kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!"), "gpu")
+        self.assertEqual(he.classify("kernel: mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5"), "cpu")
+        self.assertEqual(he.classify("kernel: EDAC MC0: 1 CE memory read error on CPU_SrcID#0"), "ram")
+        self.assertEqual(he.classify("kernel: nvme nvme0: I/O 12 QID 3 timeout, aborting"), "disk")
+        self.assertEqual(he.classify("kernel: blk_update_request: I/O error, dev nvme0n1, sector 42"), "disk")
+        self.assertIsNone(he.classify("kernel: audit: type=1107 apparmor=DENIED"))
+        self.assertIsNone(he.classify("kernel: amdgpu 0000:03:00.0: amdgpu: SMU is initialized successfully!"))
+
+
+class Reading(unittest.TestCase):
+    def test_counts_from_the_cursor_on(self):
+        calls, outs = [], ["-- cursor: c0\n",
+                           "x kernel: amdgpu: GPU reset begin!\nx kernel: hello\nx kernel: nvme nvme0: I/O 1 QID 2 timeout\n"
+                           "-- cursor: c1\n"]
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, outs.pop(0), "")
+        e = he.HwErrors(run=run, start=False)
+        e.journal = True
+        e._read()
+        self.assertIn("--after-cursor", calls[-1])
+        self.assertEqual(calls[-1][calls[-1].index("--after-cursor") + 1], "c0")
+        s = e.snapshot()
+        self.assertEqual(s["kernel"], {"gpu": 1, "cpu": 0, "ram": 0, "disk": 1})
+        self.assertEqual([x["kind"] for x in s["last"]], ["gpu", "disk"])
+        self.assertEqual(e.cursor, "c1")
+
+    def test_unreadable_journal_is_none_not_zero(self):
+        def run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 1, "", "No journal files were opened due to insufficient permissions.")
+        e = he.HwErrors(run=run, start=False)
+        e.journal = True
+        e._read()
+        s = e.snapshot()
+        self.assertIsNone(s["kernel"]["gpu"])
+        self.assertIn("insufficient", s["journal_error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
