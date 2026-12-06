@@ -972,3 +972,76 @@ more of them over PCIe (43-49% of the routed experts in the batched runs). Not a
 configuration. The engine also logs `prefill gemm: hipBLASLt version mismatch: file=100401 runtime=100500; using
 hipBLASEx` since ROCm 10.2: `local/hipblaslt/gfx1100-qwen-hipblaslt-100401-local.txt` no longer applies (prompt-read
 speed on 10.2 not measured).
+
+### Qwen3.8-27B with several requests at once (`"parallel"`, `--batch N`, measured 2026-11-30)
+
+The qwen35 engine's request slots (docs/sensenova/NOTES.md, "Parallel requests", how they work). `local/qwen27-local.json`
+(IQ3_S, one card, 192K, q8_0 KV, MTP 3), through the server on port 8199. Four short questions (code, prose, a list, a
+translation), temperature 0, at most 256 tokens each. Thinking was left as the template has it; the answers ran 100-230
+tokens:
+
+| run | per request decode | aggregate |
+|---|---|---|
+| one at a time, MTP 3 | 69.3-80.4 tok/s | 67.8 tok/s |
+| one at a time, `--mtp 0` | 41.9-42.2 tok/s | 39.8 tok/s |
+| `"parallel": 2`, `--batch-ctx 32768` (2.42 GiB), two at a time | 36.4-38.8 tok/s | 62.1 tok/s |
+| `"parallel": 4`, `--batch-ctx 16384` (2.71 GiB), four at once | 28.4-31.4 tok/s | 86.5 tok/s |
+| `"parallel": 4`, two at a time | 29.9-31.4 tok/s | 54.2 tok/s |
+
+With four at once the total is 28% above the queue with MTP. SenseNova gains 62% (106.0 against 65.3 tok/s), because
+the 27B's wider products cost more per added row (42 -> 37 -> 30 tok/s per row for 1, 2 and 4, against 40 -> 35 -> 33).
+Two at a time are 8% below the queue, and on a 4-slot engine 20% below, because the idle slots' rows run too. Time to
+the first token: 0.4-1.2 s at four, since the prompts are read one after another. Not set in the configuration.
+
+Quality against the same request alone with `--mtp 0`: the code and the translation are the same text at 2 and 4 slots.
+The prose leaves it at char 167 or 190 of 710. The list leaves it at char 279 of 811 in every batched run. The solo
+path with MTP leaves it as well (at 167, 190, 279 and 583). These are near-tied tokens decided by the products'
+rounding. DeepSeek, GLM, Hy4 and Inkling's engines have no request slots.
+
+Qwen3.8-27B Q8_0 (`qwen27-q8-local.json`, two cards) runs with `--tp`, where `--batch` is not available. It was tried
+as a layer split instead (no `--tp`, layers 0-29 on card 0, the rest on card 1, 128K, `--batch 4 --batch-ctx 16384`,
+2.71 GiB; at 256K only 2 slots fit). The same four questions gave these rates. In a queue: 32.3 tok/s with `--tp`
+(prompt reads of 3 s), 44.1 tok/s split with MTP 3, 22.9 tok/s split with `--mtp 0`. Two at a time: 33.6 tok/s on a
+2-slot engine. Four at once: 49.4-61.0 tok/s, 18-21 tok/s each. The batched step on the layer split gave a single wrong
+token now and then (`三无邪` in an English sentence, `reads's reverse`), in about one answer in four. This happened
+with HIP graphs off too, and never on one card (20 four-at-once answers on Qwen3.8-27B IQ3_S and SenseNova).
+
+Found and fixed on 2026-12-06. An engine-level test gave the four prompts to 4 slots straight through BGEN lines, which
+repeats exactly on one card. It showed that the two-card runs differed from run to run, only with MTP on (its graphs
+change the timing), only in slots 0-1, and that synchronizing after any one kind of op made them exact. There were two
+faults, and each needed its own fix. With only one of them fixed, runs still went wrong: 2 of 4 runs with the first, 4
+of 4 with the second.
+1. The slot attention read the K/V cache through a view of the cache tensor, which has no graph edge to the `set_rows`
+   that writes this step's row. It now reads through the `set_rows` results.
+2. On a layer split, the second card's part could start before the copy of the first card's output had landed. Each
+   card's part of a step is now synchronized once it has run (a scheduler eval callback that asks for no node).
+
+After both fixes, 12 two-card runs (IQ3_S and Q8_0, slots admitted together or 7 tokens apart) gave exactly the tokens
+of the one-card run (IQ3_S) or of each other (Q8_0), and `--batch` runs on a layer split again. Through the server on
+the Q8_0 split at 128K: one at a time 43.9 tok/s, four at once 49.7-51.7 tok/s in three runs (+14%). The answers were
+the solo text, or left it at a near tie ("if to Thursday" / "if changed to Thursday"). `--tp`, the configuration's
+default, still has no slots.
+
+### Qwen4-35B-A3B with several requests at once (`"parallel"`, measured 2026-12-06)
+
+The `src/qwen` engine (`local/qwen4-local.json`, one card, 256K, int8 KV, MTP, experts in VRAM by profile) already has
+request slots (#465). Tried through the server on port 8199 without images and without saving the expert profile. The
+same four questions, temperature 0, 256 tokens each (all four reach 256 while thinking), two rounds each:
+
+| run | expert cache slots | one at a time | two at once | four at once |
+|---|---|---|---|---|
+| no `parallel` | 8,367 | 93.5 / 104.3 tok/s | - | - |
+| `"parallel": 2` | 5,275 | 86.0 / 94.5 tok/s | 108.7 / 109.7 tok/s (54-58 each) | - |
+| `"parallel": 4` | 2,155 | 63.1 / 67.9 tok/s | - | 96.0 / 97.1 tok/s (24-26 each) |
+
+The slots' state and windows take VRAM from the expert cache. With 2 slots, two requests at once give 5% more than the
+queue with no slots (109.7 against 104.3), but a single request is 9% slower. With 4, everything is slower than the
+queue. Not worth it on this configuration; `qwen4-local.json` stays without `parallel`. The answers differed from the
+first solo run only where a second solo run differs as well ("provide" / "write"): this engine does not repeat exactly
+run to run (AGENTS.md).
+
+The same runs found a fault of the solo path, older than the slots. A conversation checkpoint restores the DeltaNet
+state of a prompt's turn but not the attention K/V. When another prompt had been read since, its rows were still in
+those cells, and the restored request read them: on the Q8_0 split, 1 of 32 sequential answers began by answering another request's
+question. The engine now records what each KV cell holds, and takes a checkpoint only while its cells still hold its
+tokens. The four questions in a fresh engine give the same text as before.
