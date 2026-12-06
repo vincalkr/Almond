@@ -85,7 +85,8 @@ def hardware_text(m: dict) -> str:
                  f"  {_f(hw.get('gpu_power'))} W" + (f" of {_f(hw.get('gpu_power_limit'))}" if hw.get("gpu_power_limit") else ""))
     if hw.get("gpu_pcie_width"):
         lines.append(f"PCIe   Gen{hw.get('gpu_pcie_gen_max') or hw.get('gpu_pcie_gen')} x{hw.get('gpu_pcie_width')}"
-                     f"  {_f(hw.get('gpu_pcie_rx_mb'))} MB/s to the GPU")
+                     f"  {_f(hw.get('gpu_pcie_rx_mb'))} MB/s to the GPU"
+                     + (f" ({hw['pcie_source']})" if hw.get("pcie_source") else ""))
     lines.append(f"CPU    {_f(hw.get('cpu'))}%" + (f" of {st.get('threads')} threads" if st.get("threads") else ""))
     lines.append(f"RAM    {_gb(hw.get('ram_used'))} / {_gb(hw.get('ram_total'))} GB")
     lines.append(f"disk   read {_f(hw.get('disk_read_mb'))} MB/s, write {_f(hw.get('disk_write_mb'), 1)} MB/s")
@@ -329,6 +330,8 @@ class MonitorApp(App):
             data = _hist(hist, key)
             self.query_one(f"#s_{key}", Sparkline).data = data
             now = (m.get("live") or {}).get(key) if key in ("tok_s", "prefill_tok_s_mean") else hw.get(key)
+            if key == "gpu_pcie_rx_mb" and hw.get("pcie_source"):
+                label = f"host -> GPU MB/s ({hw['pcie_source']})"
             self.query_one(f"#l_{key}", Static).update(
                 f"{label} [b]{_f(now, 1)}[/] [dim]max {_f(max(data), 1)}[/]")
         t = self.query_one("#reqs", DataTable)

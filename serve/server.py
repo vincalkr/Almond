@@ -2729,6 +2729,28 @@ def ordered_gpus(cfg: dict, scores=None) -> list[int]:
     return out
 
 
+class H2DRate:
+    """ALMOND_H2D_COUNTER: the engine's host -> card bytes so far (a uint64 at the start of that file) as MB/s between
+    two reads; None without the file (the cards report no PCIe traffic of their own)."""
+
+    def __init__(self, path: str | None):
+        self.path, self.last = path, None
+
+    def __call__(self) -> float | None:
+        if not self.path:
+            return None
+        try:
+            with open(self.path, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+        except OSError:
+            return None
+        now, last = time.monotonic(), self.last
+        self.last = (now, n)
+        if last is None or n < last[1] or now <= last[0]:     # the first read, or an engine started again
+            return 0.0
+        return (n - last[1]) / (now - last[0]) / 1e6
+
+
 _EXPERT_MAP = {"path": None, "mtime": None, "data": None}
 
 
@@ -3446,8 +3468,16 @@ class Service:
             self.hw_errors = HwErrors()
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+            h2d = H2DRate(os.environ.get("ALMOND_H2D_COUNTER"))
+
+            def extra():
+                out = {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+                       "prefill_tok_s_mean": self._prefill_tok_s_mean()}
+                rate = h2d()
+                if rate is not None:            # the engine's own count where the card gives none
+                    out.update(gpu_pcie_rx_mb=round(rate, 1), pcie_source="engine copies")
+                return out
+            self.telemetry = Telemetry(extra=extra,
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -6632,6 +6662,9 @@ def main() -> int:
             ap.error("--engine almond needs --config")
         vision = None
         env = child_env(cfg)
+        if env.get("ALMOND_H2D_COUNTER"):   # the engine's host -> card bytes (src/h2d_count.cpp), read by /metrics
+            env["ALMOND_H2D_COUNTER"] = os.environ["ALMOND_H2D_COUNTER"] = os.path.abspath(
+                os.path.join(cfg.get("cwd") or ".", env["ALMOND_H2D_COUNTER"]))
         if env.get("ALMOND_EXPERT_MAP"):    # the engine's expert map (opt-in): one absolute path for it and /metrics
             env["ALMOND_EXPERT_MAP"] = os.environ["ALMOND_EXPERT_MAP"] = os.path.abspath(
                 os.path.join(cfg.get("cwd") or ".", env["ALMOND_EXPERT_MAP"]))

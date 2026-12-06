@@ -22,6 +22,30 @@ map between "since the start" and "since the last request".
   rate is then the prompt tokens not reused over the prompt time).
 - The engines' conversation caches on disk (read again every 10 s).
 
+## PCIe traffic (ALMOND_H2D_COUNTER)
+
+The RX 7900 XTX reports no PCIe traffic: measured on 2026-12-06 with ROCm 10.2.0, `amd-smi metric --pcie` (amd-smi
+27.2) gives `CURRENT_BANDWIDTH_SENT` / `_RECEIVED` N/A, the kernel has no `pcie_bw` file for it, and its
+`gpu_metrics` (version 1.3) has no bandwidth field. The CPU's Data Fabric counters could see it, but on this machine
+the `amd_df` PMU is not there and `perf_event_paranoid` is 4 (root needed).
+
+So the engine counts its own copies, opt-in: with `ALMOND_H2D_COUNTER` in a configuration's `env`, e.g.
+
+```json
+"env": {"ALMOND_H2D_COUNTER": "local/h2d.counter"}
+```
+
+`almond-engine` defines `hipMemcpy`, `hipMemcpyAsync` and `hipMemcpy2DAsync` itself (`src/h2d_count.cpp`): every
+engine in it and the statically linked ggml call these, which add the bytes of each host -> device copy to a uint64
+in that file and call HIP's own. The server reads it every second and puts the rate in the PCIe graph, labelled
+"engine copies". Checked with a test program: 3 copies of 1 MiB (hipMemcpy, hipMemcpyAsync, hipMemcpy2DAsync) counted
+3,145,728 bytes, a device -> host copy not counted.
+
+Not counted: copies of kind `hipMemcpyDefault`, copies replayed inside a captured HIP graph (counted once, when
+captured), the card reading pinned host memory itself (zero-copy: DeepSeek's "RAM over PCIe" experts), card-to-card
+copies, and the Inkling engine (its own executable; its experts are all in VRAM). Without the variable each copy call
+checks one pointer more. Not measured yet on decode speed.
+
 ## Hardware errors
 
 `serve/hw_errors.py`, started with the server's telemetry: a thread reads the kernel's journal (`journalctl -k`, from a

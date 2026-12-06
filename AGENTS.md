@@ -77,7 +77,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   docs/MODELS.md.
 - `./almond --monitor`: the running server's state, hardware, a minute of history, the last requests, the kernel's
   hardware errors since the start and (opt-in, `ALMOND_EXPERT_MAP` in a configuration's `env`) the map of where each
-  layer's experts were served from (VRAM, the other card, RAM, file, CPU); Textual UI, `--plain` the old text;
+  layer's experts were served from (VRAM, the other card, RAM, file, CPU) and (`ALMOND_H2D_COUNTER`) the host -> card
+  bytes the engine copies, as the cards report no PCIe traffic; Textual UI, `--plain` the old text;
   docs/MONITOR.md.
 - `./almond-bench`: quality benchmarks against the router (MMLU-Pro, GPQA, MATH-500, HumanEval+/MBPP+, IFEval,
   BFCL graded without a judge, Arena-Hard with a judge model, KL divergence from logit dumps), Textual UI;
