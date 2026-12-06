@@ -50,7 +50,7 @@ HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen4 qwen4-mtp qwen4-vision qwen4-ngram-q8 qwen4-q8 qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision
-       inkling inkling-q8 inkling-dspark inkling-vision whisper tts)
+       inkling inkling-q8 inkling-dspark inkling-vision whisper tts embedding)
 desc() {
     case $1 in
         deepseek)            echo "DeepSeek-V4.1-Flash-1017, GSQ-RCO IQ2_XXS pack + Engram IQ4_NL (ISTA-DASLab)   ~249 GB";;
@@ -79,6 +79,7 @@ desc() {
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
         inkling-vision)      echo "Inkling 2 Mini image encoder (mmproj F32, Unsloth)                               1.3 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
+        embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 (Google, ggml-org), on the CPU           0.3 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + Italian voice paola medium   0.3 GB";;
     esac
 }
@@ -110,6 +111,7 @@ files() {   # the files that make the item present
         inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
         inkling-vision)      echo "$INK/mmproj-F32.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
+        embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
     esac
 }
@@ -254,6 +256,10 @@ with open(sys.argv[1], "wb") as f:
                                  cmake -S "$W" -B "$W/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
                                        -DWHISPER_BUILD_TESTS=OFF >/dev/null
                                  cmake --build "$W/build" -j"$(nproc)" --target whisper-cli; };;
+        embedding)           get ggml-org/embeddinggemma-2-GGUF embeddinggemma-2-Q8_0.gguf "$M/embedding/embeddinggemma-2-Q8_0.gguf"
+                             # served by upstream llama.cpp's llama-server (build-inkling/llama.cpp, ./build.sh)
+                             [ -x "$R/build-inkling/llama.cpp/build/bin/llama-server" ] ||
+                                 echo "embedding: build-inkling/llama.cpp/build/bin/llama-server is missing: ./build.sh";;
         tts)                 for f in it_IT-paola-medium.onnx it_IT-paola-medium.onnx.json MODEL_CARD; do
                                  get rhasspy/piper-voices "it/it_IT/paola/medium/$f" "$M/piper/$f"; done
                              # piper-tts is GPL-3.0: its own environment, run as a program (serve/speech.py)
