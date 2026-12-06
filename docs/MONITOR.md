@@ -22,6 +22,21 @@ map between "since the start" and "since the last request".
   rate is then the prompt tokens not reused over the prompt time).
 - The engines' conversation caches on disk (read again every 10 s).
 
+## Switches in the configurations
+
+Both engine-side features are switched in each model's configuration (`local/*-local*.json`), in its `"env"`:
+
+| variable | on | off |
+|---|---|---|
+| `ALMOND_EXPERT_MAP` | a file path, e.g. `"local/expert-map-glm.json"` | `""` or `"0"`, or the line removed |
+| `ALMOND_H2D_COUNTER` | a file path, e.g. `"local/h2d-glm.counter"` | `""` or `"0"`, or the line removed |
+
+Since 2026-12-06 every configuration has both on: the expert map in every MoE one (DeepSeek, GLM, hy4, Inkling,
+Qwen3.8-Flash, Qwen4; the dense ones have no experts), the host -> card counter in all of them, each to its own file
+(`local/expert-map-<config>.json`, `local/h2d-<config>.counter`, ignored by git). The server reads the switch at its
+start: a change takes effect when the model's server starts again. Off, an engine runs as before these features
+(one check of a flag fixed at start).
+
 ## PCIe traffic (ALMOND_H2D_COUNTER)
 
 The RX 7900 XTX reports no PCIe traffic: measured on 2026-12-06 with ROCm 10.2.0, `amd-smi metric --pcie` (amd-smi
@@ -73,7 +88,9 @@ Opt-in: with `ALMOND_EXPERT_MAP` set in a configuration's `env`, e.g.
 
 the engine counts every routed expert by where it was served from, per layer and expert, and after each request (after
 its DONE line) writes the counts and the experts its VRAM cache holds to that file
-(`include/almond/core/expert_map.hpp`; written beside it and renamed). The server reads it into `/metrics` when it
+(`include/almond/core/expert_map.hpp`; written beside it and renamed); from the first answer on, a thread of its own
+writes it again every `ALMOND_EXPERT_MAP_EVERY` seconds (default 2, 0: only after answers), so the map follows a
+long generation (Inkling copies its counters from the card on a non-blocking stream of its own). The server reads it into `/metrics` when it
 changes; the monitor draws it under `e`: one row per layer, each cell a group of experts in the colour of the source
 most of its routes came from, brighter the more it was routed to, the share served from a card's VRAM, and the experts
 most routed to from off the cards.

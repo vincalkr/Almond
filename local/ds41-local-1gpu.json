@@ -63,7 +63,8 @@
     "ALMOND_SERVE_BATCH_KEEP": "1024",
     "ALMOND_HC_HEAD": "1",
     "ALMOND_ROUTER_FUSE": "1",
-    "ALMOND_EXPERT_MAP": "local/expert-map-ds41-1gpu.json"
+    "ALMOND_EXPERT_MAP": "local/expert-map-ds41-1gpu.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-ds41-1gpu.counter"
   },
   "cwd": ".",
   "tokenizer": "models/rco-iq2xxs/tokenizer",

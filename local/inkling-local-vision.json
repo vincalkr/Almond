@@ -38,6 +38,7 @@
     "max_tokens": 4096
   },
   "env": {
-    "ALMOND_EXPERT_MAP": "local/expert-map-inkling-vision.json"
+    "ALMOND_EXPERT_MAP": "local/expert-map-inkling-vision.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-inkling-vision.counter"
   }
 }

@@ -52,6 +52,7 @@
     "ALMOND_MMVF_ROWS": "1",
     "GGML_CUDA_GRAPH_RECAPTURE_MAX": "16",
     "GGML_CUDA_GRAPH_CAPTURE_MAX": "128",
-    "ALMOND_EXPERT_MAP": "local/expert-map-hy4-256k.json"
+    "ALMOND_EXPERT_MAP": "local/expert-map-hy4-256k.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-hy4-256k.counter"
   }
 }

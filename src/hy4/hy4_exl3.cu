@@ -7,6 +7,7 @@
 //   - more (a prompt step): grouped by expert, each expert's rows through exl3_moe_group_wmma (the matrix cores;
 //     exl3_moe_group_gemm when it declines), each group's rows weighted and added into their tokens.
 // Every route's FFN is the pack's own arithmetic; only the order of the weighted sum differs from the GGUF path.
+#include "almond/core/expert_map.hpp"
 #include "hy4_exl3.hpp"
 
 #if defined(ALMOND_HY4_EXL3)
@@ -1334,7 +1335,7 @@ struct CLayer {
     std::vector<uint32_t> n_vram, n_ram;
 };
 
-static const bool g_expert_map = std::getenv("ALMOND_EXPERT_MAP") != nullptr;
+static const bool g_expert_map = almond::expert_map_path() != nullptr;
 
 // the card's host thread: one published step at a time
 void card_loop(CCard * C) {

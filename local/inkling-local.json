@@ -27,6 +27,7 @@
   "loop_guard": true,
   "fit_max_tokens": true,
   "env": {
-    "ALMOND_EXPERT_MAP": "local/expert-map-inkling.json"
+    "ALMOND_EXPERT_MAP": "local/expert-map-inkling.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-inkling.counter"
   }
 }

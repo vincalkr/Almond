@@ -6711,9 +6711,15 @@ def main() -> int:
             ap.error("--engine almond needs --config")
         vision = None
         env = child_env(cfg)
+        if env.get("ALMOND_H2D_COUNTER") in ("", "0"):     # the configuration's switch: "" or "0" off
+            env.pop("ALMOND_H2D_COUNTER", None)
+            os.environ.pop("ALMOND_H2D_COUNTER", None)
         if env.get("ALMOND_H2D_COUNTER"):   # the engine's host -> card bytes (src/h2d_count.cpp), read by /metrics
             env["ALMOND_H2D_COUNTER"] = os.environ["ALMOND_H2D_COUNTER"] = os.path.abspath(
                 os.path.join(cfg.get("cwd") or ".", env["ALMOND_H2D_COUNTER"]))
+        if env.get("ALMOND_EXPERT_MAP") in ("", "0"):     # the configuration's switch: "" or "0" off
+            env.pop("ALMOND_EXPERT_MAP", None)
+            os.environ.pop("ALMOND_EXPERT_MAP", None)
         if env.get("ALMOND_EXPERT_MAP"):    # the engine's expert map (opt-in): one absolute path for it and /metrics
             env["ALMOND_EXPERT_MAP"] = os.environ["ALMOND_EXPERT_MAP"] = os.path.abspath(
                 os.path.join(cfg.get("cwd") or ".", env["ALMOND_EXPERT_MAP"]))

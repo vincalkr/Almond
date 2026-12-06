@@ -32,7 +32,8 @@
     "ALMOND_PF_GEMM": "1",
     "ALMOND_PF_SWITCH_MIN_T": "4096",
     "ALMOND_HIP_WMMA": "1",
-    "ALMOND_EXPERT_MAP": "local/expert-map-qwen4.json"
+    "ALMOND_EXPERT_MAP": "local/expert-map-qwen4.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-qwen4.counter"
   },
   "cwd": ".",
   "tokenizer": "models/qwen4-35b-pack/tokenizer",

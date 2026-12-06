@@ -20,7 +20,8 @@
     "auto"
   ],
   "env": {
-    "GGML_CUDA_FA_Q8_SPLITK": "1"
+    "GGML_CUDA_FA_Q8_SPLITK": "1",
+    "ALMOND_H2D_COUNTER": "local/h2d-sensenova.counter"
   },
   "cwd": ".",
   "tokenizer": "models/sensenova-loop-9b/tokenizer",

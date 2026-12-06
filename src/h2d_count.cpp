@@ -20,7 +20,7 @@ namespace {
 
 std::atomic<uint64_t>* open_counter() {
     const char* path = std::getenv("ALMOND_H2D_COUNTER");
-    if (path == nullptr || *path == 0) return nullptr;
+    if (path == nullptr || *path == 0 || (path[0] == '0' && path[1] == 0)) return nullptr;   // "" / "0": off
     const int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return nullptr;
     void* p = MAP_FAILED;

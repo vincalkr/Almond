@@ -88,7 +88,9 @@ if [ -d models/inkling2-mini ] || [ -n "${INKLING:-}" ]; then
         -pthread -o build-inkling/almond-inkling
     echo "=== done: build-inkling/almond-inkling"
     # almond-inkling-native: Almond's own Inkling engine (src/inkling/native, docs/inkling/ENGINE.md), HIP only
-    "$CXX_HIP" -O2 -std=c++17 --offload-arch="$GFX" src/inkling/native/ink_native.hip -o build-inkling/almond-inkling-native
+    # (with src/h2d_count.cpp: ALMOND_H2D_COUNTER, the host -> card bytes it copies, for the monitor)
+    "$CXX_HIP" -O2 -std=c++17 --offload-arch="$GFX" src/inkling/native/ink_native.hip -x hip src/h2d_count.cpp -ldl \
+        -o build-inkling/almond-inkling-native
     echo "=== done: build-inkling/almond-inkling-native"
     # almond-vision against this llama.cpp's mtmd (its inkling2v projector), on the GPU in memory the engine lends it:
     # images for local/inkling-local-vision.json

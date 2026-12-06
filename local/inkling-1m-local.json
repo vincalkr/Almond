@@ -34,6 +34,7 @@
   "fit_max_tokens": true,
   "gpu_order": "as_given",
   "env": {
-    "ALMOND_EXPERT_MAP": "local/expert-map-inkling-1m.json"
+    "ALMOND_EXPERT_MAP": "local/expert-map-inkling-1m.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-inkling-1m.counter"
   }
 }
