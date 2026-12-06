@@ -2735,21 +2735,28 @@ class H2DRate:
     two reads; None without the file (the cards report no PCIe traffic of their own)."""
 
     def __init__(self, path: str | None):
-        self.path, self.last = path, None
+        self.path, self.last, self.per_card = path, None, []
 
     def __call__(self) -> float | None:
+        """All cards' MB/s; per_card then holds each HIP device's (file slots 1..8, src/h2d_count.cpp)."""
         if not self.path:
             return None
         try:
             with open(self.path, "rb") as f:
-                n = int.from_bytes(f.read(8), "little")
+                raw = f.read(8 * 9)
         except OSError:
             return None
+        ns = [int.from_bytes(raw[i:i + 8], "little") for i in range(0, len(raw) - 7, 8)] or [0]
         now, last = time.monotonic(), self.last
-        self.last = (now, n)
-        if last is None or n < last[1] or now <= last[0]:     # the first read, or an engine started again
+        self.last = (now, ns)
+        if last is None or ns[0] < last[1][0] or now <= last[0]:     # the first read, or an engine started again
+            self.per_card = []
             return 0.0
-        return (n - last[1]) / (now - last[0]) / 1e6
+        dt = now - last[0]
+        rates = [(a - b) / dt / 1e6 for a, b in zip(ns, last[1])]
+        used = [i for i, n in enumerate(ns[1:]) if n]
+        self.per_card = rates[1:1 + max(used) + 1] if used else []
+        return rates[0]
 
 
 _EXPERT_MAP = {"path": None, "mtime": None, "data": None}
@@ -2771,6 +2778,13 @@ def read_expert_map(path: str | None) -> dict | None:
             return _EXPERT_MAP["data"] if _EXPERT_MAP["path"] == path else None
         _EXPERT_MAP.update(path=path, mtime=mt, data=data)
     return _EXPERT_MAP["data"]
+
+
+def expert_map_totals(mp: dict | None) -> dict | None:
+    """The expert map's routes summed over layers and experts, per source."""
+    if not mp or not mp.get("layers"):
+        return None
+    return {k: sum(sum(L.get(k) or []) for L in mp["layers"]) for k in mp.get("sources") or ["vram", "ram"]}
 
 
 def child_env(cfg: dict) -> dict:
@@ -3477,7 +3491,8 @@ class Service:
                        "prefill_tok_s_mean": self._prefill_tok_s_mean()}
                 rate = h2d()
                 if rate is not None:            # the engine's own count where the card gives none
-                    out.update(gpu_pcie_rx_mb=round(rate, 1), pcie_source="engine copies")
+                    out.update(gpu_pcie_rx_mb=round(rate, 1), pcie_source="engine copies",
+                               gpu_h2d_mb=[round(x, 1) for x in h2d.per_card])
                 return out
             self.telemetry = Telemetry(extra=extra,
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
@@ -3623,6 +3638,24 @@ class Service:
                 tel["static"], "history": tel["history"], "time": now,
                 "errors": self.hw_errors.snapshot() if getattr(self, "hw_errors", None) else None,
                 "expert_map": read_expert_map(os.environ.get("ALMOND_EXPERT_MAP"))}
+
+    def _fill_from_map(self, entry: dict):
+        """A finished request's VRAM / RAM / file expert routes: the expert map's totals now less the ones at the
+        previous request's end (the map counts since the engine started; a smaller total: the engine started again)."""
+        tot = expert_map_totals(read_expert_map(os.environ.get("ALMOND_EXPERT_MAP")))
+        if tot is None:
+            return
+        prev = getattr(self, "_map_prev", None)
+        if prev is None or sum(tot.values()) < sum(prev.values()):
+            prev = {k: 0 for k in tot}
+        self._map_prev = tot
+        d = {k: v - prev.get(k, 0) for k, v in tot.items()}
+        on = d.get("vram", 0) + d.get("peer", 0)
+        n = sum(d.values())
+        with self.status_lock:
+            entry.update(vram_hits=on, lookups=n, ram_blobs=d.get("ram", 0) + d.get("cpu", 0),
+                         file_blobs=d.get("file", 0) + d.get("disk", 0),
+                         hit_rate=round(on / n, 3) if n else None)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -4375,6 +4408,10 @@ class Service:
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
+                            if os.environ.get("ALMOND_EXPERT_MAP") and last.get("hits") is None:
+                                # an engine whose DONE line has no expert tiers (hy4, Inkling): this request's routes
+                                # from the expert map it writes right after DONE
+                                threading.Timer(0.5, self._fill_from_map, (self.history[-1],)).start()
                             t = self.totals
                             t["requests"] += 1
                             t["prompt_tokens"] += seen

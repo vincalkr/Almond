@@ -15,7 +15,9 @@ ERRORS = (OSError, RuntimeError, ValueError, http.client.HTTPException)
 
 
 def _f(x, nd=0):
-    return "-" if x is None else f"{x:,.{nd}f}"
+    if x is None:
+        return "-"
+    return f"{x:.{0 if abs(x) >= 1000 else nd}f}"   # 7303 not 7303.4, no thousands comma: "." is only ever a decimal point
 
 
 def _gb(b):
@@ -57,7 +59,7 @@ def context_used(m: dict) -> tuple[int, int]:
 def engine_text(m: dict) -> str:
     eng, cc = m.get("engine") or {}, m.get("conversation_cache") or {}
     lines = [f"experts   {_f(eng.get('expert_slots'))} in VRAM ({(eng.get('expert_cache_mib') or 0) / 1024:.1f} GiB)"
-             if eng.get("expert_slots") is not None else "experts   - (dense, or not reported)"]
+             if eng.get("expert_slots") is not None else "experts   - (not reported by this engine)"]
     if eng.get("spec"):
         lines.append(f"drafts    up to {max(0, (eng.get('mtp_max') or eng.get('spec')) - 1)} per step")
     lines.append(f"images    {'on' if eng.get('images') else 'off'}")
@@ -78,9 +80,11 @@ def engine_text(m: dict) -> str:
 def hardware_text(m: dict) -> str:
     hw, st = m.get("hardware") or {}, m.get("hardware_static") or {}
     lines = []
-    for g in hw.get("gpus") or []:
+    h2d = hw.get("gpu_h2d_mb") or []
+    for i, g in enumerate(hw.get("gpus") or []):
         lines.append(f"GPU {g.get('index')}  {_f(g.get('util')):>3}%  VRAM {_gb(g.get('mem_used')):>5} GB  "
-                     f"{_f(g.get('temp')):>3} °C" + (f"  {_f(g.get('power')):>3} W" if g.get("power") is not None else ""))
+                     f"{_f(g.get('temp')):>3} °C" + (f"  {_f(g.get('power')):>3} W" if g.get("power") is not None else "")
+                     + (f"  H2D {_f(h2d[i], 1):>5} MB/s" if i < len(h2d) else ""))
     lines.append(f"GPUs   {_f(hw.get('gpu_util'))}%  VRAM {_gb(hw.get('gpu_mem_used'))} / {_gb(hw.get('gpu_mem_total'))} GB"
                  f"  {_f(hw.get('gpu_power'))} W" + (f" of {_f(hw.get('gpu_power_limit'))}" if hw.get("gpu_power_limit") else ""))
     if hw.get("gpu_pcie_width"):
@@ -155,7 +159,7 @@ def expert_map_text(mp: dict | None, prev: dict | None, width: int) -> Text:
         rows.append((L, per, cells))
     out = Text()
     all_ = sum(tot.values())
-    out.append(f"{'since the last request' if prev else 'since the start'}: {all_:,} routes - "
+    out.append(f"{'since the last request' if prev else 'since the start'}: {all_} routes - "
                + ", ".join(f"{NAMES.get(k, k)} {100 * tot[k] / max(1, all_):.1f}%" for k in srcs)
                + f"; a cell = {group} experts\n", style="bold")
     out.append("layer card resident on-card% ", style="dim")
@@ -331,7 +335,13 @@ class MonitorApp(App):
             self.query_one(f"#s_{key}", Sparkline).data = data
             now = (m.get("live") or {}).get(key) if key in ("tok_s", "prefill_tok_s_mean") else hw.get(key)
             if key == "gpu_pcie_rx_mb" and hw.get("pcie_source"):
-                label = f"host -> GPU MB/s ({hw['pcie_source']})"
+                label = "H2D MB/s"         # the engine's own count (pcie_source); short, or "max" is cut off
+                per = hw.get("gpu_h2d_mb") or []
+                if len(per) > 1:           # each card's share after the total
+                    now = hw.get(key)
+                    self.query_one(f"#l_{key}", Static).update(
+                        f"{label} [b]{_f(now, 1)}[/] [dim]" + " ".join(f"{j}:{_f(x, 0)}" for j, x in enumerate(per)) + "[/]")
+                    continue
             self.query_one(f"#l_{key}", Static).update(
                 f"{label} [b]{_f(now, 1)}[/] [dim]max {_f(max(data), 1)}[/]")
         t = self.query_one("#reqs", DataTable)

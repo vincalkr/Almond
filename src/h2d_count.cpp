@@ -6,6 +6,8 @@
 // which add the bytes of a host -> device copy to a uint64 in a shared file and call HIP's own (dlsym RTLD_NEXT).
 // The server reads the file every second.  Not counted: copies of kind hipMemcpyDefault, and the card reading pinned
 // host memory itself (zero-copy, no copy call).  Without the variable each call only checks one pointer.
+// The file: uint64 [0] all cards, [1 + d] HIP device d (the device current on the calling thread, which is the
+// copy's card in these engines; kMaxDev of them).
 #include <hip/hip_runtime_api.h>
 
 #include <atomic>
@@ -34,9 +36,15 @@ std::atomic<uint64_t>* counter() {
     return c;
 }
 
+constexpr int kMaxDev = 8;
+
 inline void add(hipMemcpyKind kind, size_t n) {
     if (kind != hipMemcpyHostToDevice) return;
-    if (std::atomic<uint64_t>* c = counter()) c->fetch_add(n, std::memory_order_relaxed);
+    if (std::atomic<uint64_t>* c = counter()) {
+        c[0].fetch_add(n, std::memory_order_relaxed);
+        int d = -1;
+        if (hipGetDevice(&d) == hipSuccess && d >= 0 && d < kMaxDev) c[1 + d].fetch_add(n, std::memory_order_relaxed);
+    }
 }
 
 template <class F>
