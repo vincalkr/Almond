@@ -158,3 +158,5 @@ local/inkling-measure/
 /third_party/whisper.cpp/
 /third_party/piper-venv/
 build-exl3-probe/
+local/expert-map-*.json
+local/expert-map-*.json.tmp

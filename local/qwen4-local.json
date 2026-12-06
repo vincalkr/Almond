@@ -31,7 +31,8 @@
     "ALMOND_HIPBLASLT_TUNING": "local/hipblaslt/gfx1100-qwen4-hipblaslt-100500-local.txt",
     "ALMOND_PF_GEMM": "1",
     "ALMOND_PF_SWITCH_MIN_T": "4096",
-    "ALMOND_HIP_WMMA": "1"
+    "ALMOND_HIP_WMMA": "1",
+    "ALMOND_EXPERT_MAP": "local/expert-map-qwen4.json"
   },
   "cwd": ".",
   "tokenizer": "models/qwen4-35b-pack/tokenizer",

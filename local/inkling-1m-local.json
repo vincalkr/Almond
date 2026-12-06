@@ -32,5 +32,8 @@
   },
   "loop_guard": true,
   "fit_max_tokens": true,
-  "gpu_order": "as_given"
+  "gpu_order": "as_given",
+  "env": {
+    "ALMOND_EXPERT_MAP": "local/expert-map-inkling-1m.json"
+  }
 }

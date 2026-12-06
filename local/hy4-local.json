@@ -51,6 +51,7 @@
   "env": {
     "ALMOND_MMVF_ROWS": "1",
     "GGML_CUDA_GRAPH_RECAPTURE_MAX": "16",
-    "GGML_CUDA_GRAPH_CAPTURE_MAX": "128"
+    "GGML_CUDA_GRAPH_CAPTURE_MAX": "128",
+    "ALMOND_EXPERT_MAP": "local/expert-map-hy4.json"
   }
 }
