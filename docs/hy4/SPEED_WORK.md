@@ -516,7 +516,7 @@ moves nothing was measured at 107 GB/s and "passed".  The lesson is the general 
 the fastest copy there is, and a speed number without a content check is not a measurement.
 
 **Closed**: the copies are not where the decode round's time can be won.  What is left in that direction is moving
-fewer bytes (the expert placement of `docs/hy4/VRAM_SIZING.md`) or overlapping them, not copying them differently.
+fewer bytes (a better expert placement) or overlapping them, not copying them differently.
 
 What the bench costs to run, since that cost fell on someone else: with `mapped` it pins seven times the size it
 copies - one buffer per arm plus four windows - and pinned pages are not reclaimable.  At 16:24 on 2026-11-22, with

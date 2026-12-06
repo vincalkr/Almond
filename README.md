@@ -1,88 +1,85 @@
 <h1 align="center">Almond - MoE and dense models on RX 7900 XTX</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash-Next, Hy4-flash and Inkling 2 Mini on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one or two cards</b><br>
+<p align="center"><b>DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash and Inkling 2 Mini on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B and SenseNova-Loop-9B on one card</b><br>
 Linux - ROCm/HIP - MIT</p>
 
-A C++/HIP inference engine for large MoE models and dense ones (one executable, `build-hip-fused/almond-engine`), an OpenAI- and
-Anthropic-compatible server, a router that serves every model at one address, and a terminal chat with an agent mode.
+A C++/HIP inference engine for large MoE models and dense ones, an OpenAI- and Anthropic-compatible server, a router
+that serves every model at one address, and a terminal chat with an agent mode (also on Telegram). One executable,
+`build-hip-fused/almond-engine`, runs DeepSeek, GLM, the Qwen models, SenseNova and Hy4; Inkling runs on Almond's own
+engine `build-inkling/almond-inkling-native`.
 
 - **DeepSeek-V4.1-Flash-1017** as the [ISTA-DASLab GSQ-RCO pack](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF)
-  (IQ2_XXS/IQ2_XS/IQ1_M experts, four shards, 138.2 GB), read through the geometry overlay `DS41_META` because its
-  GGUF carries llama.cpp metadata instead of this engine's `deepseek41.*` keys. Every expert the model routes to is
-  computed (no route bias), wherever it is: card 0's VRAM, the second card, an 80 GiB pinned RAM arena, or the NVMe.
+  (IQ2_XXS/IQ2_XS/IQ1_M experts, four shards, 138.2 GB), read through the geometry overlay `DS41_META` (`src/ds41`).
+  Every expert the model routes to is computed (no route bias), wherever it is: card 0's VRAM, the second card, an
+  80 GiB pinned RAM arena, or the NVMe.
 - **GLM-5.3-Flash** as the GSQ-RCO 3.5bit pack (137 GB) with its MTP draft block (`src/glm`).
 - **Qwen3.8-Flash-Next** as [Unsloth's UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)
-  (four shards, 105 GB) on two cards with at most 56 GiB of experts in RAM, with its MTP draft block from the BF16
+  (four shards, 111 GB) on two cards with at most 56 GiB of experts in RAM, with its MTP draft block from the BF16
   checkpoint (`src/qwen`).
+- **Qwen4-35B-A3B** as Unsloth's UD-Q4_K_XL (36.2 GB) on card 0, the same path compiled for its shape
+  (`build-qwen4`), with its MTP block (docs/qwen4/PLAN.md).
 - **Qwen3.8-27B** (dense) as the [ISTA-DASLab GSQ-RCO IQ3_S GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF)
-  (11.28 GiB, its MTP block in the same file) on ggml graphs (`src/qwen35`), with images on its encoder; or
+  (11.28 GiB, its MTP block in the same file) on ggml graphs (`src/qwen35`); or
   [Unsloth's Q8_0](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) on two cards (`qwen27-q8`).
-- **Hy4-flash** as [AngelSlim's IQ2-AH GGUF](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (two shards, 135 GB:
-  experts IQ2_XXS, the Engram table FP8) on ggml graphs over both cards (`src/hy4`, `./almond serve --model hy4`):
-  about 21 tok/s with its MTP block, the experts that do not fit in VRAM run from RAM and the Engram table is
-  read from the SSD
-  (docs/hy4/GGUF_NOTES.md).
+- **SenseNova-Loop-9B** (dense, looped) as sensenova's Q8_0 on the same path (`src/qwen35`), with MTP and its DFlash2
+  drafter (docs/sensenova/NOTES.md).
+- **Hy4-flash** from [0xBakeer's EXL3 3.0 bpw pack](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0)
+  (103 GB) read by Almond itself (`src/hy4`): the trunk made Q8_0 at load, the routed experts in EXL3, Tencent's MTP
+  block and the DFly2 drafter, over both cards (docs/hy4/EXL3.md).
 - **Inkling 2 Mini** as [Unsloth's UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (17.6 GB) on
   Almond's own engine (`src/inkling/native`, HIP, no ggml): 256K on one card, or 1M on two with Unsloth's DSpark
   drafter (docs/inkling/ENGINE.md).
 
-The profiles, one or two per model (`./almond -m NAME`, the router's entries in `local/router.json`; a profile with an
-image encoder downloaded switches to its `-vision` twin by itself):
+The profiles (`./almond -m NAME`, the router's entries in `local/router.json`; a profile with an image encoder
+downloaded switches to its `-vision` twin by itself):
 
 | model | profile | cards | context | configuration |
 | --- | --- | --- | --- | --- |
 | DeepSeek-V4.1-Flash | `ds41` (default of `./almond serve`) | 2 (or 1: `--gpu 0`) | 256K | `local/ds41-local.json` |
 | GLM-5.3-Flash | `glm` (default of `./almond`) | 2 | 256K | `local/glm-local.json` |
 | Qwen3.8-Flash-Next | `qwen` | 2 | 256K | `local/qwen-local.json` |
+| | `qwen-1m` (YaRN x4, not measured yet) | 2 | 1M | `local/qwen-1m-local.json` |
+| Qwen4-35B-A3B | `qwen4` | 1 | 256K | `local/qwen4-local.json` |
 | Qwen3.8-27B | `qwen27` | 1 | 192K | `local/qwen27-local.json` |
 | | `qwen27-q8` | 2 | 256K | `local/qwen27-q8-local.json` |
-| Hy4-flash | `hy4` | 2 | 256K | `local/hy4-local.json` |
+| SenseNova-Loop-9B | `sensenova` | 1 | 256K | `local/sensenova-local.json` |
+| Hy4-flash | `hy4` | 2 | 128K | `local/hy4-local.json` |
+| | `hy4-256k` | 2 | 256K | `local/hy4-256k-local.json` |
 | Inkling 2 Mini | `inkling` | 1 | 256K | `local/inkling-local.json` |
 | | `inkling-1m` (with DSpark) | 2 | 1M | `local/inkling-1m-local.json` |
 
-How each model is set up and measured: [docs/MODELS.md](docs/MODELS.md); the one-engine work:
-[docs/ENGINE_PLAN.md](docs/ENGINE_PLAN.md).
+How each model is set up and measured: [docs/MODELS.md](docs/MODELS.md).
 
 ## Performance
 
-DeepSeek-V4.1-Flash, two RX 7900 XTX, Ryzen 9 9900X, 122 GiB RAM, PCIe 5.0 NVMe, ROCm 7.14, the default configuration's flags with
-power-tune on, the GSQ-RCO pack (2026-10-26, one-shot runs, 3 each):
+The machine: two RX 7900 XTX (card 1 behind the chipset, an effective PCIe x2), Ryzen 9 9900X, 122 GiB RAM, PCIe 5.0
+NVMe. Each line names when and how it was measured; the details are in the linked pages.
 
-| | |
-| --- | ---: |
-| decode, Promessi Sposi (300 tokens) | 23.2-23.7 tok/s |
-| decode at 17K context (128 tokens) | 18.4-19.2 tok/s |
-| prompt from scratch, 8K / 17K / 25.5K tokens | 371-414 / 433-459 / 458-484 tok/s |
+| model | decode | prompt | measured |
+| --- | ---: | ---: | --- |
+| DeepSeek-V4.1-Flash | 23.2-23.7 tok/s (300 tokens), 18.4-19.2 at 17K | 433-459 tok/s at 17K | one-shot, ROCm 7.14, 2026-10-26 ([V41_EXACT_FAST](docs/ds4/V41_EXACT_FAST.md)) |
+| GLM-5.3-Flash | 33.8 tok/s | 492-510 tok/s at 18.9K | server, 2026-11-02 / 2026-11-28 ([MODELS](docs/MODELS.md), [HIPBLASLT_TUNING](docs/HIPBLASLT_TUNING.md)) |
+| Qwen3.8-Flash-Next | 73.5 tok/s | 20K tokens in 23-25 s | server, 2026-11-28 ([MODELS](docs/MODELS.md)) |
+| Qwen4-35B-A3B | 133.7 tok/s with MTP | 3,141 tok/s at 11K | server / one-shot, 2026-12-04 ([qwen4](docs/qwen4/PLAN.md)) |
+| Qwen3.8-27B IQ3_S | 73.3 tok/s with MTP | | one-shot greedy, 2026-11-07 ([MODELS](docs/MODELS.md)) |
+| SenseNova-Loop-9B | 63.4 tok/s with MTP (code 89.9 with DFlash2) | 1,566 tok/s | one-shot, 2026-11-26 ([sensenova](docs/sensenova/NOTES.md)) |
+| Hy4-flash (128K) | code 32.2, prose 21.8 tok/s | 505-564 tok/s at 8.5K | server, 2026-12-05 ([EXL3](docs/hy4/EXL3.md)) |
+| Inkling 2 Mini | 55-64 tok/s | 1,500 tok/s at 5.7K, 1,047 at 48K | server, 2026-11-24 ([ENGINE](docs/inkling/ENGINE.md)) |
 
-Through the server, in a coding-agent session at 120-190K context: 16-20 tok/s decode, and a turn's new tokens resumed
-on the saved conversation in 0.6-10.5 s.
-
-Quality on Lucebox's held-out set (8 x 1024 tokens, exact routing): ppl 10.37 with the checkpoint's FP8 Engram rows,
-10.33 with the pack's own iq4_nl table (KL 0.026 between the two); the FP8 1017 checkpoint itself reads 8.56. Every
-number and how it was measured: [docs/ds4/V41_EXACT_FAST.md](docs/ds4/V41_EXACT_FAST.md).
-
-GLM-5.3-Flash (GSQ-RCO 3.5bit), the same machine, through the server (thinking low, 600 tokens, three prompts, two
-rounds): 33.8 tok/s decode with light misses left out of layers 23+ (`ALMOND_GLM_MISS_SKIP_W` 0.16, on in the
-configurations; 25.9 exact), PPL 13.51 over 4,080 tokens of `local/glm-ref/long-docs.txt` (13.44 exact; the 3.0bit
-build it replaced: 14.01) (docs/MODELS.md).
-
-Qwen3.8-Flash-Next (GSQ-RCO IQ3_S), one card, through the server (the same three prompts, two rounds): 87.4 tok/s
-decode with its MTP drafts, 79-100 per prompt (docs/MODELS.md, "Qwen3.8-Flash-Next").
-
-Qwen3.8-27B (GSQ-RCO IQ3_S), card 0, greedy, the same three prompts (code / technical / story), 512 tokens: 42.2 tok/s
-without drafts, 73.3 with its MTP block (96.1 / 73.0 / 57.6; llama.cpp on the same GGUF 75.5); with DSpine inside code
-104.3 against MTP's 79.7 on a code prompt (engine bench); PPL 6.1552 against llama.cpp's 6.1542 on the same text. One card to 192K context, two for
-256K (docs/MODELS.md, "Qwen3.8-27B").
+Quality: DeepSeek reads ppl 10.37 on Lucebox's held-out set (the FP8 checkpoint itself 8.56); GLM PPL 13.51 over
+4,080 tokens (13.44 without the late-layer miss skip); Qwen3.8-27B PPL 6.1552 against llama.cpp's 6.1542 on the same
+text; Hy4's EXL3 pack KL 0.328 from a Q8_0 reference (the Maya-S GGUF it replaced: 0.535); Inkling KL 0.00557 from
+its Q8_0; Qwen4 KL 0.0280 from its Q8_0.
 
 ## Requirements
 
 | | |
 | --- | --- |
-| OS, GPU stack | Linux, ROCm (7.14 here) with `hipcc`, hipBLAS and `/opt/rocm/lib/llvm/bin/clang++` |
+| OS, GPU stack | Linux, ROCm (10.2 here, since 2026-11-28) with `hipcc`, hipBLAS, hipBLASLt and `/opt/rocm/lib/llvm/bin/clang++` |
 | GPU | RX 7900 XT / XTX (`gfx1100`); a second 24 GB card is used as an expert tier when present |
-| RAM | 128 GB class (the engine holds ~94 GB with the 80 GiB arena) |
+| RAM | 128 GB class (DeepSeek's engine holds ~94 GB with the 80 GiB arena) |
 | CPU | x86-64 with AVX2 (AVX-512 used when present) |
-| disk | on an NVMe for `models/`: DeepSeek ~250 GB (138 GB pack in four shards + 111 GB Engram GGUF + 0.9 GiB image encoder; the checkpoint's own FP8 Engram rows instead of that GGUF are 203 GB), GLM ~142 GB (the 3.5bit GGUF, MTP block, image encoder), Qwen3.8-Flash ~108 GB (the UD-Q4_K_XL GGUF, its 1.4 GB pack, MTP block, image encoder), Qwen3.8-27B 13 GB (IQ3_S) or 29 GB (Q8_0), Hy4-flash ~136 GB, Inkling 2 Mini ~19 GB (with the DSpark drafter and the image encoder) |
+| disk | on an NVMe for `models/`: DeepSeek ~250 GB (pack + Engram table + image encoder), GLM ~142 GB, Qwen3.8-Flash ~113 GB, Qwen4-35B-A3B ~38 GB, Qwen3.8-27B 13 GB (IQ3_S) or 29 GB (Q8_0), SenseNova 11 GB, Hy4-flash ~113 GB (the EXL3 pack, MTP block, drafter, encoder), Inkling 2 Mini ~19 GB; `./almond models` shows what is there |
 | tools | `cmake` >= 3.24, gcc, Python 3, curl, `aria2c` (faster downloads) |
 
 ## Quick start
@@ -132,14 +129,9 @@ local/fetch.sh                                                        # the mode
 
 ## Models, the router and the chat
 
-Almond serves DeepSeek-V4.1-Flash (`./almond serve`, the default), GLM-5.3-Flash (`./almond serve --model glm`, its
-path of
-the same executable in `src/glm`, MIT: `src/glm/LICENSE`) and Qwen3.8-Flash-Next (`./almond serve --model qwen`,
-`src/qwen`,
-MIT: `src/qwen/LICENSE`), the dense Qwen3.8-27B (`./almond serve --model qwen27`, `src/qwen35`; its files in
-`models/qwen38-27b`), Hy4-flash (`--model hy4`, `src/hy4`) and Inkling 2 Mini (`--model inkling`,
-`src/inkling/native`); `local/fetch.sh` downloads and prepares their files, and the table at the top lists each
-model's profiles.
+`./almond serve` serves DeepSeek-V4.1-Flash; `--model glm`, `qwen`, `qwen27`, `sensenova`, `hy4` or `inkling` another
+model, `--config FILE` a given configuration (the table at the top lists them). `src/glm` and `src/qwen` are MIT
+(`src/glm/LICENSE`, `src/qwen/LICENSE`). `local/fetch.sh` downloads and prepares the files.
 `./almond serve --router` puts every model of `local/router.json` behind one address, as llama-server's
 router mode does: `GET /v1/models` lists them with their status (loaded / loading / unloaded), context and thinking
 levels (`reasoning_levels`, `reasoning_default`); `POST /models/load` / `/models/unload {"model": NAME}`; a request that
@@ -380,23 +372,27 @@ Through the API the level is `reasoning_effort`, `reasoning.effort` (OpenAI) or 
 the model answers (docs/MODELS.md, "Loops in the thinking").
 
 The API for another program (an agent harness, an IDE): `./almond serve --router` (or `./almond --keep`) and point it at
-`http://127.0.0.1:8150/v1`; `GET /v1/models` lists `deepseek-v4.1-flash-1017`, `glm-5.3-flash` and `qwen3.8-flash-next`. `--session-log DIR`
+`http://127.0.0.1:8150/v1`; `GET /v1/models` lists every profile whose files are downloaded (`deepseek-v4.1-flash-1017`,
+`glm-5.3-flash`, `qwen3.8-flash-next-q4`, ...). `--session-log DIR`
 (or `ALMOND_SESSION_LOG`) writes every request and its answer to `DIR/<date>.jsonl`, for debugging. A request whose `max_tokens` does not fit beside its prompt (a harness sending the
 model's 128K) gets the room left instead of a 400 (`"fit_max_tokens": true` in the configurations).
 
 ## Images
 
-Every model reads images. GLM's and DeepSeek's encoders are in VRAM only for a request with images; Qwen's runs on the
-CPU.
+Every model reads images, each through its own encoder (`almond-vision`, llama.cpp's mtmd) in a separate process.
+Where the encoder runs:
 
-**GLM-5.3-Flash:** with its encoder in `models/glm53-vision`, `./almond serve --model glm` picks
-`local/glm-local-vision.json`; the encoder (`build-vision/build/bin/almond-vision`) runs in 2.7 GB of VRAM the engine
-lends it for the request and takes back after (docs/MODELS.md, "Images").
+| model | encoder | where |
+| --- | --- | --- |
+| GLM-5.3-Flash | `models/glm53-vision` | card 0, in 2.7 GB the engine lends it for the request |
+| Qwen4-35B-A3B, Qwen3.8-27B, SenseNova-Loop-9B, Inkling 2 Mini | the model's mmproj | card 0, only while a request's pictures are read, in memory the engine lends it |
+| Qwen3.8-Flash-Next, Hy4-flash | the model's mmproj | the CPU (the cards keep their expert cache) |
+| DeepSeek-V4.1-Flash | `models/vision-1017` | card 0, loaded for a request with images (below) |
 
-**Qwen3.8-Flash-Next:** with its encoder (`local/fetch.sh qwen-vision`, 0.9 GB) and `almond-vision` built,
-`./almond serve --model qwen` starts `local/qwen-local.json` (images on); the encoder reads pictures on the CPU (12 threads,
-up to
-300 image tokens a picture), the engine's card keeps its expert cache.
+`local/fetch.sh` has an item for each encoder (`qwen-vision`, `qwen4-vision`, `qwen27-vision`, `sensenova-vision`,
+`hy4-vision`, `inkling-vision`); a profile whose encoder is there picks its `-vision` configuration by itself.
+SenseNova and Qwen4 have architectures that build-vision's llama.cpp does not know, so their encoders read a
+vocabulary-only GGUF (`tools/qwen/vocab_gguf.py`).
 
 **DeepSeek-V4.1-Flash:** images need the model's image routing bias, `blk.N.exp_probs_b_vl.bias`, which the GSQ-RCO pack does not carry. It is
 in the repository as `local/rco-iq2xxs-meta/vl-bias.gguf` (61 KB): the checkpoint's `ffn.gate.bias_vl`, as
@@ -410,7 +406,7 @@ the prompt, and freed before the cache re-opens; text requests never load it. A 
 and encoded in 0.2 s; encoded images are kept (8 by default, `ALMOND_VISION_CACHE`), so a conversation re-sends them
 free. After any batch prompt (an image's, or text over ~128 new tokens) the next request opens the expert cache again
 once into the VRAM ggml gave back meanwhile: free VRAM 0.59-0.60 GiB after it as before, decode 20.7-21.9 tok/s
-(docs/ENGINE_REVIEW.md; `ALMOND_VRAM_REGROW=0` turns it off).
+(`ALMOND_VRAM_REGROW=0` turns it off).
 
 ## Speech to text
 
@@ -511,8 +507,11 @@ gets the missing ones, `fetch --update` newer revisions. Everything in [docs/BEN
 - Measurement scripts: `local/bench-v41/` (one-shot sweeps, profiles, the server benchmark `serve-bench.py`);
   quality: `local/eval-lucebox/`; `local/ram-bench.sh TAG [--decode]` compares RAM bandwidth and decode across BIOS
   settings (no arguments: the results so far).
-- [docs/ds4/V41_EXACT_FAST.md](docs/ds4/V41_EXACT_FAST.md) - DeepSeek's configuration and every measurement behind
-  it; [docs/ds4/AMD_HIP_NOTES.md](docs/ds4/AMD_HIP_NOTES.md) - the HIP port; [docs/MODELS.md](docs/MODELS.md) - each
-  model; [docs/ENGINE_PLAN.md](docs/ENGINE_PLAN.md) - one engine for every model; [docs/ENGINE_REVIEW.md](docs/ENGINE_REVIEW.md)
-  - the engine's review; [HANDOVER.md](HANDOVER.md) - the state and what is open; [docs/ALMOND_PLAN.md](docs/ALMOND_PLAN.md)
-  - the first multi-model work, kept for its measurements.
+- Server tests in parallel, one process per test file: see AGENTS.md.
+- [HANDOVER.md](HANDOVER.md) - the state and what is open; [docs/MODELS.md](docs/MODELS.md) - each model, its
+  configurations and measurements; [docs/ds4/V41_EXACT_FAST.md](docs/ds4/V41_EXACT_FAST.md) - DeepSeek's
+  configuration and every measurement behind it; [docs/ds4/AMD_HIP_NOTES.md](docs/ds4/AMD_HIP_NOTES.md) - the HIP
+  port; [docs/SPEED_LEVERS.md](docs/SPEED_LEVERS.md) - the speed levers tried (kernel, IOMMU, ROCm, hipFile);
+  [docs/HIPBLASLT_TUNING.md](docs/HIPBLASLT_TUNING.md) - the prompt path's tuning files; [docs/ENGINES_WATCH.md](docs/ENGINES_WATCH.md)
+  - other engines for these models; per model: `docs/hy4/`, `docs/inkling/`, `docs/qwen4/`, `docs/sensenova/`;
+  [docs/BENCH.md](docs/BENCH.md), [docs/QUANT.md](docs/QUANT.md), [docs/GPU_STRESS.md](docs/GPU_STRESS.md) - the tools.

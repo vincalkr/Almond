@@ -2,7 +2,7 @@
 // serve protocol (the lines of src/hy4/hy4_serve.cpp: READY, GEN, PP, T, DONE, SAVE / RESTORE, CONVCLEAR, STOP, QUIT),
 // on llama.cpp's own graph for the model (src/models/inkling2*.cpp at the commit build.sh pins, built in
 // build-inkling/). A separate executable: libllama carries its own ggml, which cannot link beside the vendored one
-// in almond-engine. docs/inkling/PLAN.md has the plan; docs/inkling/NOTES.md what was measured.
+// in almond-engine. docs/inkling/NOTES.md has what was measured.
 //
 //   almond-inkling -m MODEL.gguf [-c N] [--gpu 0 | --gpus 0,1] [--kv-q8] [--ubatch N] --serve
 //

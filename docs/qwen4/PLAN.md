@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on `src/qwen` (plan, 2026-12-04)
+# Qwen4-35B-A3B on `src/qwen` (plan 2026-12-04, done: `local/qwen4-local.json`)
 
 Qwen4-35B-A3B (Apache 2.0, released 2026-12-03/04) is the architecture of Qwen3.8-Flash-Next (`qwen4exp` in
 llama.cpp: Gated DeltaNet with Qwen Sparse Attention every fourth layer, hyper-connections, the PLE n-gram table, an
@@ -57,9 +57,10 @@ attention Q8_0 (the first layer Q5_K), the indexer and PLE projections BF16, `ou
 - [x] tensor types and metadata of the GGUF read
 - [x] the qwen path compiled for either shape (`ALMOND_QWEN_GEOMETRY`, `build-qwen4`); Flash-Next's 64-token check unchanged
 - [x] pack (`tools/qwen/iq_pack.py`: merged tensors split, the in-file MTP block left out)
-- [ ] MTP drafter
-- [ ] prompt path tuned for 2048 x 512
-- [ ] configuration, router entry, measurements
+- [x] MTP drafter (below, "MTP drafter and 256K")
+- [x] prompt path tuned for 2048 x 512 (below, "The prompt path": 3,141-3,694 tok/s)
+- [x] configuration, router entry, measurements (`local/qwen4-local.json`, `qwen4-35b-a3b-q4`; images, thinking
+  levels and several requests at once in the sections below and docs/MODELS.md)
 
 ## First measurements (2026-12-04, UD-Q4_K_XL, greedy, the same token ids to both)
 

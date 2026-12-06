@@ -1,25 +1,29 @@
 # Models: thinking levels and sampling
 
-What each model gets, where it comes from, and what was measured.  Everything below is the server's behaviour with the
-shipped configurations (`local/ds41-local*.json`, `local/glm-local.json`, `local/qwen-local.json`); a client sees the levels in `/health`,
-`/v1/models` (the router) and `./almond`'s `/models`.  Reviewed 2026-10-29.
+What each model gets, where it comes from, and what was measured.  Each section is dated and keeps
+the numbers as they were measured; the table below is what ships today. A client sees each model's thinking levels in
+`/health`, `/v1/models` (the router) and `./almond`'s `/models`.
 
-## The configurations now (2026-11-25)
+## The configurations now (2026-12-06)
 
 One or two per model; the sections below keep the measurements of configurations since removed (the Qwen3.8-Flash
-IQ3_S ones, `qwen27-local-256k`, the DSpine ones, `hy4-local-fast`, `inkling-dspark`), named as they were then.
+IQ3_S ones, `qwen27-local-256k`, the DSpine ones, `hy4-local-fast`, `inkling-dspark`, Hy4's IQ2_AH, Maya-S and
+Xylolabs files), named as they were then.
 
 | model | router name | configuration | cards | context |
 | --- | --- | --- | --- | --- |
-| DeepSeek-V4.1-Flash | `ds41` | `local/ds41-local.json` (`-1gpu` with `--gpu 0`, `-vision` twins) | 2 | 256K |
-| GLM-5.3-Flash | `glm` | `local/glm-local.json` (`-vision`) | 2 | 256K |
-| Qwen3.8-Flash-Next | `qwen` | `local/qwen-local.json`, UD-Q4_K_XL, images on | 2 | 256K |
-| Qwen3.8-27B | `qwen27` | `local/qwen27-local.json` (`-vision`), IQ3_S, MTP 3 | 1 | 192K |
-| | `qwen27-q8` | `local/qwen27-q8-local.json`, Q8_0, `--tp` | 2 | 256K |
-| SenseNova-Loop-9B | `sensenova-loop-9b` | `local/sensenova-local.json`, Q8_0, MTP 3 + DFlash2 5, `--spec auto` | 1 | 256K |
-| Hy4-flash | `hy4` | `local/hy4-local.json` (`-vision`) | 2 | 256K |
-| Inkling 2 Mini | `inkling` | `local/inkling-local.json` (`-vision`) | 1 | 256K |
-| | `inkling-1m` | `local/inkling-1m-local.json`, DSpark, K/V on card 1 | 2 | 1M |
+| DeepSeek-V4.1-Flash | `deepseek-v4.1-flash-1017` | `local/ds41-local.json` (`-1gpu` with `--gpu 0`, `-vision` twins) | 2 | 256K |
+| GLM-5.3-Flash | `glm-5.3-flash` | `local/glm-local.json` (`-vision`) | 2 | 256K |
+| Qwen3.8-Flash-Next | `qwen3.8-flash-next-q4` | `local/qwen-local.json`, UD-Q4_K_XL, images on | 2 | 256K |
+| | `qwen3.8-flash-next-q4-1m` | `local/qwen-1m-local.json`, YaRN x4, not measured yet | 2 | 1M |
+| Qwen4-35B-A3B | `qwen4-35b-a3b-q4` | `local/qwen4-local.json`, UD-Q4_K_XL, MTP, images on (docs/qwen4/PLAN.md) | 1 | 256K |
+| Qwen3.8-27B | `qwen3.8-27b` | `local/qwen27-local.json` (`-vision`), IQ3_S, MTP 3 | 1 | 192K |
+| | `qwen3.8-27b-q8` | `local/qwen27-q8-local.json`, Q8_0, `--tp` | 2 | 256K |
+| SenseNova-Loop-9B | `sensenova-loop-9b` | `local/sensenova-local.json` (`-vision`), Q8_0, MTP 3 + DFlash2 5, `--spec auto` | 1 | 256K |
+| Hy4-flash | `hy4-flash` | `local/hy4-local.json` (`-vision`), the EXL3 3.0 bpw pack, MTP + DFly2 (docs/hy4/EXL3.md) | 2 | 128K |
+| | `hy4-flash-256k` | `local/hy4-256k-local.json` (`-vision`) | 2 | 256K |
+| Inkling 2 Mini | `inkling-2-mini` | `local/inkling-local.json` (`-vision`) | 1 | 256K |
+| | `inkling-2-mini-1m` | `local/inkling-1m-local.json`, DSpark, K/V on card 1 | 2 | 1M |
 
 ## DeepSeek-V4.1-Flash-1017 (GSQ-RCO IQ2_XXS, `ds41_generate`)
 
@@ -859,6 +863,9 @@ its drafts). `--spec auto` measured the best harmonic mean (57.9 against 55.9 fo
 every prompt through the server, so it is the configuration; `--dflash` off (MTP 3 alone) is the previous one.
 
 ## Hy4-flash (IQ2-AH, AngelSlim, `--hy4`, 2026-11-18)
+
+Since 2026-12-03 Hy4 runs from the EXL3 3.0 bpw pack alone (docs/hy4/EXL3.md, docs/hy4/EXL3_NATIVE_PLAN.md); IQ2_AH,
+the Xylolabs files and Maya-S below were measured and deleted.
 
 Tencent's Hy4-flash (GGUF architecture `hy_v4_flash`: 42 trunk layers, MLA with sinks, 30 sliding-window layers and
 12 sparse layers with a k-pool indexer, LatentMoE with 512 experts and 16 per token, four Engram modules, iHC with 4

@@ -1,6 +1,6 @@
 # Inkling 2 Mini: what runs and what was measured (2026-11-23)
 
-The plan is in `PLAN.md`. This file holds what was built and measured. Machine: RX 7900 XTX card 0 (gfx1100, ROCm),
+This file holds what was built and measured (the first plan, `PLAN.md`, was removed on 2026-12-06; it is in git history). Machine: RX 7900 XTX card 0 (gfx1100, ROCm),
 Ryzen 9 9900X, 122 GiB DDR5. Everything ran on card 0 alone unless a line says otherwise.
 
 ## What runs
@@ -11,7 +11,7 @@ Ryzen 9 9900X, 122 GiB DDR5. Everything ran on card 0 alone unless a line says o
 - Engine: `build-inkling/almond-inkling` (`src/inkling/inkling_serve.cpp`). It is llama.cpp's own `inkling2_loop`
   graph (master `30ec35ae`, pinned in `build.sh`) behind the engine's serve protocol (READY / GEN / PP / T / DONE /
   SAVE / RESTORE). It is a separate executable: libllama brings its own ggml, which cannot link next to the vendored
-  ggml in `almond-engine`. Writing our own graph (`PLAN.md`, phase 2) was not done.
+  ggml in `almond-engine`. Writing our own graph was done later as the native engine (docs/inkling/ENGINE.md).
 - Server: `tools/inkling/serve/serve_inkling.py` maps the model's message tokens to the server's `<think>` /
   `<tool_call>` text, and its effort levels none .. max to the template's 0.0 .. 0.99. The template's
   `{% generation %}` tags are removed before Jinja reads it. Tests: `tools/inkling/serve/test_serve_inkling.py`.

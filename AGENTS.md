@@ -98,7 +98,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `ls serve/test_*.py | xargs -P 16 -I{} sh -c 'f=$(basename {} .py); .venv/bin/python -m unittest serve.$f >/dev/null 2>&1 && echo "OK $f" || echo "FAIL $f"'`
   (a FAIL file: run `.venv/bin/python -m unittest serve.<file>` alone to read its output).
 - How the engines work and every measured number: `docs/ds4/V41_EXACT_FAST.md`, `docs/ds4/AMD_HIP_NOTES.md`,
-  `docs/MODELS.md`, `docs/ENGINE_PLAN.md`, `docs/ENGINE_REVIEW.md`; the state and what is open: `HANDOVER.md`.
+  `docs/MODELS.md`, `docs/ENGINE_PLAN.md` (how the engines became one), `docs/ENGINE_REVIEW.md` (the October
+  review, its findings cited in the code); the state and what is open: `HANDOVER.md`.
 - Reproducibility: **a hy4 run repeats exactly** run to run since 2026-11-22 - the indexer's pool pick sorts instead of
   taking `ggml_top_k`'s tied keys as they come (`docs/hy4/SPEED_WORK.md`, "The cause is the pick, not the score
   kernel"). Only with the cards at factory voltage and clocks: an undervolt (-150 mV) or overclock made

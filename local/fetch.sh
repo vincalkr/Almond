@@ -44,16 +44,12 @@ HY4_REPO=AngelSlim/Hy4-flash-GGUF
 INK_REPO=ggml-org/Inkling-2-Mini-GGUF
 INK_UD_REPO=unsloth/Inkling-2-Mini-GGUF
 INK=$M/inkling2-mini
-HY4_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq2ah/Hy4-flash-IQ2_AH-0000$i-of-00002.gguf"; done)
-HY4X_REPO=Xylolabs/Hy4-flash-GGUF
-HY4X_SHARDS=$(for i in 1 2; do echo "$M/hy4-q4m-e4/Hy4-flash-Q4M-E4-0000$i-of-00002.gguf"; done)
 HY4M_REPO=peasantsmith/Hy4-Flash-Maya-GGUF
-HY4X3_SHARDS=$(for i in 1 2; do echo "$M/hy4-iq3m-e4/Hy4-flash-IQ3_M-E4-0000$i-of-00002.gguf"; done)
 HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
 HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen4 qwen4-mtp qwen4-vision qwen4-ngram-q8 qwen4-q8 qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision hy4-q4m-e4 hy4-iq3m-e4
+       qwen4 qwen4-mtp qwen4-vision qwen4-ngram-q8 qwen4-q8 qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision
        inkling inkling-q8 inkling-dspark inkling-vision whisper tts)
 desc() {
     case $1 in
@@ -77,8 +73,6 @@ desc() {
         sensenova)           echo "SenseNova-Loop-9B dense looped (32 layers, 56 runs), Q8_0 + MTP + DFlash2 drafter, one card  10.8 GB";;
         sensenova-vision)    echo "SenseNova-Loop-9B image encoder (mmproj F16) + a vocabulary-only GGUF for it        0.9 GB";;
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
-        hy4-iq3m-e4)         echo "Hy4-flash IQ3_M-E4 (Xylolabs): experts IQ3_M, Engram IQ4_NL; + MTP 7.5 GB         116 GB";;
-        hy4-q4m-e4)          echo "Hy4-flash Q4M-E4 (Xylolabs): experts Q4_K/Q6_K, Engram IQ4_NL; + MTP 7.5 GB     142 GB";;
         hy4)                 echo "Hy4-flash EXL3 3.0 bpw, the whole model (0xBakeer) + MTP + DFly2 drafter         ~105 GB";;
         inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
         inkling-q8)          echo "Inkling 2 Mini Q8_0 (ggml-org): the KL reference for measurements, no configuration 27.8 GB";;
@@ -110,8 +104,6 @@ files() {   # the files that make the item present
         sensenova)           echo "$SN/SenseNova-Loop-9B-Q8_0.gguf"; echo "$SN/tokenizer"; echo "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf";;
         sensenova-vision)    echo "$SN/mmproj-SenseNova-Loop-9B-F16.gguf"; echo "$SN/SenseNova-Loop-9B-vocab.gguf";;
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
-        hy4-iq3m-e4)         echo "$HY4X3_SHARDS";;
-        hy4-q4m-e4)          echo "$HY4X_SHARDS";;
         hy4)                 echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
         inkling)             echo "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"; echo "$INK/tokenizer";;
         inkling-q8)          echo "$INK/Inkling-2-Mini-Q8_0.gguf";;
@@ -231,8 +223,6 @@ with open(sys.argv[1], "wb") as f:
                              [ "$DRY_RUN" = 1 ] || [ -s "$SN/SenseNova-Loop-9B-vocab.gguf" ] ||
                                  "$PY" "$R/tools/qwen/vocab_gguf.py" "$SN/SenseNova-Loop-9B-Q8_0.gguf" "$SN/SenseNova-Loop-9B-vocab.gguf" qwen35;;
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
-        hy4-iq3m-e4)         for f in $HY4X3_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X3_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
-        hy4-q4m-e4)          for f in $HY4X_SHARDS; do get $HY4X_REPO "$(basename "$f")" "$f"; done; hy4side "$(echo "$HY4X_SHARDS" | head -1)";;   # + the MTP block, the tokenizer
         hy4)                 # the whole model from the EXL3 pack (Almond builds the trunk from it, linears made Q8_0 at load,
                              # Engram from its rings), the tokenizer from the pack's own files (tools/hy4/pack_tokenizer.py),
                              # Tencent's MTP block (as peasantsmith publishes it); the DFly2 drafter from Tencent's last shard, converted
@@ -273,13 +263,6 @@ with open(sys.argv[1], "wb") as f:
         *) echo "fetch: no item '$1' (${ITEMS[*]})" >&2; exit 2;;
     esac
 }
-hy4side() {   # the quantizations without an MTP block: Tencent's block (layer 42, the 36 tensors of AngelSlim's IQ2_AH
-              # byte for byte) as peasantsmith publishes it in the Maya repository, 7.5 GB; the tokenizer from $1
-    get $HY4M_REPO mtp/Hy4-Flash-mtp-BF16.gguf_file "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"
-    [ "$DRY_RUN" = 1 ] && return
-    [ -s "$M/hy4-iq2ah/tokenizer/vocab.json" ] ||
-        PYTHONPATH="$R/tools/qwen" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$1" --out "$M/hy4-iq2ah"
-}
 tok27() {   # the 27B's tokenizer, exported from the GGUF; the chat template is the official one (unsloth's Q8_0
             # carries a copy that lacks a `| safe`), so the folder is the same whichever quantization it came from
     [ "$DRY_RUN" = 1 ] && return
@@ -301,8 +284,6 @@ fit() {   # why an item does not fit this machine, or nothing
         qwen27-q8)           cards=2;;            # 29 GB of weights
         qwen)                cards=2; ram=100;;   # 63.5 GiB of experts, up to 56 GiB of them in RAM
         hy4-vision)          cards=2; ram=120;;
-        hy4-iq3m-e4)         cards=2; ram=120;;
-        hy4-q4m-e4)          cards=2; ram=120;;   # 98 GB of weights besides the 33 GiB IQ4_NL Engram table
         hy4)                 cards=2; ram=120;;   # the 52.3 GiB pinned expert arena
         inkling-q8)          cards=2;;
         qwen4-q8)            cards=2;;            # 60 GB of weights            # 27.8 GB of weights
