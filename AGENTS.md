@@ -91,6 +91,9 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows (not `sensenova_loop`).
 - `build-gpu/gpu_stress` (`tools/gpu/gpu_stress.hip`, built by `./build.sh`): stability test of the cards under
   overclock / undervolt (VRAM patterns, FP32/integer chains, matrix cores, every result checked); docs/GPU_STRESS.md.
+- `tools/disk/model_read_check.py`: cold (O_DIRECT) read speed of the model files, `check --rewrite` rewrites the
+  slow ones in place (weeks-old files read at 0.5-2 GB/s on this SSD, rewritten 12-13; GLM's cold warm-up 230 s);
+  docs/DISK.md.
 - The model files live in `models/`, inside this folder (gitignored); `local/fetch.sh` downloads and prepares them,
   `./setup.sh` walks a new installation.
 
