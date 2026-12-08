@@ -115,6 +115,82 @@ class Formats(unittest.TestCase):
         self.assertEqual(e.exception.code, 415)
 
 
+class Seen(MockEngine):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.seen = self.tok.decode(ids)
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+class AudioInChat(unittest.TestCase):
+    """input_audio in a chat or Responses request: transcribed into the prompt, or a 400 without --whisper."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cli = Path(cls.tmp.name) / "whisper-cli"
+        cli.write_text(FAKE)
+        cli.chmod(cli.stat().st_mode | stat.S_IXUSR)
+        (Path(cls.tmp.name) / "m.bin").write_bytes(b"x")
+        tok = ByteTokenizer()
+        cls.engine = Seen(tok, "</think>\n\nok", max_context=8192)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        cls.transcriber = audio.Transcriber(Path(cls.tmp.name) / "m.bin", cli, threads=2)
+        import base64
+        cls.b64 = base64.b64encode(silence_wav()).decode()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmp.cleanup()
+
+    def post(self, path, body):
+        r = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=60) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def chat(self):
+        return {"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Rispondi a questo:"},
+            {"type": "input_audio", "input_audio": {"data": self.b64, "format": "wav"}}]}]}
+
+    def test_transcribed_into_the_prompt(self):
+        self.svc.transcriber = self.transcriber
+        s, b = self.post("/v1/chat/completions", self.chat())
+        self.assertEqual(s, 200, b)
+        self.assertIn("[audio, transcribed (it, 3724 s)]\nCiao mondo.", self.engine.seen)
+        self.assertIn("Rispondi a questo:", self.engine.seen)
+
+    def test_responses(self):
+        self.svc.transcriber = self.transcriber
+        s, b = self.post("/v1/responses", {"model": "m", "max_output_tokens": 20, "input": [
+            {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": self.b64, "format": "wav"}}]}]})
+        self.assertEqual(s, 200, b)
+        self.assertIn("Ciao mondo.", self.engine.seen)
+
+    def test_refused_without_whisper(self):
+        self.svc.transcriber = None
+        s, b = self.post("/v1/chat/completions", self.chat())
+        self.assertEqual(s, 400)
+        self.assertIn("--whisper", b["error"]["message"])
+
+    def test_bad_audio(self):
+        self.svc.transcriber = self.transcriber
+        body = self.chat()
+        body["messages"][0]["content"][1]["input_audio"] = {"data": "@@@", "format": "wav"}
+        self.assertEqual(self.post("/v1/chat/completions", body)[0], 400)
+        body["messages"][0]["content"][1]["input_audio"] = {"data": self.b64, "format": "exe"}
+        self.assertEqual(self.post("/v1/chat/completions", body)[0], 400)
+
+
 class Off(unittest.TestCase):
     def test_off(self):
         tok = ByteTokenizer()
