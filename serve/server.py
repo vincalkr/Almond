@@ -62,6 +62,7 @@ from serve import runconfig  # noqa: E402
 from serve import loop_guard  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
+from serve import grammar as grammar_mod  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import batches as batch_api  # noqa: E402
@@ -281,9 +282,12 @@ class MockEngine:
         self.script, self.turns = self.scripts[0], 0
         self.last_prompt: list[int] = []
         self.can_logprobs = False        # tests turn it on: then a fixed logprob per token (-0.25, top N below it)
+        self.can_grammar = False         # tests turn it on: the GEN keys a grammar adds are kept in last_grammar_keys
+        self.last_grammar_keys = ""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_prompt = list(ids)
+        self.last_grammar_keys = grammar_keys(sampling or {}, ids)
         self.last_embeddings = embeddings
         if len(self.scripts) > 1:
             self.script = self.scripts[min(self.turns, len(self.scripts) - 1)]
@@ -298,6 +302,60 @@ class MockEngine:
                 n = int(sampling.get("_lp_n") or 0)
                 sink.append((t, -0.25, [(t, -0.25)] + [(t + 1 + i, -2.0 - i) for i in range(n - 1)] if n else []))
             yield t
+
+
+def grammar_request(svc, req: dict, response_format) -> None:
+    """Grammar-constrained sampling (opt-in, serve/grammar.py): `response_format` json_schema with "strict": true, or
+    "almond_grammar": true.  Arms the request with the grammar file the engine samples under (and the thinking's
+    tokens: the grammar starts after </think>).  strict on an engine without grammars (or --batch): the validator
+    alone, as before; almond_grammar: a 400 there."""
+    req.pop("_grammar", None), req.pop("_grammar_think", None), req.pop("_grammar_base", None)   # the server's own keys, never a client's
+    how = grammar_mod.wants_grammar(response_format, req)
+    if how is None:
+        return
+    svc.load()
+    eng = svc.engine
+    if getattr(eng, "batch", 0) or not getattr(eng, "can_grammar", False):
+        if how == "asked":
+            raise ValueError("almond_grammar is not supported by this model's engine (today only the dense qwen35 "
+                             "engine samples under a grammar: Qwen3.8-27B, SenseNova-Loop-9B; not with --batch)")
+        return
+    text, exact = grammar_mod.schema_gbnf(grammar_mod.format_schema(response_format))
+    req["_grammar"] = grammar_mod.grammar_file(text)
+    think = []
+    for mark in ("<think>", "</think>"):
+        try:
+            got = svc.tok.encode(mark, parse_special=True)
+        except Exception:
+            got = []
+        think.append(got[0] if len(got) == 1 else None)
+    req["_grammar_think"] = tuple(think)
+    print(f"[almond] grammar: {len(text)} bytes, {'exact' if exact else 'a superset of the schema (the validator checks the rest)'}",
+          flush=True)
+
+
+def grammar_keys(sampling: dict, ids) -> str:
+    """The GEN keys of a grammar request: grammar=FILE, and grammar_after=</think> while the prompt leaves the
+    thinking open (the thinking is free, the answer after it follows the grammar)."""
+    path = sampling.get("_grammar")
+    if not isinstance(path, str) or not path:
+        return ""
+    keys = f" grammar={path}"
+    think = sampling.get("_grammar_think") or (None, None)
+    t_open, t_close = think if len(think) == 2 else (None, None)
+    ids = list(ids)
+    # the first GEN's prompt ends where the answer starts; a later one (the loop guard, the thinking budget) sends what
+    # was generated back as prompt: the grammar takes the answer part of it first (grammar_feed=K)
+    base = sampling.setdefault("_grammar_base", len(ids))
+    last_open = max((i for i, t in enumerate(ids) if t == t_open), default=-1) if t_open is not None else -1
+    last_close = max((i for i, t in enumerate(ids) if t == t_close), default=-1) if t_close is not None else -1
+    if t_close is not None and last_open > last_close:
+        keys += f" grammar_after={int(t_close)}"
+    else:
+        start = max(base, last_close + 1)
+        if start < len(ids):
+            keys += f" grammar_feed={start}"
+    return keys
 
 
 def parse_lp_line(line: str) -> tuple[float, list[tuple[int, float]]] | None:
@@ -783,6 +841,7 @@ class AlmondEngine:
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_logprobs = False        # the engine answers logprobs=N on a GEN line (READY <ctx> ... logprobs)
+        self.can_grammar = False         # the engine takes GEN grammar=FILE (READY <ctx> ... grammar)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
@@ -848,6 +907,7 @@ class AlmondEngine:
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_logprobs = "logprobs" in f[2:]   # the engine answers a GEN line's logprobs=N (LP lines)
+                self.can_grammar = "grammar" in f[2:]     # the engine samples under GEN grammar=FILE (a GBNF file)
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1707,8 +1767,8 @@ class AlmondEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}) + grammar_keys(sampling or {}, ids)
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -5812,6 +5872,7 @@ def make_handler(svc: Service):
                 logprobs_request(svc, req, tl or 0)
             elif req.get("top_logprobs"):
                 raise ValueError("top_logprobs needs logprobs: true")
+            grammar_request(svc, req, req.get("response_format") if validator is not None else None)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("almond_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence

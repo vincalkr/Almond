@@ -20,6 +20,7 @@
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
 #include "gguf.h"
+#include "../grammar/gmask.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1447,6 +1448,9 @@ struct Sampling {
     int last_n = 64;
     uint64_t seed = 0;
     int logprobs = -1;   // >= 0: each token's logprob and the top N alternatives (an LP line before its T line)
+    int grammar_feed = -1;    // GEN grammar_feed=K: prompt tokens K.. are answer the grammar takes first (a continued answer)
+    int grammar_after = -1;   // GEN grammar_after=ID: the grammar starts after this token (</think>)
+    std::string grammar;  // GEN grammar=FILE: a GBNF file; every token is then one the grammar allows (Engine::gm)
 };
 
 // The model's own distribution over one row of logits (temperature 1, before penalties and truncation): the chosen
@@ -1543,6 +1547,32 @@ struct Engine {
     Model m;
     Graphs G;                           // the trunk's and the MTP block's graphs, by shape
     Sampler smp;
+    // GEN grammar=FILE: the request's grammar (empty: unconstrained) and the vocabulary's bytes (read on first use)
+    GrammarVocab gvoc;
+    GrammarMask gm;
+    std::vector<float> gbuf;
+    // y was picked from a row whose logits before the penalties are `clean`: when the grammar does not allow it, the
+    // row is masked and picked again (greedy: the best allowed token; sampled: a draw from the allowed ones); then
+    // the grammar takes the token.
+    // gcut: the grammar started at this token (the end of the thinking) and the window's later rows were not read
+    // back: the verify keeps the window up to here.
+    bool gcut = false;
+    int32_t grammar_fix(int32_t y, const float* clean, int V, bool greedy, const Sampling& s,
+                        const std::vector<int32_t>& hist) {
+        gcut = false;
+        if (gm.wait >= 0) {
+            if (y == gm.wait) gm.wait = -1, gcut = true;
+            return y;
+        }
+        if (!gm.allows(y)) {
+            gbuf.assign(clean, clean + V);
+            gm.mask(gbuf.data(), V);
+            y = greedy ? (int32_t) (std::max_element(gbuf.begin(), gbuf.end()) - gbuf.begin())
+                       : smp.sample(gbuf.data(), V, s, hist);
+        }
+        gm.accept(y);
+        return y;
+    }
     std::vector<int32_t> cache;         // the tokens the trunk's state holds (cache cells 0..size-1)
     std::vector<int64_t> ckey;          // what a prompt is matched on: the token id, or an image row's key
     std::vector<int32_t> rp;            // each cached token's M-RoPE position (t, h, w)
@@ -2397,6 +2427,8 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
     int32_t t = first;   // the next token: produced, not yet in the trunk
     // logprobs: the logits rows are read back as when sampling; the ids are still the device's argmax when greedy
     const bool keep_lg = !greedy || s.logprobs >= 0;
+    // the rows are read while the grammar constrains (not while it waits for the end of the thinking)
+    auto lg_now = [&] { return keep_lg || E.gm.active(); };
     std::vector<std::string> lps;
     auto out = [&](int32_t y, int row) -> bool {
         emit(y, row < 0 ? first_lp : s.logprobs >= 0 ? lps[row] : std::string());
@@ -2412,9 +2444,10 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
     std::vector<float> lg, raw;
     // row i of the last trunk window: its logprobs (before the penalties change the row), then its token
     auto pick = [&](int i) -> int32_t {
-        float* row = keep_lg ? lg.data() + (size_t) i * V : nullptr;
-        if (s.logprobs >= 0 && !greedy) raw.assign(row, row + V);   // sample() applies the penalties in place
-        const int32_t y = greedy ? am[i] : E.smp.sample(row, V, s, hist);
+        float* row = keep_lg || E.gm.active() ? lg.data() + (size_t) i * V : nullptr;
+        if ((s.logprobs >= 0 || E.gm.active()) && !greedy) raw.assign(row, row + V);   // sample() applies the penalties in place
+        int32_t y = greedy ? am[i] : E.smp.sample(row, V, s, hist);
+        if (E.gm) y = E.grammar_fix(y, greedy ? row : raw.data(), V, greedy, s, hist);   // may set gcut
         if (s.logprobs >= 0) {
             if ((int) lps.size() <= i) lps.resize(i + 1);
             lps[i] = lp_fields(greedy ? row : raw.data(), V, y, s.logprobs);
@@ -2466,12 +2499,12 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
                 }
             }
             const int n = (int) win.size();
-            E.trunk(win.data(), n, n, n > 1 ? KSNAP : 1, &am, keep_lg ? &lg : nullptr);
+            E.trunk(win.data(), n, n, n > 1 ? KSNAP : 1, &am, lg_now() ? &lg : nullptr);
             acc.clear();
             for (int i = 0; i < n; ++i) {
                 const int32_t y = pick(i);
                 acc.push_back(y);
-                if (!(i + 1 < n && y == win[i + 1])) break;
+                if (E.gcut || !(i + 1 < n && y == win[i + 1])) break;
                 hist.push_back(y);
             }
             hist.resize(hist.size() - (acc.size() - 1));
@@ -2525,12 +2558,12 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
             win.assign(1, t);
             win.insert(win.end(), drafts.begin(), drafts.end());
             const int n = (int) win.size();
-            E.trunk(win.data(), n, n, KSNAP, &am, keep_lg ? &lg : nullptr);
+            E.trunk(win.data(), n, n, KSNAP, &am, lg_now() ? &lg : nullptr);
             acc.clear();
             for (int i = 0; i < n; ++i) {
                 const int32_t y = pick(i);
                 acc.push_back(y);
-                if (!(i + 1 < n && y == win[i + 1])) break;
+                if (E.gcut || !(i + 1 < n && y == win[i + 1])) break;
                 hist.push_back(y);
             }
             hist.resize(hist.size() - (acc.size() - 1));
@@ -2549,7 +2582,7 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
     const int D = m.o.mtp;
     if (D <= 0) {
         for (;;) {
-            E.trunk(&t, 1, 1, 1, &am, keep_lg ? &lg : nullptr);
+            E.trunk(&t, 1, 1, 1, &am, lg_now() ? &lg : nullptr);
             t = pick(0);
             if (!out(t, 0)) break;
         }
@@ -2578,13 +2611,13 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
             win.push_back(d2);
         }
         const int n = (int) win.size();
-        E.trunk(win.data(), n, n, n > 1 ? (std::getenv("Q35_K1") ? 1 : KSNAP) : 1, &am, keep_lg ? &lg : nullptr);
+        E.trunk(win.data(), n, n, n > 1 ? (std::getenv("Q35_K1") ? 1 : KSNAP) : 1, &am, lg_now() ? &lg : nullptr);
         // row i's own token against the draft at i+1: the agreeing drafts stay, then the trunk's own token
         acc.clear();
         for (int i = 0; i < n; ++i) {
             const int32_t y = pick(i);
             acc.push_back(y);
-            if (!(i + 1 < n && y == win[i + 1])) break;
+            if (E.gcut || !(i + 1 < n && y == win[i + 1])) break;
             hist.push_back(y);   // the next row's penalties see it (out() below pushes it again: pop first)
         }
         hist.resize(hist.size() - (acc.size() - 1));
@@ -2800,7 +2833,8 @@ int serve(Engine& E) {
                 (long long) m.o.max_ctx, ggml_type_name(m.o.kv_type), m.o.mtp, m.df ? m.o.dflash_n : 0,
                 m.o.batch > 1 ? (" batch_slots=" + std::to_string(m.o.batch)).c_str() : "");
     E.slots.resize((size_t) std::max(0, m.o.batch));
-    std::printf("READY %lld stop logprobs\n", (long long) m.o.max_ctx);   // logprobs: GEN takes logprobs=N
+    // logprobs: GEN takes logprobs=N; grammar: GEN takes grammar=FILE (a GBNF file)
+    std::printf("READY %lld stop logprobs grammar\n", (long long) m.o.max_ctx);
     std::fflush(stdout);
     std::string line;
     for (;;) {
@@ -2924,6 +2958,52 @@ int serve(Engine& E) {
             else if (k == "penalty_last_n") s.last_n = (int) x;
             else if (k == "seed") s.seed = (uint64_t) x;
             else if (k == "logprobs") s.logprobs = std::clamp((int) x, 0, 20);
+            else if (k == "grammar") s.grammar = v;
+            else if (k == "grammar_after") s.grammar_after = (int) x;
+            else if (k == "grammar_feed") s.grammar_feed = (int) x;
+        }
+        E.gm.reset();
+        E.gcut = false;
+        if (!s.grammar.empty()) {
+            std::string why;
+            if (admit >= 0) why = "grammar is not supported in --batch slots";
+            if (why.empty()) {
+                FILE* gf = std::fopen(s.grammar.c_str(), "rb");
+                std::string text;
+                if (gf) {
+                    char buf[65536];
+                    size_t r;
+                    while ((r = std::fread(buf, 1, sizeof buf, gf)) > 0) text.append(buf, r);
+                    std::fclose(gf);
+                } else {
+                    why = "cannot read the grammar file " + s.grammar;
+                }
+                if (why.empty()) {
+                    if (!E.gvoc.ok) E.gvoc.load(m.gguf);
+                    if (!E.gvoc.ok) why = "the GGUF has no token list for a grammar";
+                    else if (!E.gm.init(text, E.gvoc, m.o.eos)) why = "the grammar does not parse (GBNF, root rule 'root')";
+                    else {
+                        E.gm.wait = s.grammar_after;
+                        // a continued answer (the server sent it back as prompt): the grammar takes it first
+                        if (s.grammar_feed >= 0 && E.gm.wait < 0) {
+                            for (size_t j = (size_t) s.grammar_feed; j < ids.size(); ++j) {
+                                if (!E.gm.allows(ids[j])) {
+                                    std::fprintf(stderr, "qwen35: grammar: the continued answer leaves the grammar at "
+                                                         "prompt token %zu: the grammar goes on from there\n", j);
+                                    break;
+                                }
+                                E.gm.accept(ids[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!why.empty()) {
+                std::printf("ERR %s\n", why.c_str());
+                if (admit >= 0) std::printf("BADM %d 0\n", admit);
+                std::fflush(stdout);
+                continue;
+            }
         }
         if (s.seed) E.smp.rng.seed(s.seed);
         if ((int64_t) ids.size() + 1 > m.o.max_ctx) {
@@ -2939,7 +3019,7 @@ int serve(Engine& E) {
         if (E.cache.size() >= ids.size() && std::equal(ids.begin(), ids.end(), E.cache.begin())) E.clear();
         std::vector<float> lg;
         int32_t am = 0;
-        auto po = E.prompt(ids, greedy && s.logprobs < 0, lg, am, true, &rq);
+        auto po = E.prompt(ids, greedy && s.logprobs < 0 && !E.gm.active(), lg, am, true, &rq);
         if (po.reused > 0) {
             std::printf("RESUME %lld\n", (long long) po.reused);
         }
@@ -2951,8 +3031,9 @@ int serve(Engine& E) {
         }
         std::vector<int32_t> hist = E.cache;
         std::vector<float> raw0;
-        if (s.logprobs >= 0) raw0 = lg;
-        const int32_t first = greedy ? am : E.smp.sample(lg.data(), m.hp.n_vocab, s, hist);
+        if (s.logprobs >= 0 || E.gm.active()) raw0 = lg;
+        int32_t first = greedy ? am : E.smp.sample(lg.data(), m.hp.n_vocab, s, hist);
+        if (E.gm) first = E.grammar_fix(first, raw0.data(), m.hp.n_vocab, greedy, s, hist);
         const std::string first_lp = s.logprobs >= 0 ? lp_fields(raw0.data(), m.hp.n_vocab, first, s.logprobs) : "";
         const int64_t ctx_left = m.o.max_ctx - (int64_t) E.cache.size() - KSNAP;
         auto gr = generate(E, first, first_lp, s, (int) std::min<int64_t>(max_new, std::max<int64_t>(1, ctx_left)),
@@ -2966,6 +3047,8 @@ int serve(Engine& E) {
                          (long long) E.auto_rounds[1]);
             E.auto_rounds[0] = E.auto_rounds[1] = 0;
         }
+        if (E.gm) std::fprintf(stderr, "qwen35: grammar: %lld of %lld tokens masked, %.1f ms masking\n",
+                                (long long) E.gm.masks, (long long) gr.produced, E.gm.mask_ms);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %lld\n", (long long) gr.produced, ids.size(), po.ms, gr.ms,
                     gr.finish.c_str(), (long long) E.drafts_accepted, (long long) E.drafts_offered,
                     (long long) po.reused);
