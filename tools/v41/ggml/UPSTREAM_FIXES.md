@@ -55,7 +55,7 @@ Rebuild: `mmq.cu.o` plus every TU that includes `mmq.cuh` — `quantize.cu.o`, `
   as ggml's host code) - without it: `GGML_ABORT` "J_best=75" in the MoE prefill.  Identity id buffers +128 ints.
 - Verified: 512-token prefill logits bit-identical before/after AND run to run; DSpark decode 256 tokens identical.
 
-## kv-fp4.patch (2026-10-15, session 11) - APPLIED in the local tree
+## kv-fp4.patch (2026-10-15, session 11) - NOT applied (lost in a ggml update; measured again 2026-12-07 and left out: docs/ds4/V41_EXACT_FAST.md, "FP4 KV caches")
 - The `--kv-fp4` caches: CUDA set_rows quantize-on-write for NVFP4 (`quantize_f32_nvfp4_ds41_block`) and MXFP4
   (`quantize_f32_mxfp4_ds41_block`) in `cpy-utils.cuh` - EXACT packers for values already on the DS4.1 fake-quant
   grids (they try the scales the grid admits and verify by multiplication; ggml's own MXFP4/NVFP4 rules differ);

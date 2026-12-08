@@ -638,3 +638,33 @@ Forced-ids A/B (`local/bench-v41/ab-dense-levers.sh`, chat configuration, power-
 
 Same text (diff counts 1 and 4-6 in both arms). Means 16.9 against 17.2 and 15.9 against 15.3: no gain beyond the
 run-to-run spread, which follows the NVMe reads (file time 0.8 -> 1.8 s across rounds). The code was removed.
+
+## FP4 KV caches (`--kv-fp4`) against `--kv-q8` (2026-12-07, measured, not kept)
+
+`--kv-fp4` stores the compressed KV as NVFP4 and the indexer keys as MXFP4, the grids the model already rounds them
+to. It needs `tools/v41/ggml/kv-fp4.patch`, which the vendored ggml had lost (the engine aborted with "set-rows.cu:
+unsupported type nvfp4"); the patch still applies cleanly, it was applied for this test and taken out again.
+
+Quality, Lucebox held-out set (`local/eval-lucebox/run-eval.sh`, 8 x 1024 tokens, exact routing, one card,
+`ALMOND_DENSE_REQUANT=q6_K ALMOND_ROUTER_FUSE=1 ALMOND_HC_HEAD=1`):
+
+| | ppl | top-1 | against the q8 run: KL / same top-1 |
+| --- | ---: | ---: | ---: |
+| `--kv-q8` | 10.364 | 0.5055 | |
+| `--kv-fp4` | 10.336 | 0.5057 | 0.0127 / 95.1% |
+
+Two unchanged runs of the configuration gave 0.0142 / 94.9%, so the difference is within the engine's run-to-run spread.
+
+Speed, the server on `local/ds41-local.json` (two cards) with and without `--kv-fp4`, alternated base / fp4 / base /
+fp4, one server start each, 200 tokens at temperature 0 after a 18,960-token prompt and then a 76,017-token one
+(18,944 from the cache):
+
+| | VRAM free -> experts on card 0 | prefill 19K | decode 19K | prefill 57K | decode 57K |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--kv-q8`, round 1 / 2 | 17.03 GiB -> 2061 | 235.5 / 243.4 | 11.7 / 12.4 | 291.5 / 276.8 | 10.6 / 10.0 |
+| `--kv-fp4`, round 1 / 2 | 17.22 GiB -> 2086 | 225.7 / 197.7 | 12.7 / 12.4 | 289.3 / 257.7 | 8.5 / 0.65 |
+
+The compressed KV is already small at 8 bits: FP4 frees 0.19 GiB, 25 more experts (~1%). Prefill was slower in all
+four pairs (the MXFP4 indexer keys run on the fp32 vec kernel), and the second fp4 decode at 76K stalled (200 tokens
+in 304 s, expert hits and memory normal; not repeated). Not kept: no measurable gain, a prefill cost and an unexplained
+stall. `test_ds41_kvfp4 --cuda` did not run either (it printed its usage line: no CUDA backend found).

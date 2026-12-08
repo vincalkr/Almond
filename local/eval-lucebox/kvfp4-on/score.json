@@ -1,0 +1,1 @@
+{"tokens": 8184, "ppl": 10.335663319570696, "top1_own": 0.5057429130009775, "teacher": "absent", "against": "kvfp4-base", "kl_against": 0.012695645682323174, "top1_against": 0.9512463343108505}
