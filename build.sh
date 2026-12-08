@@ -72,8 +72,9 @@ mkdir -p build-gpu
 "$CXX_HIP" -O2 -std=c++17 -ffp-contract=off --offload-arch="$GFX" tools/gpu/gpu_stress.hip -o build-gpu/gpu_stress
 echo "=== done: build-gpu/gpu_stress"
 # Inkling 2 Mini (docs/inkling/): llama.cpp's inkling2_loop graph at a pinned master commit with its own ggml, and
-# almond-inkling (src/inkling) linked to it. Built when its model is downloaded (local/fetch.sh inkling) or INKLING=1.
-if [ -d models/inkling2-mini ] || [ -n "${INKLING:-}" ]; then
+# almond-inkling (src/inkling) linked to it. Built when its model is downloaded (local/fetch.sh inkling) or INKLING=1,
+# and for the embeddings (local/fetch.sh embedding: serve/embed.py runs EmbeddingGemma 2 in this llama-server).
+if [ -d models/inkling2-mini ] || [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -n "${INKLING:-}" ]; then
     VI=build-inkling/llama.cpp
     INKLING_COMMIT=30ec35ae2e27f1eca486af02b9d3d53fa7a26950
     echo "=== Inkling 2 Mini (build-inkling: llama.cpp $INKLING_COMMIT + almond-inkling)"
@@ -82,7 +83,8 @@ if [ -d models/inkling2-mini ] || [ -n "${INKLING:-}" ]; then
             git -C "$VI" fetch -q --depth 1 origin "$INKLING_COMMIT" && git -C "$VI" checkout -q FETCH_HEAD
     fi
     cmake -S "$VI" -B "$VI/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON -DLLAMA_CURL=OFF
-    cmake --build "$VI/build" -j "$JOBS" --target llama llama-perplexity llama-bench llama-mtmd-cli llama-quantize llama-imatrix
+    cmake --build "$VI/build" -j "$JOBS" --target llama llama-perplexity llama-bench llama-mtmd-cli llama-quantize llama-imatrix \
+        llama-server
     g++ -O2 -std=c++17 -DALMOND_VERSION="\"inkling-$(git rev-parse --short HEAD)\"" -I"$VI/include" -I"$VI/ggml/include" \
         src/inkling/inkling_serve.cpp -L"$VI/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$PWD/$VI/build/bin" \
         -pthread -o build-inkling/almond-inkling

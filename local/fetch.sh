@@ -83,7 +83,7 @@ desc() {
         inkling-vision)      echo "Inkling 2 Mini image encoder (mmproj F32, Unsloth)                               1.3 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
         embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 (Google, ggml-org), on the CPU           0.3 GB";;
-        tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + Italian voice paola medium   0.3 GB";;
+        tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
     esac
 }
 files() {   # the files that make the item present
@@ -114,7 +114,7 @@ files() {   # the files that make the item present
         inkling-vision)      echo "$INK/mmproj-F32.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
         embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf";;
-        tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
+        tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
     esac
 }
 state() {   # present / partial / missing (by the files being there; sizes are checked at download)
@@ -264,6 +264,10 @@ with open(sys.argv[1], "wb") as f:
                                  echo "embedding: build-inkling/llama.cpp/build/bin/llama-server is missing: ./build.sh";;
         tts)                 for f in it_IT-paola-medium.onnx it_IT-paola-medium.onnx.json MODEL_CARD; do
                                  get rhasspy/piper-voices "it/it_IT/paola/medium/$f" "$M/piper/$f"; done
+                             # English (CC BY 4.0): an English text is spoken by it (serve/speech.py, guess_language)
+                             for f in en_GB-alba-medium.onnx en_GB-alba-medium.onnx.json; do
+                                 get rhasspy/piper-voices "en/en_GB/alba/medium/$f" "$M/piper/$f"; done
+                             get rhasspy/piper-voices en/en_GB/alba/medium/MODEL_CARD "$M/piper/MODEL_CARD.en_GB-alba-medium"
                              # piper-tts is GPL-3.0: its own environment, run as a program (serve/speech.py)
                              [ "$DRY_RUN" = 1 ] || [ -x "$R/third_party/piper-venv/bin/python" ] || {
                                  python3 -m venv "$R/third_party/piper-venv" &&

@@ -466,6 +466,9 @@ binary on GitHub cannot read this voice (its phoneme map needs Piper 1.5 or late
   opus / wav / flac / aac / pcm, `speed` 0.25-4), on the CPU (`serve/speech.py`). Code blocks, Markdown marks and
   addresses are not read aloud. Off by default.
 - `/say [TEXT]` in the chat: the last answer (or TEXT) spoken, through paplay, aplay or ffplay.
+- An English text is spoken by the English voice en_GB-alba-medium (CC BY 4.0, `local/fetch.sh tts`): spoken by the
+  Italian one and transcribed back, "Please remind me to buy milk" came back as "plis emind met obui mic"; by the English
+  one, word for word (docs/ASSISTANT.md).
 - Telegram, with `"voice_replies": true` in `local/telegram.json`: a voice message is answered with the text and a
   voice note.
 
