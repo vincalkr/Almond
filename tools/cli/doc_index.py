@@ -20,6 +20,7 @@ import struct
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -31,6 +32,14 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "build", "d
 SKIP_EXT = {".gguf", ".bin", ".safetensors", ".pt", ".onnx", ".so", ".o", ".a", ".zip", ".gz", ".xz", ".zst", ".tar",
             ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp3", ".mp4", ".wav", ".ogg", ".mkv", ".pyc", ".sqlite",
             ".db", ".iso", ".jsonl"}
+
+
+def _locked(fn):
+    def run(self, *a, **kw):
+        with self.lock:
+            return fn(self, *a, **kw)
+    run.__doc__, run.__name__ = fn.__doc__, fn.__name__
+    return run
 
 
 def _pack(v) -> bytes:
@@ -49,6 +58,9 @@ class Index:
             CREATE TABLE IF NOT EXISTS vecs (path TEXT, line INTEGER, vec BLOB, PRIMARY KEY (path, line));
         """)
         self.embedder, self._matrix = None, None
+        # one connection for every thread (the bot keeps folders up to date while it answers): each database step
+        # under this lock; the embedding of a file's passages runs outside it, so a search waits only for a write
+        self.lock = threading.RLock()
 
     # ---- building
     @staticmethod
@@ -92,8 +104,9 @@ class Index:
     def add(self, root: Path, progress=None) -> dict:
         root = root.resolve()
         seen, added, kept = set(), 0, 0
-        known = {p: (m, s) for p, m, s in self.db.execute(
-            "SELECT path, mtime, size FROM files WHERE root = ?", (str(root),))}
+        with self.lock:
+            known = {p: (m, s) for p, m, s in self.db.execute(
+                "SELECT path, mtime, size FROM files WHERE root = ?", (str(root),))}
         for d, dirs, names in os.walk(root):
             dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith("."))
             for n in sorted(names):
@@ -110,34 +123,40 @@ class Index:
                     kept += 1
                     continue
                 text = self.read(f)
-                self.db.execute("DELETE FROM chunks WHERE path = ?", (key,))
-                self.db.execute("DELETE FROM vecs WHERE path = ?", (key,))
-                if text is None or not text.strip():
-                    self.db.execute("DELETE FROM files WHERE path = ?", (key,))
-                    continue
-                parts = list(self.chunks(text))
-                self.db.executemany("INSERT INTO chunks (text, path, line) VALUES (?, ?, ?)",
-                                    [(c, key, ln) for ln, c in parts])
-                if self.embedder is not None and parts:
-                    vs = self.embedder.documents([c for _, c in parts])
-                    self.db.executemany("INSERT OR REPLACE INTO vecs VALUES (?, ?, ?)",
-                                        [(key, ln, _pack(v)) for (ln, _), v in zip(parts, vs)])
-                self.db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (key, str(root), st.st_mtime,
-                                                                                    st.st_size))
+                parts = list(self.chunks(text)) if text and text.strip() else []
+                vs = self.embedder.documents([c for _, c in parts]) if self.embedder is not None and parts else None
+                with self.lock:
+                    self.db.execute("DELETE FROM chunks WHERE path = ?", (key,))
+                    self.db.execute("DELETE FROM vecs WHERE path = ?", (key,))
+                    if not parts:
+                        self.db.execute("DELETE FROM files WHERE path = ?", (key,))
+                        self.db.commit()
+                        continue
+                    self.db.executemany("INSERT INTO chunks (text, path, line) VALUES (?, ?, ?)",
+                                        [(c, key, ln) for ln, c in parts])
+                    if vs is not None:
+                        self.db.executemany("INSERT OR REPLACE INTO vecs VALUES (?, ?, ?)",
+                                            [(key, ln, _pack(v)) for (ln, _), v in zip(parts, vs)])
+                    self.db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)",
+                                    (key, str(root), st.st_mtime, st.st_size))
+                    self.db.commit()                # each file: a search sees it at once, a stop keeps it
+                    self._matrix = None
                 added += 1
                 if progress and added % 200 == 0:
                     progress(added)
         gone = [p for p in known if p not in seen]
-        for p in gone:
-            self.db.execute("DELETE FROM chunks WHERE path = ?", (p,))
-            self.db.execute("DELETE FROM vecs WHERE path = ?", (p,))
-            self.db.execute("DELETE FROM files WHERE path = ?", (p,))
-        self.db.execute("INSERT OR REPLACE INTO roots VALUES (?, ?)", (str(root), time.time()))
-        self.db.commit()
-        self._matrix = None
-        n = self.db.execute("SELECT COUNT(*) FROM files WHERE root = ?", (str(root),)).fetchone()[0]
+        with self.lock:
+            for p in gone:
+                self.db.execute("DELETE FROM chunks WHERE path = ?", (p,))
+                self.db.execute("DELETE FROM vecs WHERE path = ?", (p,))
+                self.db.execute("DELETE FROM files WHERE path = ?", (p,))
+            self.db.execute("INSERT OR REPLACE INTO roots VALUES (?, ?)", (str(root), time.time()))
+            self.db.commit()
+            self._matrix = None
+            n = self.db.execute("SELECT COUNT(*) FROM files WHERE root = ?", (str(root),)).fetchone()[0]
         return {"root": str(root), "read": added, "unchanged": kept, "removed": len(gone), "files": n}
 
+    @_locked
     def drop(self, root: Path) -> int:
         root = str(root.resolve())
         paths = [p for (p,) in self.db.execute("SELECT path FROM files WHERE root = ?", (root,))]
@@ -150,12 +169,14 @@ class Index:
         self.db.commit()
         return len(paths)
 
+    @_locked
     def missing_vectors(self, root: Path) -> int:
         """Passages of a folder without a vector (indexed before the embedding model was there): /index again."""
         root = str(root.resolve()).rstrip("/") + "/%"
         return self.db.execute("SELECT COUNT(*) FROM chunks WHERE path LIKE ? AND NOT EXISTS (SELECT 1 FROM vecs v "
                                "WHERE v.path = chunks.path AND v.line = chunks.line)", (root,)).fetchone()[0]
 
+    @_locked
     def forget_unvectored(self, root: Path):
         """Mark a folder's files without vectors as changed, so the next add() reads them again with the model."""
         root = str(root.resolve())
@@ -164,6 +185,7 @@ class Index:
                         "v.line = c.line))", (root,))
         self.db.commit()
 
+    @_locked
     def roots(self) -> list[tuple[str, int, float]]:
         return [(r, self.db.execute("SELECT COUNT(*) FROM files WHERE root = ?", (r,)).fetchone()[0], t)
                 for r, t in self.db.execute("SELECT root, indexed_at FROM roots ORDER BY root")]
@@ -180,6 +202,7 @@ class Index:
                 terms.append(f'"{w[:5]}"*')
         return " OR ".join(terms)
 
+    @_locked
     def search(self, text: str, k: int = 8, under: str | None = None) -> list[dict]:
         """By meaning when the model and the folder's vectors are there, else BM25."""
         k = max(1, min(int(k), 30))

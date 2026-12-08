@@ -68,9 +68,9 @@ class Embedder:
 
     def raw(self, texts: list[str]) -> list[list[float]]:
         out, self.last_tokens = [], 0
-        with self.lock:
-            self._start()
-            for i in range(0, len(texts), BATCH):
+        for i in range(0, len(texts), BATCH):     # the lock per batch: a query waits for one batch, not a file
+            with self.lock:
+                self._start()
                 body = json.dumps({"input": [t[:MAX_CHARS] or " " for t in texts[i:i + BATCH]]}).encode()
                 req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/embeddings", data=body,
                                              headers={"Content-Type": "application/json"})
