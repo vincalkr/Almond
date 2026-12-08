@@ -151,7 +151,10 @@ ids only). With `--batch-dir DIR` (or `"batch_dir"` in the configuration; off by
 API: `POST /v1/files` (multipart, or the JSONL as the body), `POST /v1/batches`, `GET /v1/batches/ID`, `POST
 /v1/batches/ID/cancel`, `GET /v1/files/ID/content` - the lines run one at a time only while no other request runs or
 waits, each sent to the same server over 127.0.0.1, and a batch left in progress goes on at the next start
-(`serve/batches.py`). Checked against the mock engine only (`serve/test_raw_api.py`), not yet on a model.
+(`serve/batches.py`). Checked on Qwen3.8-27B (2026-12-08, `./almond serve --model qwen27 --whisper --tts --embed
+--batch-dir local/batches`): `/tokenize` and `/detokenize` round trip ("100" is three tokens, Qwen3.8's one-digit
+split), `/v1/completions` at 60.6 tok/s streamed and not, its `logprobs` (" una" -1.25 with " la" -2.43 next), a
+two-line chat batch answered "4" and "Roma".
 
 `./almond` is the chat in the terminal (it starts the router when nothing answers, and stops it on leaving):
 
@@ -426,6 +429,9 @@ hold the chat model) and its large-v3-turbo model (F16, 1.6 GB, `models/whisper/
 - `/audio [lang=it] FILE` in the chat: the transcript goes with the next message; it runs here when the model is in
   `models/whisper/`, without the server.
 - The Telegram bot transcribes voice messages, audio files and round videos, shows the transcript and answers it.
+- Through the server (2026-12-08): a 4-second Opus clip made by `/v1/audio/speech` was heard back as Italian in
+  4.8 s, whisper-cli loading its model for each request ("Almond", said by the Italian voice, came back as "Dalmo
+  da").
 
 Measured on this machine (16 of 24 CPU threads, 2026-11-29): 11 s of English speech in 2.55 s, 110 s in 10.3 s, 1.9
 GB of RAM while it runs; an Italian sentence from espeak-ng detected as Italian and transcribed word for word, its
