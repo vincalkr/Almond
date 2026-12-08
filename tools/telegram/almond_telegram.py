@@ -10,7 +10,8 @@ Setup: a bot from @BotFather (its token), then local/telegram.json (kept out of 
 With "allowed_users" empty the bot answers anyone with their Telegram id and nothing else, so you can read yours and
 add it; with ids in it, everyone else is ignored (logged only).  Optional keys: "model" (the one to start with, as
 -m), "agent" (true: the agent's tools on from the start), "cwd" (the agent's directory, default the home), "web"
-(true: web_search / web_fetch for the agent), "voice_replies" (true: a voice message is answered with a voice
+(true: web_search / web_fetch for the agent), "tools" (the CLI's optional tools for the agent, as --tools: "all" or
+"grep,glob,search_docs"; search_docs searches what /index indexed in the chat), "voice_replies" (true: a voice message is answered with a voice
 note too, spoken by Piper: local/fetch.sh tts), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
 tools for the agent, each call asking with buttons), "url" (the router, default http://127.0.0.1:8150), "api_key".
 
@@ -341,8 +342,8 @@ class TgAgent(A.Agent):
     """The CLI's agent with the asking on Telegram: buttons for y / n / always, the questions as messages, the
     task list and the schedule per chat."""
 
-    def __init__(self, chat, yes=False, web=False):
-        super().__init__(yes, web)
+    def __init__(self, chat, yes=False, web=False, extra=()):
+        super().__init__(yes, web, extra)
         self.chat = chat
 
     def allow(self, name: str, what: str, outside: bool = False) -> bool:
@@ -441,7 +442,8 @@ class Chat:
 
     def set_agent(self, on: bool, cwd: str | None = None):
         if on:
-            self.agent = TgAgent(self, yes=bool(self.conf.get("yes")), web=bool(self.conf.get("web")))
+            self.agent = TgAgent(self, yes=bool(self.conf.get("yes")), web=bool(self.conf.get("web")),
+                                 extra=A.tools_arg(self.conf.get("tools")))
             self.agent.root = Path(cwd).resolve() if cwd and Path(cwd).is_dir() else self.cwd()
         else:
             self.agent = None
@@ -957,6 +959,11 @@ def main() -> int:
     for k in ("agent", "yes", "web"):
         if getattr(a, k):
             conf[k] = True
+    try:
+        A.tools_arg(conf.get("tools"))          # a wrong name stops the start, not the first /agent on
+    except ValueError as e:
+        print(f"almond telegram: \"tools\": {e}", file=sys.stderr)
+        return 1
     if not conf.get("token"):
         print(f"almond telegram: no \"token\" in {CONF}", file=sys.stderr)
         return 1
