@@ -20,7 +20,7 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   - GLM-5.3-Flash: the GSQ-RCO 3.5bit pack with MTP; 33.8 tok/s, PPL 13.51; hipBLASLt tuning file for ROCm 10.2.
   - Qwen3.8-Flash-Next: Unsloth's UD-Q4_K_XL on two cards, MTP, images on the CPU; 73.5 tok/s; a 1M profile
     (`qwen-1m`, YaRN x4) not measured yet.
-  - Qwen4-35B-A3B: UD-Q4_K_XL on card 0, MTP, images; 133.7 tok/s through the server (docs/qwen4/PLAN.md).
+  - Qwen4-35B-A3B: UD-Q4_K_XL on card 0, MTP, images; MTP weights of 2026-12-07 (+17% decode, docs/qwen4/PLAN.md).
   - Qwen3.8-27B: IQ3_S on one card (192K) or Q8_0 on two (`--tp`, 256K); several requests at once with `--batch`.
   - SenseNova-Loop-9B: Q8_0, MTP 3 + DFlash2 under `--spec auto`; images since 2026-11-30 (docs/sensenova/NOTES.md).
   - Hy4-flash: the EXL3 3.0 bpw pack read by Almond (`-m DIR`, `--exl3-cache`), MTP + DFly2, 128K by default and a

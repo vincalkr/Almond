@@ -157,6 +157,29 @@ server warned of 444 MiB free at a request's start; 700: no warning, 8,367 exper
 (`serve_qwen.py`, a 38-token question, 1,500 tokens, temperature 0): 133.7 tok/s, 889 of 1,837 drafts accepted.
 A prompt near 256K is not measured yet (the test text has 31K tokens).
 
+## The MTP weights of 2026-12-07
+
+Qwen replaced all 31 `mtp.*` tensors (Qwen/Qwen4-35B-A3B e45bb952, "Update MTP weights (1207)", child of 849378c8;
+nothing else changed in the checkpoint). `tools/qwen/mtp_fetch.py` now pins e45bb952 and its SHA256 (two
+independent fetches agreed on all 31, none equal to the old ones); the same `mtp_pack.py --experts q2_0` and
+`mtp_rt.py`, the same layout (`dense.txt` identical) and draft vocabulary: `models/qwen4-mtp`. The old block stays
+readable with `ALMOND_MTP_REVISION=849378c8db0d4537b7c6731738147378729d8920` (unchecked).
+
+Through the server (`local/qwen4-local.json`'s settings on port 8151, card 0, without the expert map and the h2d
+counter), four questions without thinking (Python code, a CPU cache explanation, an Italian short story, a C++ LRU
+cache), up to 1,500 tokens each, temperature 0, two runs a block, alternated old / new / old / new:
+
+| block | decode | drafts accepted |
+| --- | ---: | ---: |
+| 849378c8 (old) | 108.2 / 109.7 tok/s | 39.2% / 40.4% |
+| e45bb952 (new) | 125.2 / 128.5 tok/s | 50.7% / 52.4% |
+
++17% decode. Per question (new against old, the two runs' range): code 148-155 against 121-126 tok/s, the cache
+explanation 125-126 against 103-104, the story 76-78 against 70. Unsloth's numbers on llama.cpp (B200, Q8_0 or
+in-GGUF MTP, 3 drafts) are +15-21%; here the experts stay Q2_0 (`mtp_rt.py` writes only that layout, so a Q8_0
+expert arm needs engine work and is not measured). The verify decides every token, so the distribution is the
+model's; the greedy texts differ between runs as before (the verify window's summing order).
+
 ## Images, the encoder on demand (2026-12-04)
 
 As GLM, Inkling and Flash-Next: the encoder (Qwen4's mmproj BF16, `qwen3vl_merger` as Flash-Next's, 1,152 wide, out
