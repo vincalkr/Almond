@@ -5793,6 +5793,7 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            transcribe_audio_parts(req.get("messages"), svc.transcriber)
             messages, tools, kw = openai_to_messages(req)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
@@ -5896,6 +5897,10 @@ def make_handler(svc: Service):
                 return self._json(e.status, e.body())
             if title is not None:
                 return self._responses_ready(req, title)
+            try:
+                transcribe_audio_parts(req.get("input"), svc.transcriber, "input_text")
+            except ValueError as e:
+                return self._json(400, responses_error_body(str(e)))
             try:
                 ids, thinking, tools, max_new, asm, validator, req = self._responses_prepare(req)
             except ResponsesError as e:
@@ -6478,6 +6483,45 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
         return True
     name = host_name(rest)
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
+
+
+AUDIO_FORMATS = ("wav", "mp3", "ogg", "opus", "flac", "m4a", "aac", "webm", "mp4", "mpeg", "mpga", "oga", "amr")
+
+
+def transcribe_audio_parts(items, transcriber, text_type: str = "text") -> int:
+    """OpenAI's audio input ({"type": "input_audio", "input_audio": {"data": BASE64, "format": "wav"}}) in a request's
+    messages (chat) or input items (Responses), replaced in place by a text part with its transcript, whisper.cpp on
+    the CPU (serve/audio.py), so the model reads what was said.  Without a transcriber (--whisper) a request with audio
+    is a 400 that says so: before, a chat request's audio was dropped without a word and the model never knew.
+    -> how many parts were transcribed."""
+    n = 0
+    for m in items if isinstance(items, list) else []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if not (isinstance(part, dict) and part.get("type") == "input_audio"):
+                continue
+            if transcriber is None:
+                raise ValueError("this server reads audio only with its speech to text on (./almond serve --whisper, "
+                                 "--whisper-model, \"whisper_model\" in the config)")
+            spec = part.get("input_audio") or {}
+            fmt = str(spec.get("format") or "wav").lower()
+            if fmt not in AUDIO_FORMATS or not isinstance(spec.get("data"), str):
+                raise ValueError(f"input_audio: base64 \"data\" and a \"format\" ({', '.join(AUDIO_FORMATS)})")
+            try:
+                data = base64.b64decode(spec["data"], validate=True)
+            except ValueError:
+                raise ValueError("input_audio.data is not base64")
+            try:
+                _, body = transcriber.run({"file": (f"audio.{fmt}", data), "response_format": "verbose_json"})
+            except audio_api.AudioError as e:
+                raise ValueError(f"input_audio: {e}")
+            r = json.loads(body)
+            content[j] = {"type": text_type, "text": f"[audio, transcribed ({r.get('language') or '?'}, "
+                                                    f"{r.get('duration') or 0:.0f} s)]\n{r.get('text') or ''}"}
+            n += 1
+    return n
 
 
 def loopback_post(svc: Service, port: int):

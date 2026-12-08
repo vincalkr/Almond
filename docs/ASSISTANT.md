@@ -85,6 +85,14 @@ answers a voice message with the text and a voice note; `/say` in the chat; `POS
 
 So a voice message on Telegram is always answered in writing, and also spoken when `voice_replies` is on.
 
+Audio sent to the server's chat API: an OpenAI audio part (`{"type": "input_audio", "input_audio": {"data": BASE64,
+"format": "mp3"}}`) in a `/v1/chat/completions` message or a `/v1/responses` input item is transcribed and put in its
+place as text (`[audio, transcribed (it, 3 s)]` and the words), so the model answers what was said. That needs the
+server's speech to text (`--whisper`); without it such a request is a 400 that says so. Until 2026-12-08 the chat
+route dropped an audio part without a word and the model never knew there had been one. Checked on Qwen3.8-27B: a
+3-second Italian mp3 with "Che cosa devo comprare e quando?" answered "pane, 320 grammi di prosciutto, domani alle
+9:00" in 5.7 s (the transcription included); the same through `/v1/responses` in 4.6 s.
+
 Measured (2026-12-08, 16 CPU threads, five Italian sentences spoken by Piper and transcribed back):
 
 | | time for a 2-4 s clip | text |
