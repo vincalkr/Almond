@@ -50,6 +50,13 @@ def post(base, body):
             return e.code, e.headers.get("Content-Type"), e.read()
 
 
+class Language(unittest.TestCase):
+    def test_guess(self):
+        self.assertEqual(speech.guess_language("Il server di Almond adesso parla e ascolta."), "it")
+        self.assertEqual(speech.guess_language("The server now speaks and listens to you."), "en")
+        self.assertEqual(speech.guess_language("Qwen DeepSeek GLM"), "")
+
+
 class Off(unittest.TestCase):
     def test_off(self):
         httpd, base = server(None)
@@ -84,6 +91,14 @@ class Real(unittest.TestCase):
                                            "response_format": fmt})
             self.assertEqual((s, ct), (200, ctype), data[:200])
             self.assertTrue(data.startswith(magic), (fmt, data[:8]))
+
+    def test_english_voice_for_english(self):
+        sp = speech.Speaker(VOICE, speech.default_python(ROOT))
+        if "en_GB-alba-medium" not in sp.voices():
+            self.skipTest("no English voice (local/fetch.sh tts)")
+        self.assertEqual(sp.pick("alloy", "The meeting is moved to Thursday at three.").name, "en_GB-alba-medium.onnx")
+        self.assertEqual(sp.pick(None, "La riunione è spostata a giovedì alle tre.").name, VOICE.name)
+        self.assertEqual(sp.pick("it_IT-paola-medium", "The meeting is moved.").name, VOICE.name)   # named: kept
 
     def test_speed(self):
         normal = self.duration(post(self.base, {"input": "Una frase di prova.", "response_format": "wav"})[2])

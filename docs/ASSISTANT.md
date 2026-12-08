@@ -5,6 +5,20 @@ model: the agent's optional tools, the document search, the agent's notes, voice
 server's extra endpoints. Everything here is off until a flag or a configuration key turns it on, runs on the CPU (the
 cards stay with the model) and keeps its data on this machine.
 
+## Installing it
+
+On a new machine `./setup.sh` lists them with the models, or `./local/fetch.sh whisper tts embedding` directly:
+
+| Item | What it downloads and builds | Size |
+| --- | --- | ---: |
+| `whisper` | whisper.cpp v1.9.6 cloned into `third_party/whisper.cpp` and built for the CPU; `ggml-large-v3-turbo.bin` | 1.6 GB |
+| `tts` | piper-tts 1.8.0 in its own environment `third_party/piper-venv` (GPL-3.0, run as a separate program); the voices it_IT-paola-medium (CC0) and en_GB-alba-medium (CC BY 4.0) | 0.3 GB |
+| `embedding` | `embeddinggemma-2-Q8_0.gguf` (Apache-2.0); its server is upstream llama.cpp's llama-server, which `./build.sh` builds in `build-inkling/llama.cpp` once this file is there (fetch says so when it is missing) | 0.3 GB |
+
+Checked on a clean worktree of this repository (2026-12-08): `./local/fetch.sh whisper tts embedding` cloned and built
+whisper.cpp and made the Piper environment in 34 s (the model files already there), both worked at once, and it named
+the missing llama-server.
+
 ## Where things are kept
 
 | What | Where | Kept | How to see it | How to delete it |
@@ -79,7 +93,9 @@ In: whisper.cpp large-v3-turbo on the CPU (`local/fetch.sh whisper`). On Telegra
 round video is transcribed, the transcript shown (🎤 ...) and answered as a written message; `/audio FILE` in the chat;
 `POST /v1/audio/transcriptions` and `/translations` with `./almond serve --whisper`. The language is detected.
 
-Out: Piper with the Italian voice it_IT-paola-medium (`local/fetch.sh tts`). With `"voice_replies": true` the bot
+Out: Piper (`local/fetch.sh tts`) with the Italian voice it_IT-paola-medium, and the English voice en_GB-alba-medium for
+a text that is English: the server picks the voice of the text's language (`guess_language`, its most frequent short
+words) unless the request names one; OpenAI's voice names ("alloy") count as none. With `"voice_replies": true` the bot
 answers a voice message with the text and a voice note; `/say` in the chat; `POST /v1/audio/speech` with
 `./almond serve --tts`. Code, Markdown marks and links are not read aloud.
 
@@ -107,6 +123,14 @@ The time is whisper's 30-second window, computed whole for a short clip, not the
 saved 0.35 s for 1.9 GB of RAM held, so it is not done. The names are lost on the speaking side: the Italian voice
 says English words with Italian sounds, which no recognizer turns back into "DeepSeek". A human voice saying them is
 the test that matters; these numbers are Piper's voice against whisper.
+
+An English text spoken by each voice and transcribed back by whisper (2026-12-08, three sentences):
+
+| | Italian voice | English voice |
+| --- | --- | --- |
+| "Please remind me to buy milk, eggs and two kilograms of flour." | "plis emind met obui mic eges ant tuo kilogramso of fluid" | the sentence word for word |
+| "The meeting with the landlord is moved to Thursday at three in the afternoon." | "They met in week the landlord is moved to tools they had trained after now" | word for word ("at 3") |
+| "The server now runs Qwen and DeepSeek on two graphics cards." | "Te server no runes when under that second to graphics cards" | word for word but "QN" for "Qwen" |
 
 ## Notifications
 

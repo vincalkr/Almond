@@ -34,6 +34,24 @@ class SpeechError(Exception):
         self.status = status
 
 
+# the most frequent short words of each language the voices speak: a text is the language whose words it has most of
+COMMON = {
+    "it": set("il lo la i gli le un una di da in con su per tra fra e è non che chi come più ma o se anche questo "
+              "questa sono hai ho ha del della dei delle nel nella al alla ci si mi ti ne".split()),
+    "en": set("the a an of to in on for with and or is are was were be been it this that these those not but you "
+              "your i we they he she at by from as have has had do does will would can".split()),
+}
+
+
+def guess_language(text: str) -> str:
+    """'it', 'en' or '' (too few common words to tell): which language a text is, to pick a voice that speaks it."""
+    words = re.findall(r"[a-zàèéìòù']+", text.lower())
+    scores = {lang: sum(w in common for w in words) for lang, common in COMMON.items()}
+    best = max(scores, key=scores.get)
+    others = max(v for k, v in scores.items() if k != best)
+    return best if scores[best] >= 2 and scores[best] > 1.5 * others else ""
+
+
 def default_python(root: Path) -> Path:
     return root / "third_party" / "piper-venv" / "bin" / "python"
 
@@ -68,9 +86,23 @@ class Speaker:
     def voices(self) -> list[str]:
         return sorted(p.stem for p in self.voice.parent.glob("*.onnx") if p.with_suffix(".onnx.json").is_file())
 
-    def pick(self, name) -> Path:
+    def language_of(self, path: Path) -> str:
+        try:
+            return (json.loads(path.with_suffix(".onnx.json").read_text()).get("language") or {}).get("family") or ""
+        except (OSError, ValueError):
+            return ""
+
+    def pick(self, name, text: str = "") -> Path:
+        """The voice the request names; else, with "voice" unset or a name this server does not have (OpenAI's
+        "alloy"), the voice of the text's language among those in the folder (guess_language), else the default."""
         if isinstance(name, str) and name in self.voices():
             return self.voice.parent / (name + ".onnx")
+        lang = guess_language(text)
+        if lang and self.language_of(self.voice) != lang:
+            for v in self.voices():
+                p = self.voice.parent / (v + ".onnx")
+                if self.language_of(p) == lang:
+                    return p
         return self.voice
 
     def synth(self, req: dict) -> tuple[str, bytes]:
@@ -91,7 +123,7 @@ class Speaker:
         words = speakable(text) if req.get("clean", True) is not False else text
         if not words:
             raise SpeechError(400, "input: nothing to say once code and marks are left out")
-        voice = self.pick(req.get("voice"))
+        voice = self.pick(req.get("voice"), words)
         with tempfile.TemporaryDirectory(prefix="almond-tts-") as d:
             wav = Path(d) / "out.wav"
             with self.lock:                     # one at a time: it uses the CPU
