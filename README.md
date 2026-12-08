@@ -544,4 +544,5 @@ gets the missing ones, `fetch --update` newer revisions. Everything in [docs/BEN
   port; [docs/SPEED_LEVERS.md](docs/SPEED_LEVERS.md) - the speed levers tried (kernel, IOMMU, ROCm, hipFile);
   [docs/HIPBLASLT_TUNING.md](docs/HIPBLASLT_TUNING.md) - the prompt path's tuning files; [docs/ENGINES_WATCH.md](docs/ENGINES_WATCH.md)
   - other engines for these models; per model: `docs/hy4/`, `docs/inkling/`, `docs/qwen4/`, `docs/sensenova/`;
-  [docs/BENCH.md](docs/BENCH.md), [docs/QUANT.md](docs/QUANT.md), [docs/GPU_STRESS.md](docs/GPU_STRESS.md) - the tools.
+  [docs/BENCH.md](docs/BENCH.md), [docs/QUANT.md](docs/QUANT.md), [docs/GPU_STRESS.md](docs/GPU_STRESS.md) - the tools;
+  [docs/ASSISTANT.md](docs/ASSISTANT.md) - the chat and bot around the engines: document search, notes, voice, notifications.

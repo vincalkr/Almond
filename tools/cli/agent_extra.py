@@ -117,17 +117,31 @@ def doc_index():
     return _INDEX
 
 
-def search_docs(query: str, k=8, under=None) -> str:
+def search_lines(rows: list, embedder: bool) -> list[str]:
+    """One line a passage, for the screen: its similarity (or BM25 score), file, line and the start of its text."""
+    out = []
+    for i, r in enumerate(rows, 1):
+        start = " ".join(r["text"].split())[:90]
+        out.append(f"{i:2}. {r['score']:.2f}  {r['path']}:{r['line']}  {start}")
+    return out
+
+
+def search_docs(query: str, k=8, under=None, show=None) -> str:
     idx = doc_index()
     if not idx.roots():
         return "no folder is indexed yet: the user indexes one with /index DIR"
+    t0 = time.time()
     rows = idx.search(str(query), k or 8, under)
+    if show is not None:                    # what the search found, on the user's screen too
+        show([f"{'by meaning (EmbeddingGemma 2)' if idx.embedder else 'by words (BM25)'}, {len(rows)} passages in "
+              f"{(time.time() - t0) * 1000:.0f} ms:"] + search_lines(rows, idx.embedder is not None))
     if not rows:
         return f"no passage shares a word with {query!r} (indexed: {', '.join(r for r, _, _ in idx.roots())})"
     out = []
     for i, r in enumerate(rows, 1):
         text = r["text"] if len(r["text"]) <= 1600 else r["text"][:1600] + " [...]"
-        out.append(f"[{i}] {r['path']}:{r['line']}\n{text}")
+        out.append(f"[{i}] {r['path']}:{r['line']}" + (f" (similarity {r['score']:.2f})" if idx.embedder else "")
+                   + f"\n{text}")
     return "\n\n".join(out)
 
 

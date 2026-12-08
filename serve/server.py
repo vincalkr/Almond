@@ -6911,6 +6911,8 @@ def main() -> int:
                 a.whisper_cli or cfg.get("whisper_cli") or audio_api.default_cli(ROOT))
         except ValueError as e:
             raise SystemExit(f"[almond] speech to text: {e} (./local/fetch.sh whisper, then ./build.sh)")
+        if cfg.get("whisper_prompt"):
+            svc.transcriber.default_prompt = str(cfg["whisper_prompt"])
         print(f"[almond] speech to text on: {wmodel}, {svc.transcriber.threads} CPU threads", flush=True)
     emodel = a.embed_model or cfg.get("embed_model")
     if emodel:

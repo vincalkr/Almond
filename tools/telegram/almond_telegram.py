@@ -27,7 +27,11 @@ In a chat:
                         file back (images as photos)
   a voice message, an audio file or a round video: transcribed by whisper.cpp (local/fetch.sh whisper), the
                         transcript shown, then sent to the model as the message
-  /index [DIR|drop DIR] the document search: a folder in it (by meaning with EmbeddingGemma 2), out of it, or the list
+  /index [DIR|drop DIR|files|forget FILE]
+                        the document search: a folder in it (by meaning with EmbeddingGemma 2), out of it, the list
+                        of folders or of files, one file out (kept on the disk between sessions)
+  /search QUESTION      the passages the document search finds, with their similarity
+  /memory [rm N|clear]  the agent's notes (its memory tool), one or all deleted
   /new                  a new conversation (the current one stays in local/chats/)
   /model [NAME]         the models, or switch (the router loads it)
   /agent [on|off]       the agent's tools: files and commands in "cwd", each write, edit and command asks with
@@ -89,7 +93,9 @@ the rest, then give the user the exact root commands in a code block to run at t
 COMMANDS = [("new", "a new conversation"), ("model", "the models, or switch: /model NAME"),
             ("agent", "the agent's tools: /agent on|off"), ("schedule", "reminders and tasks: /schedule 30m PROMPT"),
             ("compact", "summarize the earlier conversation"), ("stop", "stop the answer"),
-            ("index", "the document search: /index DIR, /index drop DIR, /index"),
+            ("index", "the document search: /index DIR | drop DIR | files | forget FILE"),
+            ("search", "what the document search finds: /search QUESTION"),
+            ("memory", "the agent's notes: /memory, /memory rm N, /memory clear"),
             ("status", "model, agent, context, scheduled tasks"), ("help", "the commands")]
 DOCS_NOTE = ("\nThe user's own documents (the files they sent here and the folders they keep indexed) are searchable "
              "with search_docs: when a question may be answered by them (their contracts, bills, notes, manuals), "
@@ -874,6 +880,13 @@ class Chat:
             words = arg.split(maxsplit=1)
             if words[:1] == ["drop"] and len(words) == 2:
                 send(f"{words[1]}: {idx.drop(Path(os.path.expanduser(words[1])))} files left out of the search")
+            elif words[:1] == ["files"]:
+                rows = idx.files(words[1] if len(words) == 2 else None)
+                send("\n".join(f"{Path(p).name} ({n} passages) {p}" for p, n, _ in rows[:80])
+                     + (f"\n… {len(rows) - 80} more" if len(rows) > 80 else "") if rows else "no files")
+            elif words[:1] == ["forget"] and len(words) == 2:
+                send(f"{words[1]}: " + ("out of the search (the file itself is not touched)" if idx.forget(words[1])
+                                        else "not in the search"))
             elif arg:
                 d = Path(os.path.expanduser(arg)).resolve()
                 if not d.is_dir():
@@ -889,6 +902,19 @@ class Chat:
                 roots = idx.roots()
                 send("\n".join(f"{r} ({n} files, {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))})"
                                for r, n, t in roots) or "nothing indexed: /index DIR")
+        elif cmd == "search":
+            if not arg:
+                send("/search QUESTION: the passages the document search finds")
+                return
+            A.AX.search_docs(arg, 5, None, show=lambda lines: send("\n".join(lines)))
+        elif cmd == "memory":
+            root = self.agent.root if self.agent else self.cwd()
+            if arg.startswith(("rm ", "del ")):
+                for n in sorted((int(x) for x in arg.split()[1:] if x.isdigit()), reverse=True):
+                    A.AX.memory(root, "remove", n=n)
+            elif arg == "clear" and A.AX.memory_file(root).is_file():
+                A.AX.memory_file(root).unlink()
+            send(A.AX.memory(root, "read") + "\n(/memory rm N, /memory clear)")
         elif cmd == "status":
             n = sum(1 for m in self.messages if m.get("role") == "user")
             send(f"model {self.model['id']}\nagent {'on in ' + str(self.agent.root) if self.agent else 'off'}\n"

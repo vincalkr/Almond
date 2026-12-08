@@ -186,6 +186,28 @@ class Index:
         self.db.commit()
 
     @_locked
+    def files(self, under: str | None = None) -> list[tuple[str, int, int]]:
+        """(path, passages, passages with a vector) of every file in the index, or of those under a folder."""
+        where, args = ("WHERE f.path LIKE ?", (str(Path(under).expanduser().resolve()).rstrip("/") + "/%",)) \
+            if under else ("", ())
+        return [(p, n, v) for p, n, v in self.db.execute(
+            "SELECT f.path, (SELECT COUNT(*) FROM chunks c WHERE c.path = f.path), "
+            f"(SELECT COUNT(*) FROM vecs v WHERE v.path = f.path) FROM files f {where} ORDER BY f.path", args)]
+
+    @_locked
+    def forget(self, path: str) -> bool:
+        """One file out of the index (its passages and vectors); the file itself is not touched.  A file still in an
+        indexed folder comes back at the folder's next indexing: drop the folder, or move the file, to keep it out."""
+        p = str(Path(path).expanduser().resolve())
+        if not self.db.execute("SELECT 1 FROM files WHERE path = ?", (p,)).fetchone():
+            return False
+        for t in ("chunks", "vecs", "files"):
+            self.db.execute(f"DELETE FROM {t} WHERE path = ?", (p,))
+        self.db.commit()
+        self._matrix = None
+        return True
+
+    @_locked
     def roots(self) -> list[tuple[str, int, float]]:
         return [(r, self.db.execute("SELECT COUNT(*) FROM files WHERE root = ?", (r,)).fetchone()[0], t)
                 for r, t in self.db.execute("SELECT root, indexed_at FROM roots ORDER BY root")]
