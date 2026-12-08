@@ -82,7 +82,7 @@ desc() {
         inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
         inkling-vision)      echo "Inkling 2 Mini image encoder (mmproj F32, Unsloth)                               1.3 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
-        embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 (Google, ggml-org), on the CPU           0.3 GB";;
+        embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 + its picture/sound encoder, on the CPU  0.9 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
     esac
 }
@@ -113,7 +113,7 @@ files() {   # the files that make the item present
         inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
         inkling-vision)      echo "$INK/mmproj-F32.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
-        embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf";;
+        embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf"; echo "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
     esac
 }
@@ -259,6 +259,8 @@ with open(sys.argv[1], "wb") as f:
                                        -DWHISPER_BUILD_TESTS=OFF >/dev/null
                                  cmake --build "$W/build" -j"$(nproc)" --target whisper-cli; };;
         embedding)           get ggml-org/embeddinggemma-2-GGUF embeddinggemma-2-Q8_0.gguf "$M/embedding/embeddinggemma-2-Q8_0.gguf"
+                             # its encoder for pictures and sound: /index finds photos and recordings by meaning too
+                             get ggml-org/embeddinggemma-2-GGUF mmproj-embeddinggemma-2-Q8_0.gguf "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf"
                              # served by upstream llama.cpp's llama-server (build-inkling/llama.cpp, ./build.sh)
                              [ -x "$R/build-inkling/llama.cpp/build/bin/llama-server" ] ||
                                  echo "embedding: build-inkling/llama.cpp/build/bin/llama-server is missing: ./build.sh";;

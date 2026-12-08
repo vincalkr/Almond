@@ -124,3 +124,82 @@ class Real(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE, "Piper's environment, its voice or ffmpeg is not there (local/fetch.sh tts)")
+class SpokenAnswers(unittest.TestCase):
+    """OpenAI's audio output on /v1/chat/completions: message.audio, delta.audio, and "auto" for audio input."""
+
+    @classmethod
+    def setUpClass(cls):
+        import stat
+        import tempfile
+        from serve.test_audio import FAKE, silence_wav
+        cls.tmp = tempfile.TemporaryDirectory()
+        cli = Path(cls.tmp.name) / "whisper-cli"
+        cli.write_text(FAKE)
+        cli.chmod(cli.stat().st_mode | stat.S_IXUSR)
+        (Path(cls.tmp.name) / "m.bin").write_bytes(b"x")
+        tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(tok, "</think>\n\nCiao, sono il tuo assistente.", max_context=8192), tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc.speaker = speech.Speaker(VOICE, speech.default_python(ROOT))
+        cls.svc.transcriber = audio.Transcriber(Path(cls.tmp.name) / "m.bin", cli, threads=2)
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        import base64
+        cls.b64 = base64.b64encode(silence_wav()).decode()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmp.cleanup()
+
+    def chat(self, **extra):
+        body = {"model": "m", "max_tokens": 100, "messages": [{"role": "user", "content": "ciao"}], **extra}
+        r = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=120) as resp:
+                raw = resp.read().decode()
+                return resp.status, raw
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read().decode()
+
+    def test_modalities_audio(self):
+        import base64
+        s, raw = self.chat(modalities=["text", "audio"], audio={"voice": "alloy", "format": "opus"})
+        self.assertEqual(s, 200, raw)
+        a = json.loads(raw)["choices"][0]["message"]["audio"]
+        self.assertTrue(base64.b64decode(a["data"]).startswith(b"OggS"))
+        self.assertEqual(a["transcript"], "Ciao, sono il tuo assistente.")
+
+    def test_stream_delta_audio(self):
+        s, raw = self.chat(modalities=["text", "audio"], audio={"format": "wav"}, stream=True)
+        chunks = [json.loads(x[6:]) for x in raw.splitlines() if x.startswith("data: {")]
+        audio = [c for c in chunks if (c["choices"] and c["choices"][0]["delta"].get("audio"))]
+        self.assertEqual(len(audio), 1)
+        finish = [i for i, c in enumerate(chunks) if c["choices"] and c["choices"][0]["finish_reason"]]
+        self.assertLess(chunks.index(audio[0]), finish[0])
+
+    def test_no_audio_unless_asked(self):
+        s, raw = self.chat()
+        self.assertNotIn("audio", json.loads(raw)["choices"][0]["message"])
+
+    def test_auto_for_audio_input(self):
+        msgs = [{"role": "user", "content": [{"type": "input_audio",
+                                              "input_audio": {"data": self.b64, "format": "wav"}}]}]
+        s, raw = self.chat(messages=msgs, almond_audio_reply="auto")
+        self.assertIn("audio", json.loads(raw)["choices"][0]["message"])
+        s, raw = self.chat(almond_audio_reply="auto")                      # text in: text out
+        self.assertNotIn("audio", json.loads(raw)["choices"][0]["message"])
+
+    def test_refused(self):
+        self.assertEqual(self.chat(modalities=["audio"], audio={"format": "ogg"})[0], 400)
+        sp, self.svc.speaker = self.svc.speaker, None
+        try:
+            self.assertEqual(self.chat(modalities=["text", "audio"])[0], 400)
+        finally:
+            self.svc.speaker = sp

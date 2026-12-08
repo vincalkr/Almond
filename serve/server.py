@@ -5793,7 +5793,8 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
-            transcribe_audio_parts(req.get("messages"), svc.transcriber)
+            heard = transcribe_audio_parts(req.get("messages"), svc.transcriber) > 0
+            speak = audio_reply_spec(req, svc.speaker, heard)
             messages, tools, kw = openai_to_messages(req)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
@@ -5836,7 +5837,15 @@ def make_handler(svc: Service):
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                body = openai_collect(chunks)
+                if speak:
+                    msg = body["choices"][0]["message"]
+                    audio = spoken_audio(svc.speaker, msg.get("content") or "", speak)
+                    if audio:
+                        msg["audio"] = audio
+                return self._json(200, body)
+            if speak:
+                chunks = spoken_chunks(chunks, svc.speaker, speak)
             self._sse()
             try:
                 last, head = time.monotonic(), None
@@ -6524,6 +6533,60 @@ def transcribe_audio_parts(items, transcriber, text_type: str = "text") -> int:
     return n
 
 
+AUDIO_OUT = {"wav": "wav", "mp3": "mp3", "flac": "flac", "opus": "opus", "aac": "aac", "pcm16": "pcm"}
+
+
+def audio_reply_spec(req: dict, speaker, heard_audio: bool):
+    """The spoken answer a chat request asks for -> {"format", "voice"} or None.  OpenAI's way: "modalities" with
+    "audio" (and "audio": {"voice", "format"}); Almond's: "almond_audio_reply": "auto" (or the config's
+    "audio_reply": "auto") speaks the answer when the request itself brought audio.  ValueError when audio is asked
+    and the server has no voice (--tts)."""
+    asked = "audio" in (req.get("modalities") or [])
+    auto = (req.get("almond_audio_reply") or getattr(speaker, "auto_reply", None)) == "auto" and heard_audio
+    if not (asked or auto):
+        return None
+    if speaker is None:
+        if asked:
+            raise ValueError("this server speaks only with its text to speech on (./almond serve --tts, --tts-voice, "
+                             "\"tts_voice\" in the config)")
+        return None
+    spec = req.get("audio") if isinstance(req.get("audio"), dict) else {}
+    fmt = spec.get("format") or "mp3"
+    if fmt not in AUDIO_OUT:
+        raise ValueError(f"audio.format: one of {', '.join(AUDIO_OUT)}")
+    return {"format": fmt, "voice": spec.get("voice")}
+
+
+def spoken_audio(speaker, text: str, spec: dict) -> dict | None:
+    """OpenAI's message.audio for a finished answer: {"id", "data" (base64), "expires_at", "transcript"}; None for an
+    answer with nothing to say (only tool calls, or only code)."""
+    if not text.strip():
+        return None
+    try:
+        _, data = speaker.synth({"input": text, "voice": spec.get("voice"), "response_format": AUDIO_OUT[spec["format"]]})
+    except speech_api.SpeechError:
+        return None                                   # nothing speakable once code and marks are left out
+    return {"id": "audio_" + uuid.uuid4().hex[:24], "data": base64.b64encode(data).decode(),
+            "expires_at": int(time.time()) + 3600, "transcript": text}
+
+
+def spoken_chunks(chunks, speaker, spec: dict):
+    """A chat stream with the spoken answer added: a chunk whose delta carries "audio" right before the one that
+    finishes (the answer is spoken whole, once written)."""
+    text = []
+    for c in chunks:
+        ch = (c or {}).get("choices") or [None]
+        ch = ch[0]
+        if ch and (ch.get("delta") or {}).get("content"):
+            text.append(ch["delta"]["content"])
+        if ch and ch.get("finish_reason") is not None:
+            audio = spoken_audio(speaker, "".join(text), spec)
+            if audio:
+                yield {k: c[k] for k in ("id", "object", "created", "model") if k in c} | {
+                    "choices": [{"index": 0, "delta": {"audio": audio}, "finish_reason": None}]}
+        yield c
+
+
 def loopback_post(svc: Service, port: int):
     """A batch line sent to this same server (serve/batches.py): -> (HTTP status, JSON body)."""
     import http.client
@@ -6973,7 +7036,9 @@ def main() -> int:
                                              cfg.get("tts_python") or speech_api.default_python(ROOT))
         except ValueError as e:
             raise SystemExit(f"[almond] text to speech: {e} (./local/fetch.sh tts)")
-        print(f"[almond] text to speech on: {svc.speaker.describe()}", flush=True)
+        svc.speaker.auto_reply = cfg.get("audio_reply") or os.environ.get("ALMOND_AUDIO_REPLY") or None
+        print(f"[almond] text to speech on: {svc.speaker.describe()}"
+              + (", spoken answers to audio requests" if svc.speaker.auto_reply == "auto" else ""), flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[almond] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")

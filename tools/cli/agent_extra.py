@@ -171,6 +171,9 @@ def search_docs(query: str, k=8, under=None, show=None) -> str:
     out = []
     for i, r in enumerate(rows, 1):
         text = r["text"] if len(r["text"]) <= 1600 else r["text"][:1600] + " [...]"
+        if text.startswith(("[image] ", "[audio] ")):  # found by what it shows or says, not by words in it
+            text += (" - a picture: view_image shows it to you" if text.startswith("[image]")
+                     else " - a recording: the audio tools of the chat (/audio FILE) transcribe it")
         out.append(f"[{i}] {r['path']}:{r['line']}" + (f" (similarity {r['score']:.2f})" if idx.embedder else "")
                    + f"\n{text}")
     return "\n\n".join(out)

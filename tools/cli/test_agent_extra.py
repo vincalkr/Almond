@@ -279,6 +279,32 @@ class DocIndex(unittest.TestCase):
             finally:
                 idx.embedder.stop()
 
+    def test_pictures_and_recordings(self):
+        import doc_index as D
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from serve import embed
+        if not (embed.available() and embed.DEFAULT_MMPROJ.is_file()):
+            self.skipTest("EmbeddingGemma 2 or its encoder is not there (local/fetch.sh embedding)")
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "docs").mkdir()
+            im = Image.new("RGB", (320, 240), (135, 206, 235))
+            dr = ImageDraw.Draw(im)
+            dr.rectangle([0, 170, 320, 240], fill=(34, 139, 34))
+            dr.ellipse([240, 20, 300, 80], fill=(255, 215, 0))
+            im.save(d / "docs" / "p1.png")
+            (d / "docs" / "notes.txt").write_text("Il canone mensile dell'affitto è di 800 euro.\n")
+            idx = D.Index(d / "i.sqlite")
+            idx.embedder = embed.Embedder(threads=8)
+            try:
+                self.assertEqual(idx.add(d / "docs")["files"], 2)
+                r = idx.search("una foto di un prato con il sole", 2)
+                self.assertTrue(r[0]["path"].endswith("p1.png"))
+                self.assertEqual(r[0]["text"], "[image] p1.png")
+            finally:
+                idx.embedder.stop()
+
     def test_chunks_overlap(self):
         import doc_index as D
         text = "\n".join(f"line {i} " + "x" * 90 for i in range(100))

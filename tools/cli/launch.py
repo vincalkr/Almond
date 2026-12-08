@@ -20,6 +20,8 @@
                                  CPU, serve/audio.py); with --router for every model; local/fetch.sh whisper
   ./almond serve --embed         POST /v1/embeddings (EmbeddingGemma 2 on the CPU; serve/embed.py); local/fetch.sh
                                  embedding
+  ./almond serve --voice-replies --whisper and --tts, and a chat request that brings audio (input_audio) gets the
+                                 answer spoken too (message.audio), as OpenAI's "modalities": ["text", "audio"] asks
   ./almond serve --tts           POST /v1/audio/speech (Piper, it_IT-paola-medium, on the CPU; serve/speech.py);
                                  local/fetch.sh tts
   ./almond serve --ctx 1m        the context window (tokens, or 128k / 256k / 1m), in a copy of the configuration
@@ -109,6 +111,10 @@ def parse(argv: list) -> tuple:
             o["router"] = True
         elif a == "--embed":        # /v1/embeddings (serve/embed.py): EmbeddingGemma 2 on the CPU
             os.environ["ALMOND_EMBED_MODEL"] = str(ROOT / "models" / "embedding" / "embeddinggemma-2-Q8_0.gguf")
+        elif a == "--voice-replies":  # --whisper and --tts, and a chat request that brings audio is answered aloud
+            os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
+            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
+            os.environ["ALMOND_AUDIO_REPLY"] = "auto"
         elif a == "--tts":          # text to speech (serve/speech.py): Piper's Italian voice, on the CPU
             os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
         elif a == "--whisper":      # speech to text (serve/audio.py): the env reaches the router's children too
