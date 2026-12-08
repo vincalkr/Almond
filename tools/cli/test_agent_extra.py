@@ -200,6 +200,20 @@ class DocIndex(unittest.TestCase):
         self.assertEqual(D.Index.query('a" OR x NEAR('), '"or" OR "near"')
 
 
+class TelegramDocs(unittest.TestCase):
+    def test_search_docs_only_when_asked(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "telegram"))
+        import almond_telegram as T
+        c = T.Chat.__new__(T.Chat)
+        c.agent, c.date, c.messages = None, "2026-12-08", []
+        for conf, want in (({}, False), ({"index_sent_files": True}, True), ({"index_dirs": ["~/x"]}, True)):
+            c.conf = conf
+            names = [t["function"]["name"] for t in c.tools()]
+            self.assertEqual("search_docs" in names, want, conf)
+            self.assertEqual(T.DOCS_NOTE in c.wire()[0]["content"], want, conf)
+            self.assertIn("schedule", names)
+
+
 class Models(unittest.TestCase):
     def test_models_text(self):
         text = cli.models_text(color=False)

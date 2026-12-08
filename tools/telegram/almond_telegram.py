@@ -10,7 +10,10 @@ Setup: a bot from @BotFather (its token), then local/telegram.json (kept out of 
 With "allowed_users" empty the bot answers anyone with their Telegram id and nothing else, so you can read yours and
 add it; with ids in it, everyone else is ignored (logged only).  Optional keys: "model" (the one to start with, as
 -m), "agent" (true: the agent's tools on from the start), "cwd" (the agent's directory, default the home), "web"
-(true: web_search / web_fetch for the agent), "tools" (the CLI's optional tools for the agent, as --tools: "all" or
+(true: web_search / web_fetch for the agent), "index_sent_files" (true: every file sent to
+the bot goes into the document search, local/doc-index.sqlite), "index_dirs" (folders kept in it, read again every
+"index_every_min" minutes, 30, only the files that changed; either key lets the model search the documents, also with
+the agent off), "tools" (the CLI's optional tools for the agent, as --tools: "all" or
 "grep,glob,search_docs"; search_docs searches what /index indexed in the chat), "voice_replies" (true: a voice message is answered with a voice
 note too, spoken by Piper: local/fetch.sh tts), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
 tools for the agent, each call asking with buttons), "url" (the router, default http://127.0.0.1:8150), "api_key".
@@ -24,6 +27,7 @@ In a chat:
                         file back (images as photos)
   a voice message, an audio file or a round video: transcribed by whisper.cpp (local/fetch.sh whisper), the
                         transcript shown, then sent to the model as the message
+  /index [DIR|drop DIR] the document search: a folder in it (by meaning with EmbeddingGemma 2), out of it, or the list
   /new                  a new conversation (the current one stays in local/chats/)
   /model [NAME]         the models, or switch (the router loads it)
   /agent [on|off]       the agent's tools: files and commands in "cwd", each write, edit and command asks with
@@ -85,7 +89,11 @@ the rest, then give the user the exact root commands in a code block to run at t
 COMMANDS = [("new", "a new conversation"), ("model", "the models, or switch: /model NAME"),
             ("agent", "the agent's tools: /agent on|off"), ("schedule", "reminders and tasks: /schedule 30m PROMPT"),
             ("compact", "summarize the earlier conversation"), ("stop", "stop the answer"),
+            ("index", "the document search: /index DIR, /index drop DIR, /index"),
             ("status", "model, agent, context, scheduled tasks"), ("help", "the commands")]
+DOCS_NOTE = ("\nThe user's own documents (the files they sent here and the folders they keep indexed) are searchable "
+             "with search_docs: when a question may be answered by them (their contracts, bills, notes, manuals), "
+             "search first and answer from the passages found, naming the file.")
 COMMANDS_NOTE = ("\nThe user's own commands in this chat (typed by the user, not tools of yours): "
                  + ", ".join(f"/{c} ({w})" for c, w in COMMANDS) + ".")
 
@@ -338,6 +346,36 @@ def split(text: str) -> list:
     return out + [text]
 
 
+def docs_on(conf: dict) -> bool:
+    """The search in the user's documents: "index_sent_files" or "index_dirs" in local/telegram.json."""
+    return bool(conf.get("index_sent_files") or conf.get("index_dirs"))
+
+
+def index_in_background(folders: list, note=None):
+    """Index (again) each folder in the shared local/doc-index.sqlite on a thread of its own: only the files that
+    changed are read, and each one is searchable as soon as it is written."""
+    def go():
+        idx = A.AX.doc_index()
+        for d in folders:
+            d = Path(os.path.expanduser(str(d))).resolve()
+            if not d.is_dir():
+                log(f"index: no folder {d}")
+                continue
+            t0 = time.time()
+            try:
+                if idx.embedder is not None and idx.missing_vectors(d):
+                    idx.forget_unvectored(d)
+                r = idx.add(d)
+            except Exception as e:              # one folder's trouble must not stop the bot
+                log(f"index {d}: {e}")
+                continue
+            if r["read"] or r["removed"]:
+                log(f"index {d}: {r['files']} files ({r['read']} read, {r['removed']} gone) in {time.time() - t0:.0f} s")
+            if note:
+                note(d, r, time.time() - t0)
+    threading.Thread(target=go, daemon=True, name="almond-index").start()
+
+
 class TgAgent(A.Agent):
     """The CLI's agent with the asking on Telegram: buttons for y / n / always, the questions as messages, the
     task list and the schedule per chat."""
@@ -443,7 +481,8 @@ class Chat:
     def set_agent(self, on: bool, cwd: str | None = None):
         if on:
             self.agent = TgAgent(self, yes=bool(self.conf.get("yes")), web=bool(self.conf.get("web")),
-                                 extra=A.tools_arg(self.conf.get("tools")))
+                                 extra=A.tools_arg(self.conf.get("tools"))
+                                 | ({"search_docs"} if docs_on(self.conf) else set()))
             self.agent.root = Path(cwd).resolve() if cwd and Path(cwd).is_dir() else self.cwd()
         else:
             self.agent = None
@@ -573,6 +612,10 @@ class Chat:
         if dest.exists():
             dest = d / f"{dest.stem}-{time.strftime('%Y%m%d-%H%M%S')}{dest.suffix}"
         dest.write_bytes(data)
+        if self.conf.get("index_sent_files"):   # in the document search from now on (its own thread)
+            index_in_background([d], note=lambda _d, r, t: self.bot.send(
+                self.id, f"📚 {dest.name}: in the document search ({r['files']} files in {d.name}/, {t:.0f} s)",
+                quiet=True) if r["read"] else None)
         mime = doc.get("mime_type") or ""
         note = f"[The user sent a file, saved as {dest} ({len(data)} bytes{', ' + mime if mime else ''})]"
         images = []
@@ -592,7 +635,8 @@ class Chat:
     def tools(self) -> list:
         if self.agent:
             return self.agent.tools()
-        return [t for t in A.TOOLS if t["function"]["name"] in ("schedule", "schedule_stop")]
+        return ([t for t in A.TOOLS if t["function"]["name"] in ("schedule", "schedule_stop")]
+                + (A.AX.tool_list({"search_docs"}) if docs_on(self.conf) else []))
 
     def wire(self) -> list:
         if self.agent:
@@ -600,6 +644,8 @@ class Chat:
                     + (A.AGENT_WEB_PROMPT if self.agent.web else "") + TG_NOTE + COMMANDS_NOTE)
         else:
             text = CHAT_PROMPT.format(date=self.date) + COMMANDS_NOTE
+        if docs_on(self.conf):
+            text += DOCS_NOTE
         return [{"role": "system", "content": text}] + [dict(m) for m in self.messages]
 
     def turn(self, text: str, images=None):
@@ -608,7 +654,8 @@ class Chat:
         if self.messages and self.should_compact(self.est_tokens([{"role": "user", "content": content}])):
             self.compact("the conversation fills the context, before a new user turn")
         self.messages.append({"role": "user", "content": content})
-        tools = self.agent or TgAgent(self)       # no agent: a bare one only for schedule / schedule_stop
+        # no agent: a bare one only for schedule / schedule_stop, and search_docs when the documents are on
+        tools = self.agent or TgAgent(self, extra={"search_docs"} if docs_on(self.conf) else ())
         for _ in range(A.AGENT_STEPS):
             calls = self.reply()
             if calls is None:                   # (a user message with no answer goes; tool results stay)
@@ -630,7 +677,8 @@ class Chat:
                 tmid, t0 = None, time.time()
                 if shown:
                     tmid = self.bot.send_html(self.id, tool_html(c["name"], brief, "⏳ running…"), quiet=True)
-                if not self.agent and c["name"] not in ("schedule", "schedule_stop"):
+                if not self.agent and c["name"] not in ("schedule", "schedule_stop") and not (
+                        c["name"] == "search_docs" and docs_on(self.conf)):
                     out = f"error: no tool {c['name']} (the agent is off: /agent on)"
                 else:
                     out = tools.run(c)
@@ -821,6 +869,26 @@ class Chat:
             self.compact(arg or "asked by the user")
         elif cmd == "stop":
             send("nothing to stop")             # (a running answer is stopped from the poller: see Bridge)
+        elif cmd == "index":
+            idx = A.AX.doc_index()
+            words = arg.split(maxsplit=1)
+            if words[:1] == ["drop"] and len(words) == 2:
+                send(f"{words[1]}: {idx.drop(Path(os.path.expanduser(words[1])))} files left out of the search")
+            elif arg:
+                d = Path(os.path.expanduser(arg)).resolve()
+                if not d.is_dir():
+                    send(f"no folder {d}")
+                    return
+                send(f"indexing {d} … ({'by meaning' if idx.embedder else 'by words: local/fetch.sh embedding adds meaning'})")
+                index_in_background([d], note=lambda d, r, t: send(
+                    f"📚 {d}: {r['files']} files ({r['read']} read, {r['unchanged']} unchanged, {r['removed']} gone) "
+                    f"in {t:.0f} s" + ("" if docs_on(self.conf) else
+                                       "\n(the model searches it once \"index_sent_files\" or \"index_dirs\" is in "
+                                       "local/telegram.json)")))
+            else:
+                roots = idx.roots()
+                send("\n".join(f"{r} ({n} files, {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))})"
+                               for r, n, t in roots) or "nothing indexed: /index DIR")
         elif cmd == "status":
             n = sum(1 for m in self.messages if m.get("role") == "user")
             send(f"model {self.model['id']}\nagent {'on in ' + str(self.agent.root) if self.agent else 'off'}\n"
@@ -870,6 +938,16 @@ class Bridge:
         except RuntimeError as e:
             log(f"setMyCommands: {e}")
         log(f"@{me.get('username')} ready; allowed users: {sorted(self.allowed) or 'none yet (answers with the id)'}")
+        dirs = self.conf.get("index_dirs") or []
+        if dirs:                                # kept up to date: now, then every index_every_min minutes
+            every = max(5.0, float(self.conf.get("index_every_min") or 30)) * 60
+
+            def keep():
+                while True:
+                    index_in_background(dirs)
+                    time.sleep(every)
+            threading.Thread(target=keep, daemon=True, name="almond-index-every").start()
+            log(f"document search: {', '.join(map(str, dirs))}, again every {every / 60:.0f} min")
         offset = None
         while True:
             try:

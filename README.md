@@ -239,6 +239,15 @@ two-line chat batch answered "4" and "Roma".
   alone. EmbeddingGemma 2 was chosen over Qwen3-Embedding-0.6B on an earlier set of 25 of these questions
   (2026-12-01): 17/25 against 11/25 in the first 5, 7,900 against 3,600 characters a second, 10 against 29 ms a
   query, although Qwen3's published multilingual MTEB is higher (64.33 against 61.36).
+- On Telegram (`local/telegram.json`, both off by default): `"index_sent_files": true` puts every file sent to the
+  bot into the same document search, and `"index_dirs": ["~/Documenti"]` keeps folders in it, read again at the
+  start and every `"index_every_min"` minutes (30), only the files that changed, on a thread of their own. With
+  either one the model has `search_docs` also with the agent off (it only reads) and is told to search the user's
+  documents first when a question may be about them; `/index DIR`, `/index drop DIR` and `/index` in the chat.
+  Checked on Qwen3.8-27B with the agent off (2026-12-08): a rental contract sent as a file was searchable 1 s
+  later, and in a new conversation "con quanto preavviso posso lasciare l'appartamento?" made the model search
+  ("preavviso disdetta contratto affitto recesso") and answer from its article 7 (six months, by registered letter),
+  naming the file - the contract says "recesso" and "avviso", not "preavviso" or "lasciare".
 - `ALMOND_NOTIFY=telegram,desktop` (either): a message on Telegram (the bot of `local/telegram.json`, to its first
   allowed user) or the desktop (`notify-send`) when an agent's background job ends, when an agent's turn took
   `ALMOND_NOTIFY_AFTER` seconds or more (120; its answer's start), and when a server batch ends
