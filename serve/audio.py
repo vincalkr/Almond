@@ -87,6 +87,10 @@ def render(result: dict, fmt: str, task: str) -> tuple[str, str]:
 class Transcriber:
     def __init__(self, model: str, cli: str | Path, threads: int | None = None, ffmpeg: str | None = None):
         self.model, self.cli = str(model), str(cli)
+        # words whisper should expect (names it would otherwise mishear), used when a request brings no prompt of
+        # its own: ALMOND_WHISPER_PROMPT or "whisper_prompt" in the config.  Off by default: on 5 Italian clips
+        # (2026-12-08) "Qwen" came back right with it and nothing came back worse, too little to make it a default
+        self.default_prompt = os.environ.get("ALMOND_WHISPER_PROMPT", "")
         self.threads = threads or max(1, min(16, (os.cpu_count() or 4) - 2))
         self.ffmpeg = ffmpeg or shutil.which("ffmpeg")
         self.lock = threading.Lock()
@@ -122,8 +126,8 @@ class Transcriber:
                    "-l", lang, "-tp", str(temp)]
             if task == "translate":
                 cmd.append("-tr")
-            if form.get("prompt"):
-                cmd += ["--prompt", form["prompt"]]
+            if form.get("prompt") or self.default_prompt:
+                cmd += ["--prompt", form.get("prompt") or self.default_prompt]
             with self.lock:                     # one at a time: it uses most of the CPU
                 r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_SECONDS)
             if r.returncode != 0 or not out.with_suffix(".json").is_file():

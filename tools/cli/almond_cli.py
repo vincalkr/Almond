@@ -26,9 +26,14 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
   Ctrl+V             the clipboard in the line: an image as [Image #N] (several in one message), files copied in
                      the file manager as [File name] (their text sent) or [Image #N], text as a paste; a pasted
                      block of text shows as [Pasted text #N +L lines], the whole text sent
-  /index [DIR|drop DIR]
-                     a folder's text files and PDFs in local/doc-index.sqlite (BM25: words, not meanings; again:
-                     only the files that changed); the agent searches it with search_docs (/tools search_docs)
+  /index [DIR|drop DIR|files [DIR]|forget FILE]
+                     a folder's text files and PDFs in local/doc-index.sqlite (by meaning with EmbeddingGemma 2, else
+                     by words; again: only the files that changed), out of it, its files, one file out (the file is
+                     not touched); kept between sessions; the agent searches it with search_docs (/tools search_docs)
+  /search QUESTION   the passages the document search finds, with their similarity, file and line
+  /memory [rm N|clear]
+                     the notes the agent's memory tool keeps for this directory (local/agent-memory/), one or all
+                     deleted
   /say [TEXT]        the last answer (or TEXT) spoken by Piper (local/fetch.sh tts), code and Markdown left out
   /audio [lang=it] FILE
                      an audio or video file transcribed by whisper.cpp (here on the CPU when models/whisper has its
@@ -530,7 +535,9 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("think", "[LEVEL]", "the thinking level"), ("nothink", "", "the lowest thinking level"),
     ("set", "[KEY VALUE]", "sampling"), ("system", "TEXT", "the system prompt"),
     ("read", "FILE", "a file sent with your next message"),
-    ("index", "[DIR|drop DIR]", "a folder in the local document index (the agent's search_docs)"),
+    ("index", "[DIR|drop DIR|files [DIR]|forget FILE]", "the document search: add or drop a folder, list or forget files"),
+    ("search", "QUESTION", "what the document search finds for QUESTION"),
+    ("memory", "[rm N|clear]", "the agent's notes for this directory (its memory tool)"),
     ("say", "[TEXT]", "the last answer (or TEXT) spoken aloud (Piper)"),
     ("audio", "[lang=it] FILE", "an audio file transcribed (whisper.cpp), the text sent with your next message"),
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
@@ -2169,7 +2176,7 @@ class Agent:
         return AX.glob_files(p, self.root, str(pattern))
 
     def t_search_docs(self, query, k=8, under=None):
-        return AX.search_docs(query, k, under)
+        return AX.search_docs(query, k, under, show=lambda lines: say("\n".join(f"    {DIM}{x}{RESET}" for x in lines)))
 
     def t_git(self, args):
         return AX.git(self.root, str(args))
@@ -3349,6 +3356,13 @@ class Chat:
             if words[:1] == ["drop"] and len(words) == 2:
                 n = idx.drop(Path(os.path.expanduser(words[1])))
                 say(f"{DIM}{words[1]}: {n} files left out of the index{RESET}")
+            elif words[:1] == ["files"]:
+                rows = idx.files(words[1] if len(words) == 2 else None)
+                for p, n, v in rows:
+                    say(f"  {p}  {DIM}{n} passages{'' if v == n else f', {v} with a vector'}{RESET}")
+                say(f"{DIM}{len(rows)} files in local/doc-index.sqlite{RESET}" if rows else f"{DIM}no files{RESET}")
+            elif words[:1] == ["forget"] and len(words) == 2:
+                say(f"{DIM}{words[1]}: {'out of the index (the file is not touched; an indexed folder brings it back at its next /index)' if idx.forget(words[1]) else 'not in the index'}{RESET}")
             elif arg:
                 d = Path(os.path.expanduser(arg)).resolve()
                 if not d.is_dir():
@@ -3369,6 +3383,23 @@ class Chat:
                     say(f"  {r}  {DIM}{n} files, indexed {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}{RESET}")
                 if not roots:
                     say(f"{DIM}nothing indexed: /index DIR{RESET}")
+        elif cmd == "search":
+            if not arg:
+                say(f"{DIM}/search QUESTION: the passages the document search finds (what search_docs gives the agent){RESET}")
+                return True
+            AX.search_docs(arg, 8, None, show=lambda lines: say("\n".join(
+                [f"{DIM}{lines[0]}{RESET}"] + [f"  {x}" for x in lines[1:]])))
+        elif cmd == "memory":
+            root = self.agent.root if self.agent else Path.cwd()
+            if arg.startswith(("rm ", "del ")):
+                for n in sorted((int(x) for x in arg.split()[1:] if x.isdigit()), reverse=True):
+                    say(f"{DIM}{AX.memory(root, 'remove', n=n)}{RESET}")
+            elif arg == "clear":
+                f = AX.memory_file(root)
+                if f.is_file():
+                    f.unlink()
+                say(f"{DIM}no notes left for {root}{RESET}")
+            say(AX.memory(root, "read") + f"\n{DIM}({AX.memory_file(root)}; /memory rm N, /memory clear){RESET}")
         elif cmd == "say":
             last = arg or next((text_of(m.get("content")) for m in reversed(self.messages)
                                 if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")

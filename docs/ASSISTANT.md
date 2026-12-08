@@ -1,0 +1,113 @@
+# The assistant around the engines
+
+What the chat (`./almond`), the Telegram bot (`./almond telegram`) and the server (`./almond serve`) do beside running a
+model: the agent's optional tools, the document search, the agent's notes, voice in and out, notifications, and the
+server's extra endpoints. Everything here is off until a flag or a configuration key turns it on, runs on the CPU (the
+cards stay with the model) and keeps its data on this machine.
+
+## Where things are kept
+
+| What | Where | Kept | How to see it | How to delete it |
+| --- | --- | --- | --- | --- |
+| The document search: passages and their vectors | `local/doc-index.sqlite` | between sessions, until removed | `/index` (folders), `/index files [DIR]`, `/search QUESTION` | `/index forget FILE` (one file), `/index drop DIR` (a folder), or delete the file |
+| Files sent to the bot | `telegram-files/` in the bot's working directory | until deleted | the folder | the folder |
+| The agent's notes (its `memory` tool) | `local/agent-memory/<working directory>.md` | between sessions | `/memory` | `/memory rm N`, `/memory clear` |
+| Saved conversations | `local/chats/` | until deleted | `/sessions`, `./almond --chats` | `/delete N` |
+| Batches (server) | the `--batch-dir` folder | until deleted | `GET /v1/batches`, `/v1/files` | `DELETE /v1/files/ID` |
+
+None of it is inside the engine: the engine holds only the conversation being answered (and its conversation cache).
+The document search and the notes are files the chat and the bot read; the model sees a passage only when it calls
+`search_docs` or `memory` and the result comes back into the conversation. `/index forget` and `/index drop` remove
+passages from the search, never the documents themselves; a file still inside an indexed folder comes back at that
+folder's next indexing.
+
+## The agent's optional tools
+
+`./almond --agent --tools NAMES` (or `all`; `/tools` in the chat; `"tools"` in `local/telegram.json` for the bot), off
+by default so the tool list and the engine's conversation cache stay as they were (`tools/cli/agent_extra.py`):
+`grep`, `glob`, `edit_files` (several edits written together or not at all), `git` (read-only), `view_image`, `memory`,
+`python` (an interpreter that keeps its variables), `subagent` (a task done in a conversation of its own; only its last
+answer comes back) and `search_docs`. `--agents-md` puts AGENTS.md / CLAUDE.md from the repository's root down to the
+working directory in the system prompt; `--mcp-config FILE` adds MCP servers' tools; `/revert` puts back the files the
+agent changed in the last turn. The README lists what each was checked with.
+
+## The document search
+
+`/index DIR` reads a folder's text files and PDFs (pdftotext), cuts them into passages of about 1,500 characters and
+stores each with a vector from EmbeddingGemma 2 (`local/fetch.sh embedding`, 310 MB; `serve/embed.py` runs it in
+upstream llama.cpp's llama-server on the CPU, started at the first use). A query is turned into a vector the same way
+and the nearest passages come back, so a question finds a passage that says the same thing in other words or another
+language. Without the model the search is by words (BM25, SQLite's FTS5). Indexing a folder again reads only the files
+that changed. The agent searches with `search_docs`; `/search QUESTION` shows what it would get: the similarity (cosine,
+1 = the same meaning), the file, the line and the start of each passage, and the time the search took.
+
+On the screen, each `search_docs` call shows the same list under the tool's line:
+
+```
+  ⚙ search_docs quando devo far controllare il riscaldamento?
+    by meaning (EmbeddingGemma 2), 2 passages in 73 ms:
+     1. 0.76  /home/.../casa.md:1  La caldaia va revisionata ogni due anni; ultima revisione marzo 2025.
+     2. 0.67  /home/.../contratto.txt:1  Art. 7 - Recesso. Il conduttore può recedere dando avviso sei mesi...
+```
+
+How well it finds: `tools/cli/eval_docsearch.py` asks 28 Italian questions over `docs/` (mostly English), each tied to a
+phrase of the passage that answers it (`local/eval-docsearch/questions.json`). 2026-12-06, 20 files indexed in 82 s
+with 16 threads: the answer in the first 5 passages for 17/28 by meaning and 7/28 by words, in the first 10 for 21 and
+10. Merging the two (reciprocal rank fusion) gave the same 17 and 21 and one first place less, also on the 5 questions
+that name a flag or a variable, so the search is by meaning alone. EmbeddingGemma 2 was chosen over
+Qwen3-Embedding-0.6B on 25 of these questions (2026-12-01): 17/25 against 11/25 in the first 5, 7,900 against 3,600
+characters a second, 10 against 29 ms a query.
+
+On Telegram (`local/telegram.json`): `"index_sent_files": true` puts every file sent to the bot into the search (the bot
+says so when it is in), `"index_dirs": ["~/Documenti"]` keeps folders in it (read again at the start and every
+`"index_every_min"` minutes, 30, on a thread of their own). With either key the model has `search_docs` also with the
+agent off and is told to search the user's documents first when a question may be about them; `/index`, `/search` and
+`/memory` work in the bot as in the chat. Checked on Qwen3.8-27B with the agent off (2026-12-08): a rental contract
+sent as a file was searchable 1 s later, and in a new conversation "con quanto preavviso posso lasciare
+l'appartamento?" made the model search and answer from its article 7, naming the file - the contract says "recesso"
+and "avviso", not "preavviso" or "lasciare".
+
+## The agent's notes
+
+The `memory` tool (`--tools memory`) keeps short notes per working directory in `local/agent-memory/`: the model reads
+them at the start of a task and adds what took effort to find. `/memory` lists them, `/memory rm N` deletes one,
+`/memory clear` all of them.
+
+## Voice
+
+In: whisper.cpp large-v3-turbo on the CPU (`local/fetch.sh whisper`). On Telegram a voice message, an audio file or a
+round video is transcribed, the transcript shown (🎤 ...) and answered as a written message; `/audio FILE` in the chat;
+`POST /v1/audio/transcriptions` and `/translations` with `./almond serve --whisper`. The language is detected.
+
+Out: Piper with the Italian voice it_IT-paola-medium (`local/fetch.sh tts`). With `"voice_replies": true` the bot
+answers a voice message with the text and a voice note; `/say` in the chat; `POST /v1/audio/speech` with
+`./almond serve --tts`. Code, Markdown marks and links are not read aloud.
+
+So a voice message on Telegram is always answered in writing, and also spoken when `voice_replies` is on.
+
+Measured (2026-12-08, 16 CPU threads, five Italian sentences spoken by Piper and transcribed back):
+
+| | time for a 2-4 s clip | text |
+| --- | ---: | --- |
+| whisper-cli, the model loaded for each request (what runs) | 4.1-4.2 s | numbers right ("alle 9", "320 grammi"); English names wrong ("Realmond", "Quened App 6") |
+| whisper-server, the model kept loaded | 3.8 s | the same mistakes |
+| the audio context cut to the clip's length (`-ac`) | 2.5-3.7 s | worse: sentences repeated 2-4 times, words changed - not used |
+| a vocabulary prompt (`ALMOND_WHISPER_PROMPT`, `"whisper_prompt"`) | 3.8-3.9 s | "Qwen" right in one sentence, nothing worse; opt-in |
+| English names respelled for the Italian voice ("Kuèn", "Dìpsik") | - | not recognized either - not used |
+
+The time is whisper's 30-second window, computed whole for a short clip, not the loading: keeping the model loaded
+saved 0.35 s for 1.9 GB of RAM held, so it is not done. The names are lost on the speaking side: the Italian voice
+says English words with Italian sounds, which no recognizer turns back into "DeepSeek". A human voice saying them is
+the test that matters; these numbers are Piper's voice against whisper.
+
+## Notifications
+
+`ALMOND_NOTIFY=telegram,desktop` (either): a message to the bot's first allowed user or a desktop notification when
+an agent's background job ends, when an agent's turn took `ALMOND_NOTIFY_AFTER` seconds or more (120), and when a
+server batch ends (`tools/almond_notify.py`).
+
+## The server's extra endpoints
+
+`POST /tokenize`, `/detokenize`, `/apply-template` (no loaded model needed), `POST /v1/completions` (a raw prompt;
+`logprobs` on the qwen35 engine), the Batch API with `--batch-dir`, `/v1/audio/*` with `--whisper` / `--tts`,
+`/v1/embeddings` with `--embed`. Checked on Qwen3.8-27B on 2026-12-08; the README gives each one's numbers.
