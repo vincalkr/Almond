@@ -1016,6 +1016,11 @@ tree) a longer timeout.
 - Run a long command (a test suite, a build, an install, a server) with run_command's background true: it returns at \
 once and its result comes to you by itself when it ends. Meanwhile do other work or end your turn telling the user \
 what is running; do not poll it with job_output or sleep in a loop.
+- Make a background command log what it is doing, so that when the user asks how far it is you can answer from \
+job_output: echo each step before it starts (echo "== step 2/4: build ==") in a script or a chain of commands, keep \
+the tools' progress output on (no -q or --silent; a verbose or progress flag where it has one, e.g. pytest -v, rsync \
+--info=progress2), and keep stderr. When the user asks about a job, read its job_output and say which step it is at \
+and what its last lines show.
 - You run on this machine's GPUs: a command that needs them or most of the RAM (a training, a GPU benchmark, another \
 model, a GPU test) would fail out of memory or slow both down. Run it with run_command's free_gpu true: you are \
 unloaded while it runs and loaded again after, this conversation kept, its output your tool result. Not for ordinary \
@@ -1125,7 +1130,8 @@ TOOLS = [
     _tool("run_command", "Run a bash command in the working directory (no input: it must not wait for a key); its "
           "output and exit code. It waits for the command: for a slow "
           "one whose answer you need now (du or find over a big tree) pass a longer timeout; for a long one (a test "
-          "suite, a build, a server) pass background true and do not poll it: its result comes by itself; "
+          "suite, a build, a server) pass background true and do not poll it: its result comes by itself; make it "
+          "log its steps and progress (echo each step, no -q) so job_output tells how far it is; "
           "keep stderr (no 2>/dev/null) when an empty output would leave you guessing.",
           command={"type": "string"},
           timeout={"type": "integer", "description": "seconds (120, at most 900)", "optional": True},
