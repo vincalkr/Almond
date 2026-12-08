@@ -41,7 +41,14 @@ folder's next indexing.
 by default so the tool list and the engine's conversation cache stay as they were (`tools/cli/agent_extra.py`):
 `grep`, `glob`, `edit_files` (several edits written together or not at all), `git` (read-only), `view_image`, `memory`,
 `python` (an interpreter that keeps its variables), `subagent` (a task done in a conversation of its own; only its last
-answer comes back) and `search_docs`. `--agents-md` puts AGENTS.md / CLAUDE.md from the repository's root down to the
+answer comes back), `search_docs`, `symbols` (a file's outline, where a name is defined, the lines that use it: Python
+through `ast`, C/C++/HIP, JS/TS, Go, Rust and shell through patterns, no language server), `apply_patch` (a unified
+diff over one or more files, written all of it or nothing; each hunk placed near its line number, then ignoring
+whitespace; `--- /dev/null` creates a file, `+++ /dev/null` deletes one, `/revert` puts them back) and
+`read_document` (PDF through pdftotext, Word, Excel, PowerPoint, OpenDocument and EPUB read from their XML, by pages,
+sheets or slides; no new dependency). Checked on 2026-12-08: `symbols outline` over `src/` (5,400 definitions) in
+about 1.5 s, with no call or `if constexpr` taken for a definition among the most frequent names; the tests in
+`tools/cli/test_agent_extra.py`. `--agents-md` puts AGENTS.md / CLAUDE.md from the repository's root down to the
 working directory in the system prompt; `--mcp-config FILE` adds MCP servers' tools; `/revert` puts back the files the
 agent changed in the last turn. The README lists what each was checked with.
 

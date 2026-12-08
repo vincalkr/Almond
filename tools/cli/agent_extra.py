@@ -11,6 +11,11 @@ system prompt and the engine's conversation cache stay what they were.
   subagent    a task done in a separate conversation of its own; only its final answer comes back
   search_docs the passages of the folders indexed with /index that share the most words with a query (BM25,
               doc_index.py)
+  symbols     a file's outline, where a name is defined, the lines that use it (Python through ast; C/C++/HIP,
+              JS/TS, Go, Rust and shell through patterns; no language server)
+  apply_patch a unified diff (git diff, diff -u) over one or more files, all of it or nothing; hunks found near
+              their line numbers, then ignoring whitespace
+  read_document  PDF (pdftotext), Word, Excel, PowerPoint, OpenDocument and EPUB as text, by pages, sheets or slides
 
 Also here: the files' checkpoints (/revert puts back the files the agent changed in the last turn), and the project
 instructions (--agents-md: AGENTS.md or CLAUDE.md from the working directory up to the repository's root, in the
@@ -30,7 +35,8 @@ from pathlib import Path
 
 cli = None          # almond_cli (say, colors, _tool, diff_text, read_image, TOOL_OUT), set by it
 
-EXTRA_NAMES = ("grep", "glob", "edit_files", "git", "view_image", "memory", "python", "subagent", "search_docs")
+EXTRA_NAMES = ("grep", "glob", "edit_files", "git", "view_image", "memory", "python", "subagent", "search_docs",
+               "symbols", "apply_patch", "read_document")
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox",
              "build", "dist", "target", ".cache"}
 GIT_READ = ("status", "diff", "log", "show", "blame", "branch", "ls-files", "grep", "rev-parse", "describe",
@@ -98,6 +104,31 @@ def tool_list(names) -> list:
                      query={"type": "string"},
                      k={"type": "integer", "description": "how many passages (8, at most 30)", "optional": True},
                      under={"type": "string", "description": "only files under this folder", "optional": True}))
+    if "symbols" in names:
+        out.append(t("symbols", "Code navigation without reading whole files. outline: what a file defines (or every "
+                     "file under a folder), with line numbers; find: where `name` is defined; refs: every line that "
+                     "uses `name` as a whole word, its definitions marked [def]. Python is parsed; C/C++/HIP, JS/TS, "
+                     "Go, Rust and shell are matched by patterns, so a macro-heavy definition can be missed: then grep.",
+                     action={"type": "string", "enum": ["outline", "find", "refs"]},
+                     name={"type": "string", "description": "the identifier (find, refs); Class::method or "
+                           "Class.method narrows it", "optional": True},
+                     path={"type": "string", "description": "a file or a folder (.)", "optional": True},
+                     max={"type": "integer", "description": "the most results (100)", "optional": True}))
+    if "apply_patch" in names:
+        out.append(t("apply_patch", "Apply a unified diff (the format of git diff / diff -u: --- a/path, +++ b/path, "
+                     "@@ -l,n +l,n @@ hunks with ' ', '-', '+' lines) to one or more files. Better than edit_file "
+                     "for many changes. Each hunk is placed near its line number (the numbers may be approximate; "
+                     "@@ alone with no numbers works if its lines occur once), then ignoring whitespace. Give 2-3 "
+                     "unchanged context lines around each change. --- /dev/null creates a file, +++ /dev/null "
+                     "deletes one. Every hunk is checked first; if one does not match, nothing is written.",
+                     patch={"type": "string"}))
+    if "read_document" in names:
+        out.append(t("read_document", "Read a document as text: PDF, Word (.docx), Excel (.xlsx: each sheet's rows, "
+                     "row number first, cells tab-separated), PowerPoint (.pptx, with speaker notes), OpenDocument "
+                     "(.odt, .ods, .odp) and EPUB. Long ones: ask for some pages (sheets, slides) at a time.",
+                     path={"type": "string"},
+                     pages={"type": "string", "description": "e.g. 3, 2-5, 1,4,7-9 (all)", "optional": True},
+                     max_chars={"type": "integer", "description": f"({DOC_MAX})", "optional": True}))
     return out
 
 
@@ -451,3 +482,614 @@ def instructions_prompt(files: list) -> str:
     for f, t in files:
         parts.append(f"\n--- {f} ---\n{t.strip()}\n--- end of {f.name} ---")
     return "\n".join(parts) + "\n"
+
+
+# ---- symbols: definitions and references, no language server (Python through ast, the rest through patterns)
+SYM_EXT = {
+    "c": (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".hip", ".cu", ".cuh", ".inl"),
+    "py": (".py", ".pyi"),
+    "js": (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"),
+    "go": (".go",),
+    "rs": (".rs",),
+    "sh": (".sh", ".bash"),
+}
+_C_KW = {"if", "for", "while", "switch", "return", "else", "do", "sizeof", "case", "catch", "new", "delete",
+         "static_assert", "decltype", "alignof", "defined", "throw", "void", "int", "float", "double", "char",
+         "bool", "auto", "const", "unsigned", "long", "short", "signed", "constexpr", "noexcept"}
+SYM_RX = {
+    "c": [("type", re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(?:typedef\s+)?(struct|class|union|enum(?:\s+class)?|"
+                              r"namespace)\s+(?:__attribute__\(\(.*?\)\)\s*|alignas\(\w+\)\s*)?([A-Za-z_]\w*)\s*"
+                              r"(?:[:{]|final\b|$)")),
+          ("macro", re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")),
+          ("type", re.compile(r"^\s*using\s+([A-Za-z_]\w*)\s*=")),
+          ("type", re.compile(r"^\s*typedef\b.*?\b([A-Za-z_]\w*)\s*;\s*$")),
+          ("function", re.compile(r"^(?!\s*(?:#|//|/\*|\*))[\w:<>,\*&\s~\[\]]*?[\w>\*&\s]\s*\**&?"
+                                  r"(?<![\w~])((?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*)\s*\([^;]*$"))],
+    "js": [("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)")),
+           ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)")),
+           ("type", re.compile(r"^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)")),
+           ("function", re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
+                                   r"(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"))],
+    "go": [("function", re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")),
+           ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s"))],
+    "rs": [("function", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?"
+                                   r"(?:extern\s+\"\w+\"\s+)?fn\s+([A-Za-z_]\w*)")),
+           ("type", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait|union|mod|type)\s+([A-Za-z_]\w*)")),
+           ("impl", re.compile(r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:<>, ]+\s+for\s+)?([A-Za-z_][\w:]*)")),
+           ("macro", re.compile(r"^\s*macro_rules!\s*([A-Za-z_]\w*)"))],
+    "sh": [("function", re.compile(r"^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\)\s*\{?")),
+           ("function", re.compile(r"^\s*function\s+([A-Za-z_][\w-]*)"))],
+}
+
+
+def _lang(p: Path):
+    s = p.suffix.lower()
+    return next((k for k, v in SYM_EXT.items() if s in v), None)
+
+
+def _py_symbols(text: str) -> list:
+    import ast
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    out = []
+
+    def visit(body, prefix):
+        for n in body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.append((n.lineno, "method" if prefix else "function", prefix + n.name))
+            elif isinstance(n, ast.ClassDef):
+                out.append((n.lineno, "class", prefix + n.name))
+                visit(n.body, prefix + n.name + ".")
+            elif isinstance(n, (ast.Assign, ast.AnnAssign)) and not prefix:
+                for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                    if isinstance(t, ast.Name) and (t.id.isupper() or t.id[:1].isupper()):
+                        out.append((n.lineno, "constant", t.id))
+    visit(tree.body, "")
+    return out
+
+
+def _c_strip(text: str) -> list:
+    """The lines with block comments blanked, so a commented-out signature is not a definition."""
+    text = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group()), text, flags=re.S)
+    return text.splitlines()
+
+
+def file_symbols(p: Path, text: str | None = None) -> list:
+    """[(line, kind, name)] defined in one file."""
+    lang = _lang(p)
+    if lang is None:
+        return []
+    if text is None:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+    if lang == "py":
+        return _py_symbols(text)
+    lines = _c_strip(text) if lang in ("c", "js", "go", "rs") else text.splitlines()
+    out, depth = [], 0
+    for i, line in enumerate(lines, 1):
+        code = line.split("//")[0] if lang != "sh" else line.split("#")[0]
+        if lang == "c":                               # attributes, not names: __launch_bounds__(256), [[nodiscard]]
+            code = re.sub(r"\b_*(?:launch_bounds|attribute|declspec)_*\s*\((?:[^()]|\([^()]*\))*\)|\[\[[^\]]*\]\]|"
+                          r"\balignas\s*\([^)]*\)", " ", code)
+        for kind, rx in SYM_RX[lang]:
+            m = rx.match(code)
+            if not m:
+                continue
+            name = m.group(m.lastindex)
+            if lang == "c" and kind == "function":
+                last = name.split("::")[-1].lstrip("~")
+                bare = not code[:m.start(1)].strip()      # no return type before the name
+                if last in _C_KW or code.rstrip().endswith((";", ",")) or "=" in code.split("(")[0] \
+                        or re.match(r"^\s*(?:return|else|case|goto)\b", code) or depth > 2 \
+                        or (bare and depth > 0 and not re.search(r"\)\s*(?:const\s*)?(?::.*)?\{?\s*$", code)):
+                    continue      # a call spread over lines, not a definition (a constructor ends its line)
+            if lang == "c" and kind == "type" and m.lastindex == 2:
+                kind = m.group(1).split()[0]
+            out.append((i, kind, name))
+            break
+        if lang in ("c", "js", "rs", "go"):
+            depth = max(0, depth + code.count("{") - code.count("}"))
+    return out
+
+
+def _sym_files(root: Path):
+    for f in _walk(root, None):
+        if _lang(f) is not None:
+            yield f
+
+
+def symbols(root: Path, base: Path, action: str, name=None, limit=100) -> str:
+    """outline: what a file (or each file under a folder) defines; find: where a name is defined; refs: the lines that
+    use a name as a whole word, its definitions marked."""
+    limit = max(1, min(int(limit or 100), 1000))
+    rel = lambda f: os.path.relpath(f, base) if f != base else f.name  # noqa: E731
+    if action == "outline":
+        files = [root] if root.is_file() else list(_sym_files(root))
+        if root.is_file() and _lang(root) is None:
+            return f"error: {root.suffix or root.name} is not a language outline reads ({', '.join(SYM_EXT)})"
+        out, n = [], 0
+        for f in files:
+            syms = file_symbols(f)
+            if not syms:
+                continue
+            out.append(rel(f) + ":")
+            for line, kind, nm in syms:
+                out.append(f"  {line:5}  {kind:8} {nm}")
+                n += 1
+                if n >= limit * 5:
+                    return "\n".join(out) + f"\n[cut at {n} symbols: outline one file or a smaller folder]"
+        return "\n".join(out) or "no definitions found"
+    if not name or not re.fullmatch(r"[A-Za-z_$~][\w$:.~-]*", str(name)):
+        return "error: find and refs need a name (an identifier, optionally Class::name or Class.name)"
+    name = str(name)
+    short = re.split(r"::|\.", name)[-1]
+    defs = []
+    for f in ([root] if root.is_file() else _sym_files(root)):
+        for line, kind, nm in file_symbols(f):
+            if nm == name or re.split(r"::|\.", nm)[-1] == short and (short == name or nm.endswith(name)):
+                defs.append((rel(f), line, kind, nm))
+    if action == "find":
+        if not defs:
+            return f"no definition of {name} found (patterns, not a compiler: try refs, or grep)"
+        return "\n".join(f"{f}:{line}: {kind} {nm}" for f, line, kind, nm in defs[:limit]) + (
+            f"\n[{len(defs)} found, {limit} shown]" if len(defs) > limit else "")
+    if action != "refs":
+        return "error: action is outline, find or refs"
+    word = re.escape(short)
+    found = grep(root, base, rf"(^|[^\w$]){word}($|[^\w$])", None, False, 0, limit)
+    if found == "no matches":
+        return f"no line uses {short}"
+    at = {(f, line) for f, line, _, _ in defs}
+    out = []
+    for x in found.splitlines():
+        m = re.match(r"^(.*?):(\d+):", x)
+        out.append(("[def] " if m and (m.group(1), int(m.group(2))) in at else "") + x)
+    head = f"{len(defs)} definition(s), marked [def]; the lines that use {short}:\n" if defs else ""
+    return head + "\n".join(out)
+
+
+# ---- apply_patch: a unified diff (git diff, diff -u) over one or more files
+class PatchError(Exception):
+    pass
+
+
+def parse_patch(text: str) -> list:
+    """[(old_path | None, new_path | None, [hunk])], hunk = (old_start | None, [(op, line)]), op ' ', '-', '+'."""
+    files, cur, hunk = [], None, None
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+
+    def path(s):
+        s = s.split("\t")[0].strip()
+        if s == "/dev/null":
+            return None
+        if s.startswith('"') and s.endswith('"'):
+            s = s[1:-1]
+        return s[2:] if s[:2] in ("a/", "b/") else s
+    i = 0
+    while i < len(lines):
+        x = lines[i]
+        if x.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            cur = [path(x[4:]), path(lines[i + 1][4:]), []]
+            files.append(cur)
+            hunk = None
+            i += 2
+            continue
+        if x.startswith("@@"):
+            if cur is None:
+                raise PatchError(f"line {i + 1}: a hunk before any ---/+++ file header")
+            m = re.match(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@", x)
+            hunk = (int(m.group(1)) if m else None, [])
+            cur[2].append(hunk)
+        elif hunk is not None and x[:1] in (" ", "-", "+"):
+            hunk[1].append((x[0], x[1:]))
+        elif hunk is not None and x == "":
+            hunk[1].append((" ", ""))          # a blank context line whose space an editor removed
+        elif x.startswith("\\"):
+            if hunk is not None and hunk[1]:   # "\ No newline at end of file": about the line before
+                op, s = hunk[1][-1]
+                hunk[1][-1] = (op, s + "\0nonl")
+        elif x.startswith(("diff ", "index ", "new file mode", "deleted file mode", "similarity", "old mode",
+                           "new mode")):
+            hunk = None
+        elif x.startswith(("rename ", "copy ")):
+            raise PatchError(f"line {i + 1}: renames and copies are not applied here; use run_command (git mv)")
+        elif x.strip():
+            hunk = None                        # prose around the diff
+        i += 1
+    if not files:
+        raise PatchError("no file in the patch: it needs ---/+++ headers and @@ hunks (a unified diff)")
+    for _, _, hunks in files:
+        for _, h in hunks:                     # blank context lines picked up after the last real line
+            while h and h[-1] == (" ", ""):
+                h.pop()
+    return files
+
+
+def _find_block(lines: list, block: list, hint: int, used_to: int):
+    """Where `block` starts in `lines`, at or after used_to: the place nearest the hint; exact first, then ignoring
+    the ends' whitespace. (start, fuzzy) or None; ambiguous without a hint raises."""
+    if not block:
+        return (min(max(hint, used_to), len(lines)), False)
+    for fuzzy, norm in ((False, lambda s: s), (True, lambda s: " ".join(s.split()))):
+        b = [norm(x) for x in block]
+        n = len(b)
+        hits = [k for k in range(used_to, len(lines) - n + 1)
+                if norm(lines[k]) == b[0] and [norm(y) for y in lines[k:k + n]] == b]
+        if hits:
+            if hint is None and len(hits) > 1:
+                raise PatchError(f"its lines occur {len(hits)} times and the hunk has no line number: add context")
+            return (min(hits, key=lambda k: abs(k - (hint or 0))), fuzzy)
+    return None
+
+
+def apply_hunks(text: str, hunks: list, name: str) -> tuple:
+    """The new text, and notes (fuzz, offsets)."""
+    ends_nl = text.endswith("\n") or text == ""
+    lines = text.split("\n")
+    if ends_nl:
+        lines.pop() if lines and lines[-1] == "" else None
+    out, at, notes, delta = [], 0, [], 0
+    for k, (start, h) in enumerate(hunks, 1):
+        old = [s.replace("\0nonl", "") for op, s in h if op in (" ", "-")]
+        new = [s.replace("\0nonl", "") for op, s in h if op in (" ", "+")]
+        hint = None if start is None else max(0, start - 1 + delta)
+        if start == 0 and not old:
+            hint = 0
+        try:
+            got = _find_block(lines, old, hint, at)
+        except PatchError as e:
+            raise PatchError(f"{name}, hunk {k}: {e}")
+        if got is None:
+            first = next((s for s in old if s.strip()), "")
+            near = [i + 1 for i, x in enumerate(lines) if first and x.strip() == first.strip()][:5]
+            raise PatchError(f"{name}, hunk {k}: its context and removed lines are not in the file"
+                             + (f" (its first line is at line {', '.join(map(str, near))}: read the file again "
+                                "and make the hunk match)" if near else " (read the file again)"))
+        pos, fuzzy = got
+        if fuzzy:
+            notes.append(f"hunk {k} matched ignoring whitespace")
+        elif hint is not None and pos != hint and old:
+            notes.append(f"hunk {k} at line {pos + 1} (offset {pos - hint:+d})")
+        if fuzzy:   # keep the file's own context lines; take the patch's only for added lines
+            orig, merged, j = lines[pos:pos + len(old)], [], 0
+            for op, s in h:
+                s = s.replace("\0nonl", "")
+                if op == " ":
+                    merged.append(orig[j])
+                    j += 1
+                elif op == "-":
+                    j += 1
+                else:
+                    merged.append(s)
+            new = merged
+        out += lines[at:pos] + new
+        at = pos + len(old)
+        delta += len(new) - len(old)
+    out += lines[at:]
+    last = [s for op, s in (hunks[-1][1] if hunks else []) if op in (" ", "+")]
+    if last and last[-1].endswith("\0nonl") and at >= len(lines):
+        ends_nl = False
+    elif hunks and any(s.endswith("\0nonl") for op, s in hunks[-1][1] if op == "-") and at >= len(lines):
+        ends_nl = True
+    return "\n".join(out) + ("\n" if ends_nl and out else ""), notes
+
+
+def plan_patch(base_path, patch: str) -> list:
+    """[(Path, old_text | None, new_text | None, notes)]: every file of the patch worked out, nothing written.
+    base_path(str) -> Path resolves a patch path."""
+    out = {}
+    for old_p, new_p, hunks in parse_patch(patch):
+        if old_p is None and new_p is None:
+            raise PatchError("a file with /dev/null on both sides")
+        p = base_path(new_p if new_p is not None else old_p)
+        if old_p is not None and new_p is not None and base_path(old_p) != p:
+            raise PatchError(f"{old_p} -> {new_p}: renames are not applied here; use run_command (git mv)")
+        if p in out:
+            prev = out[p][2]
+            if prev is None:
+                raise PatchError(f"{p}: changed after the patch deletes it")
+        else:
+            if old_p is None:
+                if p.exists():
+                    raise PatchError(f"{p} already exists: a new file's patch (--- /dev/null) cannot overwrite it")
+                prev = ""
+            else:
+                if not p.is_file():
+                    raise PatchError(f"no file {p}")
+                try:
+                    prev = p.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    raise PatchError(f"{p} is not UTF-8 text")
+        if new_p is None:
+            if hunks:
+                after, _ = apply_hunks(prev, hunks, str(p))
+                if after.strip():
+                    raise PatchError(f"{p}: deleted by the patch but its hunk does not remove all of it")
+            out[p] = (p, out[p][1] if p in out else (None if old_p is None else prev), None, ["deleted"])
+            continue
+        if not hunks and old_p is not None:
+            raise PatchError(f"{p}: no hunk")
+        after, notes = apply_hunks(prev, hunks, str(p))
+        orig = out[p][1] if p in out else (None if old_p is None else prev)
+        out[p] = (p, orig, after, (out[p][3] if p in out else []) + notes)
+    return list(out.values())
+
+
+# ---- read_document: PDF (pdftotext), Word, Excel, PowerPoint and OpenDocument (their XML, no library)
+DOC_EXT = (".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".odt", ".ods", ".odp", ".epub")
+DOC_MAX = 60000
+
+
+def _pages_wanted(spec, n: int) -> list:
+    """'3', '2-5', '1,4,7-9' -> 0-based indexes within n; None or '' -> all."""
+    if spec in (None, "", "all"):
+        return list(range(n))
+    out = []
+    for part in str(spec).replace(" ", "").split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d*))?", part)
+        if not m:
+            raise ValueError(f"pages {spec!r}: use 3, 2-5 or 1,4,7-9")
+        a = int(m.group(1))
+        b = a if m.group(2) is None else (int(m.group(2)) if m.group(2) else n)
+        out += [i - 1 for i in range(a, b + 1) if 1 <= i <= n]
+    return sorted(set(out))
+
+
+def _xml(z, name):
+    import xml.etree.ElementTree as ET
+    return ET.fromstring(z.read(name))
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _docx_parts(z) -> list:
+    """Word: one part, its paragraphs and tables as text (headings marked with #, tables as | rows)."""
+    root = _xml(z, "word/document.xml")
+    out = []
+
+    def para(p):
+        t = []
+        for e in p.iter():
+            n = _local(e.tag)
+            if n == "t" and e.text:
+                t.append(e.text)
+            elif n == "tab":
+                t.append("\t")
+            elif n in ("br", "cr"):
+                t.append("\n")
+        style = next((e.get(next((k for k in e.attrib if k.endswith("}val")), "")) for e in p.iter()
+                      if _local(e.tag) == "pStyle"), "") or ""
+        s = "".join(t)
+        m = re.match(r"(?i)heading\s*(\d)|titolo\s*(\d)|title", style)
+        if m and s.strip():
+            s = "#" * int(m.group(1) or m.group(2) or 1) + " " + s
+        elif any(_local(e.tag) == "numPr" for e in p.iter()) and s.strip():
+            s = "- " + s
+        return s
+
+    def walk(el):
+        for c in el:
+            n = _local(c.tag)
+            if n == "p":
+                out.append(para(c))
+            elif n == "tbl":
+                for row in c.iter():
+                    if _local(row.tag) == "tr":
+                        cells = [" ".join(para(p) for p in cell.iter() if _local(p.tag) == "p").strip()
+                                 for cell in row if _local(cell.tag) == "tc"]
+                        out.append("| " + " | ".join(x.replace("\n", " ") for x in cells) + " |")
+            elif n in ("body", "sdt", "sdtContent"):
+                walk(c)
+    walk(root)
+    return [("document", "\n".join(out))]
+
+
+def _xlsx_parts(z) -> list:
+    """Excel: one part per sheet, its rows as tab-separated cells (shared strings resolved, formulas as their value)."""
+    names = set(z.namelist())
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        for si in _xml(z, "xl/sharedStrings.xml"):
+            shared.append("".join(e.text or "" for e in si.iter() if _local(e.tag) == "t"))
+    wb = _xml(z, "xl/workbook.xml")
+    rels = {}
+    if "xl/_rels/workbook.xml.rels" in names:
+        for r in _xml(z, "xl/_rels/workbook.xml.rels"):
+            t = r.get("Target", "")
+            rels[r.get("Id")] = t.lstrip("/") if t.startswith("/") else "xl/" + t
+    out = []
+    for s in (e for e in wb.iter() if _local(e.tag) == "sheet"):
+        rid = next((v for k, v in s.attrib.items() if k.endswith("}id")), None)
+        part = rels.get(rid)
+        if part not in names:
+            continue
+        rows = []
+        for row in (e for e in _xml(z, part).iter() if _local(e.tag) == "row"):
+            cells = {}
+            for c in row:
+                if _local(c.tag) != "c":
+                    continue
+                ref = re.match(r"([A-Z]+)", c.get("r", "")) if c.get("r") else None
+                col = 0
+                for ch in (ref.group(1) if ref else ""):
+                    col = col * 26 + ord(ch) - 64
+                col = col - 1 if ref else len(cells)
+                v = next((e for e in c if _local(e.tag) == "v"), None)
+                t = c.get("t")
+                if t == "s" and v is not None:
+                    val = shared[int(v.text)] if v.text and int(v.text) < len(shared) else ""
+                elif t == "inlineStr":
+                    val = "".join(e.text or "" for e in c.iter() if _local(e.tag) == "t")
+                elif t == "b" and v is not None:
+                    val = "TRUE" if v.text == "1" else "FALSE"
+                else:
+                    val = v.text if v is not None and v.text is not None else ""
+                cells[col] = val.replace("\t", " ").replace("\n", " ")
+            if cells:
+                rows.append(f"{row.get('r', len(rows) + 1)}: " +
+                            "\t".join(cells.get(i, "") for i in range(max(cells) + 1)))
+        out.append((f"sheet {s.get('name')}", "\n".join(rows) or "(empty)"))
+    return out
+
+
+def _pptx_parts(z) -> list:
+    slides = sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                    key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[1]).group(1)))
+    out = []
+    for i, n in enumerate(slides, 1):
+        paras = []
+        for p in (e for e in _xml(z, n).iter() if _local(e.tag) == "p"):
+            s = "".join(e.text or "" for e in p.iter() if _local(e.tag) == "t")
+            if s.strip():
+                paras.append(s)
+        notes = f"ppt/notesSlides/notesSlide{n.rsplit('slide', 1)[1]}"
+        text = "\n".join(paras)
+        if notes in z.namelist():
+            nt = [("".join(e.text or "" for e in p.iter() if _local(e.tag) == "t"))
+                  for p in _xml(z, notes).iter() if _local(p.tag) == "p"]
+            nt = [x for x in nt if x.strip() and not x.strip().isdigit()]
+            if nt:
+                text += "\n[notes] " + " ".join(nt)
+        out.append((f"slide {i}", text or "(no text)"))
+    return out
+
+
+def _odf_parts(z) -> list:
+    root = _xml(z, "content.xml")
+    out = []
+
+    def text(e):
+        s = [e.text or ""]
+        for c in e:
+            n = _local(c.tag)
+            s.append("\t" if n == "tab" else "\n" if n == "line-break" else " " if n == "s" else text(c))
+            s.append(c.tail or "")
+        return "".join(s)
+    sheets = [e for e in root.iter() if _local(e.tag) == "table" and e.get(next(
+        (k for k in e.attrib if k.endswith("}name")), ""))]
+    pages = [e for e in root.iter() if _local(e.tag) == "page"]
+    if pages:
+        for i, pg in enumerate(pages, 1):
+            out.append((f"slide {i}", "\n".join(text(p) for p in pg.iter() if _local(p.tag) in ("p", "h")) or "(no text)"))
+        return out
+    if sheets and any(_local(e.tag) == "spreadsheet" for e in root.iter()):
+        for t in sheets:
+            name = next(v for k, v in t.attrib.items() if k.endswith("}name"))
+            rows = []
+            for r in (e for e in t.iter() if _local(e.tag) == "table-row"):
+                cells = ["\n".join(text(p) for p in c if _local(p.tag) == "p")
+                         for c in r if _local(c.tag) == "table-cell"]
+                if any(x.strip() for x in cells):
+                    rows.append("\t".join(x.replace("\n", " ") for x in cells).rstrip("\t"))
+            out.append((f"sheet {name}", "\n".join(rows) or "(empty)"))
+        return out
+    lines = []
+    for e in root.iter():
+        n = _local(e.tag)
+        if n == "h":
+            lines.append("#" * int(next((v for k, v in e.attrib.items() if k.endswith("}outline-level")), "1"))
+                         + " " + text(e))
+        elif n == "p":
+            lines.append(text(e))
+    return [("document", "\n".join(lines))]
+
+
+def _epub_parts(z) -> list:
+    import html
+    docs = sorted(n for n in z.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
+    out = []
+    for i, n in enumerate(docs, 1):
+        raw = z.read(n).decode("utf-8", errors="replace")
+        raw = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", "", raw)
+        raw = re.sub(r"(?i)<(br|/p|/h\d|/li|/div|/tr)\b[^>]*>", "\n", raw)
+        t = html.unescape(re.sub(r"<[^>]+>", "", raw))
+        t = re.sub(r"\n\s*\n+", "\n\n", t).strip()
+        if t:
+            out.append((f"part {i} ({n.rsplit('/', 1)[-1]})", t))
+    return out
+
+
+def _pdf_parts(p: Path) -> list:
+    if not shutil.which("pdftotext"):
+        raise RuntimeError("pdftotext is not installed (poppler-utils)")
+    r = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", str(p), "-"], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError(f"pdftotext: {r.stderr.decode(errors='replace').strip()}")
+    pages = r.stdout.decode("utf-8", errors="replace").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()
+    return [(f"page {i}", re.sub(r"[ \t]+\n", "\n", t).strip("\n") or "(no text: a scanned page? view_image "
+             "reads a picture)") for i, t in enumerate(pages, 1)]
+
+
+def document_parts(p: Path) -> list:
+    """[(label, text)]: a document's pages, sheets or slides."""
+    import zipfile
+    ext = p.suffix.lower()
+    if ext == ".pdf":
+        return _pdf_parts(p)
+    if ext not in DOC_EXT:
+        raise ValueError(f"{ext or p.name}: read_document reads {', '.join(DOC_EXT)} (read_file reads text files)")
+    try:
+        z = zipfile.ZipFile(p)
+    except zipfile.BadZipFile:
+        raise ValueError(f"{p} is not a valid {ext} file (an older .doc/.xls/.ppt? convert it with "
+                         "libreoffice --headless --convert-to)")
+    with z:
+        if ext in (".docx", ".docm"):
+            return _docx_parts(z)
+        if ext in (".xlsx", ".xlsm"):
+            return _xlsx_parts(z)
+        if ext == ".pptx":
+            return _pptx_parts(z)
+        if ext == ".epub":
+            return _epub_parts(z)
+        return _odf_parts(z)
+
+
+def read_document(p: Path, pages=None, max_chars=None) -> str:
+    try:
+        parts = document_parts(p)
+    except (ValueError, RuntimeError, KeyError, OSError) as e:
+        return f"error: {e}"
+    except Exception as e:                   # a malformed file's XML
+        return f"error: could not read {p.name}: {type(e).__name__}: {e}"
+    if not parts:
+        return "(no text in the document)"
+    try:
+        want = _pages_wanted(pages, len(parts))
+    except ValueError as e:
+        return f"error: {e}"
+    if not want:
+        return f"error: pages {pages!r} is outside the document's {len(parts)} {parts[0][0].split()[0]}s"
+    limit = max(1000, min(int(max_chars or DOC_MAX), 200000))
+    kind = parts[0][0].split()[0]
+    head = f"{p.name}: {len(parts)} {kind}{'s' if len(parts) != 1 else ''}" + (
+        f", {kind}s {pages} shown" if pages not in (None, "", "all") else "")
+    out, size = [head], len(head)
+    single = len(parts) == 1 and parts[0][0] == "document"
+    for k, i in enumerate(want):
+        label, text = parts[i]
+        block = text if single else f"\n=== {label} ===\n{text}"
+        if size + len(block) > limit:
+            room = limit - size
+            nxt = want[k] + 1                         # 1-based: the part being cut
+            if room > 200:
+                out.append(block[:room] + " [...]")
+                nxt += 1 if k + 1 < len(want) else 0
+            out.append(f"\n[cut at {limit} characters: {kind} {nxt} onwards not shown; ask for pages, e.g. "
+                       f"pages=\"{nxt}-{min(len(parts), nxt + 4)}\"]" if not single else
+                       f"\n[cut at {limit} characters of {len(text)}: raise max_chars, or search it with python]")
+            break
+        out.append(block)
+        size += len(block)
+    return "\n".join(out)

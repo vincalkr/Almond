@@ -66,7 +66,9 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
                      the agent's optional tools (off unless --tools or /tools turns them on): grep, glob, edit_files
                      (several edits written together or not at all), git (read-only), view_image, memory (notes kept
                      per working directory in local/agent-memory/), python (an interpreter that keeps its variables),
-                     subagent (a task done in a conversation of its own, only its answer comes back)
+                     subagent (a task done in a conversation of its own, only its answer comes back), symbols
+                     (outline, definitions, references), apply_patch (a unified diff, all of it or nothing),
+                     read_document (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB)
   /revert            put back the files the agent wrote or edited in the last turn (each turn's are kept, the last 20)
   --mcp-config FILE  the tools of the MCP servers in FILE (Claude Desktop's {"mcpServers": {...}}), named
                      server__tool; each call asks y / n / a like a command (--yes does not ask)
@@ -543,7 +545,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
     ("goal", "[CONDITION|clear]", "work until CONDITION holds"),
     ("plan", "[on|off|TASK]", "plan mode: read only, then a plan to approve"),
-    ("tools", "[all|none|NAMES]", "the agent's optional tools (grep, glob, edit_files, git, ...)"),
+    ("tools", "[all|none|NAMES]", "the agent's optional tools (grep, glob, edit_files, git, symbols, ...)"),
     ("revert", "", "put back the files the agent changed in the last turn"),
     ("cd", "DIR", "the agent's working directory"), ("hide", "", "hide the thinking"), ("show", "[full|N]", "show the thinking (its last N lines or in full)"),
     ("thinking", "", "the last answer's thinking in full"),
@@ -1056,7 +1058,7 @@ convert units by hand; if a conversion is needed, compute it with a command.
 
 Answer in the user's language, briefly and to the point; no filler, no apologies, no restating the question.
 """
-PLAN_TOOLS_REFUSED = ("write_file", "edit_file", "edit_files", "job_stop", "schedule", "schedule_stop")
+PLAN_TOOLS_REFUSED = ("write_file", "edit_file", "edit_files", "apply_patch", "job_stop", "schedule", "schedule_stop")
 # plan mode goes in the user's message, not the system prompt or the tool list: either one changed would make the
 # engine read the whole conversation again
 PLAN_NOTE = ("[Almond, plan mode: research only. Read files, list directories, search and read the web; run only "
@@ -2229,6 +2231,54 @@ class Agent:
             self.ckpt.note(p)
             p.write_text(t, encoding="utf-8")
         return f"edited {', '.join(str(p) for p in texts)} ({len(edits)} edits)"
+
+    def t_symbols(self, action, name=None, path=".", max=100):
+        p = self.path(path)
+        if not self._readable(p, "symbols", "read"):
+            return "denied by the user"
+        if not p.exists():
+            return f"error: no file or folder {p}"
+        return AX.symbols(p, self.root, str(action), name, max)
+
+    def t_read_document(self, path, pages=None, max_chars=None):
+        p = self.path(path)
+        if not self._readable(p, "read_document", "read"):
+            return "denied by the user"
+        if not p.is_file():
+            return f"error: no file {p}"
+        return AX.read_document(p, pages, max_chars)
+
+    def t_apply_patch(self, patch):
+        try:
+            plan = AX.plan_patch(self.path, str(patch or ""))
+        except AX.PatchError as e:
+            return f"error: {e}; nothing written"
+        for p, old, new, _ in plan:
+            if new is None:
+                say(f"    {RED}delete {p}{RESET}")
+            else:
+                say(diff_text(old or "", new, str(p)))
+        out = [p for p, _, _, _ in plan if not self.inside(p)]
+        dels = sum(1 for x in plan if x[2] is None)
+        what = f"patch {len(plan)} file(s)" + (f", deleting {dels}" if dels else "") + (
+            f" ({len(out)} outside {self.root})" if out else "")
+        for p in out:
+            if not self.allow("edit_file", f"patch {p} (outside {self.root})", p):
+                return "denied by the user; nothing written"
+        if not out and not self.allow("edit_file", what):
+            return "denied by the user; nothing written"
+        done = []
+        for p, old, new, notes in plan:
+            self.ckpt.note(p)
+            if new is None:
+                p.unlink()
+                done.append(f"deleted {p}")
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(new, encoding="utf-8")
+                done.append(("created " if old is None else "patched ") + str(p)
+                            + (f" ({'; '.join(notes)})" if notes else ""))
+        return "\n".join(done)
 
     def t_python(self, code, timeout=None):
         if TTY and code:

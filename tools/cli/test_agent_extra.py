@@ -53,6 +53,100 @@ class Tools(unittest.TestCase):
         self.assertIn("sub/b.py:1:", self.call("grep", pattern="x", path="sub"))
         self.assertEqual(self.call("glob", pattern="**/*.py"), "sub/b.py")
 
+    def sym(self, **args):
+        return self.ag.run({"name": "symbols", "arguments": json.dumps(args)})
+
+    def test_symbols(self):
+        (self.d / "k.cpp").write_text("// x\nstruct Cfg {\n  int n;\n};\n#define TILE 64\n"
+                                     "static int add(int a, int b) {\n  return a + b;\n}\n"
+                                     "int Eng::run(const Cfg &c)\n{\n  if (c.n) return add(1, 2);\n  return 0;\n}\n"
+                                     "int decl(int);\n/* int fake(int x) { */\n")
+        (self.d / "m.py").write_text("LIMIT = 3\nclass A:\n    def go(self):\n        return helper()\n"
+                                     "def helper():\n    return 1\n")
+        out = self.sym(action="outline", path="k.cpp")
+        for x in ("struct   Cfg", "macro    TILE", "function add", "function Eng::run"):
+            self.assertIn(x, out)
+        self.assertNotIn("decl", out)
+        self.assertNotIn("fake", out)
+        self.assertNotIn(" if", out)
+        self.assertIn("method   A.go", self.sym(action="outline", path="m.py"))
+        self.assertEqual(self.sym(action="find", name="helper"), "m.py:5: function helper")
+        self.assertIn("k.cpp:9: function Eng::run", self.sym(action="find", name="run"))
+        refs = self.sym(action="refs", name="add")
+        self.assertIn("[def] k.cpp:6:", refs)
+        self.assertIn("k.cpp:11:", refs)
+        self.assertIn("error", self.sym(action="find"))
+
+    def test_apply_patch(self):
+        self.ag.ckpt.begin("t")
+        (self.d / "c.txt").write_text("".join(f"line {i}\n" for i in range(1, 21)))
+        patch = ("diff --git a/c.txt b/c.txt\n--- a/c.txt\n+++ b/c.txt\n@@ -3,3 +3,3 @@\n line 3\n-line 4\n+LINE 4\n"
+                 " line 5\n@@ -15,3 +15,4 @@\n line 15\n line 16\n+new\n line 17\n"
+                 "--- /dev/null\n+++ b/sub/n.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n"
+                 "--- a/sub/b.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n")
+        out = self.call("apply_patch", patch=patch)
+        self.assertIn("patched", out)
+        t = (self.d / "c.txt").read_text().splitlines()
+        self.assertEqual(t[3], "LINE 4")
+        self.assertEqual(t[16:18], ["new", "line 17"])
+        self.assertEqual((self.d / "sub" / "n.txt").read_text(), "hello\nworld\n")
+        self.assertFalse((self.d / "sub" / "b.py").exists())
+        # wrong numbers: found by its context; a missing context: nothing written
+        out = self.call("apply_patch", patch="--- a/c.txt\n+++ b/c.txt\n@@ -1,3 +1,3 @@\n line 9\n-line 10\n+ten\n line 11\n")
+        self.assertIn("offset", out)
+        self.assertIn("ten", (self.d / "c.txt").read_text())
+        before = (self.d / "c.txt").read_text()
+        out = self.call("apply_patch", patch="--- a/c.txt\n+++ b/c.txt\n@@ -1 +1 @@\n-line 1\n+one\n"
+                        "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-nope\n+z\n")
+        self.assertIn("nothing written", out)
+        self.assertEqual((self.d / "c.txt").read_text(), before)
+        # whitespace: matched, the file's own context kept
+        (self.d / "w.py").write_text("def f():\n    a = 1\n    return a\n")
+        out = self.call("apply_patch", patch="--- a/w.py\n+++ b/w.py\n@@\n def f():\n-  a = 1\n+    a = 2\n   return a\n")
+        self.assertIn("whitespace", out)
+        self.assertEqual((self.d / "w.py").read_text(), "def f():\n    a = 2\n    return a\n")
+        # /revert puts every file back, the deleted one too
+        self.ag.ckpt.revert()
+        self.assertEqual((self.d / "sub" / "b.py").read_text(), "x = 1\n")
+        self.assertFalse((self.d / "sub" / "n.txt").exists())
+        self.assertEqual((self.d / "c.txt").read_text(), "".join(f"line {i}\n" for i in range(1, 21)))
+
+    def test_apply_patch_no_newline(self):
+        (self.d / "e.txt").write_text("a\nb")
+        out = self.call("apply_patch", patch="--- a/e.txt\n+++ b/e.txt\n@@ -1,2 +1,2 @@\n a\n-b\n"
+                        "\\ No newline at end of file\n+c\n\\ No newline at end of file\n")
+        self.assertIn("patched", out)
+        self.assertEqual((self.d / "e.txt").read_text(), "a\nc")
+
+    def test_read_document(self):
+        import zipfile
+        w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        with zipfile.ZipFile(self.d / "d.docx", "w") as z:
+            z.writestr("word/document.xml", f'<w:document {w}><w:body>'
+                       '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>'
+                       '<w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p>'
+                       '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>'
+                       '<w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>')
+        out = self.call("read_document", path="d.docx")
+        self.assertIn("# Title\nHello world\n| a | b |", out)
+        s = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        r = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        with zipfile.ZipFile(self.d / "x.xlsx", "w") as z:
+            z.writestr("xl/workbook.xml", f'<workbook {s} {r}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/>'
+                       '</sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/'
+                       'package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                       '</Relationships>')
+            z.writestr("xl/sharedStrings.xml", f'<sst {s}><si><t>name</t></si><si><t>bob</t></si></sst>')
+            z.writestr("xl/worksheets/sheet1.xml", f'<worksheet {s}><sheetData>'
+                       '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1"><v>7</v></c></row>'
+                       '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><f>1+1</f><v>2</v></c></row>'
+                       '</sheetData></worksheet>')
+        out = self.call("read_document", path="x.xlsx")
+        self.assertIn("=== sheet Data ===\n1: name\t\t7\n2: bob\t2", out)
+        self.assertIn("error", self.call("read_document", path="a.txt"))
+        self.assertIn("error", self.call("read_document", path="x.xlsx", pages="5"))
+
     def test_edit_files_all_or_nothing(self):
         self.ag.ckpt.begin("t")
         self.assertIn("nothing written", self.call("edit_files", edits=[
