@@ -25,7 +25,9 @@
     "--vram-reserve-mib",
     "700",
     "--vision",
-    "--vram-elastic"
+    "--vram-elastic",
+    "--ple-gguf",
+    "models/qwen4-35b/Qwen4-35B-A3B-engram-Q8_0.gguf"
   ],
   "env": {
     "ALMOND_HIPBLASLT_TUNING": "local/hipblaslt/gfx1100-qwen4-hipblaslt-100500-local.txt",

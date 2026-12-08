@@ -187,3 +187,28 @@ The n-gram table is read: one 4,095-token chunk of `long-docs.txt`, PPL 5.4906 w
 UD-Q4_K_XL's shard 2 (the configuration's), 5.5031 with Unsloth's Q8_0 table (`--ple-gguf
 models/qwen4-35b/Qwen4-35B-A3B-engram-Q8_0.gguf`; the engine now takes a file holding the table alone). One chunk: the
 Q8_0 table is not shown better; the configuration keeps the IQ4_NL one.
+
+## The n-gram table as Q8_0 (2026-12-08)
+
+KL from Almond's Q8_0 model (the 4 chunks and 8,188 positions of "KL from Q8_0" above, `local/qwen4-kl/ple_kl.sh`),
+the UD-Q4_K_XL with each table, nothing else changed:
+
+| reference -> candidate | mean KLD | median | 99% | same top | PPL cand |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 -> UD-Q4_K_XL + its IQ4_NL table (shard 2) | 0.02739 +/- 0.00082 | 0.00835 | 0.259 | 92.37% | 4.6256 |
+| Q8_0 -> UD-Q4_K_XL + Unsloth's Q8_0 table (`engram/`) | 0.02635 +/- 0.00075 | 0.00819 | 0.251 | 92.37% | 4.6359 |
+| Q8_0 table -> IQ4_NL table | 0.01646 | 0.00468 | 0.145 | 94.57% | - |
+
+Two runs of the same arm give the same logits byte for byte (KL 0), so the difference is the table's. The Q8_0 table
+(21.8 GB, rows of 136 bytes against 72) is now the configuration's (`--ple-gguf`); the residency policy still puts it in
+RAM when it fits beside the expert arena (20.3 GiB, loaded in 4.7 s here) and reads its rows from the SSD otherwise
+(a row read is one 4 KB block either way). BF16 (about 41 GB) not measured: what is left between Q8_0 and BF16 is a
+fraction of the 0.001 above, and it would not fit in RAM beside the rest.
+
+Shard 2 of the UD-Q4_K_XL holds only the IQ4_NL table, so it is no longer needed: with `--ple-gguf` the engine opens the
+model from the shards that are on disk (each still checked to be that shard of the model; a tensor of an absent shard
+is refused where it is looked up), and without `--ple-gguf` a missing shard is an error as before. `iq_pack.py
+--last-shard 1` builds the pack from shard 1 alone: the same files as from both shards (conversions.json lists one
+source fewer). `local/fetch.sh qwen4` downloads shard 1 and the Q8_0 table (46.5 GB); the `qwen4-ngram-q8` item is
+folded into it. Checked: the prompt logits with shard 2 removed are the same bytes as with it present and the Q8_0
+table; a request through the router answers.

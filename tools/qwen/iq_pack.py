@@ -142,21 +142,25 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
-    def __init__(self, first: pathlib.Path):
+    def __init__(self, first: pathlib.Path, last_shard: int = 0):
         import re
         m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
         paths = [first]
         if m:
             total = int(m.group(2))
+            # --last-shard N: the shards after N are left out (Qwen4's UD-Q4_K_XL shard 2 holds only the PLE table,
+            # which the pack does not carry; the engine reads it from --ple-gguf).  Only trailing shards, so the shard
+            # numbers native_experts.txt records stay the files' own.
+            keep = min(total, last_shard) if last_shard > 0 else total
             paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total))
-                     for i in range(1, total + 1)]
+                     for i in range(1, keep + 1)]
         missing = [str(p) for p in paths if not p.is_file()]
         if missing:
             raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(missing))
         self.paths = paths
         self.files = [G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
-        check_split(self.files)
+        check_split(self.files, partial=len(paths) < (int(m.group(2)) if m else 1))
         self.where = {}
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
@@ -208,12 +212,18 @@ def split_merged(where: dict, meta: dict) -> None:
         where[b.name] = (g, b, mm, p)
 
 
-def check_split(files) -> None:
+def check_split(files, partial: bool = False) -> None:
     """The split keys, as the engine checks them (the engine's GgufModel): shard 1 carries the metadata, and every shard
     declares split.count / split.no (and split.tensors.count) consistently - a shard of another model, or a shard
     renamed into the family, is refused rather than mixed in."""
     n = len(files)
     meta0 = files[0].metadata
+    if partial:     # the first shards of a model (--last-shard): each must say it is that shard of it, no tensor sum
+        for i, g in enumerate(files):
+            md = g.metadata
+            if md.get("split.count") != meta0.get("split.count") or md.get("split.no") != i:
+                raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of this model")
+        return
     if n == 1:
         if int(meta0.get("split.count", 1)) > 1:
             raise ValueError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
@@ -635,6 +645,8 @@ def main() -> int:
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--base", help="optional: a Q2_0 canonical pack whose dense.bin holds the shared float tensors")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--last-shard", type=int, default=0,
+                    help="read the model's shards up to this one only (the later ones hold only the PLE table)")
     ap.add_argument("--skip-experts", action="store_true", help="rewrite the index only")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
@@ -653,7 +665,7 @@ def main() -> int:
 
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
-    model = Model(src)
+    model = Model(src, a.last_shard)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes

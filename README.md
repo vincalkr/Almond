@@ -16,7 +16,7 @@ engine `build-inkling/almond-inkling-native`.
 - **Qwen3.8-Flash-Next** as [Unsloth's UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)
   (four shards, 111 GB) on two cards with at most 56 GiB of experts in RAM, with its MTP draft block from the BF16
   checkpoint (`src/qwen`).
-- **Qwen4-35B-A3B** as Unsloth's UD-Q4_K_XL (36.2 GB) on card 0, the same path compiled for its shape
+- **Qwen4-35B-A3B** as Unsloth's UD-Q4_K_XL shard 1 and its Q8_0 n-gram table (46.5 GB) on card 0, the same path compiled for its shape
   (`build-qwen4`), with its MTP block (docs/qwen4/PLAN.md).
 - **Qwen3.8-27B** (dense) as the [ISTA-DASLab GSQ-RCO IQ3_S GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF)
   (11.28 GiB, its MTP block in the same file) on ggml graphs (`src/qwen35`); or

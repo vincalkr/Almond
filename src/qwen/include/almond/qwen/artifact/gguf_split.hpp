@@ -20,7 +20,9 @@ namespace almond::qwen {
 // suffix is a model of one shard.  Only the five digits of the shard number are rewritten, so the directory and
 // the stem are the caller's own spelling (a symlinked Hugging Face snapshot keeps its split names).  Throws when
 // a shard is missing.
-inline std::vector<std::string> gguf_split_paths(const std::string& any) {
+/// skip_missing: a shard that is not on disk is left out instead of refused (the caller has a replacement for what
+/// it held, e.g. --ple-gguf for a shard that held only the PLE table; any other tensor it held is then missing).
+inline std::vector<std::string> gguf_split_paths(const std::string& any, bool skip_missing = false) {
     static const char tag[] = "-of-";
     const size_t at = any.rfind(tag);
     // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five after it, then the extension
@@ -41,12 +43,27 @@ inline std::vector<std::string> gguf_split_paths(const std::string& any) {
         std::snprintf(num, sizeof num, "%05d", i);
         std::string p = any;
         p.replace(at - 5, 5, num);
-        if (!std::ifstream(p, std::ios::binary))
+        if (!std::ifstream(p, std::ios::binary)) {
+            if (skip_missing && i != no) continue;
             throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
                                      std::to_string(n) + "; is the download complete?)");
+        }
         out.push_back(std::move(p));
     }
     return out;
+}
+
+/// The shard count a split name declares (1 for a name without the -NNNNN-of-MMMMM.gguf suffix).
+inline size_t gguf_split_count(const std::string& any) {
+    const size_t at = any.rfind("-of-");
+    if (at == std::string::npos || any.size() != at + 4 + 5 + 5) return 1;
+    size_t n = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        const char b = any[at + 4 + i];
+        if (b < '0' || b > '9') return 1;
+        n = n * 10 + size_t(b - '0');
+    }
+    return n ? n : 1;
 }
 
 }  // namespace almond::qwen

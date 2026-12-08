@@ -628,6 +628,11 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
 // shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
+/// Set by the Qwen program when --ple-gguf replaces a shard that is not on disk (gguf_split_paths' skip_missing):
+/// a model may then be opened from a subset of its shards, each still checked to belong to it (split.count, split.no
+/// increasing), without the split.tensors.count sum; a tensor the absent shard held is not found where it is needed.
+inline bool& gguf_partial_model_allowed() { static bool on = false; return on; }
+
 class GgufModel {
 public:
     explicit GgufModel(const std::vector<std::string>& paths) {
@@ -669,6 +674,20 @@ private:
     void validate_split() const {
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");
+        if (gguf_partial_model_allowed() && count0 && count0->u > n) {
+            const MetaValue* no0 = shards_[0]->get("split.no");
+            if (!no0 || no0->u != 0 || !shards_[0]->get("general.architecture"))
+                throw std::runtime_error("GGUF: " + shards_[0]->path() + " is not the first shard of a split model");
+            uint64_t last = 0;
+            for (size_t i = 1; i < n; ++i) {
+                const MetaValue* count = shards_[i]->get("split.count");
+                const MetaValue* no = shards_[i]->get("split.no");
+                if (!count || !no || count->u != count0->u || no->u <= last || no->u >= count0->u)
+                    throw std::runtime_error("GGUF: " + shards_[i]->path() + " is not a later shard of this model");
+                last = no->u;
+            }
+            return;
+        }
         if (n == 1) {
             if (count0 && count0->u > 1)
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +

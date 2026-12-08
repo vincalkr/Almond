@@ -3839,7 +3839,15 @@ int qwen_main(int argc, char** argv) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
-            o.native_shards = almond::qwen::gguf_split_paths(o.native_preset);
+            // with --ple-gguf given, a missing shard is allowed: Unsloth's Qwen4 UD-Q4_K_XL keeps only the PLE table in
+            // shard 2, which a table-only file (engram/...-Q8_0.gguf) replaces; a needed tensor still missing is refused
+            // where it is looked up
+            o.native_shards = almond::qwen::gguf_split_paths(o.native_preset, !o.ple_gguf.empty() && !o.no_ple);
+            if (!o.ple_gguf.empty() && !o.no_ple && o.native_shards.size() < almond::qwen::gguf_split_count(o.native_preset)) {
+                almond::qwen::gguf_partial_model_allowed() = true;
+                std::fprintf(stderr, "qwen generate: --native: %zu of the model's shards on disk, the rest left out (the PLE table from --ple-gguf %s)\n",
+                             o.native_shards.size(), o.ple_gguf.c_str());
+            }
             // a model family Almond recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
             // with a message that says so, before anything else about the file is judged
             {
