@@ -52,6 +52,19 @@ def guess_language(text: str) -> str:
     return best if scores[best] >= 2 and scores[best] > 1.5 * others else ""
 
 
+# symbols a voice reads wrong (whisper heard "28-30°C" spoken by the Italian voice as "28-30 gradici"), said in words
+UNITS = {"it": (("°C", " gradi"), ("°F", " gradi Fahrenheit"), ("°", " gradi"), ("%", " per cento"), ("€", " euro"),
+                ("km/h", " chilometri orari"), ("&", " e ")),
+         "en": (("°C", " degrees Celsius"), ("°F", " degrees Fahrenheit"), ("°", " degrees"), ("%", " percent"),
+                ("€", " euros"), ("km/h", " kilometres an hour"), ("&", " and "))}
+
+
+def say_units(text: str, lang: str) -> str:
+    for sym, words in UNITS.get(lang or "it", ()):
+        text = text.replace(sym, words)
+    return re.sub(r"[ \t]+", " ", text)
+
+
 def default_python(root: Path) -> Path:
     return root / "third_party" / "piper-venv" / "bin" / "python"
 
@@ -77,6 +90,7 @@ class Speaker:
         self.voice, self.python = Path(voice), str(python)
         self.ffmpeg = ffmpeg or shutil.which("ffmpeg")
         self.lock = threading.Lock()
+        self.auto_reply = None              # "auto": a chat request that brought audio gets a spoken answer too
         problems = [f"no file {p}" for p in (self.voice, Path(self.python)) if not Path(p).is_file()]
         if not self.ffmpeg:
             problems.append("ffmpeg is not installed")
@@ -124,6 +138,7 @@ class Speaker:
         if not words:
             raise SpeechError(400, "input: nothing to say once code and marks are left out")
         voice = self.pick(req.get("voice"), words)
+        words = say_units(words, self.language_of(voice))
         with tempfile.TemporaryDirectory(prefix="almond-tts-") as d:
             wav = Path(d) / "out.wav"
             with self.lock:                     # one at a time: it uses the CPU

@@ -13,7 +13,7 @@ On a new machine `./setup.sh` lists them with the models, or `./local/fetch.sh w
 | --- | --- | ---: |
 | `whisper` | whisper.cpp v1.9.6 cloned into `third_party/whisper.cpp` and built for the CPU; `ggml-large-v3-turbo.bin` | 1.6 GB |
 | `tts` | piper-tts 1.8.0 in its own environment `third_party/piper-venv` (GPL-3.0, run as a separate program); the voices it_IT-paola-medium (CC0) and en_GB-alba-medium (CC BY 4.0) | 0.3 GB |
-| `embedding` | `embeddinggemma-2-Q8_0.gguf` (Apache-2.0); its server is upstream llama.cpp's llama-server, which `./build.sh` builds in `build-inkling/llama.cpp` once this file is there (fetch says so when it is missing) | 0.3 GB |
+| `embedding` | `embeddinggemma-2-Q8_0.gguf` and its picture/sound encoder `mmproj-embeddinggemma-2-Q8_0.gguf` (Apache-2.0); its server is upstream llama.cpp's llama-server, which `./build.sh` builds in `build-inkling/llama.cpp` once this file is there (fetch says so when it is missing) | 0.9 GB |
 
 Checked on a clean worktree of this repository (2026-12-08): `./local/fetch.sh whisper tts embedding` cloned and built
 whisper.cpp and made the Piper environment in 34 s (the model files already there), both worked at once, and it named
@@ -88,6 +88,23 @@ sent as a file was searchable 1 s later, and in a new conversation "con quanto p
 l'appartamento?" made the model search and answer from its article 7, naming the file - the contract says "recesso"
 and "avviso", not "preavviso" or "lasciare".
 
+### Pictures and recordings
+
+With the embedding model's encoder (`models/embedding/mmproj-embeddinggemma-2-Q8_0.gguf`, 555 MB, part of `local/fetch.sh
+embedding`) `/index` also reads pictures (png, jpg, gif, bmp; webp, heic, tiff, avif through ffmpeg) and recordings
+(wav, mp3, flac; ogg, opus, m4a, aac, webm through ffmpeg, the first 5 minutes), each as one item whose vector comes
+from what it shows or says, in the same space as the texts': a written question finds a photo or a voice note. The
+search lists them as `[image] name` / `[audio] name`, and tells the agent to open a picture with `view_image`. On
+Telegram, with `"index_sent_files": true`, photos and voice messages sent to the bot are kept in `telegram-files/` and
+indexed too.
+
+Checked on six items (2026-12-08: a receipt and a road sign drawn with text, a drawn landscape, two Italian voice
+notes made by Piper, one as Opus in Ogg like Telegram's, a text file): "quanto ho speso al supermercato?", "quando va
+controllato il riscaldamento?", "appuntamento con il proprietario", "una foto di montagne" each found its picture or
+recording first (similarity 0.67-0.80); 0.1-0.3 s a picture or a short recording on the CPU. A text saying the same
+thing as a picture ranks with it (a decoy text came first once, the picture second). Pictures drawn here and a
+synthetic voice are a small check, not a measure on real photos.
+
 ## The agent's notes
 
 The `memory` tool (`--tools memory`) keeps short notes per working directory in `local/agent-memory/`: the model reads
@@ -107,6 +124,25 @@ answers a voice message with the text and a voice note; `/say` in the chat; `POS
 `./almond serve --tts`. Code, Markdown marks and links are not read aloud.
 
 So a voice message on Telegram is always answered in writing, and also spoken when `voice_replies` is on.
+
+Spoken answers, wherever the question comes from:
+
+- Telegram: `/voice auto` (a voice message gets a voice note back; `"voice_replies": true` starts each chat here),
+  `/voice on` (every answer), `/voice off`.
+- The chat: `/voice on` reads every answer aloud as it ends, in the background (paplay, aplay or ffplay); the next
+  answer or `/voice off` stops it.
+- The server: OpenAI's audio output on `/v1/chat/completions` - `"modalities": ["text", "audio"]` with `"audio":
+  {"voice", "format"}` (mp3, opus, wav, flac, aac, pcm16) adds `message.audio` (`id`, base64 `data`, `expires_at`,
+  `transcript`), or in a stream one chunk with `delta.audio` right before the one that finishes. `"almond_audio_reply":
+  "auto"` (or `./almond serve --voice-replies`, `"audio_reply": "auto"` in the config) speaks the answer when the
+  request itself brought audio, so a client that sends a voice question gets a voice answer without asking. The
+  answer is spoken whole once written, in the voice of its language; units are said in words ("28-30°C" as "28-30
+  gradi", "70%" as "70 per cento").
+
+Checked on Qwen3.8-27B with `--voice-replies` (2026-12-08): an Italian voice question ("che tempo fa a Roma in
+agosto?") got the text and a 7.4-second mp3 in 5.7 s, an English one ("what is the weather like in London in
+November?") a 6.8-second one in the English voice in 5.1 s; whisper heard both answers back word for word, except
+"°C" read as "gradici" before the units were said in words.
 
 Audio sent to the server's chat API: an OpenAI audio part (`{"type": "input_audio", "input_audio": {"data": BASE64,
 "format": "mp3"}}`) in a `/v1/chat/completions` message or a `/v1/responses` input item is transcribed and put in its

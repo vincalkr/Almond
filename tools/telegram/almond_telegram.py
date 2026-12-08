@@ -30,6 +30,7 @@ In a chat:
   /index [DIR|drop DIR|files|forget FILE]
                         the document search: a folder in it (by meaning with EmbeddingGemma 2), out of it, the list
                         of folders or of files, one file out (kept on the disk between sessions)
+  /voice [on|auto|off]  spoken answers: every one, the ones to a voice message ("voice_replies": true starts here), none
   /search QUESTION      the passages the document search finds, with their similarity
   /memory [rm N|clear]  the agent's notes (its memory tool), one or all deleted
   /new                  a new conversation (the current one stays in local/chats/)
@@ -95,6 +96,7 @@ COMMANDS = [("new", "a new conversation"), ("model", "the models, or switch: /mo
             ("compact", "summarize the earlier conversation"), ("stop", "stop the answer"),
             ("index", "the document search: /index DIR | drop DIR | files | forget FILE"),
             ("search", "what the document search finds: /search QUESTION"),
+            ("voice", "spoken answers: /voice on | auto (to voice messages) | off"),
             ("memory", "the agent's notes: /memory, /memory rm N, /memory clear"),
             ("status", "model, agent, context, scheduled tasks"), ("help", "the commands")]
 DOCS_NOTE = ("\nThe user's own documents (the files they sent here and the folders they keep indexed) are searchable "
@@ -454,6 +456,8 @@ class Chat:
         self.inbox = queue.Queue()
         self.waiting = None                     # (Event, answer box, message id, free_text) while a question waits
         self.stopped = False
+        # spoken answers: "auto" a voice message gets a voice note back, "on" every answer, "off" none (/voice)
+        self.voice_mode = "auto" if conf.get("voice_replies") else "off"
         self.file = A.CHATS / f"telegram-{cid}.json"
         self.load()
         if conf.get("agent") and self.agent is None:
@@ -507,8 +511,12 @@ class Chat:
                     if v.startswith("/"):
                         self.command(v)
                     else:
+                        n = len(self.messages)
                         self.turn(v)
+                        if getattr(self, "voice_mode", "off") == "on":
+                            self.speak_answer(n)
                 elif kind == "photo":
+                    self.keep_sent("photo.jpg", base64.b64decode(v[1].split(",", 1)[1]))
                     self.turn(v[0], images=[v[1]])
                 elif kind == "document":
                     self.document(*v)
@@ -574,6 +582,17 @@ class Chat:
         if text and self.waiting:
             self.answer(text)
 
+    def keep_sent(self, name: str, data: bytes):
+        """"index_sent_files": a photo or a voice message kept in telegram-files/ and put into the document search
+        (found by meaning with the embedding model's encoder), as a document is."""
+        if not self.conf.get("index_sent_files"):
+            return
+        d = (self.agent.root if self.agent else self.cwd()) / "telegram-files"
+        d.mkdir(parents=True, exist_ok=True)
+        dest = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{name}"
+        dest.write_bytes(data)
+        index_in_background([d])
+
     def voice(self, media: dict, caption: str):
         """A voice message, an audio file or a round video: transcribed by whisper.cpp (A.transcribe: here on the CPU,
         else the server's /v1/audio/transcriptions), the transcript shown, then a turn with it."""
@@ -581,6 +600,7 @@ class Chat:
             self.bot.send(self.id, "over 20 MB, the most a bot can download from Telegram")
             return
         data = self.bot.download(media["file_id"])
+        self.keep_sent(Path(media.get("file_name") or "voice.ogg").name, data)
         with tempfile.TemporaryDirectory(prefix="almond-tg-") as d:
             f = Path(d) / (Path(media.get("file_name") or "voice.ogg").name)
             f.write_bytes(data)
@@ -595,14 +615,18 @@ class Chat:
         self.bot.send(self.id, f"🎤 {text}", quiet=True)
         n = len(self.messages)
         self.turn((caption + "\n" if caption else "") + f"[voice message, transcribed]\n{text}")
-        if self.conf.get("voice_replies"):      # a voice note back, after the written answer
-            answer = next((A.text_of(m.get("content")) for m in reversed(self.messages[n:])
-                           if m.get("role") == "assistant" and A.text_of(m.get("content")).strip()), "")
-            if answer:
-                try:
-                    self.bot.send_voice(self.id, A.speak(self.api, answer, "opus"))
-                except Exception as e:          # no Piper here nor on the server: the text stays
-                    log(f"chat {self.id}: voice reply: {e}")
+        if getattr(self, "voice_mode", "off") in ("auto", "on"):
+            self.speak_answer(n)
+
+    def speak_answer(self, n: int):
+        """The answer written since message n, as a voice note after the text (the voice of its language)."""
+        answer = next((A.text_of(m.get("content")) for m in reversed(self.messages[n:])
+                       if m.get("role") == "assistant" and A.text_of(m.get("content")).strip()), "")
+        if answer:
+            try:
+                self.bot.send_voice(self.id, A.speak(self.api, answer, "opus"))
+            except Exception as e:              # no Piper here nor on the server, or nothing to say: the text stays
+                log(f"chat {self.id}: voice reply: {e}")
 
     def document(self, doc: dict, caption: str):
         """A file sent to the chat: saved in the working directory's telegram-files/, then a turn with its path; a
@@ -902,6 +926,12 @@ class Chat:
                 roots = idx.roots()
                 send("\n".join(f"{r} ({n} files, {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))})"
                                for r, n, t in roots) or "nothing indexed: /index DIR")
+        elif cmd == "voice":
+            if arg in ("on", "off", "auto"):
+                self.voice_mode = arg
+            send({"on": "🔊 every answer comes as a voice note too", "auto": "🔊 a voice message is answered with a "
+                  "voice note too", "off": "🔇 answers in writing only"}[getattr(self, "voice_mode", "off")]
+                 + " (/voice on | auto | off)")
         elif cmd == "search":
             if not arg:
                 send("/search QUESTION: the passages the document search finds")

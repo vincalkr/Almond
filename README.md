@@ -239,6 +239,9 @@ two-line chat batch answered "4" and "Roma".
   alone. EmbeddingGemma 2 was chosen over Qwen3-Embedding-0.6B on an earlier set of 25 of these questions
   (2026-12-01): 17/25 against 11/25 in the first 5, 7,900 against 3,600 characters a second, 10 against 29 ms a
   query, although Qwen3's published multilingual MTEB is higher (64.33 against 61.36).
+- With the embedding model's picture/sound encoder (`local/fetch.sh embedding`) `/index` reads photos and recordings
+  too, found by what they show or say: "quanto ho speso al supermercato?" found a picture of a receipt, "appuntamento
+  con il proprietario" a voice note (a small check on drawn pictures and Piper's voice, docs/ASSISTANT.md).
 - On Telegram (`local/telegram.json`, both off by default): `"index_sent_files": true` puts every file sent to the
   bot into the same document search, and `"index_dirs": ["~/Documenti"]` keeps folders in it, read again at the
   start and every `"index_every_min"` minutes (30), only the files that changed, on a thread of their own. With
@@ -466,6 +469,10 @@ binary on GitHub cannot read this voice (its phoneme map needs Piper 1.5 or late
   opus / wav / flac / aac / pcm, `speed` 0.25-4), on the CPU (`serve/speech.py`). Code blocks, Markdown marks and
   addresses are not read aloud. Off by default.
 - `/say [TEXT]` in the chat: the last answer (or TEXT) spoken, through paplay, aplay or ffplay.
+- Spoken answers: `/voice on|auto|off` on Telegram and `/voice on|off` in the chat; on the server OpenAI's
+  `"modalities": ["text", "audio"]` (`message.audio`, `delta.audio`), or `./almond serve --voice-replies` to answer a
+  request that brought audio with audio. Checked on Qwen3.8-27B: Italian and English voice questions answered aloud
+  in their own language in 5.1-5.7 s (docs/ASSISTANT.md).
 - An English text is spoken by the English voice en_GB-alba-medium (CC BY 4.0, `local/fetch.sh tts`): spoken by the
   Italian one and transcribed back, "Please remind me to buy milk" came back as "plis emind met obui mic"; by the English
   one, word for word (docs/ASSISTANT.md).

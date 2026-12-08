@@ -79,6 +79,16 @@ class Index:
             return None
         return raw.decode("utf-8", "replace")
 
+    def media_kind(self, f: Path) -> str | None:
+        """'image' or 'audio' for a picture or a recording the embedding model's encoder reads (when it is there)."""
+        e = self.embedder
+        if e is None or not getattr(e, "mmproj", None):
+            return None
+        from serve import embed
+        ext = f.suffix.lower()
+        return ("image" if ext in embed.IMAGE_EXT | embed.CONVERT_IMAGE else
+                "audio" if ext in embed.AUDIO_EXT | embed.CONVERT_AUDIO else None)
+
     @staticmethod
     def chunks(text: str):
         """(first line number, passage) on line ends, about CHUNK characters, the last lines of each again at the
@@ -111,7 +121,8 @@ class Index:
             dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith("."))
             for n in sorted(names):
                 f = Path(d) / n
-                if f.suffix.lower() in SKIP_EXT or n.startswith("."):
+                media = self.media_kind(f)
+                if (f.suffix.lower() in SKIP_EXT and not media) or n.startswith("."):
                     continue
                 try:
                     st = f.stat()
@@ -122,9 +133,13 @@ class Index:
                 if known.get(key) == (st.st_mtime, st.st_size):
                     kept += 1
                     continue
-                text = self.read(f)
-                parts = list(self.chunks(text)) if text and text.strip() else []
-                vs = self.embedder.documents([c for _, c in parts]) if self.embedder is not None and parts else None
+                if media:                           # a picture or a recording: one item, its vector from the encoder
+                    v = self.embedder.media(f)
+                    parts, vs = ([(1, f"[{media}] {f.name}")], [v]) if v else ([], None)
+                else:
+                    text = self.read(f)
+                    parts = list(self.chunks(text)) if text and text.strip() else []
+                    vs = self.embedder.documents([c for _, c in parts]) if self.embedder is not None and parts else None
                 with self.lock:
                     self.db.execute("DELETE FROM chunks WHERE path = ?", (key,))
                     self.db.execute("DELETE FROM vecs WHERE path = ?", (key,))

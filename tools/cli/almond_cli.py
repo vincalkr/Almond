@@ -34,6 +34,8 @@ Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the convers
   /memory [rm N|clear]
                      the notes the agent's memory tool keeps for this directory (local/agent-memory/), one or all
                      deleted
+  /voice [on|off]    every answer read aloud as it ends, in the background (the voice of its language; /voice off,
+                     or the next answer, stops it)
   /say [TEXT]        the last answer (or TEXT) spoken by Piper (local/fetch.sh tts), code and Markdown left out
   /audio [lang=it] FILE
                      an audio or video file transcribed by whisper.cpp (here on the CPU when models/whisper has its
@@ -540,6 +542,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("index", "[DIR|drop DIR|files [DIR]|forget FILE]", "the document search: add or drop a folder, list or forget files"),
     ("search", "QUESTION", "what the document search finds for QUESTION"),
     ("memory", "[rm N|clear]", "the agent's notes for this directory (its memory tool)"),
+    ("voice", "[on|off]", "every answer read aloud as it ends"),
     ("say", "[TEXT]", "the last answer (or TEXT) spoken aloud (Piper)"),
     ("audio", "[lang=it] FILE", "an audio file transcribed (whisper.cpp), the text sent with your next message"),
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
@@ -2668,7 +2671,10 @@ class Chat:
     def ask(self, text: str, out=None, images: list | None = None) -> bool:
         t0, n = time.time(), len(self.messages)
         try:
-            return self._ask(text, out, images)
+            ok = self._ask(text, out, images)
+            if getattr(self, "voice", False) and ok and not self.stopped:
+                self.speak_answer(n)
+            return ok
         finally:
             took = time.time() - t0
             if self.agent and took >= almond_notify.after_s() and almond_notify.channels():
@@ -2676,6 +2682,37 @@ class Chat:
                                if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")
                 almond_notify.send(f"Almond: {self.model['id'] if self.model else 'the agent'} answered "
                                    f"after {fmt_secs(took)}", answer.strip()[:600] or "(no answer)")
+
+    def speak_answer(self, n: int):
+        """/voice on: the answer written since message n spoken in the background (the voice of its language); a new
+        answer, or /voice off, stops the one still playing."""
+        answer = next((text_of(m.get("content")) for m in reversed(self.messages[n:])
+                       if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")
+        player = next((p for p in (["paplay"], ["aplay", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel",
+                                                               "quiet", "-"]) if shutil.which(p[0])), None)
+        if not answer or player is None:
+            return
+
+        def go():
+            try:
+                data = speak(self.api, answer, "wav")
+            except Exception as e:              # no Piper here nor on the server, or nothing to say
+                say(f"{DIM}  (voice: {e}){RESET}")
+                return
+            self.stop_voice()
+            self.voice_proc = subprocess.Popen(player, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                self.voice_proc.communicate(data)
+            except (OSError, ValueError):
+                pass
+        self.stop_voice()
+        threading.Thread(target=go, daemon=True, name="almond-voice").start()
+
+    def stop_voice(self):
+        p = getattr(self, "voice_proc", None)
+        if p is not None and p.poll() is None:
+            p.kill()
 
     def _ask(self, text: str, out=None, images: list | None = None) -> bool:
         self.begin_turn(text)
@@ -3433,6 +3470,12 @@ class Chat:
                     say(f"  {r}  {DIM}{n} files, indexed {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}{RESET}")
                 if not roots:
                     say(f"{DIM}nothing indexed: /index DIR{RESET}")
+        elif cmd == "voice":
+            if arg in ("on", "off"):
+                self.voice = arg == "on"
+                if not self.voice:
+                    self.stop_voice()
+            say(f"{DIM}spoken answers {'on: each answer is read aloud as it ends (Piper; /voice off stops)' if getattr(self, 'voice', False) else 'off (/voice on)'}{RESET}")
         elif cmd == "search":
             if not arg:
                 say(f"{DIM}/search QUESTION: the passages the document search finds (what search_docs gives the agent){RESET}")
