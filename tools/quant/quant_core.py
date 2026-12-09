@@ -78,15 +78,16 @@ def shards(path):
 
 def find_sources(root=None):
     """Model GGUFs under models/ (or root): one entry per model, a split one by its first shard, only when every shard
-    is there and none is still being downloaded (aria2c's .aria2 file beside it). Leaves out mmproj, MTP and
-    imatrix files, hidden files and GGUFs under 64 MiB (vocabulary-only). Returns [(path, bytes)], sorted by path."""
+    is there and none is still being downloaded (aria2c's .aria2 file beside it); mmproj (image encoder) and MTP
+    files included, llama-quantize takes them too. Leaves out imatrix files, hidden files and GGUFs under 64 MiB
+    (vocabulary-only). Returns [(path, bytes)], sorted by path."""
     root = root or os.path.join(ROOT, "models")
     out = []
     for dirpath, dirs, files in os.walk(root, followlinks=True):
         dirs.sort()
         for f in sorted(files):
             low = f.lower()
-            if not low.endswith(".gguf") or f.startswith(".") or "mmproj" in low or low.startswith("mtp") or "imatrix" in low:
+            if not low.endswith(".gguf") or f.startswith(".") or "imatrix" in low:
                 continue
             if re.search(r"-\d{5}-of-\d{5}\.gguf$", f) and not re.search(r"-00001-of-\d{5}\.gguf$", f):
                 continue
@@ -98,6 +99,12 @@ def find_sources(root=None):
             if size >= 64 << 20:  # vocabulary-only and geometry GGUFs carry no weights to quantize
                 out.append((path, size))
     return out
+
+
+def source_kind(path):
+    """"mmproj", "mtp" or "" (a model) from the file name."""
+    low = os.path.basename(path).lower()
+    return "mmproj" if "mmproj" in low else "mtp" if low.startswith("mtp") or "-mtp-" in low or "nextn" in low else ""
 
 
 class Model:

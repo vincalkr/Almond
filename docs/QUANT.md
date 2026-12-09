@@ -35,8 +35,9 @@ edit, not measured recommendations.
   saved recipes, base type, imatrix path), the rule editor and the rules (`a` add, `Delete`, `ctrl+up/down` move).
 - The "downloaded in models/" list holds every model GGUF under `models/` (what `./almond-fetch` downloaded among
   them): one entry per model, a split one by its first shard with the total size, only when every shard is there and
-  none is still being downloaded (no aria2c `.aria2` file). mmproj, MTP, imatrix, hidden and under-64 MiB
-  (vocabulary-only) files are left out. Picking one loads it; Rescan reads the folder again.
+  none is still being downloaded (no aria2c `.aria2` file). mmproj (image encoder) and MTP files are in the list,
+  marked `[image encoder]` and `[MTP]` (from the file name); imatrix, hidden and under-64 MiB (vocabulary-only) files
+  are left out. Picking one loads it; Rescan reads the folder again.
 - Layers: one row per layer, one column per kind, the type each tensor gets, coloured by bits. Clicking a cell
   sets the rule editor to that kind and layer.
 - Tensors: every tensor with its shape, source type, result, size and the rule that set it.
@@ -74,3 +75,8 @@ measurement). Quality of a recipe: `./almond-bench` (KL divergence and the suite
 2026-12-09, the list after an `./almond-fetch` of `unsloth/Qwen4-35B-A3B-GGUF` BF16 (three shards, 105.06 GiB):
 16 entries, the BF16 among them as one; picked, it loads (qwen4exp, 41 layers, 56.38 B params) and llama-quantize's
 `--dry-run` accepts it with a Q4_K base. No GGUF made from it yet.
+
+2026-12-09, the same repository's MTP and image encoder through `quant_core.quantize_cmd` with a Q8_0 base:
+`mtp-Qwen4-35B-A3B-BF16.gguf` 3,578.77 -> 1,903.40 MiB (8.51 bpw, the size of Unsloth's own Q8_0 MTP, 1.87 GiB),
+`mmproj-F32.gguf` (arch `clip`) 1,703.53 -> 585.72 MiB (83 tensors Q8_0, the norms and 27 F16 tensors kept). Both
+written without error; neither loaded by an engine yet.

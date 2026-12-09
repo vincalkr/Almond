@@ -168,7 +168,8 @@ class QuantApp(App):
             for path, size in found:
                 rel = os.path.relpath(path, os.path.join(qc.ROOT, "models"))
                 n = len(qc.shards(path))
-                opts.append((f"{rel}  {qc.human(size)}" + (f"  ({n} shards)" if n > 1 else ""), path))
+                kind = {"mmproj": "  [image encoder]", "mtp": "  [MTP]"}.get(qc.source_kind(path), "")
+                opts.append((f"{rel}  {qc.human(size)}" + (f"  ({n} shards)" if n > 1 else "") + kind, path))
             sel.set_options(opts)
             self.status(f"{len(opts)} model GGUFs in models/")
         self.call_from_thread(apply)
