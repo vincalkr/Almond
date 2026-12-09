@@ -49,7 +49,8 @@ def block(tname):
 
 # --- the model ---------------------------------------------------------------------------------------------------
 
-LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
+# blk.N.kind (a model), v.blk.N.kind / a.blk.N.kind (an mmproj's vision / audio encoder: the kind keeps the prefix)
+LAYER_RE = re.compile(r"^((?:[a-z]+\.)?)blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
 
 
 class Tensor:
@@ -62,7 +63,7 @@ class Tensor:
             self.n *= int(d)
         m = LAYER_RE.match(name)
         if m:
-            self.layer, self.kind = int(m.group(1)), m.group(2)
+            self.layer, self.kind = int(m.group(2)), m.group(1) + m.group(3)
         else:
             self.layer, self.kind = None, re.sub(r"\.(weight|bias)$", "", name)
         # what llama-quantize quantizes: 2D+ weights; norms, biases and 1D vectors stay as they are

@@ -13,6 +13,7 @@ docs/QUANT.md.
 import argparse
 import glob
 import os
+import re
 import sys
 import threading
 
@@ -42,6 +43,26 @@ def type_color(t):
             else "#4fd6be" if b < 7 else "#82aaff")
 
 
+def ranges(layers):
+    """[0, 1, 2, 4, 5, 6, 40] -> "0-2,4-6,40" (the Layers field's syntax)"""
+    out, i = [], 0
+    while i < len(layers):
+        j = i
+        while j + 1 < len(layers) and layers[j + 1] == layers[j] + 1:
+            j += 1
+        out.append(str(layers[i]) if i == j else f"{layers[i]}-{layers[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def nice_kind(k):
+    """ffn_down_exps -> "experts down", attn_qkv_gate -> "attn qkv_gate": the column names"""
+    for a, b in (("ffn_", ""), ("_exps", " (experts)"), ("_shexp", " (shared)"), ("attn_", "attn "),
+                 ("ssm_", "ssm "), ("indexer.", "indexer "), ("nextn.", "mtp "), ("_inp", " in")):
+        k = k.replace(a, b)
+    return k
+
+
 def short(t):
     return t.replace("IQ", "i").replace("_XXS", "xxs").replace("_XS", "xs").replace("_S", "s").replace("_M", "m") \
         .replace("_NL", "nl").replace("_K", "k").replace("_0", "_0").lower()
@@ -51,7 +72,9 @@ class QuantApp(App):
     TITLE = "almond-quant"
     CSS = """
     Screen { background: #1a1c27; }
-    #side { width: 52; padding: 0 1; border-right: tall #3a3f58; }
+    #found { width: 1fr; }
+    #rescan { width: 10; min-width: 10; }
+    #side { width: 60; padding: 0 1; border-right: tall #3a3f58; }
     #side Label { margin-top: 1; color: #9d8cff; text-style: bold; }
     .row { height: 3; }
     .row Button { width: 1fr; min-width: 6; }
@@ -65,6 +88,7 @@ class QuantApp(App):
     #qside { height: auto; padding: 0 1; }
     #qside Label { color: #9d8cff; text-style: bold; margin-top: 1; }
     DataTable { height: 1fr; }
+    #matnote { height: auto; padding: 0 1; }
     """
     BINDINGS = [Binding("q", "quit", "Quit"), Binding("ctrl+s", "save", "Save recipe"),
                 Binding("a", "add_rule", "Add rule"), Binding("delete", "del_rule", "Delete rule"),
@@ -124,6 +148,7 @@ class QuantApp(App):
                 yield Static("", id="sum")
                 with TabbedContent():
                     with TabPane("Layers", id="t-lay"):
+                        yield Static("", id="matnote")
                         yield DataTable(id="matrix", zebra_stripes=True)
                     with TabPane("Tensors", id="t-ten"):
                         yield DataTable(id="tensors", cursor_type="row", zebra_stripes=True)
@@ -171,10 +196,11 @@ class QuantApp(App):
             sel = self.query_one("#found", Select)
             opts = []
             for path, size in found:
-                rel = os.path.relpath(path, os.path.join(qc.ROOT, "models"))
+                # the file's name without the shard suffix: the full path is in the field below once picked
+                name = re.sub(r"-\d{5}-of-\d{5}", "", os.path.basename(path)).removesuffix(".gguf")
                 n = len(qc.shards(path))
-                kind = {"mmproj": "  [image encoder]", "mtp": "  [MTP]"}.get(qc.source_kind(path), "")
-                opts.append((f"{rel}  {qc.human(size)}" + (f"  ({n} shards)" if n > 1 else "") + kind, path))
+                kind = {"mmproj": " [image encoder]", "mtp": " [MTP]"}.get(qc.source_kind(path), "")
+                opts.append((f"{name}{kind} {qc.human(size)}" + (f" x{n}" if n > 1 else ""), path))
             sel.set_options(opts)
             self.status(f"{len(opts)} model GGUFs in models/")
         self.call_from_thread(apply)
@@ -215,15 +241,60 @@ class QuantApp(App):
         self.call_from_thread(apply)
 
     def build_matrix_columns(self):
+        """The Layers table's columns depend on the plan (show_layers builds them)."""
+        self.matrix_cols = []
+
+    def show_layers(self, m, rows):
+        """One row per group of layers that have the same tensor kinds and get the same types (Qwen4: the linear
+        attention layers, the full attention ones, the MTP block), one column per tensor kind the plan quantizes
+        somewhere; kinds that stay float everywhere are listed under the table instead of filling columns."""
         mt = self.query_one("#matrix", DataTable)
         mt.clear(columns=True)
-        m = self.model
-        layered = sorted({t.kind for t in m.tensors if t.quantizable and t.layer is not None},
-                         key=lambda k: (GROUPS.index(qc.kind_group(k)), k))
-        self.matrix_cols = layered
-        mt.add_column("layer", key="layer")
-        for k in layered:
-            mt.add_column(k.replace("ffn_", "f_").replace("attn_", "a_")[:12], key=k)
+        cells, kinds_of, bytes_of = {}, {}, {}
+        for t, ty, b, _ in rows:
+            if t.layer is None:
+                continue
+            kinds_of.setdefault(t.layer, set()).add(t.kind)
+            bytes_of[t.layer] = bytes_of.get(t.layer, 0) + b
+            cells[(t.layer, t.kind)] = ty
+        floats = ("F32", "F16", "BF16")
+        quantized = {k for (_, k), ty in cells.items() if ty not in floats}
+        kept = sorted({k for (_, k) in cells} - quantized)
+        cols = sorted(quantized, key=lambda k: (GROUPS.index(qc.kind_group(k)), k))
+        self.matrix_cols = cols
+        groups = {}
+        for layer in sorted(kinds_of):
+            sig = tuple(cells.get((layer, k)) for k in cols) + (frozenset(kinds_of[layer]),)
+            groups.setdefault(sig, []).append(layer)
+        mt.add_column("layers", key="layers")
+        mt.add_column("what", key="what")
+        mt.add_column("size", key="size")
+        for k in cols:
+            mt.add_column(nice_kind(k), key=k)
+        self.matrix_groups = {}
+        for sig, layers in groups.items():
+            spec = ranges(layers)
+            ks = sig[-1]
+            what = ("MTP" if any("nextn" in k for k in ks) else "linear attn" if any(k.startswith("ssm") for k in ks)
+                    else "attention" if any(k.startswith("attn") for k in ks) else "")
+            label = spec if len(spec) <= 26 else spec[:23] + "…"
+            vals = [Text(ty, style=type_color(ty)) if ty else Text("·", style="#3a3f58") for ty in sig[:-1]]
+            mt.add_row(Text(f"{label} ({len(layers)})", style="bold"), what,
+                       qc.human(sum(bytes_of[x] for x in layers)), *vals, key=spec)
+            self.matrix_groups[spec] = layers
+        note = Text()
+        glob = [(t, ty, b) for t, ty, b, _ in rows if t.layer is None and t.quantizable]
+        if glob:
+            note.append("Outside the layers: ", style="bold")
+            for i, (t, ty, b) in enumerate(glob):
+                note.append(("" if i == 0 else ",  ") + f"{nice_kind(t.kind)} ")
+                note.append(ty, style=f"bold {type_color(ty)}")
+                note.append(f" {qc.human(b)}", style="#8a93b8")
+            note.append("\n")
+        note.append("Rows: layers with the same tensors and types. Click a cell: the rule editor gets that kind and "
+                    "those layers.\nKept as they are (norms, routers, small float tensors): "
+                    + (", ".join(nice_kind(k) for k in kept) or "none"), style="#8a93b8")
+        self.query_one("#matnote", Static).update(note)
 
     # --- recipe <-> widgets --------------------------------------------------------------------------------------
     def refresh_saved(self):
@@ -348,13 +419,15 @@ class QuantApp(App):
         row = ev.cell_key.row_key.value
         sl = self.query_one("#kinds", SelectionList)
         sl.deselect_all()
-        if not row.isdigit():   # the embeddings/output row
+        if row == "global":     # the embeddings/output row
             col = "output" if ev.coordinate.column >= 2 or "token_embd" not in self.model.kinds else "token_embd"
             if col in self.model.kinds:
                 sl.select(col)
             self.status(f"rule editor set to {col}: pick a type and Add")
             return
-        if col != "layer":
+        if col in ("layers", "what", "size"):
+            col = "every kind"
+        else:
             sl.select(col)
         self.query_one("#layers", Input).value = row
         self.status(f"rule editor set to {col} at layer {row}: pick a type and Add")
@@ -448,27 +521,14 @@ class QuantApp(App):
                        style="bold #ff5370")
         elif self.recipe.get("imatrix") and not os.path.exists(self.recipe["imatrix"]):
             txt.append(f"\nimatrix {self.recipe['imatrix']} does not exist yet", style="#ffb454")
+        verdict = self.show_almond(rows)
+        if verdict:
+            txt.append("\n")
+            txt.append_text(verdict)
         self.query_one("#sum", Static).update(txt)
-        self.show_almond(rows)
 
-        # Layers
-        mt = self.query_one("#matrix", DataTable)
-        mt.clear()
-        cells = {}
-        for t, ty, b, why in rows:
-            if t.quantizable:
-                cells[(t.layer, t.kind)] = ty
-        glob_cells = [Text(f"{k}: {cells[(None, k)]}", style=type_color(cells[(None, k)]))
-                      for k in ("token_embd", "output") if (None, k) in cells]
-        if glob_cells:
-            mt.add_row(Text("embd/out", style="bold"), *glob_cells,
-                       *[""] * (len(self.matrix_cols) - len(glob_cells)), key="global")
-        for layer in range(m.n_layers):
-            vals = []
-            for k in self.matrix_cols:
-                ty = cells.get((layer, k))
-                vals.append(Text(short(ty), style=type_color(ty)) if ty else Text("·", style="#3a3f58"))
-            mt.add_row(Text(str(layer), style="bold"), *vals, key=str(layer))
+        # Layers: layers with the same tensors and the same result types are one row
+        self.show_layers(m, rows)
 
         # Tensors
         tt = self.query_one("#tensors", DataTable)
@@ -485,7 +545,7 @@ class QuantApp(App):
         self.almond_ok = False
         if tgt is None:
             w.update(Text(f"Almond: {why}; the GGUF is made, not prepared", style="#8a93b8"))
-            return
+            return None
         if rows is None:
             rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
         errors, warnings = at.check({t.name: ty for t, ty, _, _ in rows})
@@ -500,6 +560,10 @@ class QuantApp(App):
         for wn in warnings:
             txt.append(f"  {wn}\n", style="#ffb454")
         w.update(txt)
+        if errors:
+            return Text(f"Almond's engine would refuse this: {errors[0].split(':')[0]} (details in Quantize)",
+                        style="bold #ff5370")
+        return Text(f"Almond's engine runs these types ({tgt['name']})", style="#c3e88d")
 
     def prepare(self, gguf):
         """iq_pack.py on the GGUF, then the configuration (almond_target.write_config)."""
