@@ -266,22 +266,31 @@ class QuantApp(App):
         for layer in sorted(kinds_of):
             sig = tuple(cells.get((layer, k)) for k in cols) + (frozenset(kinds_of[layer]),)
             groups.setdefault(sig, []).append(layer)
-        mt.add_column("layers", key="layers")
-        mt.add_column("what", key="what")
-        mt.add_column("size", key="size")
-        for k in cols:
-            mt.add_column(nice_kind(k), key=k)
+        # transposed: one row per tensor kind (a column per kind ran off the right edge), one column per group
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         self.matrix_groups = {}
-        for sig, layers in groups.items():
-            spec = ranges(layers)
+        legend = []
+        mt.add_column("family", key="family")
+        mt.add_column("tensor", key="tensor")
+        for i, (sig, layers) in enumerate(groups.items()):
             ks = sig[-1]
             what = ("MTP" if any("nextn" in k for k in ks) else "linear attn" if any(k.startswith("ssm") for k in ks)
-                    else "attention" if any(k.startswith("attn") for k in ks) else "")
-            label = spec if len(spec) <= 26 else spec[:23] + "…"
-            vals = [Text(ty, style=type_color(ty)) if ty else Text("·", style="#3a3f58") for ty in sig[:-1]]
-            mt.add_row(Text(f"{label} ({len(layers)})", style="bold"), what,
-                       qc.human(sum(bytes_of[x] for x in layers)), *vals, key=spec)
-            self.matrix_groups[spec] = layers
+                    else "attention" if any(k.startswith("attn") for k in ks) else "layers")
+            if any(k.startswith("ple_") for k in ks):
+                what += " + PLE"
+            g = letters[i % 26] + (str(i // 26) if i >= 26 else "")
+            mt.add_column(f"{g} {what} x{len(layers)}", key=g)
+            self.matrix_groups[g] = (ranges(layers), sig)
+            legend.append((g, what, ranges(layers), qc.human(sum(bytes_of[x] for x in layers))))
+        last = None
+        for j, k in enumerate(cols):
+            fam = qc.kind_group(k)
+            vals = []
+            for g, (_, sig) in self.matrix_groups.items():
+                ty = sig[j]
+                vals.append(Text(ty, style=type_color(ty)) if ty else Text("·", style="#3a3f58"))
+            mt.add_row(Text(fam if fam != last else "", style="bold #9d8cff"), nice_kind(k), *vals, key=k)
+            last = fam
         note = Text()
         glob = [(t, ty, b) for t, ty, b, _ in rows if t.layer is None and t.quantizable]
         if glob:
@@ -291,8 +300,11 @@ class QuantApp(App):
                 note.append(ty, style=f"bold {type_color(ty)}")
                 note.append(f" {qc.human(b)}", style="#8a93b8")
             note.append("\n")
-        note.append("Rows: layers with the same tensors and types. Click a cell: the rule editor gets that kind and "
-                    "those layers.\nKept as they are (norms, routers, small float tensors): "
+        for g, what, spec, size in legend:
+            note.append(f"{g}", style="bold #c3e88d")
+            note.append(f" {what}, {size}: layers {spec}\n")
+        note.append("Columns: layers with the same tensors and types. Click a cell: the rule editor gets that tensor "
+                    "and those layers.\nKept as they are (norms, routers, small float tensors): "
                     + (", ".join(nice_kind(k) for k in kept) or "none"), style="#8a93b8")
         self.query_one("#matnote", Static).update(note)
 
@@ -416,21 +428,13 @@ class QuantApp(App):
         if ev.data_table.id != "matrix" or not self.model:
             return
         col = ev.cell_key.column_key.value
-        row = ev.cell_key.row_key.value
+        kind = ev.cell_key.row_key.value
         sl = self.query_one("#kinds", SelectionList)
         sl.deselect_all()
-        if row == "global":     # the embeddings/output row
-            col = "output" if ev.coordinate.column >= 2 or "token_embd" not in self.model.kinds else "token_embd"
-            if col in self.model.kinds:
-                sl.select(col)
-            self.status(f"rule editor set to {col}: pick a type and Add")
-            return
-        if col in ("layers", "what", "size"):
-            col = "every kind"
-        else:
-            sl.select(col)
-        self.query_one("#layers", Input).value = row
-        self.status(f"rule editor set to {col} at layer {row}: pick a type and Add")
+        sl.select(kind)
+        spec = self.matrix_groups[col][0] if col in self.matrix_groups else "all"
+        self.query_one("#layers", Input).value = spec
+        self.status(f"rule editor set to {kind} at layers {spec}: pick a type and Add")
 
     # --- actions -------------------------------------------------------------------------------------------------
     def action_add_rule(self):

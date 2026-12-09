@@ -38,13 +38,13 @@ edit, not measured recommendations.
   none is still being downloaded (no aria2c `.aria2` file). mmproj (image encoder) and MTP files are in the list,
   marked `[image encoder]` and `[MTP]` (from the file name); imatrix, hidden and under-64 MiB (vocabulary-only) files
   are left out. Picking one loads it; Rescan reads the folder again.
-- Layers: one row per group of layers with the same tensors and the same result types (Qwen4-35B-A3B with a single
-  base type: 29 linear-attention layers, layer 1 with the PLE projections, 10 attention layers, the MTP block - 4 rows
-  for 41 layers), with what they are, their size, and one column per tensor kind the plan quantizes. The tensors
-  outside the layers (embeddings, output, PLE table, an mmproj's patch embedding and projector) are listed above the
-  table, the kinds kept as they are (norms, routers, small float tensors) under it. Clicking a cell sets the rule
-  editor to that kind and that row's layers. An mmproj's `v.blk.N` / `a.blk.N` tensors count as layers, their kinds
-  keep the prefix (`v.attn_qkv`).
+- Layers: one column per group of layers with the same tensors and the same result types (Qwen4-35B-A3B with a
+  single base type: A 29 linear-attention layers, B layer 1 with the PLE projections, C 10 attention layers, D the MTP
+  block - 4 columns for 41 layers), one row per tensor kind the plan quantizes, by family; the groups' layers and
+  sizes are listed above the table, with the tensors outside the layers (embeddings, output, PLE table, an mmproj's
+  patch embedding and projector) and the kinds kept as they are (norms, routers, small float tensors). Clicking a
+  cell sets the rule editor to that tensor kind and that column's layers. An mmproj's `v.blk.N` / `a.blk.N` tensors
+  count as layers, their kinds keep the prefix (`v.attn_qkv`).
 - Tensors: every tensor with its shape, source type, result, size and the rule that set it.
 - Quantize: the output path, the imatrix from a calibration text (`llama-imatrix`, on the GPU), the GGUF (`g`).
   The recipe is saved beside the GGUF as `NAME.recipe.json`; an existing file is never overwritten; a stopped
