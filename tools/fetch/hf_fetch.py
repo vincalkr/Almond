@@ -103,45 +103,8 @@ def gib(n):
     return f"{n / 2**30:7.2f} GiB"
 
 
-def pick_tui(repo, quants, extra):
-    from textual.app import App
-    from textual.binding import Binding
-    from textual.widgets import Footer, Header, SelectionList, Static
-
-    items = [(f"{q:<22} {gib(sum(size_of(f) for f in fs))}  ({len(fs)} file{'s' if len(fs) > 1 else ''})", ("q", q))
-             for q, fs in quants.items()]
-    items += [(f"{f['path']:<22} {gib(size_of(f))}  (extra)", ("x", f["path"])) for f in extra]
-
-    class Pick(App):
-        TITLE = f"hf_fetch - {repo}"
-        # priority: the SelectionList would otherwise take Enter as a toggle, like Space
-        BINDINGS = [Binding("enter,d", "go", "Download ticked", priority=True),
-                    Binding("q,escape", "quit", "Quit")]
-
-        def compose(self):
-            yield Header()
-            yield Static("Space ticks a quantization, Enter (or d) downloads the ticked ones, q quits.")
-            self.sel = SelectionList(*items)
-            yield self.sel
-            self.tot = Static("")
-            yield self.tot
-            yield Footer()
-
-        def on_selection_list_selected_changed(self, _):
-            n = 0
-            for kind, v in self.sel.selected:
-                n += sum(size_of(f) for f in quants[v]) if kind == "q" else size_of(next(f for f in extra if f["path"] == v))
-            self.tot.update(f"Selected: {len(self.sel.selected)}, total {gib(n).strip()}")
-
-        def action_go(self):
-            self.exit(list(self.sel.selected))
-
-    return Pick().run() or []
-
-
-def download(repo, rev, files, dest, conns):
-    if not shutil.which("aria2c"):
-        sys.exit("hf_fetch: aria2c not found (install the aria2 package)")
+def aria2_input(repo, rev, files, dest):
+    """Write aria2c's input file (one entry per file, kept in the repository's layout) and return its path."""
     os.makedirs(dest, exist_ok=True)
     lines = []
     for f in files:
@@ -151,18 +114,243 @@ def download(repo, rev, files, dest, conns):
     listfile = os.path.join(dest, ".hf_fetch.aria2")
     with open(listfile, "w") as fh:
         fh.write("\n".join(lines) + "\n")
+    return listfile
+
+
+def aria2_cmd(listfile, conns):
+    if not shutil.which("aria2c"):
+        sys.exit("hf_fetch: aria2c not found (install the aria2 package)")
     cmd = ["aria2c", "-c", "-x", str(conns), "-s", str(conns), "-j", "1", "-k", "8M",
-           "--file-allocation=none", "--auto-file-renaming=false", "--console-log-level=warn",
-           "--summary-interval=0", "-i", listfile]
+           "--file-allocation=none", "--auto-file-renaming=false", "-i", listfile]
     tok = os.environ.get("HF_TOKEN")
     if tok:
         cmd += ["--header", f"Authorization: Bearer {tok}"]
+    return cmd
+
+
+def size_mismatch(files, dest):
+    bad = []
+    for f in files:
+        p = os.path.join(dest, f["path"])
+        if size_of(f) and (not os.path.exists(p) or os.path.getsize(p) != size_of(f)):
+            bad.append(f["path"])
+    return bad
+
+
+def rate(n):
+    return f"{n / 2**20:6.1f} MiB/s"
+
+
+def eta(left, speed):
+    if speed <= 0:
+        return "--:--"
+    s = int(left / speed)
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}"
+
+
+def run_tui(repo, rev, quants, extra, dest0, conns):
+    """Checklist and destination folder, then the download with a progress bar per file (aria2c's RPC)."""
+    import secrets
+    import socket
+    from textual.app import App
+    from textual.binding import Binding
+    from textual.containers import Horizontal, VerticalScroll
+    from textual.widgets import Footer, Header, Input, Label, ProgressBar, SelectionList, Static
+
+    items = [(f"{q:<22} {gib(sum(size_of(f) for f in fs))}  ({len(fs)} file{'s' if len(fs) > 1 else ''})", ("q", q))
+             for q, fs in quants.items()]
+    items += [(f"{f['path']:<22} {gib(size_of(f))}  (extra)", ("x", f["path"])) for f in extra]
+
+    def files_of(selected):
+        out = []
+        for kind, v in selected:
+            out += quants[v] if kind == "q" else [f for f in extra if f["path"] == v]
+        return out
+
+    class Fetch(App):
+        TITLE = f"hf_fetch - {repo}"
+        CSS = """
+        #pick { height: 1fr; }
+        #destrow { height: 3; }
+        #destrow Label { padding: 1 1 0 0; }
+        #dest { width: 1fr; }
+        #bars { height: 1fr; }
+        .row { height: 1; }
+        .name { width: 1fr; }
+        .stat { width: 46; }
+        ProgressBar { width: 52; }
+        #totrow { height: 1; margin-top: 1; }
+        """
+        # priority: the SelectionList would otherwise take Enter as a toggle, like Space
+        BINDINGS = [Binding("enter", "go", "Download ticked", priority=True),
+                    Binding("ctrl+d", "go", "Download", show=False, priority=True),
+                    Binding("escape", "quit", "Quit"), Binding("ctrl+q", "quit", "Quit", show=False)]
+
+        def __init__(self):
+            super().__init__()
+            self.proc = None
+            self.result = 0
+
+        def compose(self):
+            yield Header()
+            yield Static("Space ticks, Tab moves to the folder field, Enter downloads, Esc quits "
+                         "(a stopped download resumes when run again).", id="help")
+            yield SelectionList(*items, id="pick")
+            with Horizontal(id="destrow"):
+                yield Label("Folder:")
+                yield Input(value=dest0, id="dest")
+            yield Static("Selected: 0", id="tot")
+            yield VerticalScroll(id="bars")
+            yield Footer()
+
+        def on_mount(self):
+            self.query_one("#bars").display = False
+            self.query_one("#pick").focus()
+
+        def on_selection_list_selected_changed(self, _):
+            fs = files_of(self.query_one("#pick").selected)
+            self.query_one("#tot").update(f"Selected: {len(fs)} file(s), total {gib(sum(map(size_of, fs))).strip()}")
+
+        def action_go(self):
+            if self.proc is not None:
+                return
+            fs = files_of(self.query_one("#pick").selected)
+            if not fs:
+                self.notify("Nothing ticked.", severity="warning")
+                return
+            dest = os.path.abspath(os.path.expanduser(self.query_one("#dest").value.strip() or dest0))
+            try:
+                listfile = aria2_input(repo, rev, fs, dest)
+            except OSError as e:
+                self.notify(f"{dest}: {e}", severity="error")
+                return
+            free = shutil.disk_usage(dest).free
+            need = sum(size_of(f) for f in fs if not os.path.exists(os.path.join(dest, f["path"])))
+            if need > free:
+                self.notify(f"Not enough space in {dest}: {gib(need).strip()} needed, {gib(free).strip()} free",
+                            severity="error")
+                return
+            self.files, self.dest, self.listfile = fs, dest, listfile
+            self.start(listfile, conns)
+
+        def start(self, listfile, conns):
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+            s.close()
+            self.secret = secrets.token_hex(16)
+            cmd = aria2_cmd(listfile, conns) + [
+                "--enable-rpc", "--rpc-listen-all=false", f"--rpc-listen-port={self.port}",
+                f"--rpc-secret={self.secret}", "--quiet=true"]
+            self.log_path = os.path.join(self.dest, ".hf_fetch.log")
+            self.proc = subprocess.Popen(cmd, stdout=open(self.log_path, "w"), stderr=subprocess.STDOUT)
+            for w in ("#pick", "#destrow", "#help"):
+                self.query_one(w).display = False
+            bars = self.query_one("#bars")
+            bars.display = True
+            self.rows = {}
+            for f in self.files:
+                full = os.path.join(self.dest, f["path"])
+                bar = ProgressBar(total=size_of(f) or None, show_eta=False)
+                stat = Label("waiting", classes="stat")
+                bars.mount(Horizontal(Label(f["path"], classes="name"), bar, stat, classes="row"))
+                self.rows[full] = (bar, stat, size_of(f))
+            self.totbar = ProgressBar(total=sum(map(size_of, self.files)) or None, show_eta=False)
+            self.totstat = Label("", classes="stat")
+            bars.mount(Horizontal(Label(f"Total -> {self.dest}", classes="name"), self.totbar, self.totstat,
+                                  id="totrow"))
+            self.sub_title = f"downloading into {self.dest}, {conns} connections"
+            self.timer = self.set_interval(0.5, self.poll)
+
+        def rpc(self, method, *params):
+            body = json.dumps({"jsonrpc": "2.0", "id": "1", "method": method,
+                               "params": [f"token:{self.secret}", *params]}).encode()
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/jsonrpc", data=body,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=2) as r:
+                return json.load(r)["result"]
+
+        def poll(self):
+            if self.proc.poll() is not None:  # aria2c gone without our shutdown
+                self.timer.stop()
+                self.finish(f"aria2c exited ({self.proc.returncode}), see {self.log_path}")
+                return
+            keys = ["status", "completedLength", "totalLength", "downloadSpeed", "files", "errorMessage"]
+            try:
+                tasks = (self.rpc("aria2.tellActive", keys) + self.rpc("aria2.tellWaiting", 0, 1000, keys)
+                         + self.rpc("aria2.tellStopped", 0, 1000, keys))
+            except OSError:
+                return  # RPC not up yet
+            done = errors = speed = got = 0
+            for t in tasks:
+                path = t["files"][0]["path"] if t.get("files") else ""
+                row = self.rows.get(os.path.abspath(path)) if path else None
+                c, sp = int(t["completedLength"]), int(t["downloadSpeed"])
+                if row is None:
+                    continue
+                bar, stat, size = row
+                if t["status"] == "complete":
+                    c = size or c
+                    done += 1
+                    stat.update("done")
+                elif t["status"] == "error":
+                    errors += 1
+                    stat.update(("error: " + t.get("errorMessage", ""))[:46])
+                elif t["status"] == "active":
+                    stat.update(f"{gib(c)} {rate(sp)} {eta((size or c) - c, sp)}")
+                else:
+                    stat.update("waiting" if c == 0 else f"{gib(c)} paused")
+                bar.update(progress=c)
+                got += c
+                speed += sp
+            total = sum(r[2] for r in self.rows.values())
+            self.totbar.update(progress=got)
+            self.totstat.update(f"{gib(got)} {rate(speed)} {eta(total - got, speed)}")
+            if done + errors == len(self.rows) and tasks:
+                self.timer.stop()
+                self.shutdown_aria2()
+                if errors:
+                    self.finish(f"{errors} file(s) failed, see {self.log_path}; run again to resume")
+                    return
+                bad = size_mismatch(self.files, self.dest)
+                if bad:
+                    self.finish("Size mismatch: " + ", ".join(bad))
+                    return
+                os.remove(self.listfile)
+                self.finish(None)
+
+        def finish(self, err):
+            self.result = 1 if err else 0
+            self.totstat.update("failed" if err else "done")
+            self.sub_title = err or f"done: {len(self.files)} file(s) in {self.dest} - Esc quits"
+            self.notify(err or "Download complete.", severity="error" if err else "information", timeout=30)
+
+        def shutdown_aria2(self):
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            try:
+                self.rpc("aria2.shutdown")
+                self.proc.wait(10)
+            except Exception:
+                self.proc.terminate()
+                self.proc.wait(10)
+
+        def action_quit(self):
+            self.shutdown_aria2()  # what was fetched stays; aria2c -c resumes it
+            self.exit(self.result)
+
+    return Fetch().run() or 0
+
+
+def download(repo, rev, files, dest, conns):
+    listfile = aria2_input(repo, rev, files, dest)
+    cmd = aria2_cmd(listfile, conns) + ["--console-log-level=warn", "--summary-interval=0"]
     total = sum(size_of(f) for f in files)
     print(f"Downloading {len(files)} file(s), {gib(total).strip()}, into {dest} ({conns} connections)")
     rc = subprocess.call(cmd)
     if rc == 0:
         os.remove(listfile)
-        bad = [f["path"] for f in files if size_of(f) and os.path.getsize(os.path.join(dest, f["path"])) != size_of(f)]
+        bad = size_mismatch(files, dest)
         if bad:
             print("Size mismatch: " + ", ".join(bad))
             return 1
@@ -198,6 +386,9 @@ def main():
             print(f"{f['path']:<24} {gib(size_of(f))}  extra")
         return 0
 
+    dest = a.out or os.path.join(ROOT, "models", repo.split("/")[1])
+    if not a.quant:
+        return run_tui(repo, rev, quants, extra, dest, a.connections)
     if a.quant:
         want = {q.lower() for q in a.quant}
         chosen = [("q", q) for q in quants if q.lower() in want]
@@ -206,8 +397,6 @@ def main():
             sys.exit(f"hf_fetch: not in the repository: {', '.join(sorted(missing))} (see --list)")
         if a.mmproj:
             chosen += [("x", f["path"]) for f in extra]
-    else:
-        chosen = pick_tui(repo, quants, extra)
     if not chosen:
         print("Nothing selected.")
         return 0
@@ -215,7 +404,6 @@ def main():
     sel = []
     for kind, v in chosen:
         sel += quants[v] if kind == "q" else [f for f in extra if f["path"] == v]
-    dest = a.out or os.path.join(ROOT, "models", repo.split("/")[1])
     return download(repo, rev, sel, dest, a.connections)
 
 

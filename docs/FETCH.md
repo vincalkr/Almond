@@ -6,16 +6,23 @@ into `models/` with aria2c.
     ./almond-fetch https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
 
 It reads the repository's file list from the Hugging Face API (`/api/models/OWNER/NAME/tree/REV?recursive=true`),
-groups the `.gguf` files by quantization and opens a checklist (Textual):
+groups the `.gguf` files by quantization and opens a Textual screen:
 
-- Space ticks a quantization, Enter (or d) downloads the ticked ones, q quits; the total size of the selection is shown.
+- Space ticks a quantization, Tab moves to the folder field, Enter downloads the ticked ones, Esc quits; the total size
+  of the selection is shown.
 - Split shards (`-00001-of-00002`) and sub-folders (Unsloth's `UD-Q4_K_XL/...`) form one entry with their total size.
 - The mmproj (image encoder) and MTP files are separate "extra" entries, ticked on their own.
+- The folder field holds `models/<repo-name>/` (or `-o DIR`); change it or leave it. The download does not start if
+  the files missing there do not fit in the free space.
 
-The files go to `models/<repo-name>/`, keeping the repository's folder layout, one file at a time with 4 aria2c
-connections each (`-c N` to change). `aria2c -c` resumes an interrupted download when run again; at the end each
-file's size is checked against the one the repository gives. `HF_TOKEN` in the environment is sent for gated or
-private repositories.
+The download then runs in the same screen: a progress bar per file with downloaded size, speed and time left, and one
+for the total. aria2c runs with its RPC on a random port of 127.0.0.1 with a random secret; the screen reads the
+progress from it twice a second. The files keep the repository's folder layout, one file at a time with 4 aria2c
+connections each (`-c N` to change). Esc during a download stops aria2c; run again and tick the same entries to resume
+(`aria2c -c`). At the end each file's size is checked against the one the repository gives; aria2c's output is in
+`.hf_fetch.log` in the folder. `HF_TOKEN` in the environment is sent for gated or private repositories.
+
+With `-q` there is no screen: aria2c prints its own progress in the terminal.
 
 ## Options
 
@@ -37,7 +44,8 @@ Examples:
 ## Checked
 
 2026-12-09, `--list` on `unsloth/Qwen4-35B-A3B-GGUF`: 23 quantizations (UD-IQ1_S 19.8 GiB to BF16 108.6 GiB),
-3 mmproj and 5 MTP files. The checklist and an aria2c download had not been run yet.
+3 mmproj and 5 MTP files. Through the screen (driven by Textual's test pilot, folder changed in the field):
+`mmproj-F16.gguf` (0.84 GiB) downloaded in under 8 s, bars to "done", sizes checked, aria2c shut down.
 
 Downloading a model does not make Almond serve it: a configuration in `local/` and an engine path for its
 architecture are still needed (docs/MODELS.md). `local/fetch.sh` stays the way to fetch and prepare the models

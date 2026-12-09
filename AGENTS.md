@@ -90,8 +90,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   HF -> GGUF conversion; Textual UI, `plan` / `run` / `imatrix` / `convert` without it; recipes in
   `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows (not `sensenova_loop`).
 - `./almond-fetch URL` (`tools/fetch/hf_fetch.py`): lists a Hugging Face GGUF repository's quantizations, a
-  checklist to tick one or more (with the mmproj / MTP files apart), downloads them with aria2c (4 connections,
-  resumable) into `models/<repo-name>/`; `--list`, `-q QUANT` without the UI; docs/FETCH.md.
+  checklist to tick one or more (with the mmproj / MTP files apart) and a folder field (default
+  `models/<repo-name>/`), downloads them with aria2c (4 connections, resumable) with a progress bar per file; `--list`, `-q QUANT` without the UI; docs/FETCH.md.
 - `build-gpu/gpu_stress` (`tools/gpu/gpu_stress.hip`, built by `./build.sh`): stability test of the cards under
   overclock / undervolt (VRAM patterns, FP32/integer chains, matrix cores, every result checked); docs/GPU_STRESS.md.
 - `tools/disk/model_read_check.py`: cold (O_DIRECT) read speed of the model files, `check --rewrite` rewrites the
