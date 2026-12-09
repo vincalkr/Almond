@@ -114,11 +114,13 @@ def pick_tui(repo, quants, extra):
 
     class Pick(App):
         TITLE = f"hf_fetch - {repo}"
-        BINDINGS = [Binding("enter", "go", "Download ticked"), Binding("q,escape", "quit", "Quit")]
+        # priority: the SelectionList would otherwise take Enter as a toggle, like Space
+        BINDINGS = [Binding("enter,d", "go", "Download ticked", priority=True),
+                    Binding("q,escape", "quit", "Quit")]
 
         def compose(self):
             yield Header()
-            yield Static("Space ticks a quantization, Enter downloads the ticked ones, q quits.")
+            yield Static("Space ticks a quantization, Enter (or d) downloads the ticked ones, q quits.")
             self.sel = SelectionList(*items)
             yield self.sel
             self.tot = Static("")

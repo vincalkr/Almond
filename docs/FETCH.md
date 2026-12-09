@@ -8,7 +8,7 @@ into `models/` with aria2c.
 It reads the repository's file list from the Hugging Face API (`/api/models/OWNER/NAME/tree/REV?recursive=true`),
 groups the `.gguf` files by quantization and opens a checklist (Textual):
 
-- Space ticks a quantization, Enter downloads the ticked ones, q quits; the total size of the selection is shown.
+- Space ticks a quantization, Enter (or d) downloads the ticked ones, q quits; the total size of the selection is shown.
 - Split shards (`-00001-of-00002`) and sub-folders (Unsloth's `UD-Q4_K_XL/...`) form one entry with their total size.
 - The mmproj (image encoder) and MTP files are separate "extra" entries, ticked on their own.
 
