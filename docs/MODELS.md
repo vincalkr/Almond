@@ -979,6 +979,44 @@ flight, card 0 on the next while card 1 finishes the last), which neither Almond
 has. A pipelined prompt read over the layer split is the lever (~1.6-1.75x on two cards); `--tp` trades ~30% of the
 prompt read for ~10% of decode.
 
+### Grammar-constrained JSON on the qwen35 engine (measured 2026-12-08)
+
+Opt-in, per request: `response_format` of type `json_schema` with `"strict": true`, or `"almond_grammar": true` (also
+with `json_object`; `"almond_grammar": false` turns a strict request's grammar off). The server makes the schema a GBNF
+grammar (`serve/grammar.py`): every schema-valid value is allowed, properties in the schema's order; what GBNF cannot
+say exactly (`pattern`, `format`, number bounds other than integer ranges of at most 257 values, `allOf`, `oneOf`'s
+"exactly one") is left to the validator that still checks every answer (`serve/structured.py`), so the grammar never
+refuses a valid answer. The grammar goes to the engine as a file: `GEN grammar=FILE`, `grammar_after=<</think>>` while
+the prompt leaves the thinking open (the thinking stays free), `grammar_feed=K` when the server sends an answer back as
+prompt (the loop guard, the thinking budget) so the grammar takes it first. The engine (`src/grammar`: llama.cpp's
+GBNF core, upstream 30ec35a, without its vocabulary; READY says `grammar`) picks each token as before; when the grammar
+does not allow it, the row is masked over the whole vocabulary and the token picked again (greedy: the best allowed
+token; sampled: a draw from the allowed ones, the masked distribution exactly). End-of-generation tokens are allowed
+only where the grammar is complete. With MTP or DFlash2 a draft is kept only when it equals the token picked under the
+grammar, so drafts never escape it. Engines without grammars (and `--batch`): `strict` keeps the validator alone, as
+before; `almond_grammar: true` is a 400. Tool calls are not constrained yet.
+
+Measured on Qwen3.8-27B GSQ-RCO IQ3_S (`local/qwen27-local.json`: card 0, q8_0 KV, MTP 3), through the server, the
+model's default sampling (temperature 1.0, top-p 0.95, top-k 20), answers checked with jsonschema 4.19:
+
+| set | without grammar | with grammar |
+|---|---|---|
+| 12 schemas (nested objects, enums, arrays with bounds, anyOf, `$ref`, optional keys), no thinking, 3 runs each | 36/36 valid, 92.6 tok/s | 36/36, 90.5 tok/s |
+| the same, thinking on (`reasoning_effort: low`), 1 run each | 11/12 (one answer not JSON) | 12/12 |
+| 6 hard schemas (`maxLength` 40-60 against a "say it in detail" question, exactly 7 or 5 items, upper-case enums, no extra keys, integer ranges), 5 runs each, two rounds | 22/30, 18/30 | 29/30, 30/30 |
+
+The one failure with the grammar (first round) was a string that the loop guard cut and sent back as prompt: the
+grammar started again at its root there; `grammar_feed` (second round) fixed it. Masking cost: 24 of 6,850 tokens were
+masked in the 12-schema runs, 6.5 ms each (the whole 248K vocabulary through the grammar on the CPU); in the hard set,
+where the model keeps writing past `maxLength`, up to 32 of 66 tokens (165 ms). Decode with the grammar was 2% slower
+on the 12 schemas and 3-5% on the hard set (the logits rows are read back while the grammar constrains, as for
+sampling). Greedy (temperature 0) on the 12 schemas: 94.4 tok/s without, 93.9 with, the same 1,137 tokens.
+
+Without the opt-in nothing changes: 5 prompts (prose and code, 600 tokens, temperature 0, no thinking) twice on the
+engine of the main checkout and on this one: 9 of 10 answers identical, the tenth differs as the main engine's own two
+runs of it differ (qwen35 does not repeat exactly run to run); mean decode 80.3 against 78.9 tok/s, every prompt within
+1.5 tok/s but one code run at 77.4 (98.1 in its second run, the main engine 97.2 / 98.1).
+
 ### Qwen3.8-Flash-Next with several requests at once (`"parallel"`, measured 2026-11-28)
 
 `local/qwen-local.json` without vision and without saving the expert profile, port 8199, `"parallel": N` (the

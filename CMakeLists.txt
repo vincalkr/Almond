@@ -170,7 +170,7 @@ if(TARGET ds41_generate)
   target_link_libraries(qwen_program PUBLIC qwen_engine qwen_prefill qwen_spec qwen_hip_runtime)
   target_link_libraries(ds41_generate PRIVATE "$<LINK_ONLY:qwen_program>")
   # the dense Qwen3.8-27B path (src/qwen35, GGUF architecture qwen35): ggml graphs on the prebuilt ggml / ggml-hip
-  add_library(qwen35_program STATIC src/qwen35/qwen35.cpp)
+  add_library(qwen35_program STATIC src/qwen35/qwen35.cpp src/grammar/gbnf.cpp)
   target_compile_definitions(qwen35_program PRIVATE ALMOND_VERSION="${PROJECT_VERSION}")
   target_link_libraries(qwen35_program PUBLIC ggml ggml-base)
   target_link_libraries(ds41_generate PRIVATE "$<LINK_ONLY:qwen35_program>")
