@@ -65,6 +65,37 @@ Without the interface:
 ./almond-quant convert models/NAME-hf models/NAME/NAME-BF16.gguf --outtype bf16
 ```
 
+## Prepare for Almond
+
+Almond's engine does not run a GGUF as it is: `src/qwen` reads a pack made from it (`tools/qwen/iq_pack.py`: where
+each expert is, the float tensors in the form its kernels read, the tokenizer) and serves the quantized tensors from
+the GGUF. `tools/quant/almond_target.py` does that for a GGUF almond-quant makes, for the shapes `src/qwen` runs:
+Qwen4-35B-A3B (qwen4exp, n_embd 2048, `build-qwen4`, from `local/qwen4-local.json`) and Qwen3.8-Flash-Next (n_embd
+2560, `build-hip-fused`, from `local/qwen-local.json`). Other models get the GGUF only.
+
+- The Quantize tab says whether the engine runs the plan's types. Refused (the engine stops at load): experts gate/up
+  outside IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_0, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0,
+  NVFP4; experts down outside IQ4_NL, IQ4_XS, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, NVFP4 (Q4_K is not a
+  down type); the PLE table outside IQ4_NL, Q4_0, Q5_0, Q5_1, Q8_0, BF16. A warning: a dense matrix without a native
+  mat-vec kernel (Q2_K, Q3_K, IQ1_S, Q6_K, MXFP4). The lists are copied from the engine (`iq_kernels.cu`'s
+  `ALMOND_GU_FMTS` / `ALMOND_D_FMTS` / `ALMOND_MMVQ_FMTS`, `ngram.cpp`'s `kPleFormats`) and have to follow it.
+  The in-file MTP block is not checked: the pack leaves it out, MTP comes from the configuration's `--mtp`.
+- "then prepare for Almond" (ticked by default) runs after the GGUF: with refused types the GGUF is not made
+  unless it is unticked. "Prepare for Almond" does it for the GGUF already at the output path.
+- It writes `<name>-pack/` beside the GGUF (`iq_pack.py --compat-bf16`, as `local/fetch.sh` does for Unsloth's
+  file), then `local/<name>-local.json`: the template with `--pack`, `--native`, the tokenizer, the model name, the
+  log, the conversation folder and the monitor files changed, `--ple-gguf` dropped (the table is in the GGUF), the
+  expert profile copied from the template's (the routers stay float, so the ranking is the model's), MTP and image
+  encoder as in the template; and adds `{"model": "qwen", "config": ...}` to `local/router.json`. Nothing existing is
+  overwritten. Then `./almond serve --model qwen --config local/<name>-local.json`.
+
+2026-12-09, Qwen4-35B-A3B BF16 (105.06 GiB) with an IQ4_XS base: the check passes (Q4_K as base: refused, its
+down experts); llama-quantize 252 s, 28.6 GiB; pack 8 s (901 tensors, 253 served from the GGUF, 383 converted:
+80 exact, 303 rounded to BF16, max |err| 0.015); the configuration made from `local/qwen4-local.json`. Served on
+card 0: ready in 9 s; "capital of Italy, one word" -> "Rome"; a Fibonacci function request reasoned coherently
+(400 tokens, all thinking: the limit); decode 107-153 tok/s with MTP (drafts accepted 262 of 413). A load and
+sanity check, not a quality measurement: KL and the suites are `./almond-bench`.
+
 ## Checked
 
 2026-11-28, Inkling 2 Mini Q8_0 (25.90 GiB) with `dynamic-q4`, 24 threads: 1 min 18 s, 14.0 GiB (14,303.87 MiB,

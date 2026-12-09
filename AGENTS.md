@@ -89,6 +89,9 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   upstream llama.cpp's `llama-quantize` (`build-inkling/llama.cpp`), plan checked by its `--dry-run`, imatrix,
   HF -> GGUF conversion; Textual UI, `plan` / `run` / `imatrix` / `convert` without it; recipes in
   `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows (not `sensenova_loop`).
+  Sources: any model / MTP / mmproj GGUF in `models/`. "Prepare for Almond" (`tools/quant/almond_target.py`, Qwen4-35B
+  and Flash-Next shapes): checks the types against the engine's kernels, makes the pack and `local/<name>-local.json`
+  plus its router entry.
 - `./almond-fetch URL` (`tools/fetch/hf_fetch.py`): lists a Hugging Face GGUF repository's quantizations, a
   checklist to tick one or more (with the mmproj / MTP files apart) and a folder field (default
   `models/<repo-name>/`), downloads them with aria2c (4 connections, resumable) with a progress bar per file; `--list`, `-q QUANT` without the UI; docs/FETCH.md.

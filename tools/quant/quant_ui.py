@@ -18,13 +18,14 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import quant_core as qc  # noqa: E402
+import almond_target as at  # noqa: E402
 
 from rich.text import Text  # noqa: E402
 from textual import work  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
 from textual.binding import Binding  # noqa: E402
 from textual.containers import Horizontal, Vertical, VerticalScroll  # noqa: E402
-from textual.widgets import (Button, DataTable, Footer, Header, Input, Label, ProgressBar, RichLog,  # noqa: E402
+from textual.widgets import (Button, Checkbox, DataTable, Footer, Header, Input, Label, ProgressBar, RichLog,  # noqa: E402
                              Select, SelectionList, Static, TabbedContent, TabPane)
 
 GROUPS = ["attn", "ffn", "experts", "shared", "token_embd", "output", "other"]
@@ -139,6 +140,10 @@ class QuantApp(App):
                                 yield Button("Compute imatrix", id="mkimat")
                                 yield Button("Make the GGUF (g)", id="go", variant="success")
                                 yield Button("Stop (x)", id="stop", variant="error", disabled=True)
+                            with Horizontal(classes="row"):
+                                yield Checkbox("then prepare for Almond (pack + configuration)", True, id="prep")
+                                yield Button("Prepare for Almond", id="prepbtn")
+                            yield Static("", id="almond")
                             yield ProgressBar(id="prog", show_eta=True)
                         yield RichLog(id="log", wrap=False, markup=False, max_lines=5000)
                 yield Static("", id="status")
@@ -300,6 +305,8 @@ class QuantApp(App):
             self.make_imatrix()
         elif b == "go":
             self.action_quantize()
+        elif b == "prepbtn":
+            self.prepare(self.query_one("#out", Input).value.strip())
         elif b == "stop":
             self.action_stop()
 
@@ -442,6 +449,7 @@ class QuantApp(App):
         elif self.recipe.get("imatrix") and not os.path.exists(self.recipe["imatrix"]):
             txt.append(f"\nimatrix {self.recipe['imatrix']} does not exist yet", style="#ffb454")
         self.query_one("#sum", Static).update(txt)
+        self.show_almond(rows)
 
         # Layers
         mt = self.query_one("#matrix", DataTable)
@@ -469,6 +477,58 @@ class QuantApp(App):
             tt.add_row(t.name, "x".join(map(str, t.shape)), t.src_type, Text(ty, style=type_color(ty)),
                        f"{b / 2**20:.1f}", why if t.quantizable else "-")
 
+    # --- Almond's engine ---------------------------------------------------------------------------------------
+    def show_almond(self, rows=None):
+        """Whether Almond's engine can run the GGUF this plan makes (almond_target)."""
+        w = self.query_one("#almond", Static)
+        tgt, why = at.target(self.model)
+        self.almond_ok = False
+        if tgt is None:
+            w.update(Text(f"Almond: {why}; the GGUF is made, not prepared", style="#8a93b8"))
+            return
+        if rows is None:
+            rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
+        errors, warnings = at.check({t.name: ty for t, ty, _, _ in rows})
+        txt = Text(f"Almond ({tgt['name']}, {tgt['template']}): ", style="bold")
+        if errors:
+            txt.append("the engine would refuse this plan\n", style="bold #ff5370")
+            for e in errors:
+                txt.append(f"  {e}\n", style="#ff5370")
+        else:
+            self.almond_ok = True
+            txt.append("types the engine runs\n", style="#c3e88d")
+        for wn in warnings:
+            txt.append(f"  {wn}\n", style="#ffb454")
+        w.update(txt)
+
+    def prepare(self, gguf):
+        """iq_pack.py on the GGUF, then the configuration (almond_target.write_config)."""
+        if self.busy:
+            return
+        tgt, why = at.target(qc.Model(gguf)) if os.path.exists(gguf) else (None, f"{gguf} does not exist")
+        if tgt is None:
+            self.status(f"[red]prepare: {why}")
+            return
+        nm = at.names_for(gguf)
+        if os.path.exists(nm["config"]):
+            self.status(f"[red]{at.rel(nm['config'])} exists: nothing is overwritten")
+            return
+        self.query_one(TabbedContent).active = "t-q"
+        self.run_tool(at.pack_cmd(gguf, nm["pack"]), f"pack -> {at.rel(nm['pack'])}", None,
+                      then=lambda: self.finish_prepare(tgt, gguf, nm["pack"]))
+
+    def finish_prepare(self, tgt, gguf, pack):
+        try:
+            path, notes = at.write_config(tgt, gguf, pack)
+        except Exception as e:
+            self.status(f"[red]configuration: {e}")
+            return
+        slug = at.names_for(gguf)["slug"]
+        for n in notes:
+            self.log_line(n)
+        self.log_line(f"configuration {at.rel(path)}: ./almond serve --model qwen --config {at.rel(path)}")
+        self.status(f"ready: {at.rel(path)} (./almond -m {slug} through the router)")
+
     # --- running llama.cpp ---------------------------------------------------------------------------------------
     def set_busy(self, b):
         self.busy = b
@@ -494,12 +554,17 @@ class QuantApp(App):
         if os.path.exists(out):
             self.status(f"[red]{out} exists: choose another name (nothing is overwritten)")
             return
+        prep = self.query_one("#prep", Checkbox).value and at.target(self.model)[0] is not None
+        if prep and not getattr(self, "almond_ok", False):
+            self.status("[red]Almond's engine would refuse these types (see the Quantize tab); "
+                        "untick 'prepare for Almond' to make the GGUF anyway")
+            return
         self.query_one(TabbedContent).active = "t-q"
         cmd = qc.quantize_cmd(self.model, self.recipe, out, plan=self.plan)
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         # the recipe goes beside the GGUF, so the file says how it was made
         qc.save_recipe(dict(self.recipe, source=self.model.path), out.removesuffix(".gguf") + ".recipe.json")
-        self.run_tool(cmd, f"quantizing to {out}", out)
+        self.run_tool(cmd, f"quantizing to {out}", out, then=(lambda: self.prepare(out)) if prep else None)
 
     def make_imatrix(self):
         if self.busy or not self.model:
@@ -518,7 +583,7 @@ class QuantApp(App):
         self.run_tool(qc.imatrix_cmd(self.model.path, calib, out, int(ngl), chunks), f"imatrix -> {out}", None)
 
     @work(thread=True, exclusive=True, group="tool")
-    def run_tool(self, cmd, what, out):
+    def run_tool(self, cmd, what, out, then=None):
         self.stop_flag.clear()
         self.call_from_thread(self.set_busy, True)
         self.call_from_thread(self.status, what + " …")
@@ -545,8 +610,10 @@ class QuantApp(App):
             msg = f"[red]{what}: failed ({rc}), see the log"
         self.call_from_thread(self.status, msg)
         self.call_from_thread(self.set_busy, False)
-        if out is None:
+        if out is None and self.model:
             self.call_from_thread(self.update_plan)
+        if then and rc == 0 and not self.stop_flag.is_set():
+            self.call_from_thread(then)
 
     def action_stop(self):
         p = qc.stream.proc
