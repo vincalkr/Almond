@@ -265,8 +265,17 @@ class QuantApp(App):
             return
 
         imats = qc.find_imatrix(path)
+        # the kinds llama-quantize leaves in float whatever it is asked (routers, the indexer, small vectors): the
+        # ones still float under a Q8_0 base. The Layers table shows the others, whatever type the recipe gives
+        try:
+            d = qc.dry_run(m, qc.new_recipe("Q8_0"))
+            always_float = {t.kind for t in m.tensors if t.quantizable
+                            and d["types"].get(t.name, ("F32",))[0] in ("F32", "F16", "BF16")}
+        except Exception:
+            always_float = None
 
         def apply():
+            self.always_float = always_float
             self.set_loading(None)
             self.status(f"{os.path.basename(path)}: {len(m.tensors)} tensors read")
             self.show_imatrix(path, imats)
@@ -405,7 +414,12 @@ class QuantApp(App):
             bytes_of[t.layer] = bytes_of.get(t.layer, 0) + b
             cells[(t.layer, t.kind)] = ty
         floats = ("F32", "F16", "BF16")
-        quantized = {k for (_, k), ty in cells.items() if ty not in floats}
+        af = getattr(self, "always_float", None)
+        if af is not None:   # every kind llama-quantize can quantize, even when this recipe keeps it float (BF16)
+            quantized = {t.kind for t, _, _, _ in rows if t.layer is not None and t.quantizable
+                         and t.kind not in af}
+        else:
+            quantized = {k for (_, k), ty in cells.items() if ty not in floats}
         kept = sorted({k for (_, k) in cells} - quantized)
         cols = sorted(quantized, key=lambda k: (GROUPS.index(qc.kind_group(k)), k))
         self.matrix_cols = cols
