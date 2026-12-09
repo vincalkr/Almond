@@ -144,7 +144,7 @@ class QuantApp(App):
                     yield Button("Delete", id="del", variant="error")
                 yield Label("Rules (later ones win)")
                 yield DataTable(id="rules", cursor_type="row")
-            with Vertical():
+            with Vertical(id="right"):
                 yield Static("", id="sum")
                 with TabbedContent():
                     with TabPane("Layers", id="t-lay"):
@@ -208,14 +208,17 @@ class QuantApp(App):
     # --- model ---------------------------------------------------------------------------------------------------
     @work(thread=True, exclusive=True, group="load")
     def load_model(self, path):
-        self.call_from_thread(self.status, f"reading {path} …")
+        self.call_from_thread(self.set_loading, path)
         try:
             m = qc.Model(path)
         except Exception as e:
+            self.call_from_thread(self.set_loading, None)
             self.call_from_thread(self.status, f"[red]cannot read {path}: {e}")
             return
 
         def apply():
+            self.set_loading(None)
+            self.status(f"{os.path.basename(path)}: {len(m.tensors)} tensors read")
             self.model = m
             src_types = {}
             for t in m.tensors:
@@ -239,6 +242,18 @@ class QuantApp(App):
             self.build_matrix_columns()
             self.update_plan()
         self.call_from_thread(apply)
+
+    def set_loading(self, path):
+        """A spinner over the model's panes while a GGUF is read (a cold 100 GB model takes a while); the source
+        controls are off meanwhile. path None: done."""
+        busy = path is not None
+        self.query_one("#info", Static).update(f"reading {os.path.basename(path)} …" if busy else "")
+        for w in ("#info", "#right"):
+            self.query_one(w).loading = busy
+        for w in ("#load", "#found", "#rescan", "#src"):
+            self.query_one(w).disabled = busy
+        if busy:
+            self.status(f"reading {path} …")
 
     def build_matrix_columns(self):
         """The Layers table's columns depend on the plan (show_layers builds them)."""
