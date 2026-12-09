@@ -44,7 +44,7 @@ def config(share):
         if flag in a:
             i = a.index(flag)
             del a[i:i + 2]
-    c["env"]["ALMOND_VRAM_CONV"] = str(share)
+    c["env"][os.environ.get("KNOB", "ALMOND_VRAM_CONV")] = str(share)   # KNOB=<env name>: the values go to that switch
     if os.environ.get("PEER_CONV") == "1":   # card 1 seeded from the same counts (ALMOND_PEER_CONV) whenever share > 0
         c["env"]["ALMOND_PEER_CONV"] = "1" if share > 0 else "0"
     c["log"] = str(OUT / f"engine-{share}.log")
@@ -96,7 +96,7 @@ rows = []
 for rep in range(REPS):
     for share in SHARES:
         res = run(share, rep)
-        line = f"ALMOND_VRAM_CONV={share} rep {rep}: " + "  ".join(f"read {p} -> {t} tok/s (hit {h})" for p, t, h in res)
+        line = f"{os.environ.get('KNOB', 'ALMOND_VRAM_CONV')}={share} rep {rep}: " + "  ".join(f"read {p} -> {t} tok/s (hit {h})" for p, t, h in res)
         print(line, flush=True)
         rows.append(line)
         (OUT / "summary.txt").write_text("\n".join(rows) + "\n")

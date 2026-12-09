@@ -90,7 +90,13 @@ working set fits: its 4,861 most used experts would serve 97.6% / 98.6% of the r
 The tier per run: the configuration 26.3-27.6 at 17K (and 33.5, 45.5 disturbed), 14.7-15.5 on Promessi Sposi (18.8);
 window 64 23.8-24.3 (31.9), 13.1-13.5 (15.2). Two promotions a call lowered the tier as much but two of its Promessi
 Sposi runs had a slow attention or begin step. Argmax differences as the reference in every run: the same tokens.
-`ALMOND_VRAM_BG_WIN=64` is in `local/ds41-local*.json`: -2.8 ms a token at 17K (-5%), -1.8 on Promessi Sposi (-5%).
+On these forced runs window 64 was -2.8 ms a token at 17K (-5%), -1.8 on Promessi Sposi (-5%), and it went into
+`local/ds41-local*.json` the same day. Through the server it did not hold (`ab-vram-conv.py 2 4,64` with
+`KNOB=ALMOND_VRAM_BG_WIN`, the dev-code review and three follow-ups, 128 tokens each, `local/sweep-win-serve-1209/`):
+window 4 19.7 / 19.4 / 23.3 / 23.5 and 20.5 / 22.7 / 24.4 / 20.7 tok/s (mean 21.8), window 64 20.0 / 20.8 / 20.6 /
+23.4 and 19.4 / 19.9 / 22.7 / 22.8 (mean 21.2), hit rates 0.69-0.83 in both. Taken out of the configurations again: the
+default window 4 stays. A forced run continues its prompt's text, so cache measurements on it overstate what a real
+answer gets (see also the next section); check them through the server.
 
 ## Both cards seeded from the prompt's routing: one-shot faster, server not; opt-in, off (2026-12-09)
 
