@@ -1,6 +1,6 @@
 # Fusing DeepSeek's decode attention layer: plan (2026-12-09)
 
-Not built. What the decode's dense half costs today, which of its kernels can be merged, in what order, and how each
+Fusion 1 built (step 4), the rest not. What the decode's dense half costs today, which of its kernels can be merged, in what order, and how each
 step is measured and gated. Every number marked "measured" is from docs/ds4/V41_EXACT_FAST.md on this box; every
 "estimate" says what it is derived from.
 
@@ -119,6 +119,32 @@ Medians: 17K 23.05 against 23.03 ms (the same; one disturbed round in each arm),
 (-1.7 ms, -7% of the dense call; the two arms' rounds do not overlap). The tok/s follow the file-tier waits more
 than the dense half (the configuration's 17K went 11.9 -> 17.2 between rounds). Argmax differences 1 (17K) and 5
 (Promessi Sposi) in every one of the 12 runs: the same tokens.
+
+### Step 4: the K / mask assembly as one kernel (fusion 1, 2026-12-09, on in the configurations)
+
+`ALMOND_KV_GATHER=1` (build_attn, one token on the card): `ggml_dsv41_kv_gather` (new op `GGML_OP_DSV41_KV_GATHER`,
+`tools/v41/ggml/dsv41-kv-gather.patch`, kernel in ggml-cuda/dsv4-hc.cu) writes the F16 K [DH, M] and the F16 mask
+in one launch: the window rows from the q8_0 ring or the new row, the compressed rows by `sel`, the zero pad rows to a
+multiple of 256 with mask -inf. It replaces the ring cast, the concat with the new row, the two `get_rows`, the K and
+mask concats, `pad`, `fill` and the two F16 casts (about 10 kernels a layer). The arithmetic is the composite's:
+float(q) * d for Q8_0 as `dequantize_q8_0`, one round to F16. Caches F32, F16, BF16 and Q8_0; with `--kv-fp4`
+(NVFP4 rows) the composite runs.
+
+`test_ds41_kvgather --cuda` (src/ds41): against the composite on the card, 4 cache types x 0 / 7 / 512 / 1,000
+compressed rows: K and mask identical bit for bit in 16 of 16 cases.
+
+Against the configuration with steps 1-3 on, `ab-dense-levers.sh`, 3 rounds alternated, power-tune on,
+`ALMOND_ATTN_PROF=1` (`local/sweep-kvg-1209/`):
+
+| | dense call, ms a token, 17K | Promessi Sposi | tok/s 17K | tok/s Promessi Sposi |
+| --- | --- | --- | --- | --- |
+| steps 1-3 | 21.93 / 22.36 / 21.69 | 18.72 / 18.70 / 18.75 | 20.21 / 19.94 / 20.38 | 25.81 / 25.94 / 24.48 |
+| + `ALMOND_KV_GATHER` | 20.68 / 22.89 / 20.13 | 17.09 / 17.03 / 17.06 | 16.36 / 20.26 / 20.91 | 25.14 / 21.98 / 27.00 |
+
+Promessi Sposi -1.66 ms a token (-9% of the dense call; the rounds do not overlap), 17K -1.25 ms on the medians (one
+disturbed round). The tok/s spread (one slow round in each prompt) is larger than the gain. Argmax differences 1
+(17K) and 5 or 7 (Promessi Sposi) in both arms, the counts the reference streams give: the same tokens. Put in
+`local/ds41-local*.json`.
 
 ## The fusions (each an opt-in ggml op, decode n = 1, HIP only)
 

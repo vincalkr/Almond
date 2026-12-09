@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "convert.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -623,5 +624,70 @@ void ggml_cuda_op_loop_mhc_coef(ggml_backend_cuda_context & ctx, ggml_tensor * d
     } else {
         loop_mhc_coef_f32<4><<<blocks, 64, 0, stream>>>((const float *) src0->data, (float *) dst->data, nr, n_iter);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ---- Almond: GGML_OP_DSV41_KV_GATHER - one decode token's attention K and mask (ggml_dsv41_kv_gather). Replaces the
+// composite's ring cast, concat, window get_rows, compressed get_rows, K / mask concats, pad, fill and the two F16 casts.
+// The values are the same: a Q8_0 element is float(q) * float(d) as dequantize_q8_0, BF16 widened, every F32 value
+// rounded to F16 once (ggml_cuda_cast), the pad rows 0 and their mask -inf.
+static __device__ __forceinline__ float dsv41_kvg_load(const char * row, int type, int i) {
+    switch (type) {
+        case GGML_TYPE_F32:  return ((const float *) row)[i];
+        case GGML_TYPE_F16:  return __half2float(((const half *) row)[i]);
+        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) row)[i]);
+        default: {   // Q8_0
+            const block_q8_0 * b = (const block_q8_0 *) row + i / QK8_0;
+            const float d = b->d;
+            float v = b->qs[i % QK8_0];
+            v *= d;
+            return v;
+        }
+    }
+}
+
+static __global__ void dsv41_kv_gather_f16(
+        const char * raw, int raw_type, size_t raw_nb1, int64_t n_raw,
+        const float * kv, const int32_t * widx, const float * wmask, int64_t n_swa,
+        const char * comp, int comp_type, size_t comp_nb1, const int32_t * sel, const float * selm, int64_t n_sel,
+        half * dst, int64_t dh, int64_t m_pad) {
+    const int64_t r = blockIdx.x;
+    half * out = dst + r * dh;
+    const char * row = nullptr;
+    int type = GGML_TYPE_F32;
+    float m;
+    if (r < n_swa) {
+        const int64_t j = widx[r];
+        if (j < n_raw) { row = raw + j * raw_nb1; type = raw_type; }
+        else           { row = (const char *) kv; }
+        m = wmask[r];
+    } else if (r < n_swa + n_sel) {
+        row = comp + (int64_t) sel[r - n_swa] * comp_nb1;
+        type = comp_type;
+        m = selm[r - n_swa];
+    } else {
+        m = -INFINITY;
+    }
+    for (int64_t i = threadIdx.x; i < dh; i += blockDim.x) {
+        out[i] = row ? ggml_cuda_cast<half>(dsv41_kvg_load(row, type, (int) i)) : ggml_cuda_cast<half>(0.0f);
+    }
+    if (threadIdx.x == 0) {
+        dst[m_pad * dh + r] = ggml_cuda_cast<half>(m);
+    }
+}
+
+void ggml_cuda_op_dsv41_kv_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * raw = dst->src[0], * kv = dst->src[1], * widx = dst->src[2], * wmask = dst->src[3];
+    const ggml_tensor * comp = dst->src[4], * sel = dst->src[5], * selm = dst->src[6];
+    const int64_t m_pad = ggml_get_op_params_i32(dst, 0);
+    const int64_t dh = raw->ne[0];
+    const int64_t n_sel = comp ? ggml_nelements(sel) : 0;
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_is_contiguous(kv));
+    dsv41_kv_gather_f16<<<(unsigned) m_pad, 128, 0, ctx.stream()>>>(
+        (const char *) raw->data, raw->type, raw->nb[1], raw->ne[1],
+        (const float *) kv->data, (const int32_t *) widx->data, (const float *) wmask->data, ggml_nelements(widx),
+        comp ? (const char *) comp->data : nullptr, comp ? comp->type : 0, comp ? comp->nb[1] : 0,
+        n_sel ? (const int32_t *) sel->data : nullptr, n_sel ? (const float *) selm->data : nullptr, n_sel,
+        (half *) dst->data, dh, m_pad);
     CUDA_CHECK(cudaGetLastError());
 }

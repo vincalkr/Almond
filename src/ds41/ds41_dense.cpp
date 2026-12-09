@@ -676,6 +676,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
 
     // ---- compressed KV (kv sources write it; every ratio > 0 layer reads its source's)
     ggml_tensor * Kc = nullptr, * Mc = nullptr;
+    ggml_tensor * Kc_src = nullptr, * Kc_sel = nullptr;   // the compressed rows' source and ids (ALMOND_KV_GATHER)
     ggml_tensor * comp_w = nullptr, * idxk_w = nullptr;   // this pass's writes (later reads depend on them)
     if (r) {
         if (L.kv_src) {
@@ -780,6 +781,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                 sel = ggml_view_2d(gc, IS.sel, K, n, IS.sel->nb[1], (size_t) col0 * IS.sel->nb[1]);
                 selm = ggml_view_2d(gc, IS.selm, K, n, IS.selm->nb[1], (size_t) col0 * IS.selm->nb[1]);
             }
+            Kc_src = comp;
+            Kc_sel = sel;
             Kc = ggml_reshape_3d(gc, ggml_get_rows(gc, comp, cont_if(gc, ggml_reshape_1d(gc, cont_if(gc, sel), K * n))), DH, K, n);
             Mc = cont_if(gc, selm);
             // the source's rows must be read AFTER this pass wrote its own (a kv source attends to its new row)
@@ -787,6 +790,23 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     }
 
     // ---- attention: per query its window rows + its top-k compressed rows, one flash-attn with the query as batch
+    ggml_tensor * k4 = nullptr, * m4 = nullptr;
+    // ALMOND_KV_GATHER=1 (one token on the card): the ring cast, the window / compressed gathers, the concats, the pad
+    // and the two F16 casts below as one kernel (tools/v41/ggml/dsv41-kv-gather.patch), the same F16 values.
+    static const bool kv_gather = std::getenv("ALMOND_KV_GATHER") && std::getenv("ALMOND_KV_GATHER")[0] == '1';
+    const bool kv_types_ok = [&] {
+        auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
+                                                     t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
+        return ok(L.raw) && (!Kc_src || ok(Kc_src));
+    }();
+    if (kv_gather && n == 1 && !im.cpu && kv_types_ok) {
+        const int64_t M0 = SWA + (Kc_src ? ggml_nelements(Kc_sel) : 0);
+        const int64_t M = (M0 + 255) / 256 * 256;   // ggml-cuda's flash-attn for d 512 wants a multiple of 256
+        ggml_tensor * kg = ggml_dsv41_kv_gather(gc, L.raw, cont_if(gc, kv2), b.v1(im.i_widx, SWA, 0), b.cols2(im.i_wmask, SWA, 1, 0),
+                                                Kc_src, Kc_src ? cont_if(gc, Kc_sel) : nullptr, Kc_src ? Mc : nullptr, M);
+        k4 = ggml_view_4d(gc, kg, DH, M, 1, 1, kg->nb[1], kg->nb[1] * M, kg->nb[1] * M, 0);
+        m4 = ggml_view_4d(gc, kg, M, 1, 1, 1, (size_t) M * 2, (size_t) M * 2, (size_t) M * 2, kg->nb[1] * M);
+    } else {
     ggml_tensor * Kall = Kc ? ggml_concat(gc, Kw, Kc, 1) : Kw;                                 // [DH, M, n]
     ggml_tensor * Mall = Mc ? ggml_concat(gc, Mw, Mc, 0) : Mw;                                 // [M, n]
     int64_t M = Kall->ne[1];
@@ -796,9 +816,10 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         Mall = ggml_concat(gc, Mall, ggml_fill(gc, ggml_new_tensor_2d(gc, GGML_TYPE_F32, pad, n), NEG_INF), 0);
         M += pad;
     }
-    ggml_tensor * k4 = ggml_cast(gc, ggml_reshape_4d(gc, Kall, DH, M, 1, n), GGML_TYPE_F16);
+    k4 = ggml_cast(gc, ggml_reshape_4d(gc, Kall, DH, M, 1, n), GGML_TYPE_F16);
+    m4 = ggml_cast(gc, ggml_reshape_4d(gc, Mall, M, 1, 1, n), GGML_TYPE_F16);
+    }
     ggml_tensor * q4 = ggml_permute(gc, ggml_reshape_4d(gc, q, DH, NH, 1, n), 0, 2, 1, 3);    // [DH, 1, NH, n]
-    ggml_tensor * m4 = ggml_cast(gc, ggml_reshape_4d(gc, Mall, M, 1, 1, n), GGML_TYPE_F16);
     ggml_tensor * o = ggml_flash_attn_ext(gc, q4, k4, k4, m4, 1.0f / std::sqrt((float) DH), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(o, im.BL(il, "attn_sinks.weight"));
     o = ggml_reshape_3d(gc, o, DH, NH, n);

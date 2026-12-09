@@ -2484,6 +2484,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV41_HC_MIXES:
             ggml_cuda_op_dsv41_hc_mixes(ctx, dst);
             break;
+        case GGML_OP_DSV41_KV_GATHER:
+            ggml_cuda_op_dsv41_kv_gather(ctx, dst);
+            break;
         case GGML_OP_HOST_MOE:
             ggml_cuda_op_host_moe(ctx, dst);
             break;
@@ -5976,6 +5979,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DSV41_HC_MIXES:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;
+        case GGML_OP_DSV41_KV_GATHER: {
+            auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
+                                                         t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
+            return ok(op->src[0]) && (!op->src[4] || ok(op->src[4])) && op->src[0]->ne[0] % 32 == 0;
+        }
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:

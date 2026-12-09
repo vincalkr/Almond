@@ -64,7 +64,9 @@ peer switches above, `ALMOND_SERVE_STEP_MAX=96` (up to 96 new prompt tokens run 
 Since 2026-12-09 also `ALMOND_SHEXP_FUSE=1`, `ALMOND_FINISH_ALIAS=1` and `GGML_CUDA_Q8_REUSE=1` (the shared expert as
 one fused mat-vec, the finish graph writing x_state in place, one q8_1 quantization per shared input): the decode's
 dense call 25.37 -> 23.63 ms a token on Promessi Sposi, the same at 17K, the same tokens
-(docs/ds4/ATTN_FUSION_PLAN.md, steps 1-3).
+(docs/ds4/ATTN_FUSION_PLAN.md, steps 1-3). Since the same day `ALMOND_KV_GATHER=1` (the attention's K and mask
+assembled in one kernel): dense call 18.72 -> 17.06 ms a token on Promessi Sposi, 21.93 -> 20.68 at 17K (medians of
+3), the same tokens (ATTN_FUSION_PLAN.md, step 4).
 
 ## Speed (2026-10-26)
 
