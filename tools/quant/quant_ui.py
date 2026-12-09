@@ -26,8 +26,10 @@ from textual import work  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
 from textual.binding import Binding  # noqa: E402
 from textual.containers import Horizontal, Vertical, VerticalScroll  # noqa: E402
-from textual.widgets import (Button, Checkbox, DataTable, Footer, Header, Input, Label, ProgressBar, RichLog,  # noqa: E402
-                             Select, SelectionList, Static, TabbedContent, TabPane)
+from textual.screen import ModalScreen  # noqa: E402
+from textual.widgets.option_list import Option  # noqa: E402
+from textual.widgets import (Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList,  # noqa: E402
+                             ProgressBar, RichLog, Select, SelectionList, Static, TabbedContent, TabPane)
 
 GROUPS = ["attn", "ffn", "experts", "shared", "token_embd", "output", "other"]
 
@@ -68,6 +70,41 @@ def short(t):
         .replace("_NL", "nl").replace("_K", "k").replace("_0", "_0").lower()
 
 
+class TypePick(ModalScreen):
+    """The type menu of a Layers cell or column: dismisses with the type picked, or None."""
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    TypePick { align: center middle; }
+    TypePick > Vertical { width: 64; height: auto; max-height: 90%; border: round #9d8cff; background: #1a1c27;
+                          padding: 0 1; }
+    TypePick OptionList { height: auto; max-height: 30; }
+    TypePick .hint { color: #8a93b8; }
+    """
+
+    def __init__(self, title, options, current=None):
+        super().__init__()
+        self.title_text, self.options, self.current = title, options, current
+
+    def compose(self):
+        with Vertical():
+            yield Static(self.title_text)
+            ol = OptionList(*[Option(label, id=ty, disabled=False) for ty, label in self.options])
+            yield ol
+            yield Static("Enter picks, Esc cancels. The pick becomes a rule (Rules, left).", classes="hint")
+
+    def on_mount(self):
+        ol = self.query_one(OptionList)
+        ids = [ty for ty, _ in self.options]
+        ol.highlighted = ids.index(self.current) if self.current in ids else 0
+        ol.focus()
+
+    def on_option_list_option_selected(self, ev):
+        self.dismiss(ev.option.id)
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+
 class QuantApp(App):
     TITLE = "almond-quant"
     CSS = """
@@ -89,6 +126,7 @@ class QuantApp(App):
     #qside Label { color: #9d8cff; text-style: bold; margin-top: 1; }
     DataTable { height: 1fr; }
     #matnote { height: auto; padding: 0 1; }
+    #expand { height: auto; border: none; padding: 0 1; }
     """
     BINDINGS = [Binding("q", "quit", "Quit"), Binding("ctrl+s", "save", "Save recipe"),
                 Binding("a", "add_rule", "Add rule"), Binding("delete", "del_rule", "Delete rule"),
@@ -148,6 +186,7 @@ class QuantApp(App):
                 yield Static("", id="sum")
                 with TabbedContent():
                     with TabPane("Layers", id="t-lay"):
+                        yield Checkbox("one column per layer", False, id="expand")
                         yield Static("", id="matnote")
                         yield DataTable(id="matrix", zebra_stripes=True)
                     with TabPane("Tensors", id="t-ten"):
@@ -243,6 +282,13 @@ class QuantApp(App):
             self.update_plan()
         self.call_from_thread(apply)
 
+    def expanded(self):
+        return self.query_one("#expand", Checkbox).value
+
+    def on_checkbox_changed(self, ev):
+        if ev.checkbox.id == "expand" and self.model:
+            self.show_plan()
+
     def set_loading(self, path):
         """A spinner over the model's panes while a GGUF is read (a cold 100 GB model takes a while); the source
         controls are off meanwhile. path None: done."""
@@ -280,21 +326,26 @@ class QuantApp(App):
         groups = {}
         for layer in sorted(kinds_of):
             sig = tuple(cells.get((layer, k)) for k in cols) + (frozenset(kinds_of[layer]),)
-            groups.setdefault(sig, []).append(layer)
+            groups.setdefault((layer, sig) if self.expanded() else sig, []).append(layer)
         # transposed: one row per tensor kind (a column per kind ran off the right edge), one column per group
         letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         self.matrix_groups = {}
         legend = []
         mt.add_column("family", key="family")
         mt.add_column("tensor", key="tensor")
-        for i, (sig, layers) in enumerate(groups.items()):
+        for i, (key, layers) in enumerate(groups.items()):
+            sig = key[1] if self.expanded() else key
             ks = sig[-1]
             what = ("MTP" if any("nextn" in k for k in ks) else "linear attn" if any(k.startswith("ssm") for k in ks)
                     else "attention" if any(k.startswith("attn") for k in ks) else "layers")
             if any(k.startswith("ple_") for k in ks):
                 what += " + PLE"
-            g = letters[i % 26] + (str(i // 26) if i >= 26 else "")
-            mt.add_column(f"{g} {what} x{len(layers)}", key=g)
+            if self.expanded():
+                g = str(layers[0])
+                mt.add_column(f"{g} {what.replace('linear attn', 'lin').replace('attention', 'att')}", key=g)
+            else:
+                g = letters[i % 26] + (str(i // 26) if i >= 26 else "")
+                mt.add_column(f"{g} {what} x{len(layers)}", key=g)
             self.matrix_groups[g] = (ranges(layers), sig)
             legend.append((g, what, ranges(layers), qc.human(sum(bytes_of[x] for x in layers))))
         last = None
@@ -315,11 +366,13 @@ class QuantApp(App):
                 note.append(ty, style=f"bold {type_color(ty)}")
                 note.append(f" {qc.human(b)}", style="#8a93b8")
             note.append("\n")
-        for g, what, spec, size in legend:
+        for g, what, spec, size in ([] if self.expanded() else legend):
             note.append(f"{g}", style="bold #c3e88d")
             note.append(f" {what}, {size}: layers {spec}\n")
-        note.append("Columns: layers with the same tensors and types. Click a cell: the rule editor gets that tensor "
-                    "and those layers.\nKept as they are (norms, routers, small float tensors): "
+        note.append(("Columns: one per layer. " if self.expanded() else
+                     "Columns: layers with the same tensors and types. ") +
+                    "Click a cell: a type for that tensor on those layers; click a column's name: a type for all "
+                    "of its tensors.\nKept as they are (norms, routers, small float tensors): "
                     + (", ".join(nice_kind(k) for k in kept) or "none"), style="#8a93b8")
         self.query_one("#matnote", Static).update(note)
 
@@ -440,16 +493,68 @@ class QuantApp(App):
         self.query_one("#rtype", Select).value = r["type"]
 
     def on_data_table_cell_selected(self, ev):
+        """A Layers cell: its type menu (the tensor kind of the row, the layers of the column)."""
         if ev.data_table.id != "matrix" or not self.model:
             return
         col = ev.cell_key.column_key.value
         kind = ev.cell_key.row_key.value
+        spec = self.matrix_groups[col][0] if col in self.matrix_groups else "all"
+        # the editor shows the same, so a rule can also be made from there
         sl = self.query_one("#kinds", SelectionList)
         sl.deselect_all()
         sl.select(kind)
-        spec = self.matrix_groups[col][0] if col in self.matrix_groups else "all"
         self.query_one("#layers", Input).value = spec
-        self.status(f"rule editor set to {kind} at layers {spec}: pick a type and Add")
+        cur = ev.value.plain if hasattr(ev.value, "plain") and col in self.matrix_groups else None
+        where = f"layers {spec}" if spec != "all" else "every layer"
+        self.pick_type([kind], spec, f"{nice_kind(kind)} - {where}", cur)
+
+    def on_data_table_header_selected(self, ev):
+        """A Layers column header: one type for every tensor of those layers."""
+        if ev.data_table.id != "matrix" or not self.model:
+            return
+        g = ev.column_key.value
+        if g not in self.matrix_groups:
+            return
+        spec, sig = self.matrix_groups[g]
+        kinds = [k for k, ty in zip(self.matrix_cols, sig) if ty]
+        self.pick_type(kinds, spec, f"every quantized tensor of column {g} - layers {spec}", None)
+
+    def pick_type(self, kinds, spec, title, current):
+        tgt = at.target(self.model)[0]
+        opts = []
+        for ty in qc.TYPES + [qc.KEEP]:
+            label = Text(f"{ty:<8}", style=f"bold {type_color(ty)}")
+            if ty == qc.KEEP:
+                label.append(" the source's type")
+            else:
+                try:
+                    label.append(f" {qc.bpw(ty):5.2f} bpw")
+                except KeyError:
+                    pass
+            if ty in qc.NEED_IMATRIX:
+                label.append("  needs an imatrix", style="#ffb454")
+            no = {at.refusal(k, ty) for k in kinds} - {None} if tgt else set()
+            if no:
+                label.append(f"  Almond: {sorted(no)[0]}", style="#ff5370")
+            if ty == current:
+                label.append("  (now)", style="#c3e88d")
+            opts.append((ty, label))
+
+        def done(ty):
+            if ty:
+                self.set_rule(kinds, spec, ty)
+        self.push_screen(TypePick(title, opts, current), done)
+
+    def set_rule(self, kinds, spec, ty):
+        """A rule from a menu: replaces a rule with the same kinds and layers (so clicking again changes it, not
+        piles up), added last so it wins."""
+        rules = [r for r in self.recipe["rules"]
+                 if not (sorted(r.get("kinds") or []) == sorted(kinds) and (r.get("layers") or "all") == spec)]
+        rules.append({"kinds": list(kinds), "layers": spec, "type": ty})
+        self.recipe["rules"] = rules
+        self.update_plan(select=len(rules) - 1)
+        self.status(f"rule {len(rules)}: {', '.join(kinds) if len(kinds) < 4 else f'{len(kinds)} kinds'} "
+                    f"at {spec} -> {ty}")
 
     # --- actions -------------------------------------------------------------------------------------------------
     def action_add_rule(self):

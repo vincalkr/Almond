@@ -177,3 +177,17 @@ def write_config(tgt, gguf, pack_dir, add_router=True):
         except (OSError, ValueError, KeyError) as e:
             notes.append(f"router.json not changed: {e}")
     return path, notes
+
+
+def refusal(kind, ty):
+    """Why the engine would refuse type `ty` for tensors of `kind` (no `blk.N.`), or None. For the type menus."""
+    kind = kind.removesuffix(".weight")
+    if ty in ("keep",):
+        return None
+    if kind in ("ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps") and ty not in EXPERT_GU:
+        return "no GPU expert kernel"
+    if kind == "ffn_down_exps" and ty not in EXPERT_DOWN:
+        return "no GPU expert kernel (down)"
+    if kind == "per_layer_token_embd" and ty not in PLE:
+        return "the PLE reader does not take it"
+    return None
