@@ -85,13 +85,20 @@ the GGUF. `tools/quant/almond_target.py` does that for a GGUF almond-quant makes
 Qwen4-35B-A3B (qwen4exp, n_embd 2048, `build-qwen4`, from `local/qwen4-local.json`) and Qwen3.8-Flash-Next (n_embd
 2560, `build-hip-fused`, from `local/qwen-local.json`). Other models get the GGUF only.
 
-- The Quantize tab says whether the engine runs the plan's types. Refused (the engine stops at load): experts gate/up
-  outside IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_0, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0,
-  NVFP4; experts down outside IQ4_NL, IQ4_XS, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, NVFP4 (Q4_K is not a
-  down type); the PLE table outside IQ4_NL, Q4_0, Q5_0, Q5_1, Q8_0, BF16. A warning: a dense matrix without a native
-  mat-vec kernel (Q2_K, Q3_K, IQ1_S, Q6_K, MXFP4). The lists are copied from the engine (`iq_kernels.cu`'s
-  `ALMOND_GU_FMTS` / `ALMOND_D_FMTS` / `ALMOND_MMVQ_FMTS`, `ngram.cpp`'s `kPleFormats`) and have to follow it.
-  The in-file MTP block is not checked: the pack leaves it out, MTP comes from the configuration's `--mtp`.
+- The Quantize tab (and the summary) says whether the Almond engine for the model runs the plan's types, for
+  every engine, not only the one prepare exists for. The lists are read from the engine sources when asked
+  (`tools/quant/engine_types.py`; `python tools/quant/engine_types.py` prints them): `src/qwen` its
+  `iq_kernels.cu` (`ALMOND_GU_FMTS` / `ALMOND_D_FMTS` within `is_iq()`, `ALMOND_MMVQ_FMTS`) and `ngram.cpp`'s
+  `kPleFormats`; `src/ds41` the shared `src/kernels` and its fork formats; `src/glm` `glm_fast.cu`'s
+  `moe_supported()`; Inkling's `ink_native.hip` `row_bytes()`; `src/qwen35`, Hy4's GGUF path, the image encoders
+  and the embedding model go through ggml, which has every type. On 2026-12-09 every model GGUF in `models/` that
+  runs today passed against them (`python tools/quant/engine_types.py check`; only the BF16 sources are refused, they
+  are not served). For `src/qwen` a dense matrix outside the MMVQ list is a warning (the engine skips it, it does not
+  refuse it), and the in-file MTP block is not checked (the pack leaves it out).
+- The type menus mark two different things. "impossible here": the type's block does not divide the rows (Qwen4's
+  PLE table has rows of 128 values, so no 256-value type; Inkling's experts down rows of 1152, likewise); llama-quantize
+  writes another type there, whatever the engine. "x <engine>: no kernel for it yet": possible, but that engine has no
+  kernel for it in that role (Qwen4's experts down Q4_K). docs/QUANT_ENGINES_PLAN.md is the plan for the second kind.
 - "then prepare for Almond" (ticked by default) runs after the GGUF: with refused types the GGUF is not made
   unless it is unticked. "Prepare for Almond" does it for the GGUF already at the output path.
 - It writes `<name>-pack/` beside the GGUF (`iq_pack.py --compat-bf16`, as `local/fetch.sh` does for Unsloth's

@@ -21,6 +21,7 @@ import threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import quant_core as qc  # noqa: E402
 import almond_target as at  # noqa: E402
+import engine_types as es  # noqa: E402
 
 from rich.text import Text  # noqa: E402
 from textual import work  # noqa: E402
@@ -531,12 +532,20 @@ class QuantApp(App):
         self.pick_type(kinds, spec, f"every quantized tensor of column {g} - layers {spec}", None)
 
     def pick_type(self, kinds, spec, title, current):
-        tgt = at.target(self.model)[0]
+        eng = es.engine_for(self.model)
+        # the row lengths of the tensors this pick covers: a type whose block does not divide them cannot be used
+        try:
+            layers = qc.parse_layers(spec, self.model.n_layers)
+        except ValueError:
+            layers = set()
+        rows = {int(t.shape[0]) for t in self.model.tensors
+                if t.quantizable and t.kind in kinds and (t.layer is None or t.layer in layers)}
         opts = []
         for ty in qc.TYPES + [qc.KEEP]:
-            no = {at.refusal(k, ty) for k in kinds} - {None} if tgt else set()
-            # a type the engine refuses here is dimmed, so the usable ones stand out
-            label = Text(f"{ty:<8}", style="dim" if no else f"bold {type_color(ty)}")
+            imp = at.impossible(ty, rows)
+            no = None if imp else (next((r for r in (at.refusal(eng, k, ty) for k in kinds) if r), None))
+            # unusable types are dimmed, so the usable ones stand out
+            label = Text(f"{ty:<8}", style="dim" if imp or no else f"bold {type_color(ty)}")
             if ty == qc.KEEP:
                 label.append(" the source's type")
             else:
@@ -546,8 +555,10 @@ class QuantApp(App):
                     pass
             if ty in qc.NEED_IMATRIX:
                 label.append("  imatrix", style="#ffb454")
-            if no:
-                label.append(f"  x Almond: {sorted(no)[0]}", style="#ff5370")
+            if imp:
+                label.append(f"  impossible here: {imp}", style="#8a93b8")
+            elif no:
+                label.append(f"  x {eng.title}: {no}", style="#ff5370")
             if ty == current:
                 label.append("  (now)", style="#c3e88d")
             opts.append((ty, label))
@@ -703,31 +714,35 @@ class QuantApp(App):
 
     # --- Almond's engine ---------------------------------------------------------------------------------------
     def show_almond(self, rows=None):
-        """Whether Almond's engine can run the GGUF this plan makes (almond_target)."""
+        """Whether the Almond engine for this model runs the GGUF this plan makes (engine_types, read from the
+        engine sources), and whether almond-quant can prepare it (almond_target, src/qwen only)."""
         w = self.query_one("#almond", Static)
-        tgt, why = at.target(self.model)
-        self.almond_ok = False
-        if tgt is None:
-            w.update(Text(f"Almond: {why}; the GGUF is made, not prepared", style="#8a93b8"))
-            return None
         if rows is None:
             rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
-        errors, warnings = at.check({t.name: ty for t, ty, _, _ in rows})
-        txt = Text(f"Almond ({tgt['name']}, {tgt['template']}): ", style="bold")
+        eng, errors, warnings = at.check(self.model, {t.name: ty for t, ty, _, _ in rows})
+        tgt, why = at.target(self.model)
+        self.almond_ok = eng is not None and not errors
+        if eng is None:
+            w.update(Text(f"Almond: no engine for {self.model.arch}; the GGUF is for llama.cpp", style="#8a93b8"))
+            return None
+        txt = Text(f"Almond ({eng.title}): ", style="bold")
         if errors:
             txt.append("the engine would refuse this plan\n", style="bold #ff5370")
             for e in errors:
                 txt.append(f"  {e}\n", style="#ff5370")
         else:
-            self.almond_ok = True
             txt.append("types the engine runs\n", style="#c3e88d")
         for wn in warnings:
             txt.append(f"  {wn}\n", style="#ffb454")
+        if eng.note:
+            txt.append(f"  {eng.note}\n", style="#8a93b8")
+        txt.append(f"  Prepare for Almond: {tgt['template'] if tgt else 'not for this engine yet (' + why + ')'}\n",
+                   style="#8a93b8")
         w.update(txt)
         if errors:
             return Text(f"Almond's engine would refuse this: {errors[0].split(':')[0]} (details in Quantize)",
                         style="bold #ff5370")
-        return Text(f"Almond's engine runs these types ({tgt['name']})", style="#c3e88d")
+        return Text(f"Almond's engine runs these types ({eng.title})", style="#c3e88d")
 
     def prepare(self, gguf):
         """iq_pack.py on the GGUF, then the configuration (almond_target.write_config)."""

@@ -9,13 +9,8 @@ Qwen4-35B-A3B (qwen4exp, n_embd 2048, build-qwen4) and Qwen3.8-Flash-Next (n_emb
 configuration is the existing one for that model (local/qwen4-local.json, local/qwen-local.json) with the paths
 changed; MTP and image encoder stay the ones that configuration names.
 
-The type lists are copied from the engine (2026-12-09); keep them in step:
-  experts gate/up  ALMOND_GU_FMTS, experts down ALMOND_D_FMTS  (src/qwen/kernels/cuda/iq_kernels.cu, with
-                   ALMOND_Q6K_EXPERTS, which src/qwen/CMakeLists.txt sets); generate.cpp refuses any other at load
-  PLE table        kPleFormats (src/qwen/kernels/ngram.cpp)
-  dense matrices   ALMOND_MMVQ_FMTS (native_mmvq_supported): native_dense.cpp skips a tensor of another type
-                   instead of serving it, so that is a warning, not a refusal (token_embd and output not checked:
-                   their own paths; Unsloth's UD-Q4_K_XL runs with output Q6_K)
+The type lists are not here: engine_types.py reads them from each engine's sources, for every engine (the
+checks below cover all of them; the prepare step only src/qwen).
 """
 import json
 import os
@@ -23,15 +18,8 @@ import re
 import shutil
 import sys
 
+import engine_types as E
 import quant_core as qc
-
-GGML = {2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
-        16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 29: "IQ1_M",
-        40: "NVFP4", 42: "Q2_0"}
-EXPERT_GU = {GGML[i] for i in (16, 17, 18, 21, 22, 23, 29, 42, 12, 13, 14, 6, 2, 3, 8, 40)}
-EXPERT_DOWN = {GGML[i] for i in (20, 23, 42, 7, 6, 2, 3, 8, 13, 14, 40)}
-PLE = {"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "Q4_0", "BF16"}
-DENSE = {GGML[i] for i in (16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 7, 6, 2, 3, 8, 40)} | {"F32", "F16", "BF16"}
 
 TARGETS = {  # n_embd -> what runs that shape
     2048: {"name": "Qwen4-35B-A3B", "template": "local/qwen4-local.json"},
@@ -57,35 +45,61 @@ def mtp_layers(names):
     return {int(n.split(".")[1]) for n in names if n.startswith("blk.") and ".nextn." in n}
 
 
-def check(types):
-    """types: {tensor name: result type}. Returns (errors, warnings): errors are what the engine refuses at load."""
+ROLE_NAME = {"gate_up": "experts gate/up", "down": "experts down", "ple": "PLE table", "dense": "matrix"}
+
+
+def check(model, types):
+    """types: {tensor name: result type}. Returns (engine or None, errors, warnings): errors are what that engine
+    refuses at load, read from its sources (engine_types)."""
+    eng = E.engine_for(model)
     errors, warnings = [], []
-    skip = mtp_layers(types)           # the in-file MTP block is left out of the pack (models/*-mtp serves MTP)
+    if eng is None:
+        return None, errors, warnings
+    # src/qwen's pack leaves the in-file MTP block out (models/*-mtp serves MTP)
+    skip = mtp_layers(types) if eng.key == "qwen" else set()
     bad = {}
     for name, ty in types.items():
-        m = re.match(r"blk\.(\d+)\.(.+)$", name)
+        m = re.match(r"blk\.(\d+)\.", name)
         if m and int(m.group(1)) in skip:
             continue
-        kind = m.group(2) if m else name
-        if kind in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_gate_up_exps.weight"):
-            if ty not in EXPERT_GU:
-                bad.setdefault(("experts gate/up", ty), []).append(name)
-        elif kind == "ffn_down_exps.weight":
-            if ty not in EXPERT_DOWN:
-                bad.setdefault(("experts down", ty), []).append(name)
-        elif name == "per_layer_token_embd.weight":
-            if ty not in PLE:
-                errors.append(f"PLE table {ty}: the engine reads {', '.join(sorted(PLE))}")
-        elif ty not in DENSE and name not in ("output.weight", "token_embd.weight"):
-            # token_embd and output have paths of their own (Unsloth's UD-Q4_K_XL runs with output Q6_K)
-            warnings.append(f"{name} {ty}: no native mat-vec kernel (the engine leaves it to the pack's path)")
-    for (what, ty), names in sorted(bad.items()):
-        ok = EXPERT_GU if "gate" in what else EXPERT_DOWN
-        errors.append(f"{what} {ty} in {len(names)} layer(s): the engine has GPU kernels for "
-                      f"{', '.join(sorted(ok))}")
+        role = E.role_of(name)
+        if eng.runs(role, ty) is not False:
+            continue
+        if role == "dense" and eng.key == "qwen":
+            # native_dense skips it rather than refusing; token_embd and output have paths of their own
+            if name not in ("output.weight", "token_embd.weight"):
+                warnings.append(f"{name} {ty}: no native mat-vec kernel (the engine leaves it to the pack's path)")
+            continue
+        bad.setdefault((role, ty), []).append(name)
+    for (role, ty), names in sorted(bad.items()):
+        errors.append(f"{ROLE_NAME[role]} {ty} in {len(names)} tensor(s): {eng.title} runs "
+                      f"{', '.join(sorted(eng.roles[role]))}")
     if len(warnings) > 4:
         warnings = warnings[:3] + [f"... and {len(warnings) - 3} more tensors without a native kernel"]
-    return errors, warnings
+    return eng, errors, warnings
+
+
+def refusal(eng, kind, ty):
+    """Why `eng` would refuse type `ty` for tensors of `kind`, or None. For the type menus."""
+    if eng is None or ty == qc.KEEP:
+        return None
+    role = E.role_of(kind)
+    if eng.runs(role, ty) is not False or (role == "dense" and eng.key == "qwen"):
+        return None
+    return "no kernel for it yet"
+
+
+def impossible(ty, row_lengths):
+    """Why `ty` cannot be used at all on rows of these lengths (its block does not divide them), or None: then
+    llama-quantize writes another type there, whatever the engine."""
+    if ty == qc.KEEP:
+        return None
+    try:
+        blk = qc.block(ty)
+    except KeyError:
+        return None
+    bad = sorted(n for n in row_lengths if n % blk)
+    return f"rows of {bad[0]} values, blocks of {blk}" if bad else None
 
 
 def names_for(gguf):
@@ -178,16 +192,3 @@ def write_config(tgt, gguf, pack_dir, add_router=True):
             notes.append(f"router.json not changed: {e}")
     return path, notes
 
-
-def refusal(kind, ty):
-    """Why the engine would refuse type `ty` for tensors of `kind` (no `blk.N.`), or None. For the type menus."""
-    kind = kind.removesuffix(".weight")
-    if ty in ("keep",):
-        return None
-    if kind in ("ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps") and ty not in EXPERT_GU:
-        return "no kernel for it here"
-    if kind == "ffn_down_exps" and ty not in EXPERT_DOWN:
-        return "no kernel for it here"
-    if kind == "per_layer_token_embd" and ty not in PLE:
-        return "the PLE reader does not take it"
-    return None

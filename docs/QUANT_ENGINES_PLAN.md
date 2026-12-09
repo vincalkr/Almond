@@ -14,13 +14,15 @@ the engine's own docs, and no step changes what an existing configuration runs (
 | --- | --- | --- | --- | --- |
 | `src/qwen` | Qwen4-35B-A3B, Qwen3.8-Flash-Next | grouped expert kernels, its own copy of `iq_kernels.cu` (7,064 lines) | experts gate/up 16, down 11 of llama-quantize's types (docs/QUANT.md); dense: the MMVQ list | yes (`almond_target.py`) |
 | `src/ds41` | DeepSeek-V4.1-Flash | the shared `src/kernels/cuda/iq_kernels.cu` (3,738 lines) + fork formats (`fork/fork_fmt.cuh`) | down also IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K, Q2_K, Q3_K, MXFP4 | no; its pack is GSQ-RCO's (`ds41_pack_meta.py`, geometry overlay) |
-| `src/glm` | GLM-5.3-Flash | its own copy of `iq_kernels.cu` | the i-quants (IQ1_S...IQ4_XS, Q2_0) and Q3_K only: no Q4_K/Q5_K/Q6_K, no Q4_0/Q5_0/Q8_0 | no; pack by `tools/glm/iq_pack.py` |
+| `src/glm` | GLM-5.3-Flash | its fast path's MoE kernels (`glm_fast.cu`, gate `moe_supported()`) | the i-quants (IQ1_S...IQ4_XS), Q2_K...Q6_K, Q8_0; not IQ4_NL, Q4_0/Q4_1/Q5_0/Q5_1, MXFP4, NVFP4 | no; pack by `tools/glm/iq_pack.py` |
 | `src/qwen35` | Qwen3.8-27B, SenseNova-Loop-9B (dense) | ggml graph on ggml-hip | every type ggml-hip has (all of llama-quantize's) | no; it reads the GGUF as it is |
 | `src/hy4` | Hy4-flash | ggml `mul_mat_id` on the GGUF path; today's configuration reads the EXL3 pack | ggml's on the GGUF path; the Engram table a short list (`hy4_engine.cpp` "Engram table: unsupported type") | no |
 | `src/inkling/native` | Inkling 2 Mini | its own HIP kernels, no ggml | F32, F16, BF16, Q8_0, NVFP4 (`ink_native.hip` `row_bytes`) | no |
 
-The finding that shapes the plan: the grouped expert kernels exist three times (`src/kernels`, `src/qwen`,
-`src/glm`), copied and then grown apart. The shared one already has most of what the other two lack.
+The finding that shapes the plan: the grouped expert kernels exist more than once (`src/kernels`, `src/qwen`, and
+GLM's own MoE kernels in `glm_fast.cu`), copied or written apart and grown apart. The shared one already has most of
+what `src/qwen` lacks. (A first reading took GLM's `iq_kernels.cu` `is_iq()` for its gate; the GSQ-RCO 3.5bit file
+it serves has Q2_K and Q4_K experts, which led to the real gate, `moe_supported()`.)
 
 ## A limit no kernel removes
 
@@ -40,6 +42,12 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
      (block) apart from "no kernel yet".
    - Done when: the menus are right for the six engines on the GGUFs in `models/`, checked against what each engine
      loads today.
+   - **Done 2026-12-09.** `tools/quant/engine_types.py` (lists parsed from the sources, `test_engine_types.py`),
+     `almond_target.check` / `refusal` / `impossible` for every engine, the menus' "impossible here" and "no kernel
+     for it yet". `python tools/quant/engine_types.py check`: every model GGUF in `models/` that runs today passes
+     (GSQ-RCO DeepSeek and GLM, Unsloth Flash-Next and Inkling, Qwen3.8-27B Q8_0 and IQ3_S, SenseNova, the MTP files,
+     the image encoders); refused only the Qwen4-35B BF16 source and its BF16 MTP, which are not served. Row
+     lengths found: Qwen4's PLE rows 128 (no 256-value type), Inkling's experts down 1152 (likewise). No GPU used.
 
 1. **`src/qwen35` (dense: Qwen3.8-27B, SenseNova).** ggml already takes every type, so this is the prepare step
    (a configuration from `local/qwen27-local.json` / `local/sensenova-local.json` with the new GGUF; MTP and DFlash
@@ -57,8 +65,8 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
    Done when: each type gives logits matching a reference (CPU path or llama.cpp) on Qwen4-35B, its KL against
    Q8_0 is written down, existing packs run byte-identically.
 
-3. **`src/glm` (GLM-5.3-Flash).** The same choice as step 2 for its copy; it lacks the K-quants and the legacy
-   quants. Prepare: `tools/glm/iq_pack.py` on the new GGUF and a configuration from `local/glm-local.json`.
+3. **`src/glm` (GLM-5.3-Flash).** Its MoE kernels lack IQ4_NL, the legacy quants (Q4_0, Q4_1, Q5_0, Q5_1),
+   MXFP4 and NVFP4; the K-quants and i-quants are there. Prepare: `tools/glm/iq_pack.py` on the new GGUF and a configuration from `local/glm-local.json`.
    Source: GLM's BF16 checkpoint is not in `models/` (to fetch; size to check before).
 
 4. **`src/hy4` (Hy4-flash).** Check that the GGUF path still loads a full GGUF (the configurations moved to the EXL3
