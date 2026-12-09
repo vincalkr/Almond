@@ -137,7 +137,7 @@ class QuantApp(App):
                 Binding("a", "add_rule", "Add rule"), Binding("delete", "del_rule", "Delete rule"),
                 Binding("ctrl+up", "move(-1)", "Rule up"), Binding("ctrl+down", "move(1)", "Rule down"),
                 Binding("g", "quantize", "Make the GGUF"), Binding("x", "stop", "Stop"),
-                Binding("ctrl+z", "undo", "Undo")]
+                Binding("ctrl+z", "undo", "Undo"), Binding("f", "fix_holes", "Fix imatrix gaps", show=False)]
 
     def __init__(self, src, recipe):
         super().__init__()
@@ -298,14 +298,15 @@ class QuantApp(App):
         self.call_from_thread(apply)
 
     def imatrix_holes(self, rows=None):
-        """Tensors the plan puts in a type that needs an imatrix, which the imatrix has no data for (the dry run's
-        list): the real run stops on the first."""
-        miss = set((self.dry or {}).get("no_imatrix") or [])
-        if not miss:
+        """Tensors the plan puts in a type that needs imatrix data the imatrix does not have (qc.imatrix_gaps: read
+        from the imatrix file itself; the real run stops on the first). Only with an imatrix set: without one the
+        "need an imatrix" message covers it."""
+        im = self.recipe.get("imatrix")
+        if not im or not os.path.exists(im) or not self.dry:
             return []
         if rows is None:
             rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
-        return [t.name for t, ty, _, _ in rows if t.name in miss and ty in qc.NEED_IMATRIX]
+        return qc.imatrix_gaps({t.name: ty for t, ty, _, _ in rows}, im, self.dry.get("no_imatrix") or ())
 
     # a base the model's engine runs on every expert tensor, nearest in quality to Q4_K first
     BASE_FALLBACK = ("IQ4_XS", "Q4_0", "Q5_K", "Q6_K", "Q8_0")
@@ -328,6 +329,30 @@ class QuantApp(App):
                 self.status(f"base Q4_K -> {ty}: {eng.title} has no Q4_K kernel for some experts "
                             "(change the base type to choose another)")
                 return
+
+    HOLE_TYPE = "Q2_K"     # the nearest type without the imatrix need (2.62 bpw)
+
+    def action_fix_holes(self):
+        """The tensors the imatrix has no data for, in a type that needs it: one rule per tensor kind giving them
+        HOLE_TYPE on exactly their layers (ctrl+z undoes)."""
+        holes = self.imatrix_holes()
+        if not holes:
+            self.status("no imatrix gaps to fix")
+            return
+        by = {t.name: t for t in self.model.tensors}
+        kinds = {}
+        for n in holes:
+            t = by[n]
+            kinds.setdefault(t.kind, set()).add(t.layer)
+        specs = {}       # one rule per set of layers: the kinds that share it go together
+        for kind, layers in sorted(kinds.items()):
+            specs.setdefault("all" if None in layers else ranges(sorted(layers)), []).append(kind)
+        self.snapshot()
+        for spec, ks in specs.items():
+            self.recipe["rules"].append({"kinds": ks, "layers": spec, "type": self.HOLE_TYPE})
+        self.update_plan(select=len(self.recipe["rules"]) - 1)
+        self.status(f"{len(holes)} tensor(s) without imatrix data -> {self.HOLE_TYPE} "
+                    f"({len(specs)} rule(s); ctrl+z undoes)")
 
     def show_imatrix(self, path, found):
         """The imatrix list; an empty imatrix field gets the one in the source's own models/<folder> (a download's
@@ -773,7 +798,8 @@ class QuantApp(App):
         if holes:
             txt.append(f"\n{len(holes)} tensor(s) in IQ1/IQ2 have no data in the imatrix ({holes[0]}"
                        + (f" and {len(holes) - 1} more" if len(holes) > 1 else "") + "): llama-quantize stops on them; "
-                       "give them a type without the imatrix need (marked ! in Layers)", style="bold #ff5370")
+                       "press f to give them Q2_K (no imatrix needed), or pick types (marked ! in Layers)",
+                       style="bold #ff5370")
         need = sorted({ty for _, ty, _, _ in rows if ty in qc.NEED_IMATRIX})
         if need and not self.recipe.get("imatrix"):
             txt.append(f"\n{', '.join(need)} need an imatrix: llama-quantize refuses them without one",
@@ -947,6 +973,8 @@ class QuantApp(App):
             msg = f"{what}: done" + (f", {qc.human(os.path.getsize(out))}" if out and os.path.exists(out) else "")
         else:
             msg = f"[red]{what}: failed ({rc}), see the log"
+            if out and os.path.exists(out):
+                os.remove(out)      # a failed run leaves a GGUF without its tensors
         self.call_from_thread(self.status, msg)
         self.call_from_thread(self.set_busy, False)
         if out is None and self.model:

@@ -60,11 +60,19 @@ edit, not measured recommendations.
 - imatrix: the field below "imatrix" lists the imatrix files under `models/` and `local/quant/` (`*imatrix*.gguf`,
   `*.imatrix`); when the field is empty and the source's own `models/<folder>` holds exactly one, it is filled with
   it (Unsloth's `imatrix_unsloth.gguf`, fetched with `./almond-fetch REPO -x imatrix`), never with another model's.
-  The dry run also reports the tensors the imatrix has no data for: put in IQ1_S/IQ1_M/IQ2_* they would stop
-  llama-quantize ("Missing importance matrix ... in a very low-bit quantization"), so the summary names them, the
-  Layers table marks their cells `!`, and Make the GGUF refuses until they get another type. 2026-12-09, Qwen4-35B
-  BF16 with Unsloth's imatrix and an IQ1_S base: 19 such tensors (the MTP block, layer 40, and `output_hc_down` /
-  `output_hc_up`; the imatrix was computed without them); Q8_0 for those cleared it.
+  Tensors the imatrix has no data for stop a real run when their type needs it: llama-quantize refuses IQ1_S,
+  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS without data ("Missing importance matrix ... in a very low-bit
+  quantization"), except on `token_embd` and `output`; ggml itself asserts the data for IQ1_S, IQ2_XXS and IQ2_XS on
+  every tensor, those two included (`ggml_quantize_requires_imatrix`, a crash, not a message). almond-quant reads
+  the imatrix's own tensor list (`qc.imatrix_gaps`), names those tensors in the summary, marks their cells `!` in
+  Layers and refuses Make the GGUF until they get another type; `f` gives them Q2_K (the nearest type without the
+  need, 2.62 bpw), one rule per set of layers (ctrl+z undoes). A run that fails leaves no partial GGUF behind.
+  2026-12-09, Qwen4-35B BF16 with Unsloth's imatrix and an IQ1_S base: 21 such tensors (the MTP block, layer 40,
+  `output_hc_down` / `output_hc_up`, `output`, `token_embd`); `f`, then Make the GGUF with "prepare for Almond"
+  unticked: 17.61 GiB on the CPU in about 6 minutes (532 tensors IQ1_S, 21 Q2_K, the PLE table IQ4_NL by
+  llama-quantize's own fallback). The first attempt, before `output` and `token_embd` were counted, crashed in
+  ggml on `output.weight`. Not run: Almond's `src/qwen` has no IQ1_S expert kernel, and the llama.cpp built here
+  (`build-inkling`) does not know Qwen4's pre-tokenizer.
 - Quantize: the output path, the imatrix from a calibration text (`llama-imatrix`, on the GPU), the GGUF (`g`).
   The recipe is saved beside the GGUF as `NAME.recipe.json`; an existing file is never overwritten; a stopped
   run removes its partial file.

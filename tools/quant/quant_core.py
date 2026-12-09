@@ -34,7 +34,52 @@ WORK = os.path.join(ROOT, "local", "quant", "work")
 # the types offered, lowest to highest bits; (name, needs an imatrix to be usable)
 TYPES = ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "IQ3_S", "Q3_K", "IQ4_NL", "IQ4_XS",
          "Q4_0", "Q4_1", "Q4_K", "MXFP4", "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "BF16", "F16", "F32"]
-NEED_IMATRIX = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"}
+# the types llama-quantize refuses without imatrix data (tensor_requires_imatrix in src/llama-quant.cpp; token_embd
+# and output are exempt there, and Q2_K only inside a Q2_K_S file, which almond-quant never asks for)
+NEED_IMATRIX = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"}
+# the types ggml itself cannot make without imatrix data (ggml_quantize_requires_imatrix: an assert), for every
+# tensor, token_embd and output included, which llama-quantize's own check lets through
+HARD_IMATRIX = {"IQ1_S", "IQ2_XXS", "IQ2_XS"}
+EXEMPT_IMATRIX = ("token_embd.weight", "output.weight")
+
+
+_imatrix_cache = {}
+
+
+def imatrix_names(path):
+    """The tensor names an imatrix file has data for, or None when it cannot be read (a legacy .dat)."""
+    try:
+        key = (os.path.abspath(path), os.path.getmtime(path))
+    except OSError:
+        return None
+    if key not in _imatrix_cache:
+        try:
+            r = GGUFReader(path)
+            _imatrix_cache[key] = {t.name.removesuffix(".in_sum2") for t in r.tensors if t.name.endswith(".in_sum2")}
+        except Exception:
+            _imatrix_cache[key] = None
+    return _imatrix_cache[key]
+
+
+def imatrix_gaps(types, imatrix, dry_list=()):
+    """Tensors (name -> type) llama-quantize or ggml would stop on for lack of imatrix data: a type in
+    NEED_IMATRIX the imatrix has no data for (token_embd and output only for the HARD_IMATRIX types, as
+    llama-quantize exempts them from its own check). Without a readable imatrix, the dry run's list."""
+    have = imatrix_names(imatrix) if imatrix else None
+    out = []
+    for name, ty in types.items():
+        if ty not in NEED_IMATRIX:
+            continue
+        exempt = name in EXEMPT_IMATRIX and ty not in HARD_IMATRIX
+        if exempt:
+            continue
+        if have is not None:
+            if name not in have:
+                out.append(name)
+        elif name in dry_list or (not imatrix and name not in EXEMPT_IMATRIX) or \
+                (name in EXEMPT_IMATRIX and ty in HARD_IMATRIX):
+            out.append(name)
+    return out
 KEEP = "keep"   # leave the tensor in the source's type
 
 
