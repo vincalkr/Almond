@@ -1,0 +1,6 @@
+#!/bin/sh
+# almond-fetch - download GGUF quantizations from Hugging Face into models/ (tools/fetch/hf_fetch.py); --help
+R=$(cd "$(dirname "$0")" && pwd) || exit 1
+PY=${ALMOND_PY:-$R/.venv/bin/python}
+[ -x "$PY" ] || PY=python3
+exec "$PY" "$R/tools/fetch/hf_fetch.py" "$@"
