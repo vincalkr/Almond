@@ -1462,6 +1462,15 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // GGML_CUDA_Q8_REUSE=1 (Almond, opt-in): the q8_1 copy of a single-column mat-vec input, kept for the other
+    // products of the same graph compute that read the same tensor (mmvq.cu).  Reset at each graph compute.
+    static constexpr int Q8_REUSE_SLOTS = 16;
+    static constexpr size_t Q8_REUSE_SLOT_BYTES = 128 * 1024;
+    char * q8_reuse_buf = nullptr;
+    const ggml_tensor * q8_reuse_key[Q8_REUSE_SLOTS] = {};
+    const void * q8_reuse_data[Q8_REUSE_SLOTS] = {};
+    int q8_reuse_n = 0;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)

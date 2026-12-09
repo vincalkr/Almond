@@ -4756,6 +4756,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->q8_reuse_n = 0;   // GGML_CUDA_Q8_REUSE: a kept q8_1 input lives for one graph compute
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

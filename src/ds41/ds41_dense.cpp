@@ -551,6 +551,27 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached) {
         }
     }
     if (!ok_alloc) { err = "graph allocation failed (out of VRAM: lower --prompt-batch)"; return false; }
+    // ALMOND_COPY_STATS=1 (diagnostic): once per graph, the copy nodes ggml-cuda runs as a device-to-device memcpy
+    // (CPY / CONT / DUP whose source and destination have the same type and are both contiguous), with their sizes
+    static const bool copy_stats = std::getenv("ALMOND_COPY_STATS") != nullptr;
+    if (copy_stats) {
+        static std::set<std::string> seen;
+        std::string key;
+        int nmc = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->op != GGML_OP_CPY && t->op != GGML_OP_CONT && t->op != GGML_OP_DUP) continue;
+            const ggml_tensor * s = t->src[0];
+            const ggml_tensor * d = t->op == GGML_OP_CPY ? t->src[1] : t;
+            if (!s || !d || s->type != d->type || !ggml_is_contiguous(s) || !ggml_is_contiguous(d)) continue;
+            ++nmc;
+            key += std::string(ggml_op_name(t->op)) + " " + ggml_type_name(s->type) + " [" + std::to_string(s->ne[0]) + "," +
+                   std::to_string(s->ne[1]) + "," + std::to_string(s->ne[2]) + "] src_op=" + ggml_op_name(s->op) +
+                   " '" + s->name + "' -> '" + d->name + "'; ";
+        }
+        key = std::to_string(ggml_graph_n_nodes(gf)) + " nodes, " + std::to_string(nmc) + " memcpy: " + key;
+        if (seen.insert(key).second) std::fprintf(stderr, "copy stats: %s\n", key.c_str());
+    }
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
     if (g_dprof_on && g_dprof_slot >= 0) { g_dprof[1] += tq1 - tq0; g_dprof[2] += dprof_now() - tq1; }
     return true;
@@ -868,13 +889,24 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
 
     // ---- shared expert (model.py Expert, clamped SwiGLU)
     const float lim = (float) G.swiglu_limit;
-    ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
-    ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
-    if (lim > 0) {
-        up = ggml_clamp(gc, up, -lim, lim);
-        gt = ggml_clamp(gc, gt, NEG_INF, lim);
+    // ALMOND_SHEXP_FUSE=1 (opt-in, the card, one token): gate, up and the clamped SwiGLU as GGML_GLU_OP_SWIGLU_CLAMP
+    // right after the two products, the node order ggml-cuda's mat-vec + GLU fusion matches - one kernel instead of
+    // two products, two clamps and the swiglu (min(gate, lim), clamp(up, +-lim), silu(gate) * up: the same steps)
+    static const bool shexp_fuse = std::getenv("ALMOND_SHEXP_FUSE") && std::getenv("ALMOND_SHEXP_FUSE")[0] == '1';
+    ggml_tensor * se = nullptr;
+    if (shexp_fuse && lim > 0 && n == 1 && !im.cpu) {
+        ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+        ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
+        se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt, up, lim));
+    } else {
+        ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
+        ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+        if (lim > 0) {
+            up = ggml_clamp(gc, up, -lim, lim);
+            gt = ggml_clamp(gc, gt, NEG_INF, lim);
+        }
+        se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
     }
-    ggml_tensor * se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
 
     // the results go to the persistent state: copied at the end, or (ALMOND_DENSE_ALIAS) computed in place there
     auto out_to = [&](ggml_tensor * t, ggml_tensor * dst) { outs.push_back(alias_into(t, dst) ? t : ggml_cpy(gc, t, dst)); };
@@ -1006,7 +1038,11 @@ static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int64
     ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, n, col0), b.cols2(im.routed, D, n, col0));
     ggml_tensor * x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, n, col0), b.cols2(im.post_f, HC, n, col0),
                                         b.cols3(im.comb_f, HC, HC, n, col0));
-    ggml_build_forward_expand(gf, ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, col0)));
+    // ALMOND_FINISH_ALIAS=1 (opt-in, with ALMOND_DENSE_ALIAS=1): hc_post writes straight into x_state's columns (it
+    // reads hap / post_f / comb_f / out, never x_state), one device copy a layer fewer; the same bits
+    static const bool fin_alias = std::getenv("ALMOND_FINISH_ALIAS") && std::getenv("ALMOND_FINISH_ALIAS")[0] == '1';
+    ggml_tensor * dst = b.cols3(im.x_state, D, HC, n, col0);
+    ggml_build_forward_expand(gf, fin_alias && alias_into(x, dst) ? x : ggml_cpy(gc, x, dst));
     return gf;
 }
 

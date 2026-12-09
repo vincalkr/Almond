@@ -61,6 +61,10 @@ stages the next layer's experts into), `ALMOND_VRAM_BG=1`, `ALMOND_PF_NO_DUMMY=1
 peer switches above, `ALMOND_SERVE_STEP_MAX=96` (up to 96 new prompt tokens run as decode passes, more as a batch),
 `ALMOND_SERVE_BATCH_KEEP=1024` (a batch of up to 1,024 new tokens keeps the VRAM cache, lending its tail: docs/SPEED_LEVERS.md, 2026-11-11),
 `ALMOND_SERVE_PASS_BATCH=1`, `ALMOND_SERVE_PASS_BIAS=0`.
+Since 2026-12-09 also `ALMOND_SHEXP_FUSE=1`, `ALMOND_FINISH_ALIAS=1` and `GGML_CUDA_Q8_REUSE=1` (the shared expert as
+one fused mat-vec, the finish graph writing x_state in place, one q8_1 quantization per shared input): the decode's
+dense call 25.37 -> 23.63 ms a token on Promessi Sposi, the same at 17K, the same tokens
+(docs/ds4/ATTN_FUSION_PLAN.md, steps 1-3).
 
 ## Speed (2026-10-26)
 
