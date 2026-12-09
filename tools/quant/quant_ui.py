@@ -338,7 +338,7 @@ class QuantApp(App):
             groups.setdefault((layer, sig) if self.expanded() else sig, []).append(layer)
         # transposed: one row per tensor kind (a column per kind ran off the right edge), one column per group
         letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        self.matrix_groups = {}
+        self.matrix_groups, self.matrix_what = {}, {}
         legend = []
         mt.add_column("family", key="family")
         mt.add_column("tensor", key="tensor")
@@ -356,17 +356,30 @@ class QuantApp(App):
                 g = letters[i % 26] + (str(i // 26) if i >= 26 else "")
                 mt.add_column(f"{g} {what} x{len(layers)}", key=g)
             self.matrix_groups[g] = (ranges(layers), sig)
+            self.matrix_what[g] = what
             legend.append((g, what, ranges(layers), qc.human(sum(bytes_of[x] for x in layers))))
         last = None
+        eng = es.engine_for(m)
+        refused = 0
         for j, k in enumerate(cols):
             fam = qc.kind_group(k)
             vals = []
             for g, (_, sig) in self.matrix_groups.items():
                 ty = sig[j]
-                vals.append(Text(ty, style=type_color(ty)) if ty else Text("·", style="#3a3f58"))
+                if not ty:
+                    vals.append(Text("·", style="#3a3f58"))
+                elif at.refusal(eng, k, ty) and not (eng.key == "qwen" and self.matrix_what[g] == "MTP"):
+                    # the engine would refuse it: the cell to change (src/qwen's pack leaves the MTP block out)
+                    vals.append(Text(f"x {ty}", style="bold #ffffff on #8b1e3f"))
+                    refused += 1
+                else:
+                    vals.append(Text(ty, style=type_color(ty)))
             mt.add_row(Text(fam if fam != last else "", style="bold #9d8cff"), nice_kind(k), *vals, key=k)
             last = fam
         note = Text()
+        if refused:
+            note.append(f"{refused} cell(s) marked x: {eng.title} has no kernel for that type there; click one "
+                        "to pick another.\n", style="bold #ff5370")
         glob = [(t, ty, b) for t, ty, b, _ in rows if t.layer is None and t.quantizable]
         if glob:
             note.append("Outside the layers: ", style="bold")
