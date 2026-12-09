@@ -33,7 +33,7 @@ WORK = os.path.join(ROOT, "local", "quant", "work")
 
 # the types offered, lowest to highest bits; (name, needs an imatrix to be usable)
 TYPES = ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "IQ3_S", "Q3_K", "IQ4_NL", "IQ4_XS",
-         "Q4_0", "Q4_K", "MXFP4", "Q5_0", "Q5_K", "Q6_K", "Q8_0", "BF16", "F16", "F32"]
+         "Q4_0", "Q4_1", "Q4_K", "MXFP4", "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "BF16", "F16", "F32"]
 NEED_IMATRIX = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"}
 KEEP = "keep"   # leave the tensor in the source's type
 

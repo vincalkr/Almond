@@ -185,9 +185,9 @@ def refusal(kind, ty):
     if ty in ("keep",):
         return None
     if kind in ("ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps") and ty not in EXPERT_GU:
-        return "no GPU expert kernel"
+        return "no kernel for it here"
     if kind == "ffn_down_exps" and ty not in EXPERT_DOWN:
-        return "no GPU expert kernel (down)"
+        return "no kernel for it here"
     if kind == "per_layer_token_embd" and ty not in PLE:
         return "the PLE reader does not take it"
     return None

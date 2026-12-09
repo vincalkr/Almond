@@ -79,7 +79,7 @@ class TypePick(ModalScreen):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     TypePick { align: center middle; }
-    TypePick > Vertical { width: 64; height: auto; max-height: 90%; border: round #9d8cff; background: #1a1c27;
+    TypePick > Vertical { width: 84; height: auto; max-height: 90%; border: round #9d8cff; background: #1a1c27;
                           padding: 0 1; }
     TypePick OptionList { height: auto; max-height: 30; }
     TypePick .hint { color: #8a93b8; }
@@ -534,7 +534,9 @@ class QuantApp(App):
         tgt = at.target(self.model)[0]
         opts = []
         for ty in qc.TYPES + [qc.KEEP]:
-            label = Text(f"{ty:<8}", style=f"bold {type_color(ty)}")
+            no = {at.refusal(k, ty) for k in kinds} - {None} if tgt else set()
+            # a type the engine refuses here is dimmed, so the usable ones stand out
+            label = Text(f"{ty:<8}", style="#5a6080" if no else f"bold {type_color(ty)}")
             if ty == qc.KEEP:
                 label.append(" the source's type")
             else:
@@ -543,10 +545,9 @@ class QuantApp(App):
                 except KeyError:
                     pass
             if ty in qc.NEED_IMATRIX:
-                label.append("  needs an imatrix", style="#ffb454")
-            no = {at.refusal(k, ty) for k in kinds} - {None} if tgt else set()
+                label.append("  imatrix", style="#ffb454")
             if no:
-                label.append(f"  Almond: {sorted(no)[0]}", style="#ff5370")
+                label.append(f"  x Almond: {sorted(no)[0]}", style="#ff5370")
             if ty == current:
                 label.append("  (now)", style="#c3e88d")
             opts.append((ty, label))
