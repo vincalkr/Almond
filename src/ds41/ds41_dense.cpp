@@ -661,8 +661,18 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     q = b.rope(q, pos, r);
 
     // ---- window K (= V): [ring | this pass's rows] -> each query's SWA rows; the ring keeps the last RAW
-    ggml_tensor * kv = b.rms_w(ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), im.BL(il, "attn_kv_a_norm.weight"));
-    kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
+    // ALMOND_NORM_ROPE=1: the reshape before the norm (the same rows), so rms_norm -> mul -> rope sit next to each other
+    // and ggml-cuda runs them as one kernel (with GGML_CUDA_ROPE_OFFS_FUSE=1, tools/v41/ggml/rope-offs-fuse.patch)
+    static const bool norm_rope = std::getenv("ALMOND_NORM_ROPE") && std::getenv("ALMOND_NORM_ROPE")[0] == '1';
+    if (norm_rope) ggml_build_forward_expand(gf, pos);   // the position view before the chains, not between their nodes
+    ggml_tensor * kv = nullptr;
+    if (norm_rope) {
+        kv = b.rope(b.rms_w(ggml_reshape_3d(gc, ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), DH, 1, n),
+                            im.BL(il, "attn_kv_a_norm.weight")), pos, r);
+    } else {
+        kv = b.rms_w(ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), im.BL(il, "attn_kv_a_norm.weight"));
+        kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
+    }
     ggml_tensor * kv2 = ggml_reshape_2d(gc, kv, DH, n);
     if (im.cfg.act_quant) kv2 = fake_quant(gc, cont_if(gc, kv2), Ds41Quant::FP8_POW2_32);   // model.py _window_kv
     ggml_tensor * wsrc = ggml_concat(gc, L.raw->type == GGML_TYPE_F32 ? L.raw : ggml_cast(gc, L.raw, GGML_TYPE_F32), kv2, 1);     // [DH, RAW + n]
@@ -706,8 +716,16 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
             ggml_tensor * cpos = b.v1(im.i_cpos[r], n, (size_t) col0 * 4);
             ggml_tensor * cslot = b.v1(im.i_cslot[r], n, (size_t) col0 * 4);
             // indexer keys from the UNROTATED latent (model.py Indexer.forward, owns_k)
-            ggml_tensor * ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
-            ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, n), cpos, r), im.ID, n);
+            ggml_tensor * ik = nullptr;
+            if (norm_rope) {
+                ggml_build_forward_expand(gf, cpos);
+                ik = b.rope(b.rms_w(ggml_reshape_3d(gc, ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.ID, 1, n),
+                                    im.BL(il, "indexer.k_norm.weight")), cpos, r);
+                ik = ggml_reshape_2d(gc, ik, im.ID, n);
+            } else {
+                ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
+                ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, n), cpos, r), im.ID, n);
+            }
             if (im.cfg.act_quant) ik = fake_quant(gc, cont_if(gc, ik), Ds41Quant::FP4_POW2_32);
             idxk_w = ggml_set_rows(gc, L.idxk, ik, cslot);
             outs.push_back(idxk_w);

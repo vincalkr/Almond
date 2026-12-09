@@ -146,6 +146,21 @@ disturbed round). The tok/s spread (one slow round in each prompt) is larger tha
 (17K) and 5 or 7 (Promessi Sposi) in both arms, the counts the reference streams give: the same tokens. Put in
 `local/ds41-local*.json`.
 
+### Step 5: rms_norm + mul + rope as one kernel (part of fusion 3, 2026-12-09, opt-in, off: no gain)
+
+ggml-cuda already fuses rms_norm -> mul -> rope (`rms_norm_mul_rope_f32`, the same sum and the same formulas as the
+separate kernels) but refused a rope with `ggml_rope_set_offset`, and the engine put a reshape between the mul and the
+rope. `GGML_CUDA_ROPE_OFFS_FUSE=1` (`tools/v41/ggml/rope-offs-fuse.patch`: the fused kernel takes the offset, NORMAL
+mode, angles from the relative index as `rope_norm`) and `ALMOND_NORM_ROPE=1` (build_attn: the reshape before the
+norm, the position views expanded first) fuse the window key (every layer) and the indexer key (kv sources).
+`test_ds41_normrope --cuda`: the same output hash with and without the fusion on 8 cases (rows 512 / 128, with and
+without YaRN, 1 and 5 tokens); rocprofv3 shows `rms_norm_mul_rope_f32` in place of `rms_norm_f32` + `rope_norm`.
+
+Against the configuration (steps 1-4 on), `ab-dense-levers.sh`, 3 rounds, power-tune on (`local/sweep-nr-1209/`):
+dense call Promessi Sposi 17.09 / 17.03 / 17.02 against 17.00 / 17.06 / 17.05 ms a token, 17K 20.05 / 20.14 / 20.25
+against 20.98 / 20.98 / 19.99; tok/s within the spread; argmax differences as the reference. No gain (~60 kernels a
+token of ~2 us each, inside the noise): kept off, not in the configurations.
+
 ## The fusions (each an opt-in ggml op, decode n = 1, HIP only)
 
 Each is a patch in `tools/v41/ggml/` (as `dsv41-hc-head.patch`), applied to the vendored ggml, switched by an

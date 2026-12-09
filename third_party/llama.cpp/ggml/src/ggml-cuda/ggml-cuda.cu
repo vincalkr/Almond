@@ -2950,10 +2950,14 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // ggml_rope_set_offset is not yet supported in the fused kernel
+    // ggml_rope_set_offset: Almond's GGML_CUDA_ROPE_OFFS_FUSE=1 (tools/v41/ggml/rope-offs-fuse.patch) lets the fused
+    // kernel take it, NORMAL mode only, the rotated span inside the row; off, the stock rule (no offset)
     const int n_offs = ((const int32_t *) rope->op_params)[15];
     if (n_offs != 0) {
-        return false;
+        static const bool offs_fuse = getenv("GGML_CUDA_ROPE_OFFS_FUSE") && getenv("GGML_CUDA_ROPE_OFFS_FUSE")[0] == '1';
+        if (!offs_fuse || mode != GGML_ROPE_TYPE_NORMAL || n_offs % 2 != 0 || n_offs + n_dims > rope->ne[0]) {
+            return false;
+        }
     }
 
     return true;
