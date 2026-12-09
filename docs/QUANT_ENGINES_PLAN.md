@@ -69,6 +69,12 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
    Flash-Next: the 32-value types only (above).
    Done when: each type gives logits matching a reference (CPU path or llama.cpp) on Qwen4-35B, its KL against
    Q8_0 is written down, existing packs run byte-identically.
+   - **2026-12-09, BF16 and F16 experts (code, no card used).** `Fmt<30>` / `Fmt<1>` in `src/qwen`'s
+     `iq_kernels.cu`: a 32-value block without scale, read as Q8_0's against the same q8_1 activation (so the result
+     is the float weights against an int8 input, as every other expert type); the generic per-row kernels
+     (`native_gu_kernel` / `native_down_kernel`, no split or AMD layout), `dq_bf16` / `dq_f16` for the prompt path's
+     FP16 GEMM, the CPU rows through ggml-cpu's dot. The pack of the Qwen4-35B BF16 source is made (`gu 30 / d 30`,
+     64.4 GB of experts). Open: served on a card, logits against the CPU path, speed (the experts mostly in RAM).
 
 3. **`src/glm` (GLM-5.3-Flash).** Its MoE kernels lack IQ4_NL, the legacy quants (Q4_0, Q4_1, Q5_0, Q5_1),
    MXFP4 and NVFP4; the K-quants and i-quants are there. Prepare: `tools/glm/iq_pack.py` on the new GGUF and a configuration from `local/glm-local.json`.
