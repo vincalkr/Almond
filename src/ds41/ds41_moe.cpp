@@ -3787,6 +3787,16 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         }
     }
 
+    // ALMOND_DEC_ROUTE_LOG=<file> (diagnostic, off): every decode call's routed experts and where each was served
+    // from at routing time: "layer expert where", where 0 card 0, 1 card 1 (peer), 2 RAM arena, 3 file
+    if (static FILE* drl = std::getenv("ALMOND_DEC_ROUTE_LOG") ? std::fopen(std::getenv("ALMOND_DEC_ROUTE_LOG"), "a") : nullptr; drl) {
+        for (int64_t k = 0; k < K; ++k) {
+            const int32_t e = ids6[k];
+            const int w = slot_i[k] >= 0 ? 0 : (gp.peer && gp.peer->built && gp.peer->ptr(layer, e)) ? 1 : gp.arena.ptr(layer, e) ? 2 : 3;
+            std::fprintf(drl, "%lld %d %d\n", (long long) layer, e, w);
+        }
+    }
+
     mark(7);
     if (prof) ++g_prof_n;
     st.hits = nh;

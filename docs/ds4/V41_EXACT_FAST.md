@@ -68,6 +68,30 @@ dense call 25.37 -> 23.63 ms a token on Promessi Sposi, the same at 17K, the sam
 assembled in one kernel): dense call 18.72 -> 17.06 ms a token on Promessi Sposi, 21.93 -> 20.68 at 17K (medians of
 3), the same tokens (ATTN_FUSION_PLAN.md, step 4).
 
+## Card 0's promotion window (2026-12-09)
+
+`ALMOND_DEC_ROUTE_LOG=<file>` (diagnostic, ds41_moe.cpp): every decode call's routed experts and where each was
+served from. Forced runs, the configuration (`local/sweep-route-1209/`): at 17K card 0 serves 56.5%, card 1 14.0%,
+RAM 26.3%, the file 3.2%; Promessi Sposi 77.2 / 8.0 / 12.8 / 1.9%. The VRAM share rises through the decode (17K by
+quarters 56 -> 72 -> 73 -> 81%, Promessi Sposi 77 -> 86 -> 89 -> 90%): the cache adapts, slowly. Of the rows served
+from RAM or the file, 53% (17K) / 45% are an expert's first miss and 35% / 32% its second: `ALMOND_VRAM_BG=1` promoted
+only an expert that missed again within 4 calls of its layer (`ALMOND_VRAM_BG_WIN`, default 4). The decode's own
+working set fits: its 4,861 most used experts would serve 97.6% / 98.6% of the rows.
+
+`ab-dense-levers.sh`, power-tune on, ms a token from `ALMOND_DEC_PROF` (begin + attention + tier + finish), medians;
+3 rounds (`local/sweep-vbg-1209/`) and the first round or two of a 5-round run stopped early (`local/sweep-vbg5-1209/`):
+
+| | 17K total | 17K tier | Promessi Sposi total | Promessi Sposi tier |
+| --- | ---: | ---: | ---: | ---: |
+| the configuration (`ALMOND_VRAM_BG=1`, window 4), 5 runs | 52.4 | 27.6 | 37.7 | 15.4 |
+| `ALMOND_VRAM_BG=2`, window 16, 4 runs | 51.0 | 24.7 | 40.8 | 13.7 |
+| `ALMOND_VRAM_BG_WIN=64`, 4 runs | 49.6 | 24.1 | 35.9 | 13.5 |
+
+The tier per run: the configuration 26.3-27.6 at 17K (and 33.5, 45.5 disturbed), 14.7-15.5 on Promessi Sposi (18.8);
+window 64 23.8-24.3 (31.9), 13.1-13.5 (15.2). Two promotions a call lowered the tier as much but two of its Promessi
+Sposi runs had a slow attention or begin step. Argmax differences as the reference in every run: the same tokens.
+`ALMOND_VRAM_BG_WIN=64` is in `local/ds41-local*.json`: -2.8 ms a token at 17K (-5%), -1.8 on Promessi Sposi (-5%).
+
 ## Speed (2026-10-26)
 
 One-shot, the configuration's flags, power-tune on (`local/power-tune.sh`: NVMe APST and CPU C3 off, `performance`
