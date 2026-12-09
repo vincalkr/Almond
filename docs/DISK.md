@@ -51,3 +51,19 @@ skew the number. `rewrite` refuses a file some process has open (stop that model
 back to the same offset with the same bytes, reads it back and stops at the first difference; the file keeps its
 path, inode and contents, only its modification time changes. It needs no free space, but on a nearly full disk it
 is slow (above).
+
+## DeepSeek after the rewrite (2026-12-09)
+
+`sudo fstrim` of the data partition (426 GiB; it was not in /etc/fstab, so `fstrim.timer` skipped it - it is now)
+brought the Engram tables from ~1.2 to 5-6.7 GB/s but left the pack shards at 2-3.3 GB/s. Then, with
+`rewrite --yes`: the four shards (58-78 s each) and the two Engram tables (538 and 713 s; the drive's write speed
+fell after its fast cache filled), every block read back equal; after, 12 regions a file: 11.2-13.65 GB/s, no zone
+below 11. The decode (the configuration's flags, forced, 3 rounds, `local/sweep-rewrite2-1209/`):
+
+| | before | after |
+| --- | --- | --- |
+| Promessi Sposi, 300 tokens | 12.0 / 12.1 tok/s, file wait 7.1-7.2 s | 25.2 / 25.7 / 25.8 tok/s, 0.26-0.28 s |
+| 17K context, 128 tokens | 14.4-17.7 tok/s, file wait 1.3-1.5 s | 20.3 / 20.4 tok/s (a cold first round 14.3), 0.26-0.30 s |
+
+Why the short prompt gained more is not measured. SMART (2026-12-09):
+no media errors, spare 100%, 5% used, 1.02 PB read in 4,367 hours - mostly the same model files.

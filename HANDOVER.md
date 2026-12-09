@@ -32,9 +32,12 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
 
 ## Open
 
-- **DeepSeek's slow file reads during decode.** Ruled out: the code (October's engine measures the same), the trim,
-  `iommu=pt`, kernel 7.3 and ROCm 10.2 (docs/SPEED_LEVERS.md, item 1). Left: the NVMe's DMA waits on the RAM the CPU
-  experts and the cards stream; the RAM's speed (EXPO) is the next thing to check.
+- **DeepSeek's slow file reads during decode: solved 2026-12-09.** The SSD reads weeks-old files slowly (docs/DISK.md);
+  the four pack shards (2-3 GB/s, zones at 0.3-0.7) and the two Engram tables (~1.2 GB/s, read through the page cache
+  every token) rewritten in place with `tools/disk/model_read_check.py rewrite`: 12-13.5 GB/s. The configuration's
+  forced runs, 3 rounds: Promessi Sposi 12.0 -> 25.2-25.8 tok/s (the file wait 7.1 -> 0.27 s), 17K 20.3-20.4 tok/s
+  (file 1.3-1.5 -> 0.26 s), above October's best (`local/sweep-rewrite2-1209/`). Re-check the files every few weeks
+  (`model_read_check.py check`); the data partition is in /etc/fstab since 2026-12-09, so `fstrim.timer` trims it.
 - **hipFile** (NVMe straight into VRAM) needs AMD's `amdgpu-dkms`, which did not build on kernel 7.3 (2026-11-28);
   the in-tree amdgpu lacks it (docs/SPEED_LEVERS.md).
 - **Card 1's link.** Card 1 sits behind the chipset at ~3.3 GB/s: the Strata fork's BAR1 peer-to-peer probe failed
