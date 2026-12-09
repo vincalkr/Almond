@@ -55,6 +55,11 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
    types. Cheapest step; shows the end-to-end path on a second engine.
    Done when: a recipe GGUF of Qwen3.8-27B in two or three unusual types (IQ2_S, Q3_K, Q5_1) is served, with KL
    against Q8_0 written down.
+   - **2026-12-09, the tools part done (no card used).** `almond_target.TARGETS` now per engine; Qwen3.8-27B
+     prepared without a pack (template by size: one card up to 18 GiB, two above), router key `qwen27`. Checked:
+     27B Q8_0 -> IQ4_XS on the CPU (138 s, 13.53 GiB, MTP kept), configuration written, `--describe` reads it.
+     SenseNova dropped from this step: llama-quantize does not know `sensenova_loop`, so almond-quant cannot make
+     its GGUF. Open: serving it (a card), the unusual types, KL.
 
 2. **`src/qwen` (Qwen4, Flash-Next): catch up with the shared kernels.** Decide by measurement between bringing
    the missing `Fmt<>`/`Split<>` entries and fork formats over into `src/qwen`'s copy, and making `src/qwen` use

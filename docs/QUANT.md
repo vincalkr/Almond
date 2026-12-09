@@ -83,7 +83,12 @@ Almond's engine does not run a GGUF as it is: `src/qwen` reads a pack made from 
 each expert is, the float tensors in the form its kernels read, the tokenizer) and serves the quantized tensors from
 the GGUF. `tools/quant/almond_target.py` does that for a GGUF almond-quant makes, for the shapes `src/qwen` runs:
 Qwen4-35B-A3B (qwen4exp, n_embd 2048, `build-qwen4`, from `local/qwen4-local.json`) and Qwen3.8-Flash-Next (n_embd
-2560, `build-hip-fused`, from `local/qwen-local.json`). Other models get the GGUF only.
+2560, `build-hip-fused`, from `local/qwen-local.json`). `src/qwen35` reads the GGUF as it is, so for Qwen3.8-27B
+(qwen35, n_embd 5120, 65 layers) the step is the configuration alone: from `local/qwen27-local.json` (one card) for
+a GGUF up to 18 GiB, `local/qwen27-q8-local.json` (two cards, `--tp`) above; its in-file MTP block comes along
+when the source has it, the tokenizer is the template's, the router entry `{"model": "qwen27", ...}`.
+SenseNova-Loop-9B is not prepared: llama-quantize does not know `sensenova_loop`. Other models get the GGUF only
+(docs/QUANT_ENGINES_PLAN.md).
 
 - The Quantize tab (and the summary) says whether the Almond engine for the model runs the plan's types, for
   every engine, not only the one prepare exists for. The lists are read from the engine sources when asked
@@ -130,3 +135,9 @@ measurement). Quality of a recipe: `./almond-bench` (KL divergence and the suite
 `mtp-Qwen4-35B-A3B-BF16.gguf` 3,578.77 -> 1,903.40 MiB (8.51 bpw, the size of Unsloth's own Q8_0 MTP, 1.87 GiB),
 `mmproj-F32.gguf` (arch `clip`) 1,703.53 -> 585.72 MiB (83 tensors Q8_0, the norms and 27 F16 tensors kept). Both
 written without error; neither loaded by an engine yet.
+
+2026-12-09, Qwen3.8-27B Q8_0 (27.04 GiB) with an IQ4_XS base, on the CPU only (no card used): the check passes
+(`src/qwen35`, ggml); llama-quantize 138 s, 13.53 GiB, the MTP block kept; the configuration from
+`local/qwen27-local.json` (13.53 GiB is under 18); `./almond serve --model qwen27 --config ... --describe` reads it
+without loading the model (196608 context, the reasoning levels). Not served yet: that needs a card. (Requantizing
+from Q8_0 is the test's shortcut; a real recipe starts from BF16.)

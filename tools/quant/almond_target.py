@@ -4,10 +4,11 @@ The engine does not run a GGUF as it is: `src/qwen` reads a pack made from it (t
 offsets, the float tensors in the form its kernels read, the tokenizer) and serves the quantized tensors natively from
 the GGUF. So a new GGUF needs (1) types the engine's kernels have, (2) its own pack, (3) a configuration.
 
-Only the architectures `src/qwen` runs are prepared, chosen by the GGUF's shape (one engine build per shape):
-Qwen4-35B-A3B (qwen4exp, n_embd 2048, build-qwen4) and Qwen3.8-Flash-Next (n_embd 2560, build-hip-fused). The
-configuration is the existing one for that model (local/qwen4-local.json, local/qwen-local.json) with the paths
-changed; MTP and image encoder stay the ones that configuration names.
+Prepared (TARGETS, chosen by the GGUF's architecture and shape): on src/qwen Qwen4-35B-A3B (qwen4exp, n_embd 2048,
+build-qwen4) and Qwen3.8-Flash-Next (n_embd 2560), which need a pack; on src/qwen35 Qwen3.8-27B,
+which reads the GGUF as it is, so their step is the configuration alone. The configuration is the existing one for
+that model with the paths changed; MTP, drafter and image encoder stay the ones that configuration names (the
+in-file MTP block of a qwen35 GGUF comes along when the source had it).
 
 The type lists are not here: engine_types.py reads them from each engine's sources, for every engine (the
 checks below cover all of them; the prepare step only src/qwen).
@@ -21,24 +22,41 @@ import sys
 import engine_types as E
 import quant_core as qc
 
-TARGETS = {  # n_embd -> what runs that shape
-    2048: {"name": "Qwen4-35B-A3B", "template": "local/qwen4-local.json"},
-    2560: {"name": "Qwen3.8-Flash-Next", "template": "local/qwen-local.json"},
-}
+# What "Prepare for Almond" can make a configuration for: the model's shape picks the target, the target's
+# template is the configuration the new one is copied from. "templates": (largest GGUF in GiB, template), the first
+# that holds the file (a 27B one card up to 18 GiB, two cards above: the KV cache needs the rest of the 24 GB).
+# "pack": src/qwen reads a pack made from the GGUF; src/qwen35 reads the GGUF as it is. "router": the model key the
+# router entry takes (local/router.json). The shapes are those of the files the templates run (2026-12-09).
+# SenseNova-Loop-9B (src/qwen35 too) is not here: llama-quantize does not know sensenova_loop, so almond-quant
+# cannot make its GGUF.
+TARGETS = [
+    {"name": "Qwen4-35B-A3B", "arch": {"qwen4exp"}, "n_embd": 2048, "pack": True, "router": "qwen",
+     "templates": [(None, "local/qwen4-local.json")]},
+    {"name": "Qwen3.8-Flash-Next", "arch": {"qwen4exp"}, "n_embd": 2560, "pack": True, "router": "qwen",
+     "templates": [(None, "local/qwen-local.json")]},
+    {"name": "Qwen3.8-27B", "arch": {"qwen35"}, "n_embd": 5120, "n_layer": 65, "pack": False, "router": "qwen27",
+     "templates": [(18, "local/qwen27-local.json"), (None, "local/qwen27-q8-local.json")]},
+]
 PACK = os.path.join(qc.ROOT, "tools", "qwen", "iq_pack.py")
 
 
-def target(model):
-    """The engine target for this model, or None (with the reason) when Almond's engine does not run it."""
-    if model.arch != "qwen4exp":
-        return None, f"{model.arch}: Almond's pack is for src/qwen (qwen4exp) models only"
-    n = model.meta.get("qwen4exp.embedding_length")
-    t = TARGETS.get(n)
-    if t is None:
-        return None, f"qwen4exp with n_embd {n}: no engine build for this shape"
-    if not os.path.exists(os.path.join(qc.ROOT, t["template"])):
-        return None, f"{t['template']} is missing (the {t['name']} configuration the new one is made from)"
-    return t, None
+def target(model, size=None):
+    """(target, None) for a model "Prepare for Almond" handles, its template chosen for a GGUF of `size` bytes (the
+    first template when unknown); (None, reason) otherwise."""
+    meta = lambda k: model.meta.get(f"{model.arch}.{k}")  # noqa: E731
+    for t in TARGETS:
+        if model.arch in t["arch"] and meta("embedding_length") == t["n_embd"] and \
+                t.get("n_layer", meta("block_count")) == meta("block_count"):
+            break
+    else:
+        if any(model.arch in t["arch"] for t in TARGETS):
+            return None, (f"{model.arch} with n_embd {meta('embedding_length')}, {meta('block_count')} layers: "
+                          "no configuration for this shape")
+        return None, f"{model.arch}: no prepare step for this engine yet (docs/QUANT_ENGINES_PLAN.md)"
+    tpl = next(tp for lim, tp in t["templates"] if lim is None or size is None or size <= lim * 2**30)
+    if not os.path.exists(os.path.join(qc.ROOT, tpl)):
+        return None, f"{tpl} is missing (the {t['name']} configuration the new one is made from)"
+    return dict(t, template=tpl), None
 
 
 def mtp_layers(names):
@@ -111,6 +129,7 @@ def names_for(gguf):
 
 
 def pack_cmd(gguf, pack_dir):
+    """src/qwen only (TARGETS "pack")."""
     return [sys.executable, "-u", PACK, "--gguf", gguf, "--out", pack_dir, "--compat-bf16"]
 
 
@@ -138,7 +157,7 @@ def write_config(tgt, gguf, pack_dir, add_router=True):
             continue
         if a == "--pack":
             v = rel(pack_dir)
-        elif a == "--native":
+        elif a == "-m" or a == "--native":
             v = rel(gguf)
         elif a in ("--expert-profile", "--expert-profile-save"):
             new = os.path.join("local", slug + "-expert-profile.bin")
@@ -162,7 +181,8 @@ def write_config(tgt, gguf, pack_dir, add_router=True):
         out += [a, v]
         i += 2
     c["args"] = out
-    c["tokenizer"] = rel(os.path.join(pack_dir, "tokenizer"))
+    if pack_dir:   # src/qwen's tokenizer comes with the pack; src/qwen35's stays the template's (same model)
+        c["tokenizer"] = rel(os.path.join(pack_dir, "tokenizer"))
     c["model_name"] = slug
     c["log"] = f"local/serve-{slug}-engine.log"
     if "conversation_dir" in c:
@@ -179,7 +199,7 @@ def write_config(tgt, gguf, pack_dir, add_router=True):
         try:
             with open(rp) as f:
                 r = json.load(f)
-            entry = {"model": "qwen", "config": rel(path)}
+            entry = {"model": tgt["router"], "config": rel(path)}
             if entry not in r["models"]:
                 r["models"].append(entry)
                 # the file's own layout: one entry per line

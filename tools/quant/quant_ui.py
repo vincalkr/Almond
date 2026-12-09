@@ -720,7 +720,7 @@ class QuantApp(App):
         if rows is None:
             rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
         eng, errors, warnings = at.check(self.model, {t.name: ty for t, ty, _, _ in rows})
-        tgt, why = at.target(self.model)
+        tgt, why = at.target(self.model, self.dry["bytes"] if self.dry else None)
         self.almond_ok = eng is not None and not errors
         if eng is None:
             w.update(Text(f"Almond: no engine for {self.model.arch}; the GGUF is for llama.cpp", style="#8a93b8"))
@@ -748,7 +748,11 @@ class QuantApp(App):
         """iq_pack.py on the GGUF, then the configuration (almond_target.write_config)."""
         if self.busy:
             return
-        tgt, why = at.target(qc.Model(gguf)) if os.path.exists(gguf) else (None, f"{gguf} does not exist")
+        if os.path.exists(gguf):
+            m = qc.Model(gguf)
+            tgt, why = at.target(m, m.src_bytes())      # the template that holds a file of this size
+        else:
+            tgt, why = None, f"{gguf} does not exist"
         if tgt is None:
             self.status(f"[red]prepare: {why}")
             return
@@ -757,6 +761,9 @@ class QuantApp(App):
             self.status(f"[red]{at.rel(nm['config'])} exists: nothing is overwritten")
             return
         self.query_one(TabbedContent).active = "t-q"
+        if not tgt["pack"]:      # src/qwen35 reads the GGUF as it is: the configuration is all
+            self.finish_prepare(tgt, gguf, None)
+            return
         self.run_tool(at.pack_cmd(gguf, nm["pack"]), f"pack -> {at.rel(nm['pack'])}", None,
                       then=lambda: self.finish_prepare(tgt, gguf, nm["pack"]))
 
@@ -769,7 +776,7 @@ class QuantApp(App):
         slug = at.names_for(gguf)["slug"]
         for n in notes:
             self.log_line(n)
-        self.log_line(f"configuration {at.rel(path)}: ./almond serve --model qwen --config {at.rel(path)}")
+        self.log_line(f"configuration {at.rel(path)}: ./almond serve --model {tgt['router']} --config {at.rel(path)}")
         self.status(f"ready: {at.rel(path)} (./almond -m {slug} through the router)")
 
     # --- running llama.cpp ---------------------------------------------------------------------------------------
