@@ -142,6 +142,7 @@ class QuantApp(App):
     def __init__(self, src, recipe):
         super().__init__()
         self.src0, self.recipe = src, recipe or qc.new_recipe()
+        self.recipe_given = recipe is not None   # a recipe from --recipe is the user's: never changed on load
         self.history = []       # the recipe before each change of its rules (ctrl+z)
         self.model = None
         self.plan, self.dry, self.dry_err = [], None, None
@@ -292,6 +293,7 @@ class QuantApp(App):
                 base = os.path.basename(path).split("-0000")[0].removesuffix(".gguf")
                 out.value = os.path.join(os.path.dirname(path), f"{base}-{self.recipe.get('name') or 'custom'}.gguf")
             self.build_matrix_columns()
+            self.fit_default_base()
             self.update_plan()
         self.call_from_thread(apply)
 
@@ -304,6 +306,28 @@ class QuantApp(App):
         if rows is None:
             rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
         return [t.name for t, ty, _, _ in rows if t.name in miss and ty in qc.NEED_IMATRIX]
+
+    # a base the model's engine runs on every expert tensor, nearest in quality to Q4_K first
+    BASE_FALLBACK = ("IQ4_XS", "Q4_0", "Q5_K", "Q6_K", "Q8_0")
+
+    def fit_default_base(self):
+        """The untouched default recipe (base Q4_K, no rules) on a model whose engine has no Q4_K kernel for some
+        expert role would open with refusals: take the first fallback base the engine runs there, and say so.
+        A recipe the user gave, opened or edited is left alone."""
+        r = self.recipe
+        if self.recipe_given or r.get("rules") or self.history or r.get("base") != "Q4_K":
+            return
+        eng = es.engine_for(self.model)
+        roles = {es.role_of(t.name) for t in self.model.tensors if t.quantizable} & {"gate_up", "down"}
+        if eng is None or not roles or all(eng.runs(ro, "Q4_K") is not False for ro in roles):
+            return
+        for ty in self.BASE_FALLBACK:
+            if all(eng.runs(ro, ty) is not False for ro in roles):
+                r["base"] = ty
+                self.query_one("#base", Select).value = ty
+                self.status(f"base Q4_K -> {ty}: {eng.title} has no Q4_K kernel for some experts "
+                            "(change the base type to choose another)")
+                return
 
     def show_imatrix(self, path, found):
         """The imatrix list; an empty imatrix field gets the one in the source's own models/<folder> (a download's

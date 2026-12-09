@@ -53,6 +53,10 @@ edit, not measured recommendations.
   its own (41 columns for Qwen4-35B, scrolled sideways) to set a single layer. An mmproj's `v.blk.N` / `a.blk.N` tensors
   count as layers, their kinds keep the prefix (`v.attn_qkv`).
 - Tensors: every tensor with its shape, source type, result, size and the rule that set it.
+- The default recipe is base Q4_K. When a model opens with it untouched (no rules, no recipe opened or given with
+  `--recipe`, nothing undone) and its Almond engine has no Q4_K kernel for an expert role, the base becomes the first
+  of IQ4_XS, Q4_0, Q5_K, Q6_K, Q8_0 the engine runs there, and the status line says so: Qwen4-35B opens at IQ4_XS
+  (no Q4_K experts down in `src/qwen`); Qwen3.8-27B and GLM keep Q4_K.
 - imatrix: the field below "imatrix" lists the imatrix files under `models/` and `local/quant/` (`*imatrix*.gguf`,
   `*.imatrix`); when the field is empty and the source's own `models/<folder>` holds exactly one, it is filled with
   it (Unsloth's `imatrix_unsloth.gguf`, fetched with `./almond-fetch REPO -x imatrix`), never with another model's.
