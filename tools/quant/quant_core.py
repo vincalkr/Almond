@@ -102,6 +102,30 @@ def find_sources(root=None):
     return out
 
 
+def find_imatrix(source=None):
+    """imatrix files (`*imatrix*.gguf`, `*.imatrix`, `*imatrix*.dat`) under models/ and local/quant/, the ones in
+    the source's own models/<folder> first (an imatrix is made from one model: another model's would not match)."""
+    found = []
+    for base in (os.path.join(ROOT, "models"), os.path.join(ROOT, "local", "quant")):
+        for dirpath, dirs, files in os.walk(base, followlinks=True):
+            dirs.sort()
+            for f in sorted(files):
+                low = f.lower()
+                if low.endswith(".imatrix") or ("imatrix" in low and low.endswith((".gguf", ".dat"))):
+                    found.append(os.path.join(dirpath, f))
+    if source:
+        top = model_folder(source)
+        found.sort(key=lambda p: not (top and p.startswith(top + os.sep)))
+    return found
+
+
+def model_folder(path):
+    """models/<folder> a file is in, or None (the folder a download or a model's files share)."""
+    models = os.path.join(ROOT, "models")
+    rel = os.path.relpath(os.path.abspath(path), models)
+    return None if rel.startswith("..") else os.path.join(models, rel.split(os.sep)[0])
+
+
 def source_kind(path):
     """"mmproj", "mtp" or "" (a model) from the file name."""
     low = os.path.basename(path).lower()
@@ -356,7 +380,16 @@ def dry_run(model, recipe, plan=None):
     p = subprocess.run(cmd, capture_output=True, text=True)
     out = p.stdout + p.stderr
     types, total, bits = {}, None, None
-    for line in out.splitlines():
+    # the tensors the imatrix has no data for: llama-quantize stops on one of them in an IQ1/IQ2 type
+    no_imatrix, lines = [], out.splitlines()
+    for i, line in enumerate(lines):
+        if "have no imatrix data" in line:
+            for ln in lines[i + 1:]:
+                m = re.match(r"\S+:\s{3,}(\S+)$", ln)
+                if not m:
+                    break
+                no_imatrix.append(m.group(1))
+    for line in lines:
         m = DRY_RE.match(line)
         if m:
             name, src, mib, qmib, qt = m.groups()
@@ -368,7 +401,7 @@ def dry_run(model, recipe, plan=None):
     if p.returncode != 0 or total is None:
         err = [ln for ln in out.splitlines() if "fail" in ln or "error" in ln.lower()]
         raise RuntimeError("; ".join(err[-2:]) or f"llama-quantize exited {p.returncode}")
-    return {"types": types, "bytes": total, "bpw": bits}
+    return {"types": types, "bytes": total, "bpw": bits, "no_imatrix": no_imatrix}
 
 
 def stream(cmd, on_line=None, env=None):

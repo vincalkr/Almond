@@ -69,7 +69,7 @@ def quant_of(path):
     """Quantization label of a GGUF path, or None for files that are not model weights (mmproj, imatrix)."""
     name = os.path.basename(path)
     low = path.lower()
-    if "mmproj" in low or "mtp" in low.split("/")[0] or os.path.basename(low).startswith("mtp"):
+    if "mmproj" in low or "imatrix" in low or "mtp" in low.split("/")[0] or os.path.basename(low).startswith("mtp"):
         return None
     folder = os.path.dirname(path)
     if folder:  # unsloth-style: UD-Q4_K_XL/Model-UD-Q4_K_XL-00001-of-00003.gguf
@@ -81,10 +81,19 @@ def quant_of(path):
     return ms[-1].group(1) if ms else stem
 
 
+def local_path(p):
+    """Where a repository file is saved: Unsloth names some GGUFs `.gguf_file` (the imatrix, the separate Engram/PLE
+    tables) so the Hub does not list them as models; they are saved as `.gguf`, which is what the tools read."""
+    return p.removesuffix("_file") if p.endswith(".gguf_file") else p
+
+
 def group(files):
     quants, extra = OrderedDict(), []
     for f in files:
         p = f["path"]
+        if p.endswith(".gguf_file"):     # imatrix, Engram/PLE tables: never a quantization of the model
+            extra.append(f)
+            continue
         if not p.endswith(".gguf"):
             continue
         q = quant_of(p)
@@ -110,7 +119,7 @@ def aria2_input(repo, rev, files, dest):
     for f in files:
         p = f["path"]
         url = f"{HF}/{repo}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(p)}"
-        lines += [url, f"  dir={os.path.join(dest, os.path.dirname(p))}", f"  out={os.path.basename(p)}"]
+        lines += [url, f"  dir={os.path.join(dest, os.path.dirname(p))}", f"  out={os.path.basename(local_path(p))}"]
     listfile = os.path.join(dest, ".hf_fetch.aria2")
     with open(listfile, "w") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -131,7 +140,7 @@ def aria2_cmd(listfile, conns):
 def size_mismatch(files, dest):
     bad = []
     for f in files:
-        p = os.path.join(dest, f["path"])
+        p = os.path.join(dest, local_path(f["path"]))
         if size_of(f) and (not os.path.exists(p) or os.path.getsize(p) != size_of(f)):
             bad.append(f["path"])
     return bad
@@ -225,7 +234,7 @@ def run_tui(repo, rev, quants, extra, dest0, conns):
                 self.notify(f"{dest}: {e}", severity="error")
                 return
             free = shutil.disk_usage(dest).free
-            need = sum(size_of(f) for f in fs if not os.path.exists(os.path.join(dest, f["path"])))
+            need = sum(size_of(f) for f in fs if not os.path.exists(os.path.join(dest, local_path(f["path"]))))
             if need > free:
                 self.notify(f"Not enough space in {dest}: {gib(need).strip()} needed, {gib(free).strip()} free",
                             severity="error")
@@ -250,7 +259,7 @@ def run_tui(repo, rev, quants, extra, dest0, conns):
             bars.display = True
             self.rows = {}
             for f in self.files:
-                full = os.path.join(self.dest, f["path"])
+                full = os.path.join(self.dest, local_path(f["path"]))
                 bar = ProgressBar(total=size_of(f) or None, show_eta=False)
                 stat = Label("waiting", classes="stat")
                 bars.mount(Horizontal(Label(f["path"], classes="name"), bar, stat, classes="row"))
@@ -362,7 +371,9 @@ def main():
     ap = argparse.ArgumentParser(description="Download GGUF quantizations from Hugging Face into models/ with aria2c.")
     ap.add_argument("repo", help="https://huggingface.co/OWNER/NAME or OWNER/NAME")
     ap.add_argument("-q", "--quant", action="append", default=[], help="quantization to download, no checklist (repeatable)")
-    ap.add_argument("--mmproj", action="store_true", help="with -q: also the mmproj (image encoder) files")
+    ap.add_argument("--mmproj", action="store_true", help="with -q: also the mmproj (image encoder) and MTP files")
+    ap.add_argument("-x", "--extra", action="append", default=[],
+                    help="an extra file whose path contains this text, e.g. imatrix (repeatable; works without -q)")
     ap.add_argument("--list", action="store_true", help="only list the quantizations")
     ap.add_argument("-c", "--connections", type=int, default=4, help="aria2c connections per file (default 4)")
     ap.add_argument("-o", "--out", help="destination folder (default models/<repo-name>)")
@@ -387,16 +398,21 @@ def main():
         return 0
 
     dest = a.out or os.path.join(ROOT, "models", repo.split("/")[1])
-    if not a.quant:
+    picked = [("x", f["path"]) for f in extra if any(x.lower() in f["path"].lower() for x in a.extra)]
+    if a.extra and not picked:
+        sys.exit(f"hf_fetch: no extra file matches {', '.join(a.extra)} (see --list)")
+    if not a.quant and not a.extra:
         return run_tui(repo, rev, quants, extra, dest, a.connections)
+    chosen = list(picked)
     if a.quant:
         want = {q.lower() for q in a.quant}
-        chosen = [("q", q) for q in quants if q.lower() in want]
-        missing = want - {q.lower() for _, q in chosen}
+        qs = [("q", q) for q in quants if q.lower() in want]
+        missing = want - {q.lower() for _, q in qs}
+        chosen += qs
         if missing:
             sys.exit(f"hf_fetch: not in the repository: {', '.join(sorted(missing))} (see --list)")
-        if a.mmproj:
-            chosen += [("x", f["path"]) for f in extra]
+        if a.mmproj:     # not the .gguf_file extras: the Engram tables alone are 10-38 GB
+            chosen += [("x", f["path"]) for f in extra if not f["path"].endswith(".gguf_file")]
     if not chosen:
         print("Nothing selected.")
         return 0

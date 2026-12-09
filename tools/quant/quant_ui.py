@@ -177,6 +177,7 @@ class QuantApp(App):
                 yield Select(types, value=self.recipe["base"], allow_blank=False, id="base")
                 yield Label("imatrix (IQ1/IQ2 need one; every type gains)")
                 yield Input(self.recipe.get("imatrix", ""), placeholder="local/quant/NAME.imatrix", id="imatrix")
+                yield Select([], prompt="imatrix files found", id="imats")
                 yield Label("Rule: kinds or families")
                 yield SelectionList(id="kinds")
                 yield Label("Layers (all, 0-3,40, first:2, last:4, every:4)")
@@ -262,9 +263,12 @@ class QuantApp(App):
             self.call_from_thread(self.status, f"[red]cannot read {path}: {e}")
             return
 
+        imats = qc.find_imatrix(path)
+
         def apply():
             self.set_loading(None)
             self.status(f"{os.path.basename(path)}: {len(m.tensors)} tensors read")
+            self.show_imatrix(path, imats)
             self.model = m
             src_types = {}
             for t in m.tensors:
@@ -290,6 +294,30 @@ class QuantApp(App):
             self.build_matrix_columns()
             self.update_plan()
         self.call_from_thread(apply)
+
+    def imatrix_holes(self, rows=None):
+        """Tensors the plan puts in a type that needs an imatrix, which the imatrix has no data for (the dry run's
+        list): the real run stops on the first."""
+        miss = set((self.dry or {}).get("no_imatrix") or [])
+        if not miss:
+            return []
+        if rows is None:
+            rows = [(t, *self.final(t, ty), why) for t, ty, why, _ in self.plan]
+        return [t.name for t, ty, _, _ in rows if t.name in miss and ty in qc.NEED_IMATRIX]
+
+    def show_imatrix(self, path, found):
+        """The imatrix list; an empty imatrix field gets the one in the source's own models/<folder> (a download's
+        imatrix_unsloth.gguf), never another model's."""
+        sel = self.query_one("#imats", Select)
+        top = qc.model_folder(path)
+        sel.set_options([(("* " if top and p.startswith(top + os.sep) else "") + os.path.relpath(p, qc.ROOT), p)
+                         for p in found])
+        field = self.query_one("#imatrix", Input)
+        own = [p for p in found if top and p.startswith(top + os.sep)]
+        if not field.value.strip() and len(own) == 1:
+            field.value = os.path.relpath(own[0], qc.ROOT)
+            self.recipe["imatrix"] = field.value
+            self.status(f"imatrix: {field.value} (beside the model; clear the field to go without)")
 
     def expanded(self):
         return self.query_one("#expand", Checkbox).value
@@ -361,13 +389,23 @@ class QuantApp(App):
         last = None
         eng = es.engine_for(m)
         refused = 0
+        hole_names = set(self.imatrix_holes(rows))
+        holes_by = {}
+        for t, _, _, _ in rows:
+            if t.name in hole_names and t.layer is not None:
+                for g, (spec, _) in self.matrix_groups.items():
+                    if t.layer in qc.parse_layers(spec, m.n_layers):
+                        holes_by[(t.kind, g)] = True
         for j, k in enumerate(cols):
             fam = qc.kind_group(k)
             vals = []
             for g, (_, sig) in self.matrix_groups.items():
                 ty = sig[j]
+                hole = holes_by.get((k, g))
                 if not ty:
                     vals.append(Text("·", style="#3a3f58"))
+                elif hole:       # no imatrix data for it, in a type that needs one
+                    vals.append(Text(f"! {ty}", style="bold #1a1c27 on #ffb454"))
                 elif at.refusal(eng, k, ty) and not (eng.key == "qwen" and self.matrix_what[g] == "MTP"):
                     # the engine would refuse it: the cell to change (src/qwen's pack leaves the MTP block out)
                     vals.append(Text(f"x {ty}", style="bold #ffffff on #8b1e3f"))
@@ -487,6 +525,10 @@ class QuantApp(App):
             self.action_stop()
 
     def on_select_changed(self, ev):
+        if ev.select.id == "imats" and ev.value != Select.BLANK:
+            self.query_one("#imatrix", Input).value = os.path.relpath(ev.value, qc.ROOT)
+            self.update_plan()
+            return
         if ev.select.id == "found" and ev.value != Select.BLANK:
             self.query_one("#src", Input).value = ev.value
             self.query_one("#out", Input).value = ""
@@ -703,6 +745,11 @@ class QuantApp(App):
                 continue
             txt.append(f"{ty:>8}", style=f"bold {type_color(ty)}")
             txt.append(f" {100 * b / total:4.1f}% ({qc.human(b)})  ")
+        holes = self.imatrix_holes(rows)
+        if holes:
+            txt.append(f"\n{len(holes)} tensor(s) in IQ1/IQ2 have no data in the imatrix ({holes[0]}"
+                       + (f" and {len(holes) - 1} more" if len(holes) > 1 else "") + "): llama-quantize stops on them; "
+                       "give them a type without the imatrix need (marked ! in Layers)", style="bold #ff5370")
         need = sorted({ty for _, ty, _, _ in rows if ty in qc.NEED_IMATRIX})
         if need and not self.recipe.get("imatrix"):
             txt.append(f"\n{', '.join(need)} need an imatrix: llama-quantize refuses them without one",
@@ -813,6 +860,11 @@ class QuantApp(App):
         need = {ty for t, ty, _, _ in self.plan if ty in qc.NEED_IMATRIX}
         if need and not (self.recipe.get("imatrix") and os.path.exists(self.recipe["imatrix"])):
             self.status(f"[red]{', '.join(sorted(need))} need an imatrix (Compute imatrix, or set the path)")
+            return
+        holes = self.imatrix_holes()
+        if holes:
+            self.status(f"[red]{len(holes)} IQ1/IQ2 tensor(s) without imatrix data ({holes[0]}…): "
+                        "llama-quantize would stop; see the summary")
             return
         if os.path.exists(out):
             self.status(f"[red]{out} exists: choose another name (nothing is overwritten)")

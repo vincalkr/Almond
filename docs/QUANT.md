@@ -53,6 +53,14 @@ edit, not measured recommendations.
   its own (41 columns for Qwen4-35B, scrolled sideways) to set a single layer. An mmproj's `v.blk.N` / `a.blk.N` tensors
   count as layers, their kinds keep the prefix (`v.attn_qkv`).
 - Tensors: every tensor with its shape, source type, result, size and the rule that set it.
+- imatrix: the field below "imatrix" lists the imatrix files under `models/` and `local/quant/` (`*imatrix*.gguf`,
+  `*.imatrix`); when the field is empty and the source's own `models/<folder>` holds exactly one, it is filled with
+  it (Unsloth's `imatrix_unsloth.gguf`, fetched with `./almond-fetch REPO -x imatrix`), never with another model's.
+  The dry run also reports the tensors the imatrix has no data for: put in IQ1_S/IQ1_M/IQ2_* they would stop
+  llama-quantize ("Missing importance matrix ... in a very low-bit quantization"), so the summary names them, the
+  Layers table marks their cells `!`, and Make the GGUF refuses until they get another type. 2026-12-09, Qwen4-35B
+  BF16 with Unsloth's imatrix and an IQ1_S base: 19 such tensors (the MTP block, layer 40, and `output_hc_down` /
+  `output_hc_up`; the imatrix was computed without them); Q8_0 for those cleared it.
 - Quantize: the output path, the imatrix from a calibration text (`llama-imatrix`, on the GPU), the GGUF (`g`).
   The recipe is saved beside the GGUF as `NAME.recipe.json`; an existing file is never overwritten; a stopped
   run removes its partial file.
