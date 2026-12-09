@@ -665,6 +665,7 @@ class QuantApp(App):
         total = self.dry["bytes"] if self.dry else s["bytes"]
         bits = self.dry["bpw"] if self.dry else s["bpw"]
         txt = Text()
+        txt.append("This recipe would make: ", style="bold")
         txt.append(f"{qc.human(total)}", style="bold #c3e88d")
         txt.append(f"  {bits:.3f} bpw", style="bold")
         txt.append(f"   (source {qc.human(m.src_bytes())}; ")
