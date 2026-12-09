@@ -273,7 +273,9 @@ class QuantApp(App):
             groups = [g for g in GROUPS if any(qc.kind_group(k) == g for k in m.kinds)]
             sl = self.query_one("#kinds", SelectionList)
             sl.clear_options()
-            sl.add_options([(f"[{g}]", g) for g in groups] + [(k, k) for k in m.kinds])
+            # Text, not str: a str label is markup, and "[attn]" is read as a (unknown) tag and vanishes
+            sl.add_options([(Text(f"[{g}] family", style="bold #9d8cff"), g) for g in groups]
+                           + [(Text(k), k) for k in m.kinds])
             out = self.query_one("#out", Input)
             if not out.value:
                 base = os.path.basename(path).split("-0000")[0].removesuffix(".gguf")
