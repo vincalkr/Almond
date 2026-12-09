@@ -11,6 +11,7 @@ The plan is checked by llama-quantize --dry-run on every change, so sizes and ty
 docs/QUANT.md.
 """
 import argparse
+import copy
 import glob
 import os
 import re
@@ -68,6 +69,9 @@ def nice_kind(k):
 def short(t):
     return t.replace("IQ", "i").replace("_XXS", "xxs").replace("_XS", "xs").replace("_S", "s").replace("_M", "m") \
         .replace("_NL", "nl").replace("_K", "k").replace("_0", "_0").lower()
+
+
+REMOVE = "__remove__"     # the type menu's "remove the rule" entry
 
 
 class TypePick(ModalScreen):
@@ -131,11 +135,13 @@ class QuantApp(App):
     BINDINGS = [Binding("q", "quit", "Quit"), Binding("ctrl+s", "save", "Save recipe"),
                 Binding("a", "add_rule", "Add rule"), Binding("delete", "del_rule", "Delete rule"),
                 Binding("ctrl+up", "move(-1)", "Rule up"), Binding("ctrl+down", "move(1)", "Rule down"),
-                Binding("g", "quantize", "Make the GGUF"), Binding("x", "stop", "Stop")]
+                Binding("g", "quantize", "Make the GGUF"), Binding("x", "stop", "Stop"),
+                Binding("ctrl+z", "undo", "Undo")]
 
     def __init__(self, src, recipe):
         super().__init__()
         self.src0, self.recipe = src, recipe or qc.new_recipe()
+        self.history = []       # the recipe before each change of its rules (ctrl+z)
         self.model = None
         self.plan, self.dry, self.dry_err = [], None, None
         self.busy = False
@@ -433,6 +439,7 @@ class QuantApp(App):
             p = self.query_one("#preset", Select).value
             if self.model and p != Select.BLANK:
                 im = self.recipe.get("imatrix", "")
+                self.snapshot()
                 self.recipe = qc.preset(p, self.model)
                 self.recipe["imatrix"] = im
                 self.widgets_from_recipe()
@@ -440,6 +447,7 @@ class QuantApp(App):
         elif b == "open":
             f = self.query_one("#saved", Select).value
             if f != Select.BLANK:
+                self.snapshot()
                 self.recipe = qc.load_recipe(f)
                 self.widgets_from_recipe()
                 self.update_plan()
@@ -450,6 +458,7 @@ class QuantApp(App):
         elif b == "upd":
             i, r = self.selected_rule(), self.rule_from_editor()
             if i is not None and r:
+                self.snapshot()
                 self.recipe["rules"][i] = r
                 self.update_plan(select=i)
         elif b == "del":
@@ -541,6 +550,11 @@ class QuantApp(App):
             if ty == current:
                 label.append("  (now)", style="#c3e88d")
             opts.append((ty, label))
+        same = [r for r in self.recipe["rules"]
+                if sorted(r.get("kinds") or []) == sorted(kinds) and (r.get("layers") or "all") == spec]
+        if same:
+            opts.insert(0, (REMOVE, Text(f"remove the rule that set {same[-1]['type']} here "
+                                         "(back to the other rules / the base type)", style="bold #82aaff")))
 
         def done(ty):
             if ty:
@@ -552,22 +566,43 @@ class QuantApp(App):
         piles up), added last so it wins."""
         rules = [r for r in self.recipe["rules"]
                  if not (sorted(r.get("kinds") or []) == sorted(kinds) and (r.get("layers") or "all") == spec)]
-        rules.append({"kinds": list(kinds), "layers": spec, "type": ty})
+        if ty != REMOVE:
+            rules.append({"kinds": list(kinds), "layers": spec, "type": ty})
+        self.snapshot()
         self.recipe["rules"] = rules
         self.update_plan(select=len(rules) - 1)
-        self.status(f"rule {len(rules)}: {', '.join(kinds) if len(kinds) < 4 else f'{len(kinds)} kinds'} "
-                    f"at {spec} -> {ty}")
+        what = ', '.join(kinds) if len(kinds) < 4 else f'{len(kinds)} kinds'
+        self.status(f"rule removed: {what} at {spec} (ctrl+z undoes)" if ty == REMOVE else
+                    f"rule {len(rules)}: {what} at {spec} -> {ty} (ctrl+z undoes)")
 
     # --- actions -------------------------------------------------------------------------------------------------
     def action_add_rule(self):
         r = self.rule_from_editor()
         if r:
+            self.snapshot()
             self.recipe["rules"].append(r)
             self.update_plan(select=len(self.recipe["rules"]) - 1)
+
+    def snapshot(self):
+        self.recipe_from_widgets()
+        self.history.append(copy.deepcopy(self.recipe))
+        del self.history[:-100]
+
+    def action_undo(self):
+        if isinstance(self.screen, TypePick):
+            return
+        if not self.history:
+            self.status("nothing to undo")
+            return
+        self.recipe = self.history.pop()
+        self.widgets_from_recipe()
+        self.update_plan(select=len(self.recipe["rules"]) - 1)
+        self.status(f"undone: {len(self.recipe['rules'])} rule(s), {len(self.history)} more step(s) to undo")
 
     def action_del_rule(self):
         i = self.selected_rule()
         if i is not None:
+            self.snapshot()
             del self.recipe["rules"][i]
             self.update_plan(select=i)
 
@@ -575,6 +610,7 @@ class QuantApp(App):
         i = self.selected_rule()
         if i is None or not 0 <= i + d < len(self.recipe["rules"]):
             return
+        self.snapshot()
         rs = self.recipe["rules"]
         rs[i], rs[i + d] = rs[i + d], rs[i]
         self.update_plan(select=i + d)

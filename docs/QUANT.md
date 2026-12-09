@@ -47,7 +47,9 @@ edit, not measured recommendations.
   name, one for every quantized tensor of those layers. Each type shows its bpw, whether it needs an imatrix, which
   one the cell has now and, for Qwen4 / Flash-Next, whether Almond's engine would refuse it there (experts down
   Q4_K, for one). The pick becomes a rule (`kinds`, `layers`, `type`, added last so it wins); picking again for the
-  same tensors and layers replaces that rule instead of adding another. "one column per layer" shows each layer on
+  same tensors and layers replaces that rule instead of adding another; when such a rule exists, the menu's first
+  entry removes it (back to the other rules and the base type). ctrl+z undoes the last change to the rules (a menu
+  pick, Add, Replace, Delete, a move, a preset or a recipe opened), up to 100 steps. "one column per layer" shows each layer on
   its own (41 columns for Qwen4-35B, scrolled sideways) to set a single layer. An mmproj's `v.blk.N` / `a.blk.N` tensors
   count as layers, their kinds keep the prefix (`v.attn_qkv`).
 - Tensors: every tensor with its shape, source type, result, size and the rule that set it.
