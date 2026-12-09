@@ -183,6 +183,5 @@ server batch ends (`tools/almond_notify.py`).
 
 ## The server's extra endpoints
 
-`POST /tokenize`, `/detokenize`, `/apply-template` (no loaded model needed), `POST /v1/completions` (a raw prompt;
-`logprobs` on the qwen35 engine), the Batch API with `--batch-dir`, `/v1/audio/*` with `--whisper` / `--tts`,
+`POST /tokenize`, `/detokenize`, `/apply-template` (no loaded model needed), `POST /v1/completions` (a raw prompt), the Batch API with `--batch-dir`, `/v1/audio/*` with `--whisper` / `--tts`,
 `/v1/embeddings` with `--embed`. Checked on Qwen3.8-27B on 2026-12-08; the README gives each one's numbers.

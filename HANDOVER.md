@@ -27,8 +27,7 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
     256K profile; KL 0.328 from Q8_0 (docs/hy4/EXL3.md). IQ2_AH, Maya-S and Xylolabs' files were measured and
     deleted; their numbers stay in docs/hy4/GGUF_NOTES.md.
   - Inkling 2 Mini: UD-Q4_K_XL on Almond's own engine, 256K on one card or 1M on two with DSpark.
-- **Server:** OpenAI and Anthropic APIs, `/v1/completions`, tokenize / detokenize / apply-template, logprobs on the
-  qwen35 engine, an opt-in Batch API, speech to text (whisper.cpp) and text to speech (Piper), MCP tools for the agent.
+- **Server:** OpenAI and Anthropic APIs, `/v1/completions`, tokenize / detokenize / apply-template, an opt-in Batch API, speech to text (whisper.cpp) and text to speech (Piper), MCP tools for the agent.
 
 ## Open
 

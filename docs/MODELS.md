@@ -946,28 +946,6 @@ flight, card 0 on the next while card 1 finishes the last), which neither Almond
 has. A pipelined prompt read over the layer split is the lever (~1.6-1.75x on two cards); `--tp` trades ~30% of the
 prompt read for ~10% of decode.
 
-### Token logprobs on the qwen35 engine (measured 2026-11-30)
-
-Opt-in: a GEN line with `logprobs=N` (0-20) makes `src/qwen35` print, before each `T <id>`, `LP <logprob> <id>:<logprob>
-...` with the chosen token's logprob and the top N; its READY line says `logprobs` so the server knows it can ask. The
-numbers are the model's own distribution (log-softmax of the row at temperature 1, before the penalties, top-k, top-p
-and min-p), as OpenAI and vLLM report them and as a KL measure needs them. They come from the logits rows the trunk
-already computes: greedy requests read the rows back (as sampled ones always do) and the CPU takes one pass for the
-log-sum-exp and the top N; the ids are still the device's argmax. With MTP or DFlash2 every kept token is a row of the
-trunk's verify window, so the reported logprob is the target model's, never the drafter's: MTP stays on. The server
-gives OpenAI's `logprobs` / `top_logprobs` on `/v1/chat/completions` and `logprobs` on `/v1/completions`; other
-engines, and `--batch`, answer a 400 that says only qwen35 reports them. In a chat stream each chunk carries the tokens
-generated since the last one (thinking and tool-call tokens included).
-
-Measured on Qwen3.8-27B GSQ-RCO IQ3_S, card 0, q8_0 KV, MTP 3, 16K context, 400 new tokens at temperature 0, two runs
-each, the engine driven directly (no server): without the key, the ids and the speed are those of the engine before the
-change (prose 56.7 / 56.7 against 56.8 / 56.9 tok/s, code 93.5 / 93.4 against 93.5 / 93.4, same drafts kept 212/564 and
-260/312, ids identical). With `logprobs=20`: the same ids and drafts, prose 53.8-54.0 tok/s (-5%), code 86.5-86.6
-(-7.5%), the cost of the read-back and the CPU pass over the 248K-entry rows. The greedy token was the top-1 entry in
-400/400 (prose) and 365/365 (code) tokens with its logprob equal to the top-1's; the top 20's probabilities summed to at
-most 1.000000 (lowest 0.786 in prose, 0.992 in code). A sampled request (temperature 1.0, top-p 0.95, top-k 20) had a
-mean logprob of -0.741 over 200 tokens.
-
 ### Qwen3.8-Flash-Next with several requests at once (`"parallel"`, measured 2026-11-28)
 
 `local/qwen-local.json` without vision and without saving the expert profile, port 8199, `"parallel": N` (the
