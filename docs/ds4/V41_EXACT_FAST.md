@@ -92,6 +92,30 @@ window 64 23.8-24.3 (31.9), 13.1-13.5 (15.2). Two promotions a call lowered the 
 Sposi runs had a slow attention or begin step. Argmax differences as the reference in every run: the same tokens.
 `ALMOND_VRAM_BG_WIN=64` is in `local/ds41-local*.json`: -2.8 ms a token at 17K (-5%), -1.8 on Promessi Sposi (-5%).
 
+## Both cards seeded from the prompt's routing: one-shot faster, server not; opt-in, off (2026-12-09)
+
+After a batch prompt card 0's cache opens in the rank's order (`local/rank.bin`, the same for every prompt) and card 1
+(`ALMOND_PEER_DISJOINT`) takes the rank's tail, the experts the RAM arena does not hold. Offline, on the 17K forced
+run's routing (`local/sweep-route-1209/`), the share of the decode's rows the two cards would hold from the first
+token: the rank 47% (card 0 alone 22%), the prompt's own counts 93% (68%), the decode's own best 98% (81%).
+
+`ALMOND_VRAM_CONV=1000` (card 0 from the conversation's counts, the existing switch) with `ALMOND_PEER_CONV=1` (new,
+ds41_moe.cpp `peer_seed`: card 1 takes the next most-routed experts card 0 does not hold, those the arena does not
+hold first, from the arena or the model file, then the rule above).
+
+Forced one-shot runs, `ab-dense-levers.sh`, 3 rounds, power-tune on (`local/sweep-seed-1209/`, the first version of
+the switch, card 1's picks most-used first wherever they were): 17K 21.51 / 20.95 / 17.85 -> 22.99 / 22.40 / 22.34
+tok/s, Promessi Sposi 26.20 / 26.02 / 23.86 -> 27.27 / 27.31 / 27.39; VRAM 67.5% -> 84.8% of the rows at 17K; the same
+tokens.
+
+Through the server (`local/bench-v41/ab-vram-conv.py 2 0,1000` with `PEER_CONV=1`: the dev-code review, 16,701
+tokens, and three ~400-token follow-ups, 128 tokens each, greedy; `local/sweep-seed-serve-1209/`,
+`local/sweep-seed-serve2-1209/`): no gain. The first version, first turn 19.4 / 19.8 -> 16.8 / 16.8 tok/s (736 file
+reads against 115: card 1 had given up the file-only experts); the arena-misses-first order, the four turns 17.1 /
+20.2, 20.1 / 20.0, 21.9 / 20.5, 23.2 / 21.5 off against 15.7 / 19.5, 21.5 / 21.2, 22.0 / 21.5, 20.6 / 20.3 on, hit rate
+0.70-0.72 in both. The forced run continues the prompt's own text, so its decode routes like its prompt; the model's
+own answer (a review of the code it read) does not. Off; card 1 is seeded once per server start in any case.
+
 ## Speed (2026-10-26)
 
 One-shot, the configuration's flags, power-tune on (`local/power-tune.sh`: NVMe APST and CPU C3 off, `performance`

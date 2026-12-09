@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "local/sweep-vram-conv"
+OUT = ROOT / os.environ.get("OUT", "local/sweep-vram-conv")
 OUT.mkdir(exist_ok=True)
 REPS = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 SHARES = [int(x) for x in (sys.argv[2] if len(sys.argv) > 2 else "0,500").split(",")]
@@ -45,7 +45,9 @@ def config(share):
             i = a.index(flag)
             del a[i:i + 2]
     c["env"]["ALMOND_VRAM_CONV"] = str(share)
-    c["log"] = f"local/sweep-vram-conv/engine-{share}.log"
+    if os.environ.get("PEER_CONV") == "1":   # card 1 seeded from the same counts (ALMOND_PEER_CONV) whenever share > 0
+        c["env"]["ALMOND_PEER_CONV"] = "1" if share > 0 else "0"
+    c["log"] = str(OUT / f"engine-{share}.log")
     p = OUT / f"config-{share}.json"
     p.write_text(json.dumps(c, indent=2))
     return p

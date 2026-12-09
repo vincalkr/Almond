@@ -1957,12 +1957,51 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
     pg.slot_of.assign((size_t) (im.g.n_layers * im.g.n_experts), -1);
     pg.off.assign(1, 0);
     std::vector<std::pair<int32_t, int32_t>> pick;
-    for (const auto& le : ranked) {
+    // ALMOND_PEER_CONV=1 (opt-in, with ALMOND_VRAM_CONV's counts): the store takes first the experts this conversation
+    // routed most that card 0 does not hold, wherever they are (an arena copy, else a read from the model file), then
+    // the rule below for the rest of its budget
+    static const bool peer_conv = std::getenv("ALMOND_PEER_CONV") && std::getenv("ALMOND_PEER_CONV")[0] == '1';
+    std::vector<std::pair<int32_t, int32_t>> order;
+    int64_t n_conv = 0;
+    if (peer_conv && !im.conv.empty()) {
+        const int64_t NX = im.g.n_experts;
+        std::vector<std::pair<float, int32_t>> top;
+        for (size_t i = 0; i < im.conv.size(); ++i)
+            if (im.conv[i] >= 1.0f) top.push_back({im.conv[i], (int32_t) i});
+        std::sort(top.begin(), top.end(), [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        // the ones the arena does not hold first (a miss there is a read from the model file, ~10x a CPU pass), then
+        // the arena's, each most-used first
+        for (int pass = 0; pass < 2; ++pass)
+            for (const auto& t : top) {
+                const int32_t l = t.second / (int32_t) NX, e = t.second % (int32_t) NX;
+                if ((gp.arena.ptr(l, e) != nullptr) == (pass == 0)) continue;
+                order.push_back({l, e});
+            }
+        n_conv = (int64_t) order.size();
+    }
+    order.insert(order.end(), ranked.begin(), ranked.end());
+    int64_t n_conv_taken = 0;
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+        const auto& le = order[oi];
+        const bool from_conv = (int64_t) oi < n_conv;
         const int64_t l = le.first, e = le.second;
         if (l < 0 || l >= im.g.n_layers || e < 0 || e >= im.g.n_experts) continue;
         if (!im.g.routed(l)) continue;
         char& sn = seen[(size_t) (l * im.g.n_experts + e)];
         if (sn) continue;
+        if (from_conv) {   // card 0's resident experts stay card 0's; anything else is taken, arena or not
+            if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(l, e) >= 0) continue;
+            if (!gp.arena.ptr(l, e) && !im.blobs) continue;
+            const uint64_t b = (uint64_t) im.bl[(size_t) im.g.cls(l, e)];
+            if (pg.off.back() + b > budget) continue;
+            sn = 1;
+            pg.slot_of[(size_t) (l * im.g.n_experts + e)] = (int32_t) pick.size();
+            pick.push_back({(int32_t) l, (int32_t) e});
+            pg.off.push_back(pg.off.back() + b);
+            ++n_conv_taken;
+            continue;
+        }
         sn = 1;
         const bool res = gp.cache && !im.cfg.no_cache && gp.cache->slot_of(l, e) >= 0;
         if (res) {
@@ -1999,12 +2038,17 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
             pg.bytes = 0;
             return false;
         }
-        if (disjoint) {   // from the model file: 8 readers, each pread into its own pinned bounce, then the H2D
+        // which picks come from the model file: all of them with ALMOND_PEER_DISJOINT, else none - except a
+        // conversation pick (ALMOND_PEER_CONV) the arena does not hold
+        std::vector<size_t> from_file;
+        for (size_t i = 0; i < pick.size(); ++i)
+            if (disjoint || !gp.arena.ptr(pick[i].first, pick[i].second)) from_file.push_back(i);
+        if (!from_file.empty()) {   // from the model file: 8 readers, each pread into its own pinned bounce, then the H2D
             std::atomic<size_t> nx{0};
             std::atomic<bool> bad{false};
             std::vector<std::thread> th;
             const int dev = pg.dev;
-            for (int k = 0; k < (int) std::min<size_t>(8, pick.size()); ++k)
+            for (int k = 0; k < (int) std::min<size_t>(8, from_file.size()); ++k)
                 th.emplace_back([&]() {
                     uint8_t* buf = nullptr;
                     if (cudaSetDevice(dev) != cudaSuccess || cudaMallocHost((void**) &buf, (size_t) im.blob) != cudaSuccess) {
@@ -2012,7 +2056,8 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
                         bad = true;
                         return;
                     }
-                    for (size_t i; !bad && (i = nx.fetch_add(1)) < pick.size();) {
+                    for (size_t j; !bad && (j = nx.fetch_add(1)) < from_file.size();) {
+                        const size_t i = from_file[j];
                         im.blobs->read(pick[i].first, pick[i].second, buf);
                         if (cudaMemcpy((uint8_t*) pg.base + pg.off[i], buf, (size_t) (pg.off[i + 1] - pg.off[i]),
                                        cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -2030,6 +2075,7 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
         }
         for (size_t i = 0; i < pick.size() && !disjoint; ++i) {
             const int64_t l = pick[i].first, e = pick[i].second;
+            if (!gp.arena.ptr(l, e)) continue;   // read from the file above
             const uint64_t b = pg.off[i + 1] - pg.off[i];
             if (cudaMemcpyAsync((uint8_t*) pg.base + pg.off[i], gp.arena.ptr(l, e), (size_t) b,
                                 cudaMemcpyHostToDevice, pg.s) != cudaSuccess) {
@@ -2046,6 +2092,7 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
     }
     pg.seed_ms = now_ms() - t0;
     pg.built = true;
+    if (peer_conv) std::fprintf(stderr, "peer: %lld of its experts by this conversation's routing first\n", (long long) n_conv_taken);
     std::fprintf(stderr, "peer: device %d holds %lld experts (%.2f of a %.2f GiB budget), %s in %.1f s; the split "
                          "leaves %lld of card 0's %lld resident experts to card 0\n",
                  pg.dev, (long long) pg.used, pg.bytes / 1073741824.0, budget / 1073741824.0,
