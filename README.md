@@ -153,7 +153,7 @@ API: `POST /v1/files` (multipart, or the JSONL as the body), `POST /v1/batches`,
 waits, each sent to the same server over 127.0.0.1, and a batch left in progress goes on at the next start
 (`serve/batches.py`). Checked on Qwen3.8-27B (2026-12-08, `./almond serve --model qwen27 --whisper --tts --embed
 --batch-dir local/batches`): `/tokenize` and `/detokenize` round trip ("100" is three tokens, Qwen3.8's one-digit
-split), `/v1/completions` at 60.6 tok/s streamed and not, its `logprobs` (" una" -1.25 with " la" -2.43 next), a
+split), `/v1/completions` at 60.6 tok/s streamed and not, a
 two-line chat batch answered "4" and "Roma".
 
 `./almond` is the chat in the terminal (it starts the router when nothing answers, and stops it on leaving):
