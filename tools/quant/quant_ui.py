@@ -536,7 +536,7 @@ class QuantApp(App):
         for ty in qc.TYPES + [qc.KEEP]:
             no = {at.refusal(k, ty) for k in kinds} - {None} if tgt else set()
             # a type the engine refuses here is dimmed, so the usable ones stand out
-            label = Text(f"{ty:<8}", style="#5a6080" if no else f"bold {type_color(ty)}")
+            label = Text(f"{ty:<8}", style="dim" if no else f"bold {type_color(ty)}")
             if ty == qc.KEEP:
                 label.append(" the source's type")
             else:
