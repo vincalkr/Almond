@@ -758,6 +758,39 @@ arena of 119.5 GiB with 88.9 GiB available stalled the whole machine (the unslot
 refuses an arena that does not leave `ALMOND_ARENA_HEADROOM_GIB` (default 8) free and names a `--mmap-experts
 --resident-budget-gib` that fits; `ALMOND_ARENA_FORCE=1` loads it anyway. The IQ3_S (a 46 GiB arena) loads as before.
 
+### A system prompt shared across requests (`--shared-prefix N`, opt-in, measured 2026-12-08)
+
+The engine keeps the DeltaNet layers' recurrent state in checkpoints in host RAM (about 150 MB each), saved in front
+of the prompt's last `<|im_start|>` and at its end, so the next turn of the same conversation reads only what is new.
+A different conversation that starts with the same system prompt (a Batch API's requests, a subagent's calls, any
+client that repeats one long system prompt) shares none of those points: the recurrent state cannot go back, so it
+read the whole prompt again. The attention KV of the shared tokens is still right (the cells hold the same tokens);
+only the recurrent state was missing.
+
+`--shared-prefix N` (an engine argument for `src/qwen35`, 0 = off, the default) also saves a checkpoint in front of
+the second `<|im_start|>` - the end of the first turn, the system prompt (with the tools the template puts there) -
+when it is N tokens or more. Two such checkpoints are kept on top of the four ordinary ones, evicted after them. To
+use it, add `"--shared-prefix", "1024"` to a configuration's `args`.
+
+Measured on `local/qwen27-local.json` (IQ3_S, one card, 192K, q8_0 KV, MTP 3) through the server, one request
+after another as `serve/batches.py` sends them, a 4,042-token system prompt, thinking off, 16 tokens out:
+
+| case | prompt tokens read per request | time to first token |
+| --- | --- | --- |
+| batch of 20, without (requests 2-20) | 4,070 | 4.09 s |
+| batch of 20, `--shared-prefix 1024` (requests 2-20) | 28 | 0.19 s |
+| the first request, either way | 4,069 | 4.1-4.4 s |
+| 3 subagent calls (their own system prompt), without | 4,074 each | 4.12-4.27 s |
+| the same, `--shared-prefix 1024` (calls 2-3) | 26 | 0.18 s |
+
+The answers are the same: greedy, 96 tokens, the same question read from the start and then from the shared
+checkpoint gave identical text. What it does not change: the main agent's next turn after a subagent still reads its
+whole prompt (4,129 tokens, 4.1 s, with and without). There is one KV cache, and the subagent's prompt differs from
+the agent's inside the system turn (its tool list leaves out `subagent`), so it overwrites the cells the agent's
+checkpoints depend on. Sharing that part would need the subagent's system turn to start the same as the agent's
+up to a checkpoint, or KV kept per conversation. Only `src/qwen35` (Qwen3.8-27B, SenseNova-Loop-9B) has the
+argument; the batch slots (`--batch N`) do not use it.
+
 ## Qwen3.8-Flash-Next UD-Q4_K_XL (Unsloth Dynamic 3.1, 2026-11-23)
 
 `unsloth/Qwen3.8-Flash-Next-GGUF` UD-Q4_K_XL (four shards, 111.3 GB; experts 63.47 GiB, the figure the engine

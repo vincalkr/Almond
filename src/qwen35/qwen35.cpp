@@ -134,6 +134,8 @@ struct Opts {
     int batch = 0;                  // --batch N (opt-in): N request slots decoded together, one token each per step
     int64_t batch_ctx = 32768;      // --batch-ctx: each slot's context (prompt + output)
     int64_t batch_reserve_mib = 2048;   // VRAM left free after the slots (the graphs' compute buffers)
+    int shared_prefix = 0;          // --shared-prefix N (opt-in, 0 off): a checkpoint at the end of the prompt's first
+                                    // turn (the system prompt) when it is N tokens or more, kept across requests
 };
 
 // The DFlash2 drafter (z-lab/Qwen3.8-27B-DFlash2): five non-causal layers over a block [last token, MASK x n]
@@ -2007,9 +2009,11 @@ struct Engine {
         std::vector<float> ssm, conv, pend;
         uint64_t used = 0;
         bool pin = false;   // in front of the first answer to a user's message (see save_ck)
+        bool shared = false;   // --shared-prefix: the end of a system prompt other requests start with
     };
     static constexpr size_t kCkMax = 4;   // ~150 MB each
     static constexpr size_t kPinMax = 2;  // pinned ones among them (two conversations)
+    static constexpr size_t kShMax = 2;   // --shared-prefix: shared system prompts kept (on top of kCkMax)
     static constexpr int32_t kImStart = 248045, kUser = 846, kAssistant = 74455, kToolResponse = 248066;
     std::vector<Ckpt> cks;
     uint64_t ck_tick = 0;
@@ -2017,20 +2021,36 @@ struct Engine {
     // pin: n is in front of the answer to a user's message (not a tool result).  The template keeps the thinking of
     // the assistant turns after it while tool calls go on, and drops it all when the next user message comes: that
     // prompt shares only up to here, after any number of tool rounds, so this one is evicted after the others.
-    void save_ck(size_t n, int32_t np, bool pin) {   // the first n cached tokens; np: the next text position after them
+    void save_ck(size_t n, int32_t np, bool pin, bool shared = false) {   // the first n cached tokens; np: the next
+                                                                           // text position after them
         for (Ckpt& c : cks)
             if (c.key.size() == n && std::equal(c.key.begin(), c.key.end(), ckey.begin())) {
                 c.used = ++ck_tick;
                 c.pin = c.pin || pin;
+                c.shared = c.shared || shared;
                 return;
             }
         const auto tp = Clock::now();
         const int C = m.hp.conv_ch();
         const size_t D = (size_t) m.hp.ssm_d();
         Ckpt* c;
-        if (cks.size() < kCkMax) c = &cks.emplace_back();
+        // --shared-prefix: kShMax more places, for the shared ones; a shared checkpoint is evicted after the others
+        const size_t cap = kCkMax + (m.o.shared_prefix > 0 ? kShMax : 0);
+        if (shared) {   // at most kShMax shared: the least recently used other one becomes an ordinary checkpoint
+            Ckpt* old = nullptr;
+            size_t ns = 0;
+            for (Ckpt& o : cks)
+                if (o.shared) {
+                    ++ns;
+                    if (!old || o.used < old->used) old = &o;
+                }
+            if (ns >= kShMax) old->shared = false;
+        }
+        if (cks.size() < cap) c = &cks.emplace_back();
         else c = &*std::min_element(cks.begin(), cks.end(), [](const Ckpt& a, const Ckpt& b) {
-            return a.pin != b.pin ? !a.pin : a.used < b.used;   // the unpinned first, then the least recently used
+            // the ordinary first, then the pinned, then the shared; among them the least recently used
+            const int ra = a.shared ? 2 : a.pin, rb = b.shared ? 2 : b.pin;
+            return ra != rb ? ra < rb : a.used < b.used;
         });
         if (pin) {   // at most kPinMax pinned: the oldest other one becomes an ordinary checkpoint
             Ckpt* old = nullptr;
@@ -2043,6 +2063,7 @@ struct Engine {
             if (np_ >= kPinMax) old->pin = false;
         }
         c->pin = pin;
+        c->shared = shared;
         c->tok.assign(cache.begin(), cache.begin() + n);
         c->key.assign(ckey.begin(), ckey.begin() + n);
         c->rp.assign(rp.begin(), rp.begin() + n * 3);
@@ -2164,6 +2185,16 @@ struct Engine {
                     ck_pin = j + 3 < ck_at && ids[j + 1] == kUser && ids[j + 3] != kToolResponse;
                     break;
                 }
+        // --shared-prefix: a checkpoint in front of the second <|im_start|> (the end of the first turn: the system
+        // prompt that a batch's requests, a subagent's calls or a client's conversations repeat), when it is long enough
+        // and past what is reused
+        size_t sp_at = 0;
+        if (m.o.shared_prefix > 0 && !ids.empty() && ids[0] == kImStart)
+            for (size_t i = 1; i < ids.size(); ++i)
+                if (ids[i] == kImStart) {
+                    if (i >= (size_t) m.o.shared_prefix && i > common && i + 1 < ids.size() && i != ck_at) sp_at = i;
+                    break;
+                }
         size_t at = cache.size();
         const bool use_mtp = m.o.mtp > 0;
         if (use_mtp && at > 0 && mtp_ok && kept_prev > 0) {
@@ -2181,6 +2212,7 @@ struct Engine {
             if (depth > 65536) win = std::max(256, (int) ((int64_t) m.o.ubatch * 65536 / depth) / 256 * 256);
             int n = (int) std::min<size_t>(win, ids.size() - at);
             if (ck_at > at && ck_at < at + n) n = (int) (ck_at - at);   // a window ends at the checkpoint
+            if (sp_at > at && sp_at < at + n) n = (int) (sp_at - at);   // and at the shared prefix's
             const bool lastw = at + n == ids.size();
             std::vector<int32_t> am;
             rq_key = keys.data() + at;
@@ -2210,6 +2242,7 @@ struct Engine {
             }
             at += n;
             if (at == ck_at || at == ids.size()) save_ck(at, next_p, at == ck_at && ck_pin);
+            else if (at == sp_at) save_ck(at, next_p, false, true);
             if (report) {
                 const double ms = ms_since(t0);
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
@@ -3108,6 +3141,7 @@ int qwen35_main(int argc, char** argv) {
         else if (a == "--serve") o.serve = true;
         else if (a == "--batch") o.batch = std::atoi(next().c_str());
         else if (a == "--batch-ctx") o.batch_ctx = std::atoll(next().c_str());
+        else if (a == "--shared-prefix") o.shared_prefix = std::atoi(next().c_str());
         else if (a == "--batch-reserve-mib") o.batch_reserve_mib = std::atoll(next().c_str());
         else if (a == "--bench") o.bench = std::atoi(next().c_str());
         else if (a == "--prompt-ids") o.prompt_ids = next();
