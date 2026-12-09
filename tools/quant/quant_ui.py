@@ -87,6 +87,9 @@ class QuantApp(App):
             with VerticalScroll(id="side"):
                 yield Label("Source model (F16/BF16/Q8_0 GGUF, first shard)")
                 with Horizontal(classes="row"):
+                    yield Select([], prompt="downloaded in models/", id="found")
+                    yield Button("Rescan", id="rescan")
+                with Horizontal(classes="row"):
                     yield Input(self.src0 or "", placeholder="models/.../model.gguf", id="src")
                     yield Button("Load", id="load")
                 yield Static("", id="info")
@@ -145,6 +148,7 @@ class QuantApp(App):
         self.query_one("#rules", DataTable).add_columns("#", "kinds", "layers", "type")
         self.query_one("#tensors", DataTable).add_columns("tensor", "shape", "source", "result", "MiB", "by")
         self.refresh_saved()
+        self.scan_models()
         if self.src0:
             self.load_model(self.src0)
 
@@ -153,6 +157,21 @@ class QuantApp(App):
 
     def log_line(self, line):
         self.query_one("#log", RichLog).write(line)
+
+    @work(thread=True, exclusive=True, group="scan")
+    def scan_models(self):
+        found = qc.find_sources()
+
+        def apply():
+            sel = self.query_one("#found", Select)
+            opts = []
+            for path, size in found:
+                rel = os.path.relpath(path, os.path.join(qc.ROOT, "models"))
+                n = len(qc.shards(path))
+                opts.append((f"{rel}  {qc.human(size)}" + (f"  ({n} shards)" if n > 1 else ""), path))
+            sel.set_options(opts)
+            self.status(f"{len(opts)} model GGUFs in models/")
+        self.call_from_thread(apply)
 
     # --- model ---------------------------------------------------------------------------------------------------
     @work(thread=True, exclusive=True, group="load")
@@ -247,7 +266,9 @@ class QuantApp(App):
     # --- events --------------------------------------------------------------------------------------------------
     def on_button_pressed(self, ev):
         b = ev.button.id
-        if b == "load":
+        if b == "rescan":
+            self.scan_models()
+        elif b == "load":
             self.load_model(self.query_one("#src", Input).value.strip())
         elif b == "apply":
             p = self.query_one("#preset", Select).value
@@ -282,7 +303,11 @@ class QuantApp(App):
             self.action_stop()
 
     def on_select_changed(self, ev):
-        if ev.select.id == "base" and self.model:
+        if ev.select.id == "found" and ev.value != Select.BLANK:
+            self.query_one("#src", Input).value = ev.value
+            self.query_one("#out", Input).value = ""
+            self.load_model(ev.value)
+        elif ev.select.id == "base" and self.model:
             self.update_plan()
 
     def on_input_submitted(self, ev):

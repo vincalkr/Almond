@@ -33,6 +33,10 @@ edit, not measured recommendations.
 
 - Left: the source GGUF (F16/BF16 is best; a Q8_0 source is requantized and loses more), the recipe (preset,
   saved recipes, base type, imatrix path), the rule editor and the rules (`a` add, `Delete`, `ctrl+up/down` move).
+- The "downloaded in models/" list holds every model GGUF under `models/` (what `./almond-fetch` downloaded among
+  them): one entry per model, a split one by its first shard with the total size, only when every shard is there and
+  none is still being downloaded (no aria2c `.aria2` file). mmproj, MTP, imatrix, hidden and under-64 MiB
+  (vocabulary-only) files are left out. Picking one loads it; Rescan reads the folder again.
 - Layers: one row per layer, one column per kind, the type each tensor gets, coloured by bits. Clicking a cell
   sets the rule editor to that kind and layer.
 - Tensors: every tensor with its shape, source type, result, size and the rule that set it.
@@ -66,3 +70,7 @@ Without the interface:
 4.6025 bpw, the dry run's number); all 704 tensors of the file have the type the dry run gave; the file loads in
 llama.cpp's `llama-perplexity` (PPL 6.35 over 4 chunks of 512 tokens of docs/BENCH.md, a load check, not a quality
 measurement). Quality of a recipe: `./almond-bench` (KL divergence and the suites), not this tool.
+
+2026-12-09, the list after an `./almond-fetch` of `unsloth/Qwen4-35B-A3B-GGUF` BF16 (three shards, 105.06 GiB):
+16 entries, the BF16 among them as one; picked, it loads (qwen4exp, 41 layers, 56.38 B params) and llama-quantize's
+`--dry-run` accepts it with a Q4_K base. No GGUF made from it yet.

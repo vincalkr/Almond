@@ -76,6 +76,30 @@ def shards(path):
     return [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)]
 
 
+def find_sources(root=None):
+    """Model GGUFs under models/ (or root): one entry per model, a split one by its first shard, only when every shard
+    is there and none is still being downloaded (aria2c's .aria2 file beside it). Leaves out mmproj, MTP and
+    imatrix files, hidden files and GGUFs under 64 MiB (vocabulary-only). Returns [(path, bytes)], sorted by path."""
+    root = root or os.path.join(ROOT, "models")
+    out = []
+    for dirpath, dirs, files in os.walk(root, followlinks=True):
+        dirs.sort()
+        for f in sorted(files):
+            low = f.lower()
+            if not low.endswith(".gguf") or f.startswith(".") or "mmproj" in low or low.startswith("mtp") or "imatrix" in low:
+                continue
+            if re.search(r"-\d{5}-of-\d{5}\.gguf$", f) and not re.search(r"-00001-of-\d{5}\.gguf$", f):
+                continue
+            path = os.path.join(dirpath, f)
+            parts = shards(path)
+            if not all(os.path.exists(x) and not os.path.exists(x + ".aria2") for x in parts):
+                continue
+            size = sum(os.path.getsize(x) for x in parts)
+            if size >= 64 << 20:  # vocabulary-only and geometry GGUFs carry no weights to quantize
+                out.append((path, size))
+    return out
+
+
 class Model:
     def __init__(self, path):
         self.path = path
