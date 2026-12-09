@@ -67,3 +67,24 @@ below 11. The decode (the configuration's flags, forced, 3 rounds, `local/sweep-
 
 Why the short prompt gained more is not measured. SMART (2026-12-09):
 no media errors, spare 100%, 5% used, 1.02 PB read in 4,367 hours - mostly the same model files.
+
+
+### The same evening: slow again (2026-12-09)
+
+`tools/disk/model_read_check.py check` about 8 hours after the rewrite (O_DIRECT, 6 regions of 1 GB, 8 threads), two
+checks a few minutes apart:
+
+| shard | after the rewrite | ~8 h later |
+| --- | ---: | ---: |
+| 1 | 12-13.5 GB/s | 1.72 / 2.74 |
+| 2 | 12-13.5 | 3.78 / 1.70 |
+| 3 | 12-13.5 | 4.18 |
+| 4 | 12-13.5 | 5.53 |
+
+NAND 49 C, controller 70 C (`/sys/class/nvme/nvme0/hwmon1`). The same check found 16 slow files in all (275 GB), among
+them Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B, SenseNova, GLM's NextN and mmproj, written 0-41 days ago. So a
+rewrite's speed lasts hours, not weeks, and age is not the cause. Not verified: fresh writes land in the SLC cache
+and the firmware later folds them into TLC, which reads slowly on this disk (83% full, 226 GB free). The decode
+benchmarks of that day were not affected (file wait ~0.3 s a run; the decode reads few experts from the file); the
+prompt's file wait (5-8 s at 17K) and cold starts are. Next: the same check the next day on the shards and on the
+GLM GGUF (rewritten 2026-12-07), more free space, Lexar support. No more rewrites until then.

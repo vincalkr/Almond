@@ -31,12 +31,17 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
 
 ## Open
 
-- **DeepSeek's slow file reads during decode: solved 2026-12-09.** The SSD reads weeks-old files slowly (docs/DISK.md);
+- **DeepSeek's slow file reads during decode: relieved 2026-12-09, not solved (the shards were slow again ~8 h after the rewrite, see below).** The SSD reads weeks-old files slowly (docs/DISK.md);
   the four pack shards (2-3 GB/s, zones at 0.3-0.7) and the two Engram tables (~1.2 GB/s, read through the page cache
   every token) rewritten in place with `tools/disk/model_read_check.py rewrite`: 12-13.5 GB/s. The configuration's
   forced runs, 3 rounds: Promessi Sposi 12.0 -> 25.2-25.8 tok/s (the file wait 7.1 -> 0.27 s), 17K 20.3-20.4 tok/s
   (file 1.3-1.5 -> 0.26 s), above October's best (`local/sweep-rewrite2-1209/`). Re-check the files every few weeks
   (`model_read_check.py check`); the data partition is in /etc/fstab since 2026-12-09, so `fstrim.timer` trims it.
+  Same evening `model_read_check.py check` read the four rewritten shards at 1.7-5.5 GB/s (two checks: shard 1 1.72 /
+  2.74, shard 2 3.78 / 1.70, shards 3-4 4.18 / 5.53), NAND 49 C, controller 70 C: the speed after a rewrite lasts hours,
+  not weeks. Unverified cause: fresh writes in the SLC cache, folded later into TLC that reads slowly on this
+  83%-full disk. Next: re-check the shards and the GLM GGUF (rewritten 2026-12-07) the next day; free space; Lexar
+  support. Rewriting more files is not worth it until then (docs/DISK.md).
 - **hipFile** (NVMe straight into VRAM) needs AMD's `amdgpu-dkms`, which did not build on kernel 7.3 (2026-11-28);
   the in-tree amdgpu lacks it (docs/SPEED_LEVERS.md).
 - **Card 1's link.** Card 1 sits behind the chipset at ~3.3 GB/s: the Strata fork's BAR1 peer-to-peer probe failed
