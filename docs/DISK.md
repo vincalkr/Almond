@@ -82,9 +82,8 @@ checks a few minutes apart:
 | 4 | 12-13.5 | 5.53 |
 
 NAND 49 C, controller 70 C (`/sys/class/nvme/nvme0/hwmon1`). The same check found 16 slow files in all (275 GB), among
-them Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B, SenseNova, GLM's NextN and mmproj, written 0-41 days ago. So a
-rewrite's speed lasts hours, not weeks, and age is not the cause. Not verified: fresh writes land in the SLC cache
-and the firmware later folds them into TLC, which reads slowly on this disk (83% full, 226 GB free). The decode
-benchmarks of that day were not affected (file wait ~0.3 s a run; the decode reads few experts from the file); the
-prompt's file wait (5-8 s at 17K) and cold starts are. Next: the same check the next day on the shards and on the
-GLM GGUF (rewritten 2026-12-07), more free space, Lexar support. No more rewrites until then.
+them Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B, SenseNova, GLM's NextN and mmproj, written 0-41 days ago. The next morning (2026-12-10, controller 45 C) the same check read the four shards at 11.83 / 11.05 / 11.45 / 12.75
+GB/s, the Engram tables 11.57 / 12.18 and the GLM GGUF (rewritten 2026-12-07) 11.44, while GLM's NextN (never
+rewritten, 42 days) stayed at 1.75. So the evening's slow reads were transient, after ~200 GB written that day (the
+drive's own work after large writes, SLC folding or garbage collection: not verified), and a rewrite's speed holds
+at least three days. Measure reads only some hours after large writes.
