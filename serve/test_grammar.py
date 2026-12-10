@@ -144,3 +144,113 @@ class Http(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TOOLS = [{"name": "get_weather", "parameters": {"type": "object", "required": ["city"], "properties": {
+             "city": {"type": "string"}, "days": {"type": "integer"}, "unit": {"enum": ["c", "f"]}}}},
+         {"name": "write_file", "parameters": {"type": "object", "required": ["path", "content"], "properties": {
+             "path": {"type": "string"}, "content": {"type": "string"}}}}]
+CALL1 = ("<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n3\n"
+         "</parameter>\n</function>\n</tool_call>")
+CALL2 = ("<tool_call>\n<function=write_file>\n<parameter=path>\na.html\n</parameter>\n<parameter=content>\n"
+         "<div></div>\n</p> x\n</parameter>\n</function>\n</tool_call>")
+
+
+def check_text(text, texts):
+    r = subprocess.run([str(build_check()), grammar.grammar_file(text)], capture_output=True, text=True,
+                       input="".join(json.dumps(t) + "\n" for t in texts), timeout=60)
+    return r.stdout.split()
+
+
+@unittest.skipIf(build_check() is None, "no C++ compiler for gbnf_check")
+class ToolGrammar(unittest.TestCase):
+    def test_auto(self):
+        g, _ = grammar.tools_gbnf(TOOLS)
+        self.assertEqual(check_text(g, ["Hello there.", "Let me check.\n\n" + CALL1, CALL1, CALL1 + "\n" + CALL2,
+                                        CALL1.replace("Rome", "Ro</parameter>me"), CALL1.replace("3", "three"),
+                                        CALL1.replace("get_weather", "get_wether"),
+                                        "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+                                        CALL1.replace("<parameter=city>\nRome\n</parameter>\n", "")]),
+                         ["ok", "ok", "ok", "ok", "no", "no", "no", "no", "no"])
+
+    def test_forced(self):
+        g, _ = grammar.tools_gbnf(TOOLS, forced="write_file")
+        self.assertEqual(check_text(g, [CALL2, CALL1, "hi"]), ["ok", "no", "no"])
+        g, _ = grammar.tools_gbnf(TOOLS, forced="required")
+        self.assertEqual(check_text(g, [CALL2, CALL1, "hi"]), ["ok", "ok", "no"])
+
+    def test_with_a_response_schema(self):
+        g, _ = grammar.tools_gbnf(TOOLS, schema={"type": "object", "required": ["a"],
+                                                  "properties": {"a": {"type": "integer"}}})
+        self.assertEqual(check_text(g, ['{"a":1}', "Checking.\n" + CALL1, "plain text", '{"a":"x"}']),
+                         ["ok", "ok", "partial", "partial"])   # text (even a wrong JSON) only before a call
+
+    def test_strict_flag(self):
+        self.assertTrue(grammar.tools_strict([{"type": "function", "function": {"name": "f", "strict": True}}]))
+        self.assertTrue(grammar.tools_strict([{"name": "f", "input_schema": {}, "strict": True}]))
+        self.assertFalse(grammar.tools_strict([{"type": "function", "function": {"name": "f"}}]))
+
+
+class ToolHttp(unittest.TestCase):
+    setUp, tearDown, request = _ts.Structured.setUp, _ts.Structured.tearDown, _ts.Structured.request
+
+    def call(self, can=True, path="/v1/chat/completions", **kwargs):
+        self.engine = self.svc.engine = MockEngine(self.tok, CALL1, max_context=16384)
+        self.engine.can_grammar = can
+        if path == "/v1/messages":
+            tools = [{"name": "get_weather", "input_schema": TOOLS[0]["parameters"]}]
+            body = {"messages": [{"role": "user", "content": "Weather in Rome?"}], "max_tokens": 200, "tools": tools}
+        else:
+            tools = [{"type": "function", "function": {"name": "get_weather", "parameters": TOOLS[0]["parameters"]}}]
+            body = {"messages": [{"role": "user", "content": "Weather in Rome?"}], "tools": tools,
+                    "reasoning_effort": "none"}
+        for k, v in kwargs.items():
+            if k == "strict":
+                for t in body["tools"]:
+                    (t.get("function") or t)["strict"] = v
+            else:
+                body[k] = v
+        code, reply = self.request(path, body)
+        keys = self.engine.last_grammar_keys
+        return code, reply, keys, Path(keys.split("grammar=", 1)[1].split()[0]).read_text() if "grammar=" in keys else ""
+
+    def test_strict_tools_get_the_call_grammar(self):
+        code, reply, keys, g = self.call(strict=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(reply["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertIn("<function=get_weather>", g)
+
+    def test_no_opt_in_no_grammar(self):
+        self.assertEqual(self.call()[2], "")
+        self.assertEqual(self.call(strict=True, almond_grammar=False)[2], "")
+        self.assertEqual(self.call(can=False, strict=True)[0], 200)
+        self.assertEqual(self.call(can=False, almond_grammar=True)[0], 400)
+
+    def test_forced_call_without_thinking_feeds_its_opening(self):
+        _, _, keys, g = self.call(almond_grammar=True,
+                                  tool_choice={"type": "function", "function": {"name": "get_weather"}})
+        self.assertRegex(keys, r"grammar_feed=\d+")
+        self.assertTrue(g.startswith("root ::= [ \\t\\n]{0,4} calls"))
+
+    def test_anthropic_route(self):
+        code, reply, keys, g = self.call(path="/v1/messages", strict=True)
+        self.assertEqual(code, 200)
+        self.assertIn("<function=get_weather>", g)
+        self.assertEqual(self.call(path="/v1/messages")[2], "")
+
+    def test_responses_route(self):
+        self.engine = self.svc.engine = MockEngine(self.tok, CALL1, max_context=16384)
+        self.engine.can_grammar = True
+        tool = {"type": "function", "name": "get_weather", "parameters": TOOLS[0]["parameters"], "strict": True}
+        code, reply = self.request("/v1/responses", {"input": "Weather in Rome?", "tools": [tool],
+                                                     "reasoning": {"effort": "none"}})
+        self.assertEqual(code, 200)
+        self.assertEqual([o["type"] for o in reply["output"]][-1], "function_call")
+        self.assertIn("grammar=", self.engine.last_grammar_keys)
+        fmt = {"format": {"type": "json_schema", "name": "n", "strict": True,
+                          "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}}}
+        self.request("/v1/responses", {"input": "x", "tools": [{**tool, "strict": False}], "text": fmt,
+                                       "reasoning": {"effort": "none"}})
+        g = Path(self.engine.last_grammar_keys.split("grammar=", 1)[1].split()[0]).read_text()
+        self.assertIn("answer ::=", g)       # the JSON answer, or calls
+        self.assertIn("<function=get_weather>", g)

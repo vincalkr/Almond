@@ -972,7 +972,8 @@ mean logprob of -0.741 over 200 tokens.
 
 Opt-in, per request: `response_format` of type `json_schema` with `"strict": true`, or `"almond_grammar": true` (also
 with `json_object`; `"almond_grammar": false` turns a strict request's grammar off). The server makes the schema a GBNF
-grammar (`serve/grammar.py`): every schema-valid value is allowed, properties in the schema's order; what GBNF cannot
+grammar (`serve/grammar.py`): every schema-valid value is allowed, an object's keys in any order (each once, the
+required ones there; objects with more than 8 keys take the schema's order); what GBNF cannot
 say exactly (`pattern`, `format`, number bounds other than integer ranges of at most 257 values, `allOf`, `oneOf`'s
 "exactly one") is left to the validator that still checks every answer (`serve/structured.py`), so the grammar never
 refuses a valid answer. The grammar goes to the engine as a file: `GEN grammar=FILE`, `grammar_after=<</think>>` while
@@ -983,7 +984,7 @@ does not allow it, the row is masked over the whole vocabulary and the token pic
 token; sampled: a draw from the allowed ones, the masked distribution exactly). End-of-generation tokens are allowed
 only where the grammar is complete. With MTP or DFlash2 a draft is kept only when it equals the token picked under the
 grammar, so drafts never escape it. Engines without grammars (and `--batch`): `strict` keeps the validator alone, as
-before; `almond_grammar: true` is a 400. Tool calls are not constrained yet.
+before; `almond_grammar: true` is a 400.
 
 Measured on Qwen3.8-27B GSQ-RCO IQ3_S (`local/qwen27-local.json`: card 0, q8_0 KV, MTP 3), through the server, the
 model's default sampling (temperature 1.0, top-p 0.95, top-k 20), answers checked with jsonschema 4.19:
@@ -1005,6 +1006,25 @@ Without the opt-in nothing changes: 5 prompts (prose and code, 600 tokens, tempe
 engine of the main checkout and on this one: 9 of 10 answers identical, the tenth differs as the main engine's own two
 runs of it differ (qwen35 does not repeat exactly run to run); mean decode 80.3 against 78.9 tok/s, every prompt within
 1.5 tok/s but one code run at 77.4 (98.1 in its second run, the main engine 97.2 / 98.1).
+
+Tool calls (2026-12-10): a tool with `"strict": true` (OpenAI's `function.strict`, also on `/v1/responses` and
+Anthropic's `/v1/messages`) or `"almond_grammar": true` makes the turn's grammar the template's call format: free text
+(without `<tool_call>`) and then calls (`"auto"`), or calls only (a forced `tool_choice`: `"required"`, or the named
+tool), each `<function=NAME>` one of the offered tools, its parameters any order (each once, the required ones there),
+a string parameter any text without `</parameter>`, the others JSON under their schema. With a response schema too
+(`/v1/responses`) the final answer is that JSON, or calls. A forced call's opening, which the server writes into the
+prompt, is fed to the grammar first. Measured as above (default sampling, five tools with enums, integer ranges, a
+nested object and arrays, 8 requests that need a call, calls checked with jsonschema):
+
+| tool_choice | without grammar | with grammar |
+|---|---|---|
+| auto, no thinking, 4 runs | 32/32 valid, 101.1 tok/s | 31/32 (the miss: no call, the model's choice), 96.3 tok/s |
+| auto, thinking (`low`), 2 runs | 16/16, 89.8 | 16/16, 87.8 |
+| required, no thinking, 4 runs | 17/32 (invented names: `weather`, `calendar_event`, `call:get_weather`, ...) | 32/32, 94.0 |
+
+Two faults this measurement found and that are fixed: a token whose text is the byte 0 read as empty text and passed
+every grammar state (a call named `crea\0te_event`: such tokens are never allowed now, as in llama.cpp), and the keys
+in the schema's order made the model leave out a parameter it wanted to write earlier (`max_price`: any order now).
 
 ### Qwen3.8-Flash-Next with several requests at once (`"parallel"`, measured 2026-11-28)
 

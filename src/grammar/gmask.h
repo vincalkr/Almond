@@ -58,6 +58,9 @@ struct GrammarVocab {
                 }
                 if (!good) out = t;   // not byte-level: the text as it is
             }
+            // a piece with a NUL byte (the byte token 0) would read as an empty text, which every grammar state
+            // takes: such tokens are never allowed (as llama.cpp does)
+            if (out.find('\0') != std::string::npos) out.clear();
             piece[i] = out;
             if (!out.empty()) {
                 auto d = llama_grammar_decode_utf8(out, {0, 0});

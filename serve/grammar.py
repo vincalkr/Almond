@@ -18,6 +18,9 @@ import re
 import tempfile
 from pathlib import Path
 
+# objects / tool calls with at most this many keys allow them in any order (2^n rules at most); larger ones take the
+# schema's order (the model mostly writes it, but a key it wants elsewhere is then left out)
+ANY_ORDER_MAX = 8
 SPACE = 'space ::= | " " | "\\n"{1,2} [ \\t]{0,20}'
 PRIMITIVES = {
     "char": r'char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt/] | "u" [0-9a-fA-F]{4})',
@@ -200,7 +203,11 @@ class SchemaGrammar:
         for k, v in props.items():
             kv[k] = self._add(f"{name}-{k}-kv", f'{_json_lit(k)} space ":" space {self.visit(v, f"{name}-{k}")}')
         optional = [k for k in props if k not in required]
-        # the required keys in the schema's order, then each optional one (in order) or not
+        if len(props) <= ANY_ORDER_MAX:
+            # the keys in any order, each at most once, the required ones all there
+            body = self._any_order(name, kv, required, '"," space')
+            return self._add(name, f'"{{" space {body} "}}" space')
+        # many keys: the required ones in the schema's order, then each optional one (in order) or not
         if required:
             body = ' "," space '.join(kv[k] for k in required)
             for k in optional:
@@ -213,6 +220,30 @@ class SchemaGrammar:
             tails[i] = f"{kv[optional[i]]} {rest}".strip()
         body = " | ".join(f"( {tails[i]} )" for i in range(len(optional)))
         return self._add(name, f'"{{" space ( {body} )? "}}" space')
+
+    def _any_order(self, name: str, kv: dict, required: list, sep: str) -> str:
+        """Every order of the keys `kv` (rules), each at most once, all of `required` present: one rule per set of
+        keys written so far (made only where reachable).  `sep` goes between two keys."""
+        keys = list(kv)
+        req = sum(1 << i for i, k in enumerate(keys) if k in required)
+        full = (1 << len(keys)) - 1
+        made = {}
+
+        def state(mask: int) -> str:
+            if mask in made:
+                return made[mask]
+            rule = f"{name}-o{mask:x}"
+            made[mask] = rule
+            alts = ['""'] if (mask & req) == req else []
+            for i, k in enumerate(keys):
+                if not mask & (1 << i):
+                    nxt = mask | (1 << i)
+                    lead = f"{sep} " if mask and sep else ""
+                    alts.append(f"{lead}{kv[k]} {state(nxt) if nxt != full else ''}".strip())
+            self.rules[rule] = " | ".join(f"( {a} )" for a in alts) if alts else '""'
+            return rule
+
+        return state(0)
 
     def _array(self, s: dict, name: str) -> str:
         items = s.get("items", True)
@@ -283,3 +314,95 @@ def format_schema(response_format) -> dict:
     if response_format.get("type") == "json_object":
         return {"type": "object"}
     return response_format["json_schema"]["schema"]
+
+
+# ------------------------------------------------------------------------------------------------------- tool calls
+CALL_OPEN, CALL_CLOSE = "<tool_call>", "</tool_call>"
+
+
+def _avoid(rules: dict, name: str, word: str) -> str:
+    """A rule for any text that does not contain `word` (and may stop anywhere): the automaton of how much of
+    `word` the text ends with, as right-recursive rules (the grammar's stack does not grow with the text)."""
+    n = len(word)
+    for k in range(n):
+        alts = ['""']
+        nxt = f"{name}-{k + 1}" if k + 1 < n else None
+        if nxt is not None:
+            alts.append(f"{_lit(word[k])} {nxt}")
+        # any other character: back to state 1 when it starts the word again, else to state 0
+        excl = {word[k], word[0]}
+        cls = "".join("\\\\" if c == "\\" else "\\]" if c == "]" else "\\-" if c == "-" else
+                      "\\^" if c == "^" else c for c in sorted(excl))
+        alts.append(f"[^{cls}] {name}-0")
+        if word[0] != word[k]:
+            alts.append(f"{_lit(word[0])} {name}-1")
+        rules[f"{name}-{k}"] = " | ".join(alts)
+    return f"{name}-0"
+
+
+def _tool_params(sg: SchemaGrammar, tool: dict, fname: str) -> str:
+    params = tool.get("parameters") or tool.get("input_schema") or {}
+    props = params.get("properties") if isinstance(params, dict) and isinstance(params.get("properties"), dict) else {}
+    free = _avoid(sg.rules, "param-text", "</parameter>")
+    if not props:
+        if isinstance(params, dict) and params.get("additionalProperties") is False:
+            return '""'
+        sg.exact = False
+        p = f'"<parameter=" [^>\\n]+ ">\\n" {free} "\\n</parameter>\\n"'
+        return sg._add(f"{fname}-params", f"({p})*")
+    required = [k for k in props if k in (params.get("required") or [])]
+    kv = {}
+    for k, v in props.items():
+        if isinstance(v, dict) and v.get("type") == "string" and not ({"enum", "const"} & set(v)):
+            value = free
+            if any(x in v for x in ("maxLength", "minLength", "pattern", "format")):
+                sg.exact = False
+        else:
+            value = sg.visit(v, f"{fname}-{k}")
+        kv[k] = sg._add(f"{fname}-{k}-param", f'{_lit("<parameter=" + k + ">")} "\\n" {value} "\\n</parameter>\\n"')
+    if len(props) <= ANY_ORDER_MAX:   # any order, each at most once, the required ones there
+        return sg._any_order(f"{fname}-params", kv, required, "")
+    seq = " ".join(kv[k] for k in required) + " " + " ".join(f"{kv[k]}?" for k in props if k not in required)
+    return sg._add(f"{fname}-params", seq.strip() or '""')
+
+
+def tools_gbnf(tools: list[dict], forced: str | None = None, schema: dict | None = None) -> tuple[str, bool]:
+    """GBNF for a turn with tools: free text then calls ("auto"), only calls (`forced`: "required" or the name to
+    call), and with a response schema the final answer is that JSON (or calls).  -> (text, exact)."""
+    sg = SchemaGrammar(schema or {})
+    fns = []
+    for t in tools:
+        name = t.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if forced not in (None, "required") and name != forced:
+            continue
+        fname = sg._add("fn-" + name, '""')
+        params = _tool_params(sg, t, fname)
+        sg.rules[fname] = f'{_lit("<function=" + name + ">")} "\\n" {params} "</function>"'
+        fns.append(fname)
+    if not fns:
+        raise ValueError("no tool to call")
+    sg.rules["call"] = " | ".join(fns)
+    sg.rules["calls"] = (f'{_lit(CALL_OPEN)} "\\n" call "\\n" {_lit(CALL_CLOSE)} '
+                         f'( [\\n]{{1,2}} {_lit(CALL_OPEN)} "\\n" call "\\n" {_lit(CALL_CLOSE)} )*')
+    if forced is not None:
+        root = '[ \\t\\n]{0,4} calls [\\n]{0,2}'
+    else:
+        prose = _avoid(sg.rules, "prose", CALL_OPEN)
+        root = f'{prose} calls? [\\n]{{0,2}}'
+        if schema is not None:
+            top = sg.visit(schema, "answer")
+            # the final answer is the JSON; free text only before calls
+            root = f'[ \\t\\n]{{0,4}} {top} [\\n]{{0,2}} | {prose} calls [\\n]{{0,2}}'
+    lines = [f"root ::= {root}", SPACE] + [f"{k} ::= {v}" for k, v in sg.rules.items()]
+    return "\n".join(lines) + "\n", sg.exact
+
+
+def tools_strict(raw_tools) -> bool:
+    """A request's tools ask for strict calls (OpenAI's function.strict, Anthropic's strict)."""
+    for t in raw_tools or []:
+        if isinstance(t, dict) and (t.get("strict") is True or
+                                    (isinstance(t.get("function"), dict) and t["function"].get("strict") is True)):
+            return True
+    return False

@@ -304,13 +304,26 @@ class MockEngine:
             yield t
 
 
-def grammar_request(svc, req: dict, response_format) -> None:
-    """Grammar-constrained sampling (opt-in, serve/grammar.py): `response_format` json_schema with "strict": true, or
-    "almond_grammar": true.  Arms the request with the grammar file the engine samples under (and the thinking's
-    tokens: the grammar starts after </think>).  strict on an engine without grammars (or --batch): the validator
-    alone, as before; almond_grammar: a 400 there."""
-    req.pop("_grammar", None), req.pop("_grammar_think", None), req.pop("_grammar_base", None)   # the server's own keys, never a client's
-    how = grammar_mod.wants_grammar(response_format, req)
+def grammar_request(svc, req: dict, response_format, tools=None, raw_tools=None, force=None) -> None:
+    """Grammar-constrained sampling (opt-in, serve/grammar.py).  JSON answers: `response_format` json_schema with
+    "strict": true, or "almond_grammar": true.  Tool calls (a turn with tools): a tool with "strict": true (OpenAI's
+    function.strict, Anthropic's strict) or "almond_grammar": true; with a response schema too (/v1/responses) the
+    final answer is that JSON.  Arms the request with the grammar file the engine samples under (and the thinking's
+    tokens: the grammar starts after </think>).  strict on an engine without grammars (or --batch): as before
+    (the validator alone, free calls); almond_grammar: a 400 there."""
+    for k in ("_grammar", "_grammar_think", "_grammar_base"):   # the server's own keys, never a client's
+        req.pop(k, None)
+    how = grammar_mod.wants_grammar(response_format, req) if not tools or response_format is not None else None
+    if tools:
+        asked = req.get("almond_grammar")
+        if asked is not None and not isinstance(asked, bool):
+            raise ValueError("almond_grammar must be boolean")
+        if asked is True:
+            how = "asked"
+        elif asked is None and (how == "strict" or grammar_mod.tools_strict(raw_tools)):
+            how = "strict"
+        else:
+            how = None
     if how is None:
         return
     svc.load()
@@ -320,7 +333,15 @@ def grammar_request(svc, req: dict, response_format) -> None:
             raise ValueError("almond_grammar is not supported by this model's engine (today only the dense qwen35 "
                              "engine samples under a grammar: Qwen3.8-27B, SenseNova-Loop-9B; not with --batch)")
         return
-    text, exact = grammar_mod.schema_gbnf(grammar_mod.format_schema(response_format))
+    schema = grammar_mod.format_schema(response_format) if isinstance(response_format, dict) and \
+        response_format.get("type") in ("json_object", "json_schema") else None
+    if tools:
+        forced = None
+        if force:
+            forced = "required" if force.endswith("<function=") else force.split("<function=", 1)[1].split(">", 1)[0]
+        text, exact = grammar_mod.tools_gbnf(tools, forced, schema)
+    else:
+        text, exact = grammar_mod.schema_gbnf(schema)
     req["_grammar"] = grammar_mod.grammar_file(text)
     think = []
     for mark in ("<think>", "</think>"):
@@ -330,8 +351,15 @@ def grammar_request(svc, req: dict, response_format) -> None:
             got = []
         think.append(got[0] if len(got) == 1 else None)
     req["_grammar_think"] = tuple(think)
-    print(f"[almond] grammar: {len(text)} bytes, {'exact' if exact else 'a superset of the schema (the validator checks the rest)'}",
-          flush=True)
+    print(f"[almond] grammar{' (tool calls)' if tools else ''}: {len(text)} bytes, "
+          f"{'exact' if exact else 'a superset of the schema (the validator checks the rest)'}", flush=True)
+
+
+def grammar_prompt(svc, req: dict, ids, thinking: bool, force=None) -> None:
+    """After the prompt is made: a forced call's opening that ends a prompt without thinking is answer the grammar
+    takes first (grammar_feed)."""
+    if req.get("_grammar") and force and not thinking:
+        req["_grammar_base"] = max(0, len(ids) - len(svc.tok.encode(force, parse_special=True)))
 
 
 def grammar_keys(sampling: dict, ids) -> str:
@@ -5872,7 +5900,6 @@ def make_handler(svc: Service):
                 logprobs_request(svc, req, tl or 0)
             elif req.get("top_logprobs"):
                 raise ValueError("top_logprobs needs logprobs: true")
-            grammar_request(svc, req, req.get("response_format") if validator is not None else None)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("almond_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
@@ -5887,7 +5914,11 @@ def make_handler(svc: Service):
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+            # tools as offered (MCP's included): the grammar allows calls to these only
+            grammar_request(svc, req, req.get("response_format") if validator is not None else None, tools,
+                            req.get("tools"), force)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req)
+            grammar_prompt(svc, req, ids, thinking, force)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431
@@ -6080,6 +6111,11 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "stop") from None
             svc.load()
+            try:
+                grammar_request(svc, req, responses_api.text_format(req) if validator is not None else None, tools,
+                                req.get("tools"))
+            except ValueError as e:
+                raise ResponsesError(str(e), "almond_grammar") from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
@@ -6251,7 +6287,9 @@ def make_handler(svc: Service):
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+            grammar_request(svc, req, None, tools, req.get("tools"), force)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req)
+            grammar_prompt(svc, req, ids, thinking, force)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431
