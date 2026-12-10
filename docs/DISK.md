@@ -87,3 +87,15 @@ GB/s, the Engram tables 11.57 / 12.18 and the GLM GGUF (rewritten 2026-12-07) 11
 rewritten, 42 days) stayed at 1.75. So the evening's slow reads were transient, after ~200 GB written that day (the
 drive's own work after large writes, SLC folding or garbage collection: not verified), and a rewrite's speed holds
 at least three days. Measure reads only some hours after large writes.
+
+## Every slow file rewritten (2026-12-10)
+
+That morning the 22 files still below 4 GB/s (Qwen3.8-27B, Qwen3.8-Flash-Next, GLM's NextN and mmproj, Hy4's
+Engram tables, MTP, drafter, image encoder and seven of its shards, Inkling, a SenseNova file since deleted) were rewritten in place
+(`local/rewrite-1210.log`, every block read back equal). Checked again some hours later, the full check read every
+file of 1 GB or more under `models/` at 7.75-13.49 GB/s, 52 of 53 at 10 GB/s or more by the median: the rewritten
+files at 12.0-13.4, GLM's NextN 13.01 (1.75 before), the DeepSeek shards 13.31-13.40, the Engram tables 12.41 /
+13.17, the GLM GGUF 12.92 (three days after its rewrite). The lowest medians are files not rewritten, 6-17 days old:
+Qwen4-35B's first shard 7.75 (min 5.11), `qwen38-q4-pack/dense.bin` 8.01, Hy4's shards 4 and 6 at 10.25 / 11.36 with
+single regions at 3.03 and 7.45. Left slow: `models/whisper/ggml-large-v3-turbo.bin` (11 days, 1.75 GB/s), which no
+engine reads at start.
