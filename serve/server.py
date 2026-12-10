@@ -281,7 +281,6 @@ class MockEngine:
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
         self.last_prompt: list[int] = []
-        self.can_logprobs = False        # tests turn it on: then a fixed logprob per token (-0.25, top N below it)
         self.can_grammar = False         # tests turn it on: the GEN keys a grammar adds are kept in last_grammar_keys
         self.last_grammar_keys = ""
 
@@ -297,10 +296,6 @@ class MockEngine:
                 return
             if self.delay:
                 time.sleep(self.delay)
-            sink = (sampling or {}).get("_lp_sink")
-            if isinstance(sink, list):
-                n = int(sampling.get("_lp_n") or 0)
-                sink.append((t, -0.25, [(t, -0.25)] + [(t + 1 + i, -2.0 - i) for i in range(n - 1)] if n else []))
             yield t
 
 
@@ -331,7 +326,7 @@ def grammar_request(svc, req: dict, response_format, tools=None, raw_tools=None,
     if getattr(eng, "batch", 0) or not getattr(eng, "can_grammar", False):
         if how == "asked":
             raise ValueError("almond_grammar is not supported by this model's engine (today only the dense qwen35 "
-                             "engine samples under a grammar: Qwen3.8-27B, SenseNova-Loop-9B; not with --batch)")
+                             "engine samples under a grammar: Qwen3.8-27B; not with --batch)")
         return
     schema = grammar_mod.format_schema(response_format) if isinstance(response_format, dict) and \
         response_format.get("type") in ("json_object", "json_schema") else None
@@ -384,60 +379,6 @@ def grammar_keys(sampling: dict, ids) -> str:
         if start < len(ids):
             keys += f" grammar_feed={start}"
     return keys
-
-
-def parse_lp_line(line: str) -> tuple[float, list[tuple[int, float]]] | None:
-    """An engine's `LP <logprob> <id>:<logprob> ...` line: the next token's logprob and the top N alternatives."""
-    f = line.split()
-    try:
-        return float(f[1]), [(int(a), float(b)) for a, _, b in (x.partition(":") for x in f[2:])]
-    except (IndexError, ValueError):
-        return None
-
-
-LOGPROBS_MAX = 20
-
-
-def logprobs_request(svc, req: dict, n_top: int) -> None:
-    """Logprobs asked for (n_top alternatives per token): checks the engine reports them and arms the request's sink,
-    which the engine fills with (id, logprob, [(id, logprob)...]) per generated token.  Only the dense qwen35 engine
-    (Qwen3.8-27B, SenseNova-Loop-9B) prints LP lines today; the others get a 400 that says so."""
-    if not 0 <= n_top <= LOGPROBS_MAX:
-        raise ValueError(f"top_logprobs / logprobs: 0 to {LOGPROBS_MAX}")
-    svc.load()
-    eng = svc.engine
-    if getattr(eng, "batch", 0) or not getattr(eng, "can_logprobs", False):
-        raise ValueError("logprobs are not supported by this model's engine (today only the dense qwen35 engine "
-                         "reports them: Qwen3.8-27B, SenseNova-Loop-9B; not with --batch)")
-    req["_lp_sink"], req["_lp_n"] = [], n_top
-
-
-def _lp_token(svc, t: int) -> tuple[str, list[int]]:
-    text = svc.tok.decode([t])
-    return text, list(text.encode("utf-8"))
-
-
-def openai_chat_logprobs(svc, entries) -> dict:
-    """OpenAI's chat `logprobs`: {"content": [{token, logprob, bytes, top_logprobs: [...]}, ...]}."""
-    out = []
-    for t, lp, top in entries:
-        tok, b = _lp_token(svc, t)
-        out.append({"token": tok, "logprob": lp, "bytes": b,
-                    "top_logprobs": [dict(zip(("token", "bytes"), _lp_token(svc, i)), logprob=x) for i, x in top]})
-    return {"content": out}
-
-
-def openai_text_logprobs(svc, entries) -> dict:
-    """The legacy completion's `logprobs`: tokens, token_logprobs, top_logprobs (one dict per token), text_offset."""
-    toks, lps, tops, offs, at = [], [], [], [], 0
-    for t, lp, top in entries:
-        tok = svc.tok.decode([t])
-        toks.append(tok)
-        lps.append(lp)
-        tops.append({svc.tok.decode([i]): x for i, x in top})
-        offs.append(at)
-        at += len(tok)
-    return {"tokens": toks, "token_logprobs": lps, "top_logprobs": tops, "text_offset": offs}
 
 
 class EngineDied(RuntimeError):
@@ -868,7 +809,6 @@ class AlmondEngine:
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
-        self.can_logprobs = False        # the engine answers logprobs=N on a GEN line (READY <ctx> ... logprobs)
         self.can_grammar = False         # the engine takes GEN grammar=FILE (READY <ctx> ... grammar)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
@@ -934,7 +874,6 @@ class AlmondEngine:
                 f = line.split()
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
-                self.can_logprobs = "logprobs" in f[2:]   # the engine answers a GEN line's logprobs=N (LP lines)
                 self.can_grammar = "grammar" in f[2:]     # the engine samples under GEN grammar=FILE (a GBNF file)
                 break
         loading.set()
@@ -1235,8 +1174,6 @@ class AlmondEngine:
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
         keys = ""
-        if isinstance(sampling.get("_lp_sink"), list):   # logprobs asked (and checked) by the HTTP layer
-            keys += f" logprobs={int(sampling.get('_lp_n') or 0)}"
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
@@ -1812,8 +1749,6 @@ class AlmondEngine:
         beat = heard
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
-        sink, lp = (sampling or {}).get("_lp_sink"), None
-        sink = sink if isinstance(sink, list) else None
         try:
             while True:
                 wait = 10.0
@@ -1852,12 +1787,7 @@ class AlmondEngine:
                     answering = True
                     if cancel.is_set():
                         return
-                    if sink is not None:                  # the LP line before it (logprobs=N), or none
-                        sink.append((int(line[2:]), *(lp or (None, []))))
-                        lp = None
                     yield int(line[2:])
-                elif line.startswith("LP "):              # logprobs=N: the next token's logprob and the top N
-                    lp = parse_lp_line(line)
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -4750,16 +4680,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # that does not.  Almond already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
 
-    sink, sent = req.get("_lp_sink"), [0]          # logprobs asked: the engine's entries, and how many are sent
-
     def chunk(delta, finish=None):
-        c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-        if isinstance(sink, list) and len(sink) > sent[0]:
-            # the tokens generated since the last chunk (thinking and tool-call tokens included: the engine's ids)
-            c["choices"][0]["logprobs"] = openai_chat_logprobs(svc, sink[sent[0]:])
-            sent[0] = len(sink)
-        return c
+        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
     yield chunk({"role": "assistant", "content": ""})
     calls = 0
@@ -4820,12 +4743,9 @@ def _is_json(text: str) -> bool:
 
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
-    lps = None
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        if c["choices"][0].get("logprobs"):
-            lps = (lps or []) + c["choices"][0]["logprobs"]["content"]
         if c.get("almond_mcp"):
             mcp.append(c["almond_mcp"])
         d = c["choices"][0]["delta"]
@@ -4852,8 +4772,6 @@ def openai_collect(chunks) -> dict:
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
-    if lps is not None:
-        out["choices"][0]["logprobs"] = {"content": lps}
     if last.get("timings"):
         out["timings"] = last["timings"]
     return out
@@ -5892,14 +5810,6 @@ def make_handler(svc: Service):
             if validator is not None and (tools or req.get("almond_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
-            req.pop("_lp_sink", None), req.pop("_lp_n", None)   # the server's own keys, never a client's
-            if req.get("logprobs") is True:
-                tl = req.get("top_logprobs")
-                if tl is not None and (not isinstance(tl, int) or isinstance(tl, bool)):
-                    raise ValueError("top_logprobs: an integer")
-                logprobs_request(svc, req, tl or 0)
-            elif req.get("top_logprobs"):
-                raise ValueError("top_logprobs needs logprobs: true")
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("almond_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
@@ -6180,8 +6090,8 @@ def make_handler(svc: Service):
 
         def _completions(self, req):
             """OpenAI's legacy text completion: the prompt as it is (no chat template), the model's continuation.  One
-            prompt (a string, or a list of token ids), n = 1; logprobs where the engine reports them (qwen35), no
-            echo, no suffix."""
+            prompt (a string, or a list of token ids), n = 1; no logprobs (the engine returns ids only), no echo,
+            no suffix."""
             prompt = req.get("prompt")
             if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
                 prompt = prompt[0]
@@ -6196,31 +6106,19 @@ def make_handler(svc: Service):
                 raise ValueError("prompt is empty")
             if int(req.get("n") or 1) != 1 or int(req.get("best_of") or 1) != 1:
                 raise ValueError("n and best_of: only 1")
-            if req.get("echo") or req.get("suffix"):
-                raise ValueError("echo and suffix are not supported")
-            nlp = req.get("logprobs")
-            if nlp is not None and (not isinstance(nlp, int) or isinstance(nlp, bool)):
-                raise ValueError("logprobs: an integer (the alternatives per token), or null")
+            if req.get("logprobs") not in (None, 0, False) or req.get("echo") or req.get("suffix"):
+                raise ValueError("logprobs, echo and suffix are not supported (the engine returns token ids only)")
             stop_strings(req)
             req = svc.with_shared(req, "openai")
-            req.pop("_lp_sink", None), req.pop("_lp_n", None)   # the server's own keys, never a client's
-            if nlp is not None:
-                logprobs_request(svc, req, nlp)             # loads the engine; a 400 when it does not report them
             svc.load()
             max_new = svc.fit(ids, int(req.get("max_tokens") if req.get("max_tokens") is not None else 16))
             cancel = threading.Event()
             self._watch_client(cancel)
             cid, created, model = "cmpl-" + uuid.uuid4().hex[:24], int(time.time()), svc.model_for(req)
 
-            sink, sent = req.get("_lp_sink"), [0]
-
             def chunk(text, finish=None):
-                lp = None
-                if isinstance(sink, list) and len(sink) > sent[0]:
-                    lp = openai_text_logprobs(svc, sink[sent[0]:])
-                    sent[0] = len(sink)
                 return {"id": cid, "object": "text_completion", "created": created, "model": model,
-                        "choices": [{"text": text, "index": 0, "logprobs": lp, "finish_reason": finish}]}
+                        "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": finish}]}
 
             def chunks():
                 for kind, x in svc.run(ids, False, None, max_new, req, cancel):
@@ -6238,22 +6136,12 @@ def make_handler(svc: Service):
                             last["timings"] = x["timings"]
                         yield last
             if not req.get("stream"):
-                text, last, lps = [], None, None
+                text, last = [], None
                 for c in chunks():
                     if c is not None:
                         text.append(c["choices"][0]["text"])
                         last = c
-                        p = c["choices"][0]["logprobs"]
-                        if p:
-                            if lps is None:
-                                lps = p
-                            else:
-                                at = len("".join(lps["tokens"]))
-                                for k in ("tokens", "token_logprobs", "top_logprobs"):
-                                    lps[k] += p[k]
-                                lps["text_offset"] += [o + at for o in p["text_offset"]]
                 body = chunk("".join(text), last["choices"][0]["finish_reason"] if last else "stop")
-                body["choices"][0]["logprobs"] = lps
                 if last and "usage" in last:
                     body["usage"] = last["usage"]
                     if "timings" in last:

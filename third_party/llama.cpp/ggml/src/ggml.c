@@ -1086,9 +1086,9 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "DSV41_FAKE_QUANT",
     "DSV41_HC_MIXES",
+    "DSV41_KV_GATHER",
     "HOST_MOE",
     "HOST_MOE_PUBLISH",
-    "LOOP_MHC_COEF",
     "EXT_MOE",
 
     "UNARY",
@@ -1107,7 +1107,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, EXT_MOE, DSV41_KV_GATHER
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1207,9 +1207,9 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "dsv41_fake_quant(x)",
     "dsv41_hc_mixes(mixes, scale, base)",
+    "dsv41_kv_gather(raw, kv, widx, wmask, comp, sel, selm)",
     "host_moe(ticket, x)",
     "host_moe_publish(x, ids, w)",
-    "loop_mhc_coef(logits)",
     "ext_moe(x, ids, w)",
 
     "unary(x)",
@@ -1228,7 +1228,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, EXT_MOE, DSV41_KV_GATHER
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6620,20 +6620,6 @@ struct ggml_tensor * ggml_dsv41_hc_mixes(
     return result;
 }
 
-struct ggml_tensor * ggml_loop_mhc_coef(
-        struct ggml_context * ctx,
-        struct ggml_tensor  * logits,
-        int                   n_iter) {
-    GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits));
-    GGML_ASSERT(logits->ne[0] == 8 || logits->ne[0] == 24);
-    GGML_ASSERT(n_iter >= 1);
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, logits->ne);
-    ggml_set_op_params_i32(result, 0, n_iter);
-    result->op     = GGML_OP_LOOP_MHC_COEF;
-    result->src[0] = logits;
-    return result;
-}
-
 struct ggml_tensor * ggml_dsv41_hc_head(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
@@ -6657,6 +6643,40 @@ struct ggml_tensor * ggml_dsv41_hc_head(
     result->src[1] = scale;
     result->src[2] = base;
     result->src[3] = fn;
+    return result;
+}
+
+struct ggml_tensor * ggml_dsv41_kv_gather(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * raw,
+        struct ggml_tensor  * kv,
+        struct ggml_tensor  * widx,
+        struct ggml_tensor  * wmask,
+        struct ggml_tensor  * comp,
+        struct ggml_tensor  * sel,
+        struct ggml_tensor  * selm,
+        int64_t               m_pad) {
+    const int64_t dh = raw->ne[0];
+    GGML_ASSERT(kv->type == GGML_TYPE_F32 && kv->ne[0] == dh && ggml_nrows(kv) == 1);
+    GGML_ASSERT(widx->type == GGML_TYPE_I32 && wmask->type == GGML_TYPE_F32 && ggml_is_contiguous(widx) && ggml_is_contiguous(wmask));
+    GGML_ASSERT(ggml_nelements(wmask) == ggml_nelements(widx));
+    const int64_t n_sel = comp ? ggml_nelements(sel) : 0;
+    if (comp) {
+        GGML_ASSERT(comp->ne[0] == dh && sel->type == GGML_TYPE_I32 && selm->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_is_contiguous(sel) && ggml_is_contiguous(selm) && ggml_nelements(selm) == n_sel);
+    }
+    GGML_ASSERT(m_pad >= ggml_nelements(widx) + n_sel);
+    const int64_t mask_rows = (m_pad + dh - 1) / dh;
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dh, m_pad + mask_rows);
+    ggml_set_op_params_i32(result, 0, (int32_t) m_pad);
+    result->op     = GGML_OP_DSV41_KV_GATHER;
+    result->src[0] = raw;
+    result->src[1] = kv;
+    result->src[2] = widx;
+    result->src[3] = wmask;
+    result->src[4] = comp;
+    result->src[5] = sel;
+    result->src[6] = selm;
     return result;
 }
 

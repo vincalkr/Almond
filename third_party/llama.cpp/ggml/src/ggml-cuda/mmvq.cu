@@ -1639,8 +1639,38 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    // GGML_CUDA_Q8_REUSE=1 (Almond, opt-in): a single-column input read by several products of one graph compute (the
+    // same tensor object, same data) is quantized once into a persistent slot and the later products read that slot.
+    // The quantization does not depend on src0 (quantize_row_q8_1_cuda ignores its type), so the bits are the same.
+    static const bool q8_reuse = getenv("GGML_CUDA_Q8_REUSE") && getenv("GGML_CUDA_Q8_REUSE")[0] == '1';
+    const char * q8_kept = nullptr;
+    bool q8_fill = false;
+    if (q8_reuse && !ids && ne11*ne12*ne13 == 1 && q8_bytes <= ggml_backend_cuda_context::Q8_REUSE_SLOT_BYTES) {
+        for (int i = 0; i < ctx.q8_reuse_n && !q8_kept; ++i)
+            if (ctx.q8_reuse_key[i] == src1 && ctx.q8_reuse_data[i] == src1->data)
+                q8_kept = ctx.q8_reuse_buf + (size_t) i * ggml_backend_cuda_context::Q8_REUSE_SLOT_BYTES;
+        if (!q8_kept && ctx.q8_reuse_n < ggml_backend_cuda_context::Q8_REUSE_SLOTS) {
+            if (!ctx.q8_reuse_buf) {
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
+                if (cs == cudaStreamCaptureStatusNone)   // never allocate inside a capture: no reuse until a plain compute
+                    CUDA_CHECK(cudaMalloc(&ctx.q8_reuse_buf, ggml_backend_cuda_context::Q8_REUSE_SLOTS *
+                                                             ggml_backend_cuda_context::Q8_REUSE_SLOT_BYTES));
+            }
+            if (ctx.q8_reuse_buf) {
+                const int i = ctx.q8_reuse_n++;
+                ctx.q8_reuse_key[i] = src1;
+                ctx.q8_reuse_data[i] = src1->data;
+                q8_kept = ctx.q8_reuse_buf + (size_t) i * ggml_backend_cuda_context::Q8_REUSE_SLOT_BYTES;
+                q8_fill = true;
+            }
+        }
+    }
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
+    char * src1_q8_1_ptr = q8_kept ? (char *) q8_kept : src1_q8_1_pool.alloc(q8_bytes);
+    struct { char * p; char * get() const { return p; } } src1_q8_1 { src1_q8_1_ptr };
+    if (!q8_kept || q8_fill) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;

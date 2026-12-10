@@ -2484,6 +2484,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV41_HC_MIXES:
             ggml_cuda_op_dsv41_hc_mixes(ctx, dst);
             break;
+        case GGML_OP_DSV41_KV_GATHER:
+            ggml_cuda_op_dsv41_kv_gather(ctx, dst);
+            break;
         case GGML_OP_HOST_MOE:
             ggml_cuda_op_host_moe(ctx, dst);
             break;
@@ -2498,9 +2501,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                (const float *) dst->src[2]->data, (float *) dst->data, dst->src[0]->ne[0], dst->src[1]->ne[0],
                dst->src[1]->ne[1], dst->ne[1]);
             } break;
-        case GGML_OP_LOOP_MHC_COEF:
-            ggml_cuda_op_loop_mhc_coef(ctx, dst);
-            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -2947,10 +2947,14 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // ggml_rope_set_offset is not yet supported in the fused kernel
+    // ggml_rope_set_offset: Almond's GGML_CUDA_ROPE_OFFS_FUSE=1 (tools/v41/ggml/rope-offs-fuse.patch) lets the fused
+    // kernel take it, NORMAL mode only, the rotated span inside the row; off, the stock rule (no offset)
     const int n_offs = ((const int32_t *) rope->op_params)[15];
     if (n_offs != 0) {
-        return false;
+        static const bool offs_fuse = getenv("GGML_CUDA_ROPE_OFFS_FUSE") && getenv("GGML_CUDA_ROPE_OFFS_FUSE")[0] == '1';
+        if (!offs_fuse || mode != GGML_ROPE_TYPE_NORMAL || n_offs % 2 != 0 || n_offs + n_dims > rope->ne[0]) {
+            return false;
+        }
     }
 
     return true;
@@ -4756,6 +4760,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->q8_reuse_n = 0;   // GGML_CUDA_Q8_REUSE: a kept q8_1 input lives for one graph compute
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -5970,11 +5975,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_HOST_MOE_PUBLISH:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_F32;
-        case GGML_OP_LOOP_MHC_COEF:
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;
         case GGML_OP_DSV41_HC_MIXES:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;
+        case GGML_OP_DSV41_KV_GATHER: {
+            auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
+                                                         t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
+            return ok(op->src[0]) && (!op->src[4] || ok(op->src[4])) && op->src[0]->ne[0] % 32 == 0;
+        }
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:

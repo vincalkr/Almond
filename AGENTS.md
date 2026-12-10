@@ -31,12 +31,6 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 - GLM: `local/glm-local.json` (`local/glm-local-vision.json` with its encoder in `models/glm53-vision`).
 - The quantization of a model is chosen in `local/fetch.sh` (separate items, each with its configuration and router
   entry); the router leaves out an entry whose files are not downloaded.
-- SenseNova-Loop-9B (looped dense, `sensenova_loop` GGUF, on `src/qwen35` from the GGUF's architecture):
-  `local/sensenova-local.json` (`./almond serve --model sensenova`, `./almond -m sensenova`; Q8_0, one card, 256K,
-  MTP 3 + DFlash2; `local/fetch.sh sensenova`; images with `-vision` and `local/fetch.sh sensenova-vision`, its
-  mmproj and a vocabulary-only GGUF for almond-vision), docs/sensenova/NOTES.md and
-  docs/MODELS.md; with SenseNova's DFlash2 drafter beside MTP 3 under `--spec auto` (code 74.5 -> 89.9 tok/s
-  greedy, prose level).
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one
   card, 192K, q8_0 KV, MTP 3; `-vision` with its encoder); `local/qwen27-q8-local.json` the Q8_0 on two cards, 256K (with `--tp`, tensor parallel, docs/MODELS.md) (`./almond -m qwen27-q8`). Files in `models/qwen38-27b` (docs/MODELS.md, "Qwen3.8-27B").
 - Hy4-flash: `local/hy4-local.json` (128K; `local/hy4-256k-local.json` 256K, `./almond -m hy4-256k`; `-vision` with its encoder and `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, the experts that
@@ -88,7 +82,13 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 - `./almond-quant`: per-layer quantization recipes (rules: tensor kinds x layer range -> type) made into a GGUF by
   upstream llama.cpp's `llama-quantize` (`build-inkling/llama.cpp`), plan checked by its `--dry-run`, imatrix,
   HF -> GGUF conversion; Textual UI, `plan` / `run` / `imatrix` / `convert` without it; recipes in
-  `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows (not `sensenova_loop`).
+  `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows.
+  Sources: any model / MTP / mmproj GGUF in `models/`. "Prepare for Almond" (`tools/quant/almond_target.py`, Qwen4-35B
+  and Flash-Next shapes): checks the types against the engine's kernels, makes the pack and `local/<name>-local.json`
+  plus its router entry.
+- `./almond-fetch URL` (`tools/fetch/hf_fetch.py`): lists a Hugging Face GGUF repository's quantizations, a
+  checklist to tick one or more (with the mmproj / MTP files apart) and a folder field (default
+  `models/<repo-name>/`), downloads them with aria2c (4 connections, resumable) with a progress bar per file; `--list`, `-q QUANT` without the UI; docs/FETCH.md.
 - `build-gpu/gpu_stress` (`tools/gpu/gpu_stress.hip`, built by `./build.sh`): stability test of the cards under
   overclock / undervolt (VRAM patterns, FP32/integer chains, matrix cores, every result checked); docs/GPU_STRESS.md.
 - `tools/disk/model_read_check.py`: cold (O_DIRECT) read speed of the model files, `check --rewrite` rewrites the

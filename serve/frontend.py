@@ -64,7 +64,7 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         # preserve_thinking (Qwen3.6's template variable): keep the reasoning of the turns before the last user query.
-        # Templates of the Qwen3.5 family (SenseNova-Loop) drop it with no switch; the same test gains one here, a no-op
+        # Templates of the Qwen3.5 family drop it with no switch; the same test gains one here, a no-op
         # while the variable is not passed.  The server passes it only when the configuration asks (opt-in).
         old = "{%- if loop.index0 > ns.last_query_index %}"
         if "preserve_thinking" not in self.source and self.source.count(old) == 1:

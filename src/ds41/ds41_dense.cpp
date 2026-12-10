@@ -551,6 +551,27 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached) {
         }
     }
     if (!ok_alloc) { err = "graph allocation failed (out of VRAM: lower --prompt-batch)"; return false; }
+    // ALMOND_COPY_STATS=1 (diagnostic): once per graph, the copy nodes ggml-cuda runs as a device-to-device memcpy
+    // (CPY / CONT / DUP whose source and destination have the same type and are both contiguous), with their sizes
+    static const bool copy_stats = std::getenv("ALMOND_COPY_STATS") != nullptr;
+    if (copy_stats) {
+        static std::set<std::string> seen;
+        std::string key;
+        int nmc = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->op != GGML_OP_CPY && t->op != GGML_OP_CONT && t->op != GGML_OP_DUP) continue;
+            const ggml_tensor * s = t->src[0];
+            const ggml_tensor * d = t->op == GGML_OP_CPY ? t->src[1] : t;
+            if (!s || !d || s->type != d->type || !ggml_is_contiguous(s) || !ggml_is_contiguous(d)) continue;
+            ++nmc;
+            key += std::string(ggml_op_name(t->op)) + " " + ggml_type_name(s->type) + " [" + std::to_string(s->ne[0]) + "," +
+                   std::to_string(s->ne[1]) + "," + std::to_string(s->ne[2]) + "] src_op=" + ggml_op_name(s->op) +
+                   " '" + s->name + "' -> '" + d->name + "'; ";
+        }
+        key = std::to_string(ggml_graph_n_nodes(gf)) + " nodes, " + std::to_string(nmc) + " memcpy: " + key;
+        if (seen.insert(key).second) std::fprintf(stderr, "copy stats: %s\n", key.c_str());
+    }
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
     if (g_dprof_on && g_dprof_slot >= 0) { g_dprof[1] += tq1 - tq0; g_dprof[2] += dprof_now() - tq1; }
     return true;
@@ -640,8 +661,18 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     q = b.rope(q, pos, r);
 
     // ---- window K (= V): [ring | this pass's rows] -> each query's SWA rows; the ring keeps the last RAW
-    ggml_tensor * kv = b.rms_w(ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), im.BL(il, "attn_kv_a_norm.weight"));
-    kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
+    // ALMOND_NORM_ROPE=1: the reshape before the norm (the same rows), so rms_norm -> mul -> rope sit next to each other
+    // and ggml-cuda runs them as one kernel (with GGML_CUDA_ROPE_OFFS_FUSE=1, tools/v41/ggml/rope-offs-fuse.patch)
+    static const bool norm_rope = std::getenv("ALMOND_NORM_ROPE") && std::getenv("ALMOND_NORM_ROPE")[0] == '1';
+    if (norm_rope) ggml_build_forward_expand(gf, pos);   // the position view before the chains, not between their nodes
+    ggml_tensor * kv = nullptr;
+    if (norm_rope) {
+        kv = b.rope(b.rms_w(ggml_reshape_3d(gc, ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), DH, 1, n),
+                            im.BL(il, "attn_kv_a_norm.weight")), pos, r);
+    } else {
+        kv = b.rms_w(ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), im.BL(il, "attn_kv_a_norm.weight"));
+        kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
+    }
     ggml_tensor * kv2 = ggml_reshape_2d(gc, kv, DH, n);
     if (im.cfg.act_quant) kv2 = fake_quant(gc, cont_if(gc, kv2), Ds41Quant::FP8_POW2_32);   // model.py _window_kv
     ggml_tensor * wsrc = ggml_concat(gc, L.raw->type == GGML_TYPE_F32 ? L.raw : ggml_cast(gc, L.raw, GGML_TYPE_F32), kv2, 1);     // [DH, RAW + n]
@@ -655,6 +686,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
 
     // ---- compressed KV (kv sources write it; every ratio > 0 layer reads its source's)
     ggml_tensor * Kc = nullptr, * Mc = nullptr;
+    ggml_tensor * Kc_src = nullptr, * Kc_sel = nullptr;   // the compressed rows' source and ids (ALMOND_KV_GATHER)
     ggml_tensor * comp_w = nullptr, * idxk_w = nullptr;   // this pass's writes (later reads depend on them)
     if (r) {
         if (L.kv_src) {
@@ -684,8 +716,16 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
             ggml_tensor * cpos = b.v1(im.i_cpos[r], n, (size_t) col0 * 4);
             ggml_tensor * cslot = b.v1(im.i_cslot[r], n, (size_t) col0 * 4);
             // indexer keys from the UNROTATED latent (model.py Indexer.forward, owns_k)
-            ggml_tensor * ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
-            ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, n), cpos, r), im.ID, n);
+            ggml_tensor * ik = nullptr;
+            if (norm_rope) {
+                ggml_build_forward_expand(gf, cpos);
+                ik = b.rope(b.rms_w(ggml_reshape_3d(gc, ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.ID, 1, n),
+                                    im.BL(il, "indexer.k_norm.weight")), cpos, r);
+                ik = ggml_reshape_2d(gc, ik, im.ID, n);
+            } else {
+                ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
+                ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, n), cpos, r), im.ID, n);
+            }
             if (im.cfg.act_quant) ik = fake_quant(gc, cont_if(gc, ik), Ds41Quant::FP4_POW2_32);
             idxk_w = ggml_set_rows(gc, L.idxk, ik, cslot);
             outs.push_back(idxk_w);
@@ -759,6 +799,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                 sel = ggml_view_2d(gc, IS.sel, K, n, IS.sel->nb[1], (size_t) col0 * IS.sel->nb[1]);
                 selm = ggml_view_2d(gc, IS.selm, K, n, IS.selm->nb[1], (size_t) col0 * IS.selm->nb[1]);
             }
+            Kc_src = comp;
+            Kc_sel = sel;
             Kc = ggml_reshape_3d(gc, ggml_get_rows(gc, comp, cont_if(gc, ggml_reshape_1d(gc, cont_if(gc, sel), K * n))), DH, K, n);
             Mc = cont_if(gc, selm);
             // the source's rows must be read AFTER this pass wrote its own (a kv source attends to its new row)
@@ -766,6 +808,23 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     }
 
     // ---- attention: per query its window rows + its top-k compressed rows, one flash-attn with the query as batch
+    ggml_tensor * k4 = nullptr, * m4 = nullptr;
+    // ALMOND_KV_GATHER=1 (one token on the card): the ring cast, the window / compressed gathers, the concats, the pad
+    // and the two F16 casts below as one kernel (tools/v41/ggml/dsv41-kv-gather.patch), the same F16 values.
+    static const bool kv_gather = std::getenv("ALMOND_KV_GATHER") && std::getenv("ALMOND_KV_GATHER")[0] == '1';
+    const bool kv_types_ok = [&] {
+        auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
+                                                     t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
+        return ok(L.raw) && (!Kc_src || ok(Kc_src));
+    }();
+    if (kv_gather && n == 1 && !im.cpu && kv_types_ok) {
+        const int64_t M0 = SWA + (Kc_src ? ggml_nelements(Kc_sel) : 0);
+        const int64_t M = (M0 + 255) / 256 * 256;   // ggml-cuda's flash-attn for d 512 wants a multiple of 256
+        ggml_tensor * kg = ggml_dsv41_kv_gather(gc, L.raw, cont_if(gc, kv2), b.v1(im.i_widx, SWA, 0), b.cols2(im.i_wmask, SWA, 1, 0),
+                                                Kc_src, Kc_src ? cont_if(gc, Kc_sel) : nullptr, Kc_src ? Mc : nullptr, M);
+        k4 = ggml_view_4d(gc, kg, DH, M, 1, 1, kg->nb[1], kg->nb[1] * M, kg->nb[1] * M, 0);
+        m4 = ggml_view_4d(gc, kg, M, 1, 1, 1, (size_t) M * 2, (size_t) M * 2, (size_t) M * 2, kg->nb[1] * M);
+    } else {
     ggml_tensor * Kall = Kc ? ggml_concat(gc, Kw, Kc, 1) : Kw;                                 // [DH, M, n]
     ggml_tensor * Mall = Mc ? ggml_concat(gc, Mw, Mc, 0) : Mw;                                 // [M, n]
     int64_t M = Kall->ne[1];
@@ -775,9 +834,10 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         Mall = ggml_concat(gc, Mall, ggml_fill(gc, ggml_new_tensor_2d(gc, GGML_TYPE_F32, pad, n), NEG_INF), 0);
         M += pad;
     }
-    ggml_tensor * k4 = ggml_cast(gc, ggml_reshape_4d(gc, Kall, DH, M, 1, n), GGML_TYPE_F16);
+    k4 = ggml_cast(gc, ggml_reshape_4d(gc, Kall, DH, M, 1, n), GGML_TYPE_F16);
+    m4 = ggml_cast(gc, ggml_reshape_4d(gc, Mall, M, 1, 1, n), GGML_TYPE_F16);
+    }
     ggml_tensor * q4 = ggml_permute(gc, ggml_reshape_4d(gc, q, DH, NH, 1, n), 0, 2, 1, 3);    // [DH, 1, NH, n]
-    ggml_tensor * m4 = ggml_cast(gc, ggml_reshape_4d(gc, Mall, M, 1, 1, n), GGML_TYPE_F16);
     ggml_tensor * o = ggml_flash_attn_ext(gc, q4, k4, k4, m4, 1.0f / std::sqrt((float) DH), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(o, im.BL(il, "attn_sinks.weight"));
     o = ggml_reshape_3d(gc, o, DH, NH, n);
@@ -868,13 +928,24 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
 
     // ---- shared expert (model.py Expert, clamped SwiGLU)
     const float lim = (float) G.swiglu_limit;
-    ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
-    ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
-    if (lim > 0) {
-        up = ggml_clamp(gc, up, -lim, lim);
-        gt = ggml_clamp(gc, gt, NEG_INF, lim);
+    // ALMOND_SHEXP_FUSE=1 (opt-in, the card, one token): gate, up and the clamped SwiGLU as GGML_GLU_OP_SWIGLU_CLAMP
+    // right after the two products, the node order ggml-cuda's mat-vec + GLU fusion matches - one kernel instead of
+    // two products, two clamps and the swiglu (min(gate, lim), clamp(up, +-lim), silu(gate) * up: the same steps)
+    static const bool shexp_fuse = std::getenv("ALMOND_SHEXP_FUSE") && std::getenv("ALMOND_SHEXP_FUSE")[0] == '1';
+    ggml_tensor * se = nullptr;
+    if (shexp_fuse && lim > 0 && n == 1 && !im.cpu) {
+        ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+        ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
+        se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt, up, lim));
+    } else {
+        ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
+        ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+        if (lim > 0) {
+            up = ggml_clamp(gc, up, -lim, lim);
+            gt = ggml_clamp(gc, gt, NEG_INF, lim);
+        }
+        se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
     }
-    ggml_tensor * se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
 
     // the results go to the persistent state: copied at the end, or (ALMOND_DENSE_ALIAS) computed in place there
     auto out_to = [&](ggml_tensor * t, ggml_tensor * dst) { outs.push_back(alias_into(t, dst) ? t : ggml_cpy(gc, t, dst)); };
@@ -1006,7 +1077,11 @@ static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int64
     ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, n, col0), b.cols2(im.routed, D, n, col0));
     ggml_tensor * x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, n, col0), b.cols2(im.post_f, HC, n, col0),
                                         b.cols3(im.comb_f, HC, HC, n, col0));
-    ggml_build_forward_expand(gf, ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, col0)));
+    // ALMOND_FINISH_ALIAS=1 (opt-in, with ALMOND_DENSE_ALIAS=1): hc_post writes straight into x_state's columns (it
+    // reads hap / post_f / comb_f / out, never x_state), one device copy a layer fewer; the same bits
+    static const bool fin_alias = std::getenv("ALMOND_FINISH_ALIAS") && std::getenv("ALMOND_FINISH_ALIAS")[0] == '1';
+    ggml_tensor * dst = b.cols3(im.x_state, D, HC, n, col0);
+    ggml_build_forward_expand(gf, fin_alias && alias_into(x, dst) ? x : ggml_cpy(gc, x, dst));
     return gf;
 }
 

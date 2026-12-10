@@ -587,9 +587,9 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_DSV41_FAKE_QUANT,
         GGML_OP_DSV41_HC_MIXES,
+        GGML_OP_DSV41_KV_GATHER,
         GGML_OP_HOST_MOE,
         GGML_OP_HOST_MOE_PUBLISH,
-        GGML_OP_LOOP_MHC_COEF,
         GGML_OP_EXT_MOE,
 
         GGML_OP_UNARY,
@@ -2817,15 +2817,21 @@ extern "C" {
             float                 hc_eps,
             int                   n_iter);
 
-    // Almond (tools/v41/ggml/loop-mhc.patch): SenseNova-Loop's mHC router coefficients from its logits.
-    //   logits: F32 [2*S + S*S, n_tokens] contiguous (S = 2 or 4 streams: pre[S], post[S], then the S x S mix row-major
-    //   [dst][src])   result: F32, the same shape: pre = sigmoid, post = 2*sigmoid, then the mix after n_iter log-space
-    //   Sinkhorn iterations (row logsumexp, then column logsumexp, then exp) stored dst-fastest: result[2S + dst + S*src]
-    //   (the comb layout of ggml_dsv4_hc_post).
-    GGML_API struct ggml_tensor * ggml_loop_mhc_coef(
+    // Almond (tools/v41/ggml/dsv41-kv-gather.patch): one decode token's attention K and mask for DeepSeek V4.1 in one
+    // kernel. Row r < n_swa: wsrc[widx[r]] with wsrc = [raw ring (raw->ne[1] rows) | kv (one row)], mask wmask[r]; row
+    // n_swa + k < n_swa + n_sel: comp[sel[k]], mask selm[k]; rows up to m_pad: zero, mask -inf. Every value cast to F16
+    // as ggml_cast does. dst F16 [ne0, m_pad + mask rows]: K in its first m_pad rows, the mask (m_pad values) right
+    // after. raw / comp: F32, F16, BF16 or Q8_0; comp, sel, selm may be NULL (n_sel = 0). CUDA only.
+    GGML_API struct ggml_tensor * ggml_dsv41_kv_gather(
             struct ggml_context * ctx,
-            struct ggml_tensor  * logits,
-            int                   n_iter);
+            struct ggml_tensor  * raw,
+            struct ggml_tensor  * kv,
+            struct ggml_tensor  * widx,
+            struct ggml_tensor  * wmask,
+            struct ggml_tensor  * comp,
+            struct ggml_tensor  * sel,
+            struct ggml_tensor  * selm,
+            int64_t               m_pad);
 
     // custom operators
 

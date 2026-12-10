@@ -33,8 +33,53 @@ WORK = os.path.join(ROOT, "local", "quant", "work")
 
 # the types offered, lowest to highest bits; (name, needs an imatrix to be usable)
 TYPES = ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "IQ3_S", "Q3_K", "IQ4_NL", "IQ4_XS",
-         "Q4_0", "Q4_K", "MXFP4", "Q5_0", "Q5_K", "Q6_K", "Q8_0", "BF16", "F16", "F32"]
-NEED_IMATRIX = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"}
+         "Q4_0", "Q4_1", "Q4_K", "MXFP4", "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "BF16", "F16", "F32"]
+# the types llama-quantize refuses without imatrix data (tensor_requires_imatrix in src/llama-quant.cpp; token_embd
+# and output are exempt there, and Q2_K only inside a Q2_K_S file, which almond-quant never asks for)
+NEED_IMATRIX = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"}
+# the types ggml itself cannot make without imatrix data (ggml_quantize_requires_imatrix: an assert), for every
+# tensor, token_embd and output included, which llama-quantize's own check lets through
+HARD_IMATRIX = {"IQ1_S", "IQ2_XXS", "IQ2_XS"}
+EXEMPT_IMATRIX = ("token_embd.weight", "output.weight")
+
+
+_imatrix_cache = {}
+
+
+def imatrix_names(path):
+    """The tensor names an imatrix file has data for, or None when it cannot be read (a legacy .dat)."""
+    try:
+        key = (os.path.abspath(path), os.path.getmtime(path))
+    except OSError:
+        return None
+    if key not in _imatrix_cache:
+        try:
+            r = GGUFReader(path)
+            _imatrix_cache[key] = {t.name.removesuffix(".in_sum2") for t in r.tensors if t.name.endswith(".in_sum2")}
+        except Exception:
+            _imatrix_cache[key] = None
+    return _imatrix_cache[key]
+
+
+def imatrix_gaps(types, imatrix, dry_list=()):
+    """Tensors (name -> type) llama-quantize or ggml would stop on for lack of imatrix data: a type in
+    NEED_IMATRIX the imatrix has no data for (token_embd and output only for the HARD_IMATRIX types, as
+    llama-quantize exempts them from its own check). Without a readable imatrix, the dry run's list."""
+    have = imatrix_names(imatrix) if imatrix else None
+    out = []
+    for name, ty in types.items():
+        if ty not in NEED_IMATRIX:
+            continue
+        exempt = name in EXEMPT_IMATRIX and ty not in HARD_IMATRIX
+        if exempt:
+            continue
+        if have is not None:
+            if name not in have:
+                out.append(name)
+        elif name in dry_list or (not imatrix and name not in EXEMPT_IMATRIX) or \
+                (name in EXEMPT_IMATRIX and ty in HARD_IMATRIX):
+            out.append(name)
+    return out
 KEEP = "keep"   # leave the tensor in the source's type
 
 
@@ -49,7 +94,8 @@ def block(tname):
 
 # --- the model ---------------------------------------------------------------------------------------------------
 
-LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
+# blk.N.kind (a model), v.blk.N.kind / a.blk.N.kind (an mmproj's vision / audio encoder: the kind keeps the prefix)
+LAYER_RE = re.compile(r"^((?:[a-z]+\.)?)blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
 
 
 class Tensor:
@@ -62,7 +108,7 @@ class Tensor:
             self.n *= int(d)
         m = LAYER_RE.match(name)
         if m:
-            self.layer, self.kind = int(m.group(1)), m.group(2)
+            self.layer, self.kind = int(m.group(2)), m.group(1) + m.group(3)
         else:
             self.layer, self.kind = None, re.sub(r"\.(weight|bias)$", "", name)
         # what llama-quantize quantizes: 2D+ weights; norms, biases and 1D vectors stay as they are
@@ -74,6 +120,61 @@ def shards(path):
     if not m:
         return [path]
     return [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)]
+
+
+def find_sources(root=None):
+    """Model GGUFs under models/ (or root): one entry per model, a split one by its first shard, only when every shard
+    is there and none is still being downloaded (aria2c's .aria2 file beside it); mmproj (image encoder) and MTP
+    files included, llama-quantize takes them too. Leaves out imatrix files, hidden files and GGUFs under 64 MiB
+    (vocabulary-only). Returns [(path, bytes)], sorted by path."""
+    root = root or os.path.join(ROOT, "models")
+    out = []
+    for dirpath, dirs, files in os.walk(root, followlinks=True):
+        dirs.sort()
+        for f in sorted(files):
+            low = f.lower()
+            if not low.endswith(".gguf") or f.startswith(".") or "imatrix" in low:
+                continue
+            if re.search(r"-\d{5}-of-\d{5}\.gguf$", f) and not re.search(r"-00001-of-\d{5}\.gguf$", f):
+                continue
+            path = os.path.join(dirpath, f)
+            parts = shards(path)
+            if not all(os.path.exists(x) and not os.path.exists(x + ".aria2") for x in parts):
+                continue
+            size = sum(os.path.getsize(x) for x in parts)
+            if size >= 64 << 20:  # vocabulary-only and geometry GGUFs carry no weights to quantize
+                out.append((path, size))
+    return out
+
+
+def find_imatrix(source=None):
+    """imatrix files (`*imatrix*.gguf`, `*.imatrix`, `*imatrix*.dat`) under models/ and local/quant/, the ones in
+    the source's own models/<folder> first (an imatrix is made from one model: another model's would not match)."""
+    found = []
+    for base in (os.path.join(ROOT, "models"), os.path.join(ROOT, "local", "quant")):
+        for dirpath, dirs, files in os.walk(base, followlinks=True):
+            dirs.sort()
+            for f in sorted(files):
+                low = f.lower()
+                if low.endswith(".imatrix") or ("imatrix" in low and low.endswith((".gguf", ".dat"))):
+                    found.append(os.path.join(dirpath, f))
+    if source:
+        top = model_folder(source)
+        found.sort(key=lambda p: not (top and p.startswith(top + os.sep)))
+    return found
+
+
+def model_folder(path):
+    """models/<folder> a file is in, or None (the folder a download or a model's files share)."""
+    models = os.path.join(ROOT, "models")
+    rel = os.path.relpath(os.path.abspath(path), models)
+    return None if rel.startswith("..") else os.path.join(models, rel.split(os.sep)[0])
+
+
+def source_kind(path):
+    """"mmproj", "mtp" or "" (a model) from the file name."""
+    low = os.path.basename(path).lower()
+    return "mmproj" if "mmproj" in low else "mtp" if low.startswith("mtp") or "-mtp-" in low or "nextn" in low else ""
 
 
 class Model:
@@ -324,7 +425,16 @@ def dry_run(model, recipe, plan=None):
     p = subprocess.run(cmd, capture_output=True, text=True)
     out = p.stdout + p.stderr
     types, total, bits = {}, None, None
-    for line in out.splitlines():
+    # the tensors the imatrix has no data for: llama-quantize stops on one of them in an IQ1/IQ2 type
+    no_imatrix, lines = [], out.splitlines()
+    for i, line in enumerate(lines):
+        if "have no imatrix data" in line:
+            for ln in lines[i + 1:]:
+                m = re.match(r"\S+:\s{3,}(\S+)$", ln)
+                if not m:
+                    break
+                no_imatrix.append(m.group(1))
+    for line in lines:
         m = DRY_RE.match(line)
         if m:
             name, src, mib, qmib, qt = m.groups()
@@ -336,7 +446,7 @@ def dry_run(model, recipe, plan=None):
     if p.returncode != 0 or total is None:
         err = [ln for ln in out.splitlines() if "fail" in ln or "error" in ln.lower()]
         raise RuntimeError("; ".join(err[-2:]) or f"llama-quantize exited {p.returncode}")
-    return {"types": types, "bytes": total, "bpw": bits}
+    return {"types": types, "bytes": total, "bpw": bits, "no_imatrix": no_imatrix}
 
 
 def stream(cmd, on_line=None, env=None):

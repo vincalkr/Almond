@@ -67,24 +67,8 @@ struct Hp {
     int sections[4] = {0, 0, 0, 0};
     float eps = 1e-6f, rope_base = 1e7f;
     int n_vocab = 0, n_ctx_train = 0;
-    // SenseNova-Loop (GGUF architecture `sensenova_loop`, docs/sensenova/NOTES.md): physical layers [loop_start,
-    // loop_end) run loop_count times in a row; n_layer counts executions, each with its own KV / DeltaNet state.
-    // Inside physical [mhc_start, mhc_end) the residual is mhc_streams streams mixed by Sinkhorn routers.
-    bool loop = false;
-    int loop_start = 0, loop_end = 0, loop_count = 1, mhc_start = 0, mhc_end = 0, mhc_streams = 0, mhc_iter = 0;
     float yarn_factor = 0.0f;   // > 0: YaRN with this factor over n_ctx_orig
     int n_ctx_orig = 0;
-    int phys(int e) const {     // execution -> physical layer
-        if (!loop || e < loop_start) return e;
-        const int span = loop_end - loop_start, rep = loop_start + span * loop_count;
-        if (e < rep) return loop_start + (e - loop_start) % span;
-        return e - span * (loop_count - 1);
-    }
-    int first_exec(int e) const {   // the execution whose tensors (and GGUF name blk.N) execution e uses
-        const int p = phys(e);
-        return (!loop || p < loop_end) ? p : p + (loop_end - loop_start) * (loop_count - 1);
-    }
-    bool mhc(int e) const { return mhc_streams > 0 && e < n_layer && phys(e) >= mhc_start && phys(e) < mhc_end; }
     bool recurrent(int il) const { return il < n_layer && (il + 1) % full_every != 0; }
     int conv_ch() const { return ssm_inner + 2 * ssm_groups * ssm_state; }
     int64_t ssm_d() const { return (int64_t) ssm_state * ssm_state * ssm_vheads; }
@@ -97,8 +81,6 @@ struct Layer {
     ggml_tensor *wqkv = nullptr, *wgate = nullptr, *conv1d = nullptr, *dt = nullptr, *ssm_a = nullptr, *beta = nullptr,
                 *alpha = nullptr, *ssm_norm = nullptr, *ssm_out = nullptr;
     ggml_tensor *ffn_gate = nullptr, *ffn_up = nullptr, *ffn_down = nullptr;
-    ggml_tensor *wqkvz = nullptr, *wba = nullptr;   // sensenova_loop: qkv + z, beta + alpha in one matrix each
-    ggml_tensor *hc_attn_w = nullptr, *hc_attn_b = nullptr, *hc_ffn_w = nullptr, *hc_ffn_b = nullptr;   // mHC routers
     // nextn
     ggml_tensor *eh_proj = nullptr, *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr;
     // state
@@ -135,6 +117,8 @@ struct Opts {
     int batch = 0;                  // --batch N (opt-in): N request slots decoded together, one token each per step
     int64_t batch_ctx = 32768;      // --batch-ctx: each slot's context (prompt + output)
     int64_t batch_reserve_mib = 2048;   // VRAM left free after the slots (the graphs' compute buffers)
+    int shared_prefix = 0;          // --shared-prefix N (opt-in, 0 off): a checkpoint at the end of the prompt's first
+                                    // turn (the system prompt) when it is N tokens or more, kept across requests
 };
 
 // The DFlash2 drafter (z-lab/Qwen3.8-27B-DFlash2): five non-causal layers over a block [last token, MASK x n]
@@ -298,11 +282,10 @@ void load(Model& m) {
     {
         int64_t id = gguf_find_key(m.gguf, "general.architecture");
         std::string arch = id >= 0 ? gguf_get_val_str(m.gguf, id) : "";
-        if (arch == "sensenova_loop") m.hp.loop = true;
-        else if (arch != "qwen35") die(m.o.model + " is '" + arch + "', not qwen35 (a dense Qwen3.5/3.8 model)");
+        if (arch != "qwen35") die(m.o.model + " is '" + arch + "', not qwen35 (a dense Qwen3.5/3.8 model)");
     }
     Hp& h = m.hp;
-    const std::string A = h.loop ? "sensenova_loop." : "qwen35.";
+    const std::string A = "qwen35.";
     auto K = [&](const char* k) { return A + k; };
     const int blocks = (int) kv_u32(m.gguf, K("block_count"));
     h.n_nextn = (int) kv_u32(m.gguf, K("nextn_predict_layers"), false, 0);
@@ -328,29 +311,6 @@ void load(Model& m) {
         const int n = (int) gguf_get_arr_n(m.gguf, id);
         const int32_t* s = (const int32_t*) gguf_get_arr_data(m.gguf, id);
         for (int i = 0; i < 4 && i < n; ++i) h.sections[i] = s[i];
-    }
-    if (h.loop) {
-        auto b = [&](const char* k) {
-            int64_t id = gguf_find_key(m.gguf, K(k).c_str());
-            if (id < 0) die("the GGUF has no " + K(k));
-            return gguf_get_val_bool(m.gguf, id);
-        };
-        h.loop_start = (int) kv_u32(m.gguf, K("loop.start"));
-        h.loop_end = (int) kv_u32(m.gguf, K("loop.end"));
-        h.loop_count = (int) kv_u32(m.gguf, K("loop.count"));
-        h.mhc_start = (int) kv_u32(m.gguf, K("mhc.start"));
-        h.mhc_end = (int) kv_u32(m.gguf, K("mhc.end"));
-        h.mhc_streams = (int) kv_u32(m.gguf, K("mhc.streams"));
-        h.mhc_iter = (int) kv_u32(m.gguf, K("mhc.iterations"));
-        if (b("mhc.fixed_identity")) die("mHC with fixed_identity is not supported here");
-        if (kv_f32(m.gguf, K("mhc.pre_scale")) != 1.0f) die("mHC pre_scale other than 1 is not supported here");
-        if (h.mhc_streams != 2) die("mHC with " + std::to_string(h.mhc_streams) + " streams (this path does 2)");
-        if (!(h.loop_start < h.loop_end && h.loop_count >= 1 && h.mhc_start >= h.loop_start && h.mhc_end <= h.loop_end &&
-              h.mhc_start < h.mhc_end && (h.loop_end - h.loop_start) % h.full_every == 0 && h.loop_start % h.full_every == 0))
-            die("unexpected loop / mHC ranges");
-        const int n_phys = h.n_layer - (h.loop_end - h.loop_start) * (h.loop_count - 1);
-        if (h.loop_end > n_phys) die("loop.end past the physical layers");
-        if (m.o.tp || m.o.gpus.size() != 1) die("SenseNova-Loop runs on one card (--gpu N)");
     }
     {
         int64_t id = gguf_find_key(m.gguf, K("rope.scaling.type").c_str());
@@ -438,12 +398,6 @@ void load(Model& m) {
     for (int il = 0; il < (int) m.L.size(); ++il) {
         Layer& l = m.L[il];
         const int d = l.dev;
-        if (il < h.n_layer && h.first_exec(il) != il) {   // a repeated loop execution: the same weights, own state
-            const int f = h.first_exec(il);
-            if (m.L[f].dev != d) die("a looped layer's executions on two cards");
-            l = m.L[f];
-            continue;
-        }
         auto P = [&](const char* suf, bool req = true) {
             return place("blk." + std::to_string(il) + "." + suf, d, req);
         };
@@ -457,15 +411,10 @@ void load(Model& m) {
             l.q_norm = P("attn_q_norm.weight");
             l.k_norm = P("attn_k_norm.weight");
         } else {
-            if (h.loop) {
-                l.wqkvz = P("attn_qkv_gate.weight");
-                l.wba = P("ssm_beta_alpha.weight");
-            } else {
             l.wqkv = P("attn_qkv.weight");
             l.wgate = P("attn_gate.weight");
             l.beta = P("ssm_beta.weight");
             l.alpha = P("ssm_alpha.weight");
-            }
             l.conv1d = P("ssm_conv1d.weight");
             l.dt = P("ssm_dt.bias");
             l.ssm_a = P("ssm_a");
@@ -480,12 +429,6 @@ void load(Model& m) {
         l.ffn_gate = P("ffn_gate.weight");
         l.ffn_up = P("ffn_up.weight");
         l.ffn_down = P("ffn_down.weight");
-        if (h.mhc(il)) {
-            l.hc_attn_w = P("hc_attn_fn.weight");
-            l.hc_attn_b = P("hc_attn_fn.bias");
-            l.hc_ffn_w = P("hc_ffn_fn.weight");
-            l.hc_ffn_b = P("hc_ffn_fn.bias");
-        }
         lctx = nullptr;
         if (il >= h.n_layer) {
             l.eh_proj = P("nextn.eh_proj.weight");
@@ -699,7 +642,7 @@ void load_drafter(Model& m) {
         return x;
     };
     d->fc = P("fc.weight");
-    {   // SenseNova-Loop's DFlash2 reads the target layers and then the final post-norm hidden ("final_postnorm")
+    {   // a DFlash2 drafter may read the target layers and then the final post-norm hidden ("final_postnorm")
         const int64_t nt = (int64_t) d->target_layers.size(), w = d->fc->ne[0];
         if (w == (nt + 1) * d->n_embd) d->final_norm = true;
         else if (w != nt * d->n_embd) die("the drafter's fc width matches neither its target layers nor them + the final norm");
@@ -816,7 +759,7 @@ ggml_tensor* attn_block(Model& m, ggml_context* c, ggml_cgraph* gf, Layer& l, gg
     k = rms(c, k, l.k_norm, h.eps);
     ggml_tensor* v = ggml_reshape_3d(c, ggml_mul_mat(c, l.wv, x), D, h.n_head_kv, n);
     int sec[4] = {h.sections[0], h.sections[1], h.sections[2], h.sections[3]};
-    // YaRN (sensenova_loop): freq_scale 1/factor, ext_factor 1 over n_ctx_orig; ggml scales the rotated dims by
+    // YaRN (a GGUF with rope.scaling.type yarn): freq_scale 1/factor, ext_factor 1 over n_ctx_orig; ggml scales the rotated dims by
     // 1 + 0.1 ln(factor) itself, as HF's attention_factor does
     const bool yarn = h.yarn_factor > 0.0f;
     const int n_orig = yarn ? h.n_ctx_orig : h.n_ctx_train;
@@ -869,20 +812,10 @@ ggml_tensor* gdn_block(Model& m, ggml_context* c, ggml_cgraph* gf, Layer& l, ggm
     const Hp& h = m.hp;
     const int S = h.ssm_state, Hk = h.ssm_groups, Hv = h.ssm_vheads, C = h.conv_ch();
     const int64_t Dst = h.ssm_d();
-    ggml_tensor *qkv, *z, *beta, *g;
-    if (l.wqkvz) {   // sensenova_loop: [qkv; z] and [beta; alpha] in one matrix each
-        ggml_tensor* qz = ggml_mul_mat(c, l.wqkvz, x);                          // [C + inner, n]
-        qkv = ggml_view_2d(c, qz, C, n, qz->nb[1], 0);
-        z = ggml_cont(c, ggml_view_2d(c, qz, h.ssm_inner, n, qz->nb[1], (size_t) C * ggml_element_size(qz)));
-        ggml_tensor* ba = ggml_mul_mat(c, l.wba, x);                            // [2 Hv, n]
-        beta = ggml_sigmoid(c, ggml_view_2d(c, ba, Hv, n, ba->nb[1], 0));
-        g = ggml_cont(c, ggml_view_2d(c, ba, Hv, n, ba->nb[1], (size_t) Hv * ggml_element_size(ba)));
-    } else {
-    qkv = ggml_mul_mat(c, l.wqkv, x);                  // [C, n]
-    z = ggml_mul_mat(c, l.wgate, x);                   // [inner, n]
-    beta = ggml_sigmoid(c, ggml_mul_mat(c, l.beta, x));
-    g = ggml_mul_mat(c, l.alpha, x);                   // [Hv, n]
-    }
+    ggml_tensor* qkv = ggml_mul_mat(c, l.wqkv, x);     // [C, n]
+    ggml_tensor* z = ggml_mul_mat(c, l.wgate, x);      // [inner, n]
+    ggml_tensor* beta = ggml_sigmoid(c, ggml_mul_mat(c, l.beta, x));
+    ggml_tensor* g = ggml_mul_mat(c, l.alpha, x);      // [Hv, n]
     beta = ggml_reshape_4d(c, beta, 1, Hv, n, 1);
     g = ggml_mul(c, ggml_softplus(c, ggml_add(c, g, l.dt)), l.ssm_a);
     g = ggml_reshape_4d(c, g, 1, Hv, n, 1);
@@ -1047,33 +980,6 @@ ggml_tensor* trunk_layers(Model& m, ggml_context* c, ggml_cgraph* gf, Inputs& in
         Layer& l = m.L[il];
         for (size_t k = 0; k < feats.size(); ++k)
             if (m.df->target_layers[k] == il) feats[k] = x;   // the residual stream entering layer il
-        if (h.mhc(il)) {   // sensenova_loop: two residual streams R [E, 2, n] around attention and FFN
-            const int E = h.n_embd, S = h.mhc_streams, pl = h.phys(il);
-            ggml_tensor* R = pl == h.mhc_start ? ggml_concat(c, x, x, 0) : x;   // enter: both streams = h
-            R = ggml_reshape_3d(c, R, E, S, n);
-            auto mixer = [&](ggml_tensor* w, ggml_tensor* b, auto&& branch_fn) {
-                ggml_tensor* lg = ggml_mul_mat(c, w, ggml_rms_norm(c, ggml_reshape_2d(c, R, (int64_t) E * S, n), 1e-6f));
-                ggml_tensor* cf = ggml_loop_mhc_coef(c, ggml_add(c, lg, b), h.mhc_iter);   // [2S + S*S, n]
-                const size_t f = sizeof(float);
-                ggml_tensor* pre = ggml_view_2d(c, cf, S, n, cf->nb[1], 0);
-                ggml_tensor* post = ggml_view_2d(c, cf, S, n, cf->nb[1], S * f);
-                ggml_tensor* comb = ggml_view_3d(c, cf, S, S, n, S * f, cf->nb[1], 2 * S * f);
-                ggml_tensor* br = branch_fn(ggml_dsv4_hc_pre(c, R, pre));            // [E, n]
-                R = ggml_dsv4_hc_post(c, br, R, post, comb);                         // [E, S, n]
-            };
-            mixer(l.hc_attn_w, l.hc_attn_b, [&](ggml_tensor* t) {
-                t = rms(c, t, l.attn_norm, h.eps);
-                return h.recurrent(il) ? gdn_block(m, c, gf, l, t, in, n, ksnap) : attn_block(m, c, gf, l, t, in, n, n_kv);
-            });
-            mixer(l.hc_ffn_w, l.hc_ffn_b, [&](ggml_tensor* t) { return ffn(c, l, rms(c, t, l.post_norm, h.eps)); });
-            if (pl == h.mhc_end - 1) {   // leave: the mean of the streams
-                ggml_tensor* r0 = ggml_view_2d(c, R, E, n, R->nb[2], 0);
-                ggml_tensor* r1 = ggml_view_2d(c, R, E, n, R->nb[2], R->nb[1]);
-                x = ggml_scale(c, ggml_add(c, r0, r1), 0.5f);
-            } else
-                x = ggml_reshape_2d(c, R, (int64_t) E * S, n);
-            continue;
-        }
         ggml_tensor* cur = rms(c, x, l.attn_norm, h.eps);
         cur = h.recurrent(il) ? gdn_block(m, c, gf, l, cur, in, n, ksnap) : attn_block(m, c, gf, l, cur, in, n, n_kv);
         x = ggml_add(c, cur, x);
@@ -1447,41 +1353,10 @@ struct Sampling {
     float rep = 1.0f, freq = 0.0f, pres = 0.0f;
     int last_n = 64;
     uint64_t seed = 0;
-    int logprobs = -1;   // >= 0: each token's logprob and the top N alternatives (an LP line before its T line)
     int grammar_feed = -1;    // GEN grammar_feed=K: prompt tokens K.. are answer the grammar takes first (a continued answer)
     int grammar_after = -1;   // GEN grammar_after=ID: the grammar starts after this token (</think>)
     std::string grammar;  // GEN grammar=FILE: a GBNF file; every token is then one the grammar allows (Engine::gm)
 };
-
-// The model's own distribution over one row of logits (temperature 1, before penalties and truncation): the chosen
-// token's logprob and the top n (id, logprob), as an LP line's fields "<lp> <id>:<lp> ...".
-static std::string lp_fields(const float* lg, int V, int tok, int n) {
-    float mx = -INFINITY;
-    for (int i = 0; i < V; ++i) mx = std::max(mx, lg[i]);
-    double sum = 0;
-    for (int i = 0; i < V; ++i) sum += std::exp((double) lg[i] - mx);
-    const double lse = mx + std::log(sum);
-    std::string o;
-    char b[48];
-    std::snprintf(b, sizeof b, "%.6f", (double) lg[tok] - lse);
-    o = b;
-    if (n > 0) {
-        std::vector<std::pair<float, int>> top;
-        top.reserve(n + 1);
-        for (int i = 0; i < V; ++i) {
-            if ((int) top.size() == n && lg[i] <= top.back().first) continue;
-            auto it = std::upper_bound(top.begin(), top.end(), std::make_pair(lg[i], i),
-                                       [](auto& a, auto& b) { return a.first > b.first; });
-            top.insert(it, {lg[i], i});
-            if ((int) top.size() > n) top.pop_back();
-        }
-        for (auto& [x, i] : top) {
-            std::snprintf(b, sizeof b, " %d:%.6f", i, (double) x - lse);
-            o += b;
-        }
-    }
-    return o;
-}
 
 struct Sampler {
     std::mt19937_64 rng{12345};
@@ -2068,9 +1943,11 @@ struct Engine {
         std::vector<float> ssm, conv, pend;
         uint64_t used = 0;
         bool pin = false;   // in front of the first answer to a user's message (see save_ck)
+        bool shared = false;   // --shared-prefix: the end of a system prompt other requests start with
     };
     static constexpr size_t kCkMax = 4;   // ~150 MB each
     static constexpr size_t kPinMax = 2;  // pinned ones among them (two conversations)
+    static constexpr size_t kShMax = 2;   // --shared-prefix: shared system prompts kept (on top of kCkMax)
     static constexpr int32_t kImStart = 248045, kUser = 846, kAssistant = 74455, kToolResponse = 248066;
     std::vector<Ckpt> cks;
     uint64_t ck_tick = 0;
@@ -2078,20 +1955,36 @@ struct Engine {
     // pin: n is in front of the answer to a user's message (not a tool result).  The template keeps the thinking of
     // the assistant turns after it while tool calls go on, and drops it all when the next user message comes: that
     // prompt shares only up to here, after any number of tool rounds, so this one is evicted after the others.
-    void save_ck(size_t n, int32_t np, bool pin) {   // the first n cached tokens; np: the next text position after them
+    void save_ck(size_t n, int32_t np, bool pin, bool shared = false) {   // the first n cached tokens; np: the next
+                                                                           // text position after them
         for (Ckpt& c : cks)
             if (c.key.size() == n && std::equal(c.key.begin(), c.key.end(), ckey.begin())) {
                 c.used = ++ck_tick;
                 c.pin = c.pin || pin;
+                c.shared = c.shared || shared;
                 return;
             }
         const auto tp = Clock::now();
         const int C = m.hp.conv_ch();
         const size_t D = (size_t) m.hp.ssm_d();
         Ckpt* c;
-        if (cks.size() < kCkMax) c = &cks.emplace_back();
+        // --shared-prefix: kShMax more places, for the shared ones; a shared checkpoint is evicted after the others
+        const size_t cap = kCkMax + (m.o.shared_prefix > 0 ? kShMax : 0);
+        if (shared) {   // at most kShMax shared: the least recently used other one becomes an ordinary checkpoint
+            Ckpt* old = nullptr;
+            size_t ns = 0;
+            for (Ckpt& o : cks)
+                if (o.shared) {
+                    ++ns;
+                    if (!old || o.used < old->used) old = &o;
+                }
+            if (ns >= kShMax) old->shared = false;
+        }
+        if (cks.size() < cap) c = &cks.emplace_back();
         else c = &*std::min_element(cks.begin(), cks.end(), [](const Ckpt& a, const Ckpt& b) {
-            return a.pin != b.pin ? !a.pin : a.used < b.used;   // the unpinned first, then the least recently used
+            // the ordinary first, then the pinned, then the shared; among them the least recently used
+            const int ra = a.shared ? 2 : a.pin, rb = b.shared ? 2 : b.pin;
+            return ra != rb ? ra < rb : a.used < b.used;
         });
         if (pin) {   // at most kPinMax pinned: the oldest other one becomes an ordinary checkpoint
             Ckpt* old = nullptr;
@@ -2104,6 +1997,7 @@ struct Engine {
             if (np_ >= kPinMax) old->pin = false;
         }
         c->pin = pin;
+        c->shared = shared;
         c->tok.assign(cache.begin(), cache.begin() + n);
         c->key.assign(ckey.begin(), ckey.begin() + n);
         c->rp.assign(rp.begin(), rp.begin() + n * 3);
@@ -2225,6 +2119,16 @@ struct Engine {
                     ck_pin = j + 3 < ck_at && ids[j + 1] == kUser && ids[j + 3] != kToolResponse;
                     break;
                 }
+        // --shared-prefix: a checkpoint in front of the second <|im_start|> (the end of the first turn: the system
+        // prompt that a batch's requests, a subagent's calls or a client's conversations repeat), when it is long enough
+        // and past what is reused
+        size_t sp_at = 0;
+        if (m.o.shared_prefix > 0 && !ids.empty() && ids[0] == kImStart)
+            for (size_t i = 1; i < ids.size(); ++i)
+                if (ids[i] == kImStart) {
+                    if (i >= (size_t) m.o.shared_prefix && i > common && i + 1 < ids.size() && i != ck_at) sp_at = i;
+                    break;
+                }
         size_t at = cache.size();
         const bool use_mtp = m.o.mtp > 0;
         if (use_mtp && at > 0 && mtp_ok && kept_prev > 0) {
@@ -2242,6 +2146,7 @@ struct Engine {
             if (depth > 65536) win = std::max(256, (int) ((int64_t) m.o.ubatch * 65536 / depth) / 256 * 256);
             int n = (int) std::min<size_t>(win, ids.size() - at);
             if (ck_at > at && ck_at < at + n) n = (int) (ck_at - at);   // a window ends at the checkpoint
+            if (sp_at > at && sp_at < at + n) n = (int) (sp_at - at);   // and at the shared prefix's
             const bool lastw = at + n == ids.size();
             std::vector<int32_t> am;
             rq_key = keys.data() + at;
@@ -2271,6 +2176,7 @@ struct Engine {
             }
             at += n;
             if (at == ck_at || at == ids.size()) save_ck(at, next_p, at == ck_at && ck_pin);
+            else if (at == sp_at) save_ck(at, next_p, false, true);
             if (report) {
                 const double ms = ms_since(t0);
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
@@ -2416,7 +2322,7 @@ struct GenResult {
 // Generates up to max_new tokens after the prompt; `emit` gets each token.  With MTP: draft d tokens on the block,
 // verify them in one trunk window, keep the agreeing prefix plus the trunk's own next token.
 template <class Emit>
-GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const Sampling& s, int max_new, Emit emit) {
+GenResult generate(Engine& E, int32_t first, const Sampling& s, int max_new, Emit emit) {
     Model& m = E.m;
     const int V = m.hp.n_vocab;
     GenResult gr;
@@ -2425,13 +2331,11 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
     auto is_eos = [&](int32_t t) { return std::find(m.o.eos.begin(), m.o.eos.end(), t) != m.o.eos.end(); };
     std::vector<int32_t> hist = E.cache;
     int32_t t = first;   // the next token: produced, not yet in the trunk
-    // logprobs: the logits rows are read back as when sampling; the ids are still the device's argmax when greedy
-    const bool keep_lg = !greedy || s.logprobs >= 0;
+    const bool keep_lg = !greedy;   // sampling reads the logits rows back; greedy takes the device's argmax
     // the rows are read while the grammar constrains (not while it waits for the end of the thinking)
     auto lg_now = [&] { return keep_lg || E.gm.active(); };
-    std::vector<std::string> lps;
-    auto out = [&](int32_t y, int row) -> bool {
-        emit(y, row < 0 ? first_lp : s.logprobs >= 0 ? lps[row] : std::string());
+    auto out = [&](int32_t y) -> bool {
+        emit(y);
         hist.push_back(y);
         ++gr.produced;
         if (is_eos(y)) { gr.finish = "stop"; return false; }
@@ -2439,19 +2343,15 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
         if (E.stop && E.stop->load()) { gr.finish = "cancel"; return false; }
         return true;
     };
-    if (!out(t, -1)) { gr.ms = ms_since(t0); return gr; }
+    if (!out(t)) { gr.ms = ms_since(t0); return gr; }
     std::vector<int32_t> am;
-    std::vector<float> lg, raw;
-    // row i of the last trunk window: its logprobs (before the penalties change the row), then its token
+    std::vector<float> lg, raw;   // raw: a sampled row before sample() changes it, for the grammar
+    // row i of the last trunk window: its token
     auto pick = [&](int i) -> int32_t {
         float* row = keep_lg || E.gm.active() ? lg.data() + (size_t) i * V : nullptr;
-        if ((s.logprobs >= 0 || E.gm.active()) && !greedy) raw.assign(row, row + V);   // sample() applies the penalties in place
+        if (E.gm.active() && !greedy) raw.assign(row, row + V);   // sample() applies the penalties in place
         int32_t y = greedy ? am[i] : E.smp.sample(row, V, s, hist);
         if (E.gm) y = E.grammar_fix(y, greedy ? row : raw.data(), V, greedy, s, hist);   // may set gcut
-        if (s.logprobs >= 0) {
-            if ((int) lps.size() <= i) lps.resize(i + 1);
-            lps[i] = lp_fields(greedy ? row : raw.data(), V, y, s.logprobs);
-        }
         return y;
     };
     if (m.df && m.o.spec_auto && m.o.mtp > 0) {
@@ -2542,7 +2442,7 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
             }
             mode = next;
             bool go = true;
-            for (int i = 0; i < keep && go; ++i) go = out(acc[i], i);
+            for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
             if (!go) break;
             t = acc.back();
         }
@@ -2572,7 +2472,7 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
             E.drafts_accepted += keep - 1;
             E.keep_window(n, keep);
             bool go = true;
-            for (int i = 0; i < keep && go; ++i) go = out(acc[i], i);
+            for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
             if (!go) break;
             t = acc.back();
         }
@@ -2584,7 +2484,7 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
         for (;;) {
             E.trunk(&t, 1, 1, 1, &am, lg_now() ? &lg : nullptr);
             t = pick(0);
-            if (!out(t, 0)) break;
+            if (!out(t)) break;
         }
         gr.ms = ms_since(t0);
         return gr;
@@ -2627,7 +2527,7 @@ GenResult generate(Engine& E, int32_t first, const std::string& first_lp, const 
         if (n > 1) E.keep_window(n, keep);
         E.kept_prev = keep;
         bool go = true;
-        for (int i = 0; i < keep && go; ++i) go = out(acc[i], i);
+        for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
         if (!go) break;
         t = acc.back();
     }
@@ -2833,8 +2733,8 @@ int serve(Engine& E) {
                 (long long) m.o.max_ctx, ggml_type_name(m.o.kv_type), m.o.mtp, m.df ? m.o.dflash_n : 0,
                 m.o.batch > 1 ? (" batch_slots=" + std::to_string(m.o.batch)).c_str() : "");
     E.slots.resize((size_t) std::max(0, m.o.batch));
-    // logprobs: GEN takes logprobs=N; grammar: GEN takes grammar=FILE (a GBNF file)
-    std::printf("READY %lld stop logprobs grammar\n", (long long) m.o.max_ctx);
+    // grammar: GEN takes grammar=FILE (a GBNF file)
+    std::printf("READY %lld stop grammar\n", (long long) m.o.max_ctx);
     std::fflush(stdout);
     std::string line;
     for (;;) {
@@ -2957,7 +2857,6 @@ int serve(Engine& E) {
             else if (k == "penalty_present") s.pres = (float) x;
             else if (k == "penalty_last_n") s.last_n = (int) x;
             else if (k == "seed") s.seed = (uint64_t) x;
-            else if (k == "logprobs") s.logprobs = std::clamp((int) x, 0, 20);
             else if (k == "grammar") s.grammar = v;
             else if (k == "grammar_after") s.grammar_after = (int) x;
             else if (k == "grammar_feed") s.grammar_feed = (int) x;
@@ -3019,7 +2918,7 @@ int serve(Engine& E) {
         if (E.cache.size() >= ids.size() && std::equal(ids.begin(), ids.end(), E.cache.begin())) E.clear();
         std::vector<float> lg;
         int32_t am = 0;
-        auto po = E.prompt(ids, greedy && s.logprobs < 0 && !E.gm.active(), lg, am, true, &rq);
+        auto po = E.prompt(ids, greedy && !E.gm.active(), lg, am, true, &rq);
         if (po.reused > 0) {
             std::printf("RESUME %lld\n", (long long) po.reused);
         }
@@ -3031,14 +2930,12 @@ int serve(Engine& E) {
         }
         std::vector<int32_t> hist = E.cache;
         std::vector<float> raw0;
-        if (s.logprobs >= 0 || E.gm.active()) raw0 = lg;
+        if (E.gm.active()) raw0 = lg;
         int32_t first = greedy ? am : E.smp.sample(lg.data(), m.hp.n_vocab, s, hist);
         if (E.gm) first = E.grammar_fix(first, raw0.data(), m.hp.n_vocab, greedy, s, hist);
-        const std::string first_lp = s.logprobs >= 0 ? lp_fields(raw0.data(), m.hp.n_vocab, first, s.logprobs) : "";
         const int64_t ctx_left = m.o.max_ctx - (int64_t) E.cache.size() - KSNAP;
-        auto gr = generate(E, first, first_lp, s, (int) std::min<int64_t>(max_new, std::max<int64_t>(1, ctx_left)),
-                           [&](int32_t y, const std::string& lp) {
-                               if (!lp.empty()) std::printf("LP %s\n", lp.c_str());
+        auto gr = generate(E, first, s, (int) std::min<int64_t>(max_new, std::max<int64_t>(1, ctx_left)),
+                           [&](int32_t y) {
                                std::printf("T %d\n", y);
                                std::fflush(stdout);
                            });
@@ -3171,7 +3068,7 @@ int bench(Engine& E) {
         auto po = E.prompt(ids, true, lg, am, false);
         Sampling s;
         std::vector<int32_t> outv;
-        auto gr = generate(E, am, std::string(), s, m.o.bench, [&](int32_t y, const std::string&) { outv.push_back(y); });
+        auto gr = generate(E, am, s, m.o.bench, [&](int32_t y) { outv.push_back(y); });
         std::printf("bench: prompt %zu tok in %.1f ms (%.1f tok/s), decode %lld tok in %.1f ms (%.2f tok/s), drafts "
                     "%lld/%lld\n",
                     ids.size(), po.ms, ids.size() / (po.ms / 1000), (long long) gr.produced, gr.ms,
@@ -3236,6 +3133,7 @@ int qwen35_main(int argc, char** argv) {
         else if (a == "--serve") o.serve = true;
         else if (a == "--batch") o.batch = std::atoi(next().c_str());
         else if (a == "--batch-ctx") o.batch_ctx = std::atoll(next().c_str());
+        else if (a == "--shared-prefix") o.shared_prefix = std::atoi(next().c_str());
         else if (a == "--batch-reserve-mib") o.batch_reserve_mib = std::atoll(next().c_str());
         else if (a == "--bench") o.bench = std::atoi(next().c_str());
         else if (a == "--prompt-ids") o.prompt_ids = next();

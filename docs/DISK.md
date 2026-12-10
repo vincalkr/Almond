@@ -29,7 +29,7 @@ Rewriting the GLM GGUF in place (137.1 GB, 16 MB blocks, each read back and comp
 `check` over every model file on 2026-12-07 (GLM's server running): every file written in the last 7 days read at
 a median of 8-13 GB/s; of the files 11-44 days old, 12 (439 GB) were below 4 GB/s - GLM's NextN 0.78 and vision
 encoder 0.65, Qwen3.8-27B 0.77-1.24, Qwen3.8-Flash-Next's shards 2-4 1.04-2.26, DeepSeek's shards 1 and 3 0.91 and
-2.11, the Engram FP8 rows 2.67-2.82, SenseNova's DFlash2 2.40 - while DeepSeek's shards 2 and 4, as old (44 days),
+2.11, the Engram FP8 rows 2.67-2.82 - while DeepSeek's shards 2 and 4, as old (44 days),
 read at 8.32 and 10.25.
 
 Why old data reads slowly is not settled: either charge drift in the cells (the drive retries and corrects more on
@@ -51,3 +51,39 @@ skew the number. `rewrite` refuses a file some process has open (stop that model
 back to the same offset with the same bytes, reads it back and stops at the first difference; the file keeps its
 path, inode and contents, only its modification time changes. It needs no free space, but on a nearly full disk it
 is slow (above).
+
+## DeepSeek after the rewrite (2026-12-09)
+
+`sudo fstrim` of the data partition (426 GiB; it was not in /etc/fstab, so `fstrim.timer` skipped it - it is now)
+brought the Engram tables from ~1.2 to 5-6.7 GB/s but left the pack shards at 2-3.3 GB/s. Then, with
+`rewrite --yes`: the four shards (58-78 s each) and the two Engram tables (538 and 713 s; the drive's write speed
+fell after its fast cache filled), every block read back equal; after, 12 regions a file: 11.2-13.65 GB/s, no zone
+below 11. The decode (the configuration's flags, forced, 3 rounds, `local/sweep-rewrite2-1209/`):
+
+| | before | after |
+| --- | --- | --- |
+| Promessi Sposi, 300 tokens | 12.0 / 12.1 tok/s, file wait 7.1-7.2 s | 25.2 / 25.7 / 25.8 tok/s, 0.26-0.28 s |
+| 17K context, 128 tokens | 14.4-17.7 tok/s, file wait 1.3-1.5 s | 20.3 / 20.4 tok/s (a cold first round 14.3), 0.26-0.30 s |
+
+Why the short prompt gained more is not measured. SMART (2026-12-09):
+no media errors, spare 100%, 5% used, 1.02 PB read in 4,367 hours - mostly the same model files.
+
+
+### The same evening: slow again (2026-12-09)
+
+`tools/disk/model_read_check.py check` about 8 hours after the rewrite (O_DIRECT, 6 regions of 1 GB, 8 threads), two
+checks a few minutes apart:
+
+| shard | after the rewrite | ~8 h later |
+| --- | ---: | ---: |
+| 1 | 12-13.5 GB/s | 1.72 / 2.74 |
+| 2 | 12-13.5 | 3.78 / 1.70 |
+| 3 | 12-13.5 | 4.18 |
+| 4 | 12-13.5 | 5.53 |
+
+NAND 49 C, controller 70 C (`/sys/class/nvme/nvme0/hwmon1`). The same check found 16 slow files in all (275 GB), among
+them Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B, GLM's NextN and mmproj, written 0-41 days ago. The next morning (2026-12-10, controller 45 C) the same check read the four shards at 11.83 / 11.05 / 11.45 / 12.75
+GB/s, the Engram tables 11.57 / 12.18 and the GLM GGUF (rewritten 2026-12-07) 11.44, while GLM's NextN (never
+rewritten, 42 days) stayed at 1.75. So the evening's slow reads were transient, after ~200 GB written that day (the
+drive's own work after large writes, SLC folding or garbage collection: not verified), and a rewrite's speed holds
+at least three days. Measure reads only some hours after large writes.

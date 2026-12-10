@@ -11,7 +11,7 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   give wrong results and NaN (docs/hy4/SPEED_WORK.md, 2026-12-02; `build-gpu/gpu_stress`, docs/GPU_STRESS.md).
   Power-tune (NVMe APST and CPU C3 off, the `performance` governor) runs with a server.
 - **Engines:** `build-hip-fused/almond-engine` (DeepSeek `src/ds41`, GLM `src/glm`, Qwen3.8-Flash-Next `src/qwen`,
-  Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B and SenseNova
+  Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B
   `src/qwen35`, Hy4 `src/hy4`) on one vendored ggml; Inkling on its own engine
   (`build-inkling/almond-inkling-native`). The router (`./almond serve --router`) serves them at `127.0.0.1:8150`,
   one loaded at a time; `./almond` is the terminal chat and agent, `./almond telegram` the same on a bot.
@@ -22,19 +22,24 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
     (`qwen-1m`, YaRN x4) not measured yet.
   - Qwen4-35B-A3B: UD-Q4_K_XL on card 0, MTP, images; MTP weights of 2026-12-07 (+17% decode, docs/qwen4/PLAN.md).
   - Qwen3.8-27B: IQ3_S on one card (192K) or Q8_0 on two (`--tp`, 256K); several requests at once with `--batch`.
-  - SenseNova-Loop-9B: Q8_0, MTP 3 + DFlash2 under `--spec auto`; images since 2026-11-30 (docs/sensenova/NOTES.md).
   - Hy4-flash: the EXL3 3.0 bpw pack read by Almond (`-m DIR`, `--exl3-cache`), MTP + DFly2, 128K by default and a
     256K profile; KL 0.328 from Q8_0 (docs/hy4/EXL3.md). IQ2_AH, Maya-S and Xylolabs' files were measured and
     deleted; their numbers stay in docs/hy4/GGUF_NOTES.md.
   - Inkling 2 Mini: UD-Q4_K_XL on Almond's own engine, 256K on one card or 1M on two with DSpark.
-- **Server:** OpenAI and Anthropic APIs, `/v1/completions`, tokenize / detokenize / apply-template, logprobs on the
-  qwen35 engine, an opt-in Batch API, speech to text (whisper.cpp) and text to speech (Piper), MCP tools for the agent.
+- **Server:** OpenAI and Anthropic APIs, `/v1/completions`, tokenize / detokenize / apply-template, an opt-in Batch API, speech to text (whisper.cpp) and text to speech (Piper), MCP tools for the agent.
 
 ## Open
 
-- **DeepSeek's slow file reads during decode.** Ruled out: the code (October's engine measures the same), the trim,
-  `iommu=pt`, kernel 7.3 and ROCm 10.2 (docs/SPEED_LEVERS.md, item 1). Left: the NVMe's DMA waits on the RAM the CPU
-  experts and the cards stream; the RAM's speed (EXPO) is the next thing to check.
+- **DeepSeek's slow file reads during decode: solved 2026-12-09 (a slow evening check was transient, see below).** The SSD reads weeks-old files slowly (docs/DISK.md);
+  the four pack shards (2-3 GB/s, zones at 0.3-0.7) and the two Engram tables (~1.2 GB/s, read through the page cache
+  every token) rewritten in place with `tools/disk/model_read_check.py rewrite`: 12-13.5 GB/s. The configuration's
+  forced runs, 3 rounds: Promessi Sposi 12.0 -> 25.2-25.8 tok/s (the file wait 7.1 -> 0.27 s), 17K 20.3-20.4 tok/s
+  (file 1.3-1.5 -> 0.26 s), above October's best (`local/sweep-rewrite2-1209/`). Re-check the files every few weeks
+  (`model_read_check.py check`); the data partition is in /etc/fstab since 2026-12-09, so `fstrim.timer` trims it.
+  Same evening the shards read at 1.7-5.5 GB/s; the next morning (2026-12-10) 11.1-12.8, the Engram tables 11.6-12.2
+  and the GLM GGUF (rewritten 2026-12-07) 11.4: the slow check was transient, right after ~200 GB of writes that day
+  (cause not verified). Files never rewritten stay slow (GLM's NextN, 42 days: 0.7-1.8 GB/s). Measure reads only some
+  hours after large writes (docs/DISK.md).
 - **hipFile** (NVMe straight into VRAM) needs AMD's `amdgpu-dkms`, which did not build on kernel 7.3 (2026-11-28);
   the in-tree amdgpu lacks it (docs/SPEED_LEVERS.md).
 - **Card 1's link.** Card 1 sits behind the chipset at ~3.3 GB/s: the Strata fork's BAR1 peer-to-peer probe failed

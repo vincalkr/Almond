@@ -102,7 +102,7 @@ most routed to from off the cards.
 | Qwen3.8-Flash | VRAM, RAM, file | the main card's cache | `src/qwen/core/expert_source.cpp`, the hit paths and `blob` |
 | DeepSeek | VRAM, the peer card, RAM over PCIe, file, CPU | the main card's cache | `src/ds41/ds41_moe.cpp`, the per-layer stats |
 | Inkling 2 Mini (native) | VRAM (every expert is on card 0) | all | `k_route`, an atomic add per pick on the card |
-| Qwen3.8-27B, SenseNova | dense: no experts | - | - |
+| Qwen3.8-27B | dense: no experts | - | - |
 
 Without the variable the engines do what they did: one check of a flag fixed at start (hy4, GLM, Qwen, DeepSeek), a
 null pointer to the router kernel (Inkling). With it: a host-side increment per route where the source is already

@@ -7,7 +7,6 @@
     {"model": "qwen", "config": "local/qwen4-local.json"},
     {"model": "qwen27"},
     {"model": "qwen27", "config": "local/qwen27-q8-local.json"},
-    {"model": "sensenova"},
     {"model": "hy4"},
     {"model": "hy4", "config": "local/hy4-256k-local.json"},
     {"model": "inkling"},

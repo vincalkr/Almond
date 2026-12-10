@@ -2113,16 +2113,16 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv41_hc_mixes(params, tensor);
             } break;
+        case GGML_OP_DSV41_KV_GATHER:
+            {
+                GGML_ABORT("dsv41_kv_gather runs on the GPU only");
+            } break;
         case GGML_OP_HOST_MOE:
         case GGML_OP_HOST_MOE_PUBLISH:
         case GGML_OP_EXT_MOE:
             {
                 GGML_ABORT("host_moe runs on the GPU only");
             }
-        case GGML_OP_LOOP_MHC_COEF:
-            {
-                ggml_compute_forward_loop_mhc_coef(params, tensor);
-            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2308,9 +2308,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_DSV41_FAKE_QUANT:
         case GGML_OP_DSV41_HC_MIXES:
-        case GGML_OP_LOOP_MHC_COEF:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_DSV41_KV_GATHER:
+            {
+                n_tasks = 1;
             } break;
         case GGML_OP_HOST_MOE:
         case GGML_OP_HOST_MOE_PUBLISH:

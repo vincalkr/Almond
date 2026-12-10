@@ -1,0 +1,255 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index f836506..f5484f9 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -587,6 +587,7 @@ extern "C" {
+         GGML_OP_DSV4_HC_POST,
+         GGML_OP_DSV41_FAKE_QUANT,
+         GGML_OP_DSV41_HC_MIXES,
++        GGML_OP_DSV41_KV_GATHER,
+         GGML_OP_HOST_MOE,
+         GGML_OP_HOST_MOE_PUBLISH,
+         GGML_OP_LOOP_MHC_COEF,
+@@ -2817,6 +2818,22 @@ extern "C" {
+             float                 hc_eps,
+             int                   n_iter);
+ 
++    // Almond (tools/v41/ggml/dsv41-kv-gather.patch): one decode token's attention K and mask for DeepSeek V4.1 in one
++    // kernel. Row r < n_swa: wsrc[widx[r]] with wsrc = [raw ring (raw->ne[1] rows) | kv (one row)], mask wmask[r]; row
++    // n_swa + k < n_swa + n_sel: comp[sel[k]], mask selm[k]; rows up to m_pad: zero, mask -inf. Every value cast to F16
++    // as ggml_cast does. dst F16 [ne0, m_pad + mask rows]: K in its first m_pad rows, the mask (m_pad values) right
++    // after. raw / comp: F32, F16, BF16 or Q8_0; comp, sel, selm may be NULL (n_sel = 0). CUDA only.
++    GGML_API struct ggml_tensor * ggml_dsv41_kv_gather(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * raw,
++            struct ggml_tensor  * kv,
++            struct ggml_tensor  * widx,
++            struct ggml_tensor  * wmask,
++            struct ggml_tensor  * comp,
++            struct ggml_tensor  * sel,
++            struct ggml_tensor  * selm,
++            int64_t               m_pad);
++
+     // Almond (loop-mhc, removed 2026-12-10): a looped model's mHC router coefficients from its logits.
+     //   logits: F32 [2*S + S*S, n_tokens] contiguous (S = 2 or 4 streams: pre[S], post[S], then the S x S mix row-major
+     //   [dst][src])   result: F32, the same shape: pre = sigmoid, post = 2*sigmoid, then the mix after n_iter log-space
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 64096e7..7c3414b 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2113,6 +2113,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_dsv41_hc_mixes(params, tensor);
+             } break;
++        case GGML_OP_DSV41_KV_GATHER:
++            {
++                GGML_ABORT("dsv41_kv_gather runs on the GPU only");
++            } break;
+         case GGML_OP_HOST_MOE:
+         case GGML_OP_HOST_MOE_PUBLISH:
+         case GGML_OP_EXT_MOE:
+@@ -2312,6 +2316,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+             {
+                 n_tasks = n_threads;
+             } break;
++        case GGML_OP_DSV41_KV_GATHER:
++            {
++                n_tasks = 1;
++            } break;
+         case GGML_OP_HOST_MOE:
+         case GGML_OP_HOST_MOE_PUBLISH:
+         case GGML_OP_EXT_MOE:
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 0d05878..ba96cf8 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1,5 +1,6 @@
+ #include "common.cuh"
+ #include "dsv4-hc.cuh"
++#include "convert.cuh"
+ 
+ 
+ static constexpr int DSV4_HC = 4;
+@@ -625,3 +626,68 @@ void ggml_cuda_op_loop_mhc_coef(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// ---- Almond: GGML_OP_DSV41_KV_GATHER - one decode token's attention K and mask (ggml_dsv41_kv_gather). Replaces the
++// composite's ring cast, concat, window get_rows, compressed get_rows, K / mask concats, pad, fill and the two F16 casts.
++// The values are the same: a Q8_0 element is float(q) * float(d) as dequantize_q8_0, BF16 widened, every F32 value
++// rounded to F16 once (ggml_cuda_cast), the pad rows 0 and their mask -inf.
++static __device__ __forceinline__ float dsv41_kvg_load(const char * row, int type, int i) {
++    switch (type) {
++        case GGML_TYPE_F32:  return ((const float *) row)[i];
++        case GGML_TYPE_F16:  return __half2float(((const half *) row)[i]);
++        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) row)[i]);
++        default: {   // Q8_0
++            const block_q8_0 * b = (const block_q8_0 *) row + i / QK8_0;
++            const float d = b->d;
++            float v = b->qs[i % QK8_0];
++            v *= d;
++            return v;
++        }
++    }
++}
++
++static __global__ void dsv41_kv_gather_f16(
++        const char * raw, int raw_type, size_t raw_nb1, int64_t n_raw,
++        const float * kv, const int32_t * widx, const float * wmask, int64_t n_swa,
++        const char * comp, int comp_type, size_t comp_nb1, const int32_t * sel, const float * selm, int64_t n_sel,
++        half * dst, int64_t dh, int64_t m_pad) {
++    const int64_t r = blockIdx.x;
++    half * out = dst + r * dh;
++    const char * row = nullptr;
++    int type = GGML_TYPE_F32;
++    float m;
++    if (r < n_swa) {
++        const int64_t j = widx[r];
++        if (j < n_raw) { row = raw + j * raw_nb1; type = raw_type; }
++        else           { row = (const char *) kv; }
++        m = wmask[r];
++    } else if (r < n_swa + n_sel) {
++        row = comp + (int64_t) sel[r - n_swa] * comp_nb1;
++        type = comp_type;
++        m = selm[r - n_swa];
++    } else {
++        m = -INFINITY;
++    }
++    for (int64_t i = threadIdx.x; i < dh; i += blockDim.x) {
++        out[i] = row ? ggml_cuda_cast<half>(dsv41_kvg_load(row, type, (int) i)) : ggml_cuda_cast<half>(0.0f);
++    }
++    if (threadIdx.x == 0) {
++        dst[m_pad * dh + r] = ggml_cuda_cast<half>(m);
++    }
++}
++
++void ggml_cuda_op_dsv41_kv_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * raw = dst->src[0], * kv = dst->src[1], * widx = dst->src[2], * wmask = dst->src[3];
++    const ggml_tensor * comp = dst->src[4], * sel = dst->src[5], * selm = dst->src[6];
++    const int64_t m_pad = ggml_get_op_params_i32(dst, 0);
++    const int64_t dh = raw->ne[0];
++    const int64_t n_sel = comp ? ggml_nelements(sel) : 0;
++    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_is_contiguous(kv));
++    dsv41_kv_gather_f16<<<(unsigned) m_pad, 128, 0, ctx.stream()>>>(
++        (const char *) raw->data, raw->type, raw->nb[1], raw->ne[1],
++        (const float *) kv->data, (const int32_t *) widx->data, (const float *) wmask->data, ggml_nelements(widx),
++        comp ? (const char *) comp->data : nullptr, comp ? comp->type : 0, comp ? comp->nb[1] : 0,
++        n_sel ? (const int32_t *) sel->data : nullptr, n_sel ? (const float *) selm->data : nullptr, n_sel,
++        (half *) dst->data, dh, m_pad);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index b5ebf71..ba5e1a7 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -7,3 +7,4 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ void ggml_cuda_op_dsv41_fake_quant(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_loop_mhc_coef(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_dsv41_hc_mixes(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_op_dsv41_kv_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6598b21..ccb2b99 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2484,6 +2484,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_DSV41_HC_MIXES:
+             ggml_cuda_op_dsv41_hc_mixes(ctx, dst);
+             break;
++        case GGML_OP_DSV41_KV_GATHER:
++            ggml_cuda_op_dsv41_kv_gather(ctx, dst);
++            break;
+         case GGML_OP_HOST_MOE:
+             ggml_cuda_op_host_moe(ctx, dst);
+             break;
+@@ -5976,6 +5979,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_DSV41_HC_MIXES:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;
++        case GGML_OP_DSV41_KV_GATHER: {
++            auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
++                                                         t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
++            return ok(op->src[0]) && (!op->src[4] || ok(op->src[4])) && op->src[0]->ne[0] % 32 == 0;
++        }
+         case GGML_OP_FLASH_ATTN_EXT:
+             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 80a1b0d..19eb3bf 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1086,6 +1086,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DSV4_HC_POST",
+     "DSV41_FAKE_QUANT",
+     "DSV41_HC_MIXES",
++    "DSV41_KV_GATHER",
+     "HOST_MOE",
+     "HOST_MOE_PUBLISH",
+     "LOOP_MHC_COEF",
+@@ -1107,7 +1108,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "GLU",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE
++static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE, DSV41_KV_GATHER
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1207,6 +1208,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dsv4_hc_post(x, residual, post, comb)",
+     "dsv41_fake_quant(x)",
+     "dsv41_hc_mixes(mixes, scale, base)",
++    "dsv41_kv_gather(raw, kv, widx, wmask, comp, sel, selm)",
+     "host_moe(ticket, x)",
+     "host_moe_publish(x, ids, w)",
+     "loop_mhc_coef(logits)",
+@@ -1228,7 +1230,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "glu(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE
++static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE, DSV41_KV_GATHER
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6660,6 +6662,40 @@ struct ggml_tensor * ggml_dsv41_hc_head(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_dsv41_kv_gather(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * raw,
++        struct ggml_tensor  * kv,
++        struct ggml_tensor  * widx,
++        struct ggml_tensor  * wmask,
++        struct ggml_tensor  * comp,
++        struct ggml_tensor  * sel,
++        struct ggml_tensor  * selm,
++        int64_t               m_pad) {
++    const int64_t dh = raw->ne[0];
++    GGML_ASSERT(kv->type == GGML_TYPE_F32 && kv->ne[0] == dh && ggml_nrows(kv) == 1);
++    GGML_ASSERT(widx->type == GGML_TYPE_I32 && wmask->type == GGML_TYPE_F32 && ggml_is_contiguous(widx) && ggml_is_contiguous(wmask));
++    GGML_ASSERT(ggml_nelements(wmask) == ggml_nelements(widx));
++    const int64_t n_sel = comp ? ggml_nelements(sel) : 0;
++    if (comp) {
++        GGML_ASSERT(comp->ne[0] == dh && sel->type == GGML_TYPE_I32 && selm->type == GGML_TYPE_F32);
++        GGML_ASSERT(ggml_is_contiguous(sel) && ggml_is_contiguous(selm) && ggml_nelements(selm) == n_sel);
++    }
++    GGML_ASSERT(m_pad >= ggml_nelements(widx) + n_sel);
++    const int64_t mask_rows = (m_pad + dh - 1) / dh;
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dh, m_pad + mask_rows);
++    ggml_set_op_params_i32(result, 0, (int32_t) m_pad);
++    result->op     = GGML_OP_DSV41_KV_GATHER;
++    result->src[0] = raw;
++    result->src[1] = kv;
++    result->src[2] = widx;
++    result->src[3] = wmask;
++    result->src[4] = comp;
++    result->src[5] = sel;
++    result->src[6] = selm;
++    return result;
++}
++
+ struct ggml_tensor * ggml_dsv4_hc_pre(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

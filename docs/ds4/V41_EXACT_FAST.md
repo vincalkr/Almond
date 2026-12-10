@@ -61,6 +61,66 @@ stages the next layer's experts into), `ALMOND_VRAM_BG=1`, `ALMOND_PF_NO_DUMMY=1
 peer switches above, `ALMOND_SERVE_STEP_MAX=96` (up to 96 new prompt tokens run as decode passes, more as a batch),
 `ALMOND_SERVE_BATCH_KEEP=1024` (a batch of up to 1,024 new tokens keeps the VRAM cache, lending its tail: docs/SPEED_LEVERS.md, 2026-11-11),
 `ALMOND_SERVE_PASS_BATCH=1`, `ALMOND_SERVE_PASS_BIAS=0`.
+Since 2026-12-09 also `ALMOND_SHEXP_FUSE=1`, `ALMOND_FINISH_ALIAS=1` and `GGML_CUDA_Q8_REUSE=1` (the shared expert as
+one fused mat-vec, the finish graph writing x_state in place, one q8_1 quantization per shared input): the decode's
+dense call 25.37 -> 23.63 ms a token on Promessi Sposi, the same at 17K, the same tokens
+(docs/ds4/ATTN_FUSION_PLAN.md, steps 1-3). Since the same day `ALMOND_KV_GATHER=1` (the attention's K and mask
+assembled in one kernel): dense call 18.72 -> 17.06 ms a token on Promessi Sposi, 21.93 -> 20.68 at 17K (medians of
+3), the same tokens (ATTN_FUSION_PLAN.md, step 4).
+
+## Card 0's promotion window (2026-12-09)
+
+`ALMOND_DEC_ROUTE_LOG=<file>` (diagnostic, ds41_moe.cpp): every decode call's routed experts and where each was
+served from. Forced runs, the configuration (`local/sweep-route-1209/`): at 17K card 0 serves 56.5%, card 1 14.0%,
+RAM 26.3%, the file 3.2%; Promessi Sposi 77.2 / 8.0 / 12.8 / 1.9%. The VRAM share rises through the decode (17K by
+quarters 56 -> 72 -> 73 -> 81%, Promessi Sposi 77 -> 86 -> 89 -> 90%): the cache adapts, slowly. Of the rows served
+from RAM or the file, 53% (17K) / 45% are an expert's first miss and 35% / 32% its second: `ALMOND_VRAM_BG=1` promoted
+only an expert that missed again within 4 calls of its layer (`ALMOND_VRAM_BG_WIN`, default 4). The decode's own
+working set fits: its 4,861 most used experts would serve 97.6% / 98.6% of the rows.
+
+`ab-dense-levers.sh`, power-tune on, ms a token from `ALMOND_DEC_PROF` (begin + attention + tier + finish), medians;
+3 rounds (`local/sweep-vbg-1209/`) and the first round or two of a 5-round run stopped early (`local/sweep-vbg5-1209/`):
+
+| | 17K total | 17K tier | Promessi Sposi total | Promessi Sposi tier |
+| --- | ---: | ---: | ---: | ---: |
+| the configuration (`ALMOND_VRAM_BG=1`, window 4), 5 runs | 52.4 | 27.6 | 37.7 | 15.4 |
+| `ALMOND_VRAM_BG=2`, window 16, 4 runs | 51.0 | 24.7 | 40.8 | 13.7 |
+| `ALMOND_VRAM_BG_WIN=64`, 4 runs | 49.6 | 24.1 | 35.9 | 13.5 |
+
+The tier per run: the configuration 26.3-27.6 at 17K (and 33.5, 45.5 disturbed), 14.7-15.5 on Promessi Sposi (18.8);
+window 64 23.8-24.3 (31.9), 13.1-13.5 (15.2). Two promotions a call lowered the tier as much but two of its Promessi
+Sposi runs had a slow attention or begin step. Argmax differences as the reference in every run: the same tokens.
+On these forced runs window 64 was -2.8 ms a token at 17K (-5%), -1.8 on Promessi Sposi (-5%), and it went into
+`local/ds41-local*.json` the same day. Through the server it did not hold (`ab-vram-conv.py 2 4,64` with
+`KNOB=ALMOND_VRAM_BG_WIN`, the dev-code review and three follow-ups, 128 tokens each, `local/sweep-win-serve-1209/`):
+window 4 19.7 / 19.4 / 23.3 / 23.5 and 20.5 / 22.7 / 24.4 / 20.7 tok/s (mean 21.8), window 64 20.0 / 20.8 / 20.6 /
+23.4 and 19.4 / 19.9 / 22.7 / 22.8 (mean 21.2), hit rates 0.69-0.83 in both. Taken out of the configurations again: the
+default window 4 stays. A forced run continues its prompt's text, so cache measurements on it overstate what a real
+answer gets (see also the next section); check them through the server.
+
+## Both cards seeded from the prompt's routing: one-shot faster, server not; opt-in, off (2026-12-09)
+
+After a batch prompt card 0's cache opens in the rank's order (`local/rank.bin`, the same for every prompt) and card 1
+(`ALMOND_PEER_DISJOINT`) takes the rank's tail, the experts the RAM arena does not hold. Offline, on the 17K forced
+run's routing (`local/sweep-route-1209/`), the share of the decode's rows the two cards would hold from the first
+token: the rank 47% (card 0 alone 22%), the prompt's own counts 93% (68%), the decode's own best 98% (81%).
+
+`ALMOND_VRAM_CONV=1000` (card 0 from the conversation's counts, the existing switch) with `ALMOND_PEER_CONV=1` (new,
+ds41_moe.cpp `peer_seed`: card 1 takes the next most-routed experts card 0 does not hold, those the arena does not
+hold first, from the arena or the model file, then the rule above).
+
+Forced one-shot runs, `ab-dense-levers.sh`, 3 rounds, power-tune on (`local/sweep-seed-1209/`, the first version of
+the switch, card 1's picks most-used first wherever they were): 17K 21.51 / 20.95 / 17.85 -> 22.99 / 22.40 / 22.34
+tok/s, Promessi Sposi 26.20 / 26.02 / 23.86 -> 27.27 / 27.31 / 27.39; VRAM 67.5% -> 84.8% of the rows at 17K; the same
+tokens.
+
+Through the server (`local/bench-v41/ab-vram-conv.py 2 0,1000` with `PEER_CONV=1`: the dev-code review, 16,701
+tokens, and three ~400-token follow-ups, 128 tokens each, greedy; `local/sweep-seed-serve-1209/`,
+`local/sweep-seed-serve2-1209/`): no gain. The first version, first turn 19.4 / 19.8 -> 16.8 / 16.8 tok/s (736 file
+reads against 115: card 1 had given up the file-only experts); the arena-misses-first order, the four turns 17.1 /
+20.2, 20.1 / 20.0, 21.9 / 20.5, 23.2 / 21.5 off against 15.7 / 19.5, 21.5 / 21.2, 22.0 / 21.5, 20.6 / 20.3 on, hit rate
+0.70-0.72 in both. The forced run continues the prompt's own text, so its decode routes like its prompt; the model's
+own answer (a review of the code it read) does not. Off; card 1 is seeded once per server start in any case.
 
 ## Speed (2026-10-26)
 
