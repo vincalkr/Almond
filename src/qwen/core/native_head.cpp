@@ -41,7 +41,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         size_t at = 0;
         const almond::qwen::TensorInfo* tensor = model.find("output.weight", &at);
         const almond::qwen::GgufFile& gguf = model.shard(at);
-        if (!tensor || !almond::qwen::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        if (!tensor || !almond::qwen::kernels::native_head_type_supported((int) tensor->type) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;

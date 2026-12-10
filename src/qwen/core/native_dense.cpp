@@ -152,6 +152,15 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     for (auto& th : pool) th.join();
     return out;
 }
+bool eligible_name(const std::string& name) {   // eligible()'s projections, by name alone (not the PLE key)
+    if (name.rfind("blk.", 0) != 0) return false;
+    if (std::strtol(name.c_str() + 4, nullptr, 10) >= almond::qwen::core::kCompiledGeometry.n_layers) return false;
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+        ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
+        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
+    for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
+    return false;
+}
 bool eligible(const almond::qwen::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -223,7 +232,8 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 const auto& ref = found->second;
                 if (!almond::qwen::kernels::native_mmvq_supported(tensor.type)) continue;
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                // a BF16 GGUF matrix stands in the pack's table as BF16, the same values: served from the GGUF as well
+                if ((!ref.quantized() && tensor.type != 30) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name;
@@ -359,7 +369,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!almond::qwen::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                // a BF16 GGUF matrix stands in the pack's table as BF16, the same values: served from the GGUF as well
+                if ((!ref.quantized() && tensor.type != 30) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
@@ -481,7 +492,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        // A float GGUF (a BF16 source kept as it is) can hold a projection in a form this loader cannot map, e.g.
+        // Qwen4-35B's fused attn_qkv_gate, which the pack splits into attn_qkv and attn_gate: those stay in the pack as
+        // resident BF16 rows, and are served natively from there (BF16, native_mmvq), not copied again.  Only matrices
+        // no GGUF tensor served: a quantized file (every one served before 2026-12-10) has none, so its path is unchanged.
+        std::vector<WeightRef*> bf16_alias;
+        for (auto& [name, ref] : table.table_) {
+            if (ref.native_data || seen.count(name) || outside(name) || !eligible_name(name)) continue;
+            if (ref.kind != WeightKind::Bf16InF32 || !ref.data || ref.q8_scale || ref.ne0 <= 0 || ref.ne1 <= 0 ||
+                ref.ne0 > INT_MAX || ref.ne1 > INT_MAX || ref.ne0 % 256 || (uint64_t) ref.ne0 * ref.ne1 * 2 > ref.bytes)
+                continue;
+            bf16_alias.push_back(&ref);
+            max_in = (std::max)(max_in, (int) ref.ne0);
+        }
+        // a GGUF whose dense matrices are all float and none of them mappable: nothing to serve natively, not an error
+        if (pending.empty() && bf16_alias.empty()) return true;
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, almond::qwen::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
@@ -504,6 +529,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             weights_.push_back(item.data.release());
         }
+        for (WeightRef* r : bf16_alias) {
+            r->native_data = r->data;
+            r->native_type = 30;
+            r->native_q8_1 = scratch.get();
+        }
+        if (!bf16_alias.empty())
+            std::fprintf(stderr, "native dense: %zu BF16 matrices of the pack served natively in place\n", bf16_alias.size());
         if (packed_count)
             std::fprintf(stderr, "native dense: ALMOND_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);

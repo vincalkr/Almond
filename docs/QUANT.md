@@ -117,9 +117,10 @@ Other models get the GGUF only
   `kPleFormats`; `src/ds41` the shared `src/kernels` and its fork formats; `src/glm` `glm_fast.cu`'s
   `moe_supported()`; Inkling's `ink_native.hip` `row_bytes()`; `src/qwen35`, Hy4's GGUF path, the image encoders
   and the embedding model go through ggml, which has every type. On 2026-12-09 every model GGUF in `models/` that
-  runs today passed against them (`python tools/quant/engine_types.py check`). Since 2026-12-09 `src/qwen` also takes
-  BF16 and F16 experts (gate/up and down): the user picks them knowing the size (Qwen4-35B's experts in BF16 are
-  64.4 GB, more than two cards: most of them are read from RAM). For `src/qwen` a dense matrix outside the MMVQ list is a warning (the engine skips it, it does not
+  runs today passed against them (`python tools/quant/engine_types.py check`). Since 2026-12-10 `src/qwen` also serves
+  BF16 and F16 experts and a GGUF left all BF16: the user picks them knowing the size (Qwen4-35B's experts in BF16
+  are 64.4 GB, mostly read from RAM: decode 42 tok/s against the Q4's 191 on an 8K prompt, the same 128 tokens;
+  docs/QUANT_ENGINES_PLAN.md step 2). For `src/qwen` a dense matrix outside the MMVQ list is a warning (the engine skips it, it does not
   refuse it), and the in-file MTP block is not checked (the pack leaves it out).
 - The type menus mark two different things. "impossible here": the type's block does not divide the rows (Qwen4's
   PLE table has rows of 128 values, so no 256-value type; Inkling's experts down rows of 1152, likewise); llama-quantize

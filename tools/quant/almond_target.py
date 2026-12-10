@@ -178,6 +178,18 @@ def write_config(tgt, gguf, pack_dir, add_router=True):
             continue
         out += [a, v]
         i += 2
+    # float experts (BF16 / F16): blobs 4x a Q4's, so the prompt path's buffers need more room than the template's
+    # reserve leaves (Qwen4-35B BF16, 2026-12-10: 700 MiB -> "device buffers for a chunk of 2048 tokens do not fit";
+    # 4000 MiB ran: prompt 8K 1,312 tok/s, decode 42 tok/s)
+    try:
+        exp = {t.src_type for t in qc.Model(gguf).tensors if t.name.endswith("_exps.weight")}
+    except Exception:
+        exp = set()
+    if exp & {"BF16", "F16"} and "--vram-reserve-mib" in out:
+        i = out.index("--vram-reserve-mib")
+        if int(out[i + 1]) < 4000:
+            out[i + 1] = "4000"
+            notes.append("--vram-reserve-mib 4000 (float experts: the prompt path's buffers)")
     c["args"] = out
     if pack_dir:   # src/qwen's tokenizer comes with the pack; src/qwen35's stays the template's (same model)
         c["tokenizer"] = rel(os.path.join(pack_dir, "tokenizer"))

@@ -68,12 +68,26 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
    Flash-Next: the 32-value types only (above).
    Done when: each type gives logits matching a reference (CPU path or llama.cpp) on Qwen4-35B, its KL against
    Q8_0 is written down, existing packs run byte-identically.
-   - **2026-12-09, BF16 and F16 experts (code, no card used).** `Fmt<30>` / `Fmt<1>` in `src/qwen`'s
-     `iq_kernels.cu`: a 32-value block without scale, read as Q8_0's against the same q8_1 activation (so the result
-     is the float weights against an int8 input, as every other expert type); the generic per-row kernels
-     (`native_gu_kernel` / `native_down_kernel`, no split or AMD layout), `dq_bf16` / `dq_f16` for the prompt path's
-     FP16 GEMM, the CPU rows through ggml-cpu's dot. The pack of the Qwen4-35B BF16 source is made (`gu 30 / d 30`,
-     64.4 GB of experts). Open: served on a card, logits against the CPU path, speed (the experts mostly in RAM).
+   - **BF16 and F16 experts (2026-12-09 code, 2026-12-10 served).** `Fmt<30>` / `Fmt<1>` in `src/qwen`'s
+     `iq_kernels.cu`: a 32-value block without scale, read as Q8_0's against the same q8_1 activation (the float
+     weights against an int8 input, as every other expert type); the generic per-row kernels (`native_gu_kernel` /
+     `native_down_kernel`), `dq_bf16` / `dq_f16` for the prompt path's FP16 GEMM, the CPU rows through ggml-cpu's dot.
+     A GGUF left all BF16 (the Qwen4-35B source itself) also needed the dense side: `native_mmvq_supported` takes BF16
+     (no file served before has a BF16 projection, so their path is unchanged: the Q4 configuration's output is the
+     same tokens as before), the head takes BF16 / F16 (`native_head_type_supported`), the prompt path dequantizes BF16
+     through `dq_bf16` (`dequant_bf16.cu` `iq_only`), and the projections the pack keeps as BF16 rows (the fused
+     `attn_qkv_gate` it splits) are served from those rows in place (`native_dense.cpp`, "BF16 matrices of the pack
+     served natively in place").
+     Checked on Qwen4-35B-A3B, one card (RX 7900 XTX), `local/qwen4-35b-a3b-bf16-local.json`:
+     - experts alone BF16 (the rest Q8_0), then also head / embedding / PLE table BF16: "The capital of Italy is"
+       -> "Rome. The capital of ...", as the Q4 configuration;
+     - all BF16 (the source as it is) against the Q4 configuration on an 8K prompt (`local/prompts/prompt8k.i32`):
+       the same 128 tokens; prompt 1,312 vs 1,320 tok/s, decode 42.4 vs 190.8 tok/s (the 64.4 GB of BF16 experts
+       mostly in RAM); through the server 27.8 tok/s on a short answer;
+     - the template's `--vram-reserve-mib 700` left no room for the prompt buffers ("a chunk of 2048 tokens do not
+       fit"): "Prepare for Almond" writes 4000 for float experts.
+     Open: KL against Q8_0 (not measured), Flash-Next (n_embd 2560: a BF16 activation row is 5,120 bytes, above the
+     CPU pool's 4,096-byte buffer, so it is refused at load).
 
 3. **`src/glm` (GLM-5.3-Flash).** Its MoE kernels lack IQ4_NL, the legacy quants (Q4_0, Q4_1, Q5_0, Q5_1),
    MXFP4 and NVFP4; the K-quants and i-quants are there. Prepare: `tools/glm/iq_pack.py` on the new GGUF and a configuration from `local/glm-local.json`.
