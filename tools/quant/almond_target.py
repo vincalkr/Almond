@@ -27,8 +27,6 @@ import quant_core as qc
 # that holds the file (a 27B one card up to 18 GiB, two cards above: the KV cache needs the rest of the 24 GB).
 # "pack": src/qwen reads a pack made from the GGUF; src/qwen35 reads the GGUF as it is. "router": the model key the
 # router entry takes (local/router.json). The shapes are those of the files the templates run (2026-12-09).
-# SenseNova-Loop-9B (src/qwen35 too) is not here: llama-quantize does not know sensenova_loop, so almond-quant
-# cannot make its GGUF.
 TARGETS = [
     {"name": "Qwen4-35B-A3B", "arch": {"qwen4exp"}, "n_embd": 2048, "pack": True, "router": "qwen",
      "templates": [(None, "local/qwen4-local.json")]},

@@ -30,7 +30,7 @@ index f836506..f5484f9 100644
 +            struct ggml_tensor  * selm,
 +            int64_t               m_pad);
 +
-     // Almond (tools/v41/ggml/loop-mhc.patch): SenseNova-Loop's mHC router coefficients from its logits.
+     // Almond (loop-mhc, removed 2026-12-10): a looped model's mHC router coefficients from its logits.
      //   logits: F32 [2*S + S*S, n_tokens] contiguous (S = 2 or 4 streams: pre[S], post[S], then the S x S mix row-major
      //   [dst][src])   result: F32, the same shape: pre = sigmoid, post = 2*sigmoid, then the mix after n_iter log-space
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c

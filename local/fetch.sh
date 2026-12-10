@@ -40,9 +40,6 @@ Q4_Q8_SHARDS=$(for i in 1 2; do echo "$Q4D/Qwen4-35B-A3B-Q8_0-0000$i-of-00002.gg
 Q27_REPO=ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF
 Q27_Q8_REPO=unsloth/Qwen3.8-27B-GGUF
 Q27=$M/qwen38-27b
-SN_REPO=sensenova/SenseNova-Loop-9B-GGUF
-SN=$M/sensenova-loop-9b
-SN_DF_REPO=sensenova/SenseNova-Loop-9B-DFlash2
 DS_SHARDS=$(for i in 1 2 3 4; do echo "$M/rco-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000$i-of-00004.gguf"; done)
 HY4_REPO=AngelSlim/Hy4-flash-GGUF
 INK_REPO=ggml-org/Inkling-2-Mini-GGUF
@@ -53,7 +50,7 @@ HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
 HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen4 qwen4-mtp qwen4-vision qwen4-q8 qwen27 qwen27-q8 qwen27-vision sensenova sensenova-vision hy4 hy4-vision
+       qwen4 qwen4-mtp qwen4-vision qwen4-q8 qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
        inkling inkling-q8 inkling-dspark inkling-vision whisper tts embedding)
 desc() {
     case $1 in
@@ -73,8 +70,6 @@ desc() {
         qwen27)              echo "Qwen3.8-27B dense, GSQ-RCO IQ3_S + MTP block (ISTA-DASLab), one card           12.1 GB";;
         qwen27-q8)           echo "Qwen3.8-27B dense, Q8_0 + MTP block (unsloth), two cards                       29.0 GB";;
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
-        sensenova)           echo "SenseNova-Loop-9B dense looped (32 layers, 56 runs), Q8_0 + MTP + DFlash2 drafter, one card  10.8 GB";;
-        sensenova-vision)    echo "SenseNova-Loop-9B image encoder (mmproj F16) + a vocabulary-only GGUF for it        0.9 GB";;
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4)                 echo "Hy4-flash EXL3 3.0 bpw, the whole model (0xBakeer) + MTP + DFly2 drafter         ~105 GB";;
         inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
@@ -104,8 +99,6 @@ files() {   # the files that make the item present
         qwen27)              echo "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"; echo "$Q27/tokenizer";;
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
-        sensenova)           echo "$SN/SenseNova-Loop-9B-Q8_0.gguf"; echo "$SN/tokenizer"; echo "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf";;
-        sensenova-vision)    echo "$SN/mmproj-SenseNova-Loop-9B-F16.gguf"; echo "$SN/SenseNova-Loop-9B-vocab.gguf";;
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4)                 echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
         inkling)             echo "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"; echo "$INK/tokenizer";;
@@ -210,22 +203,6 @@ with open(sys.argv[1], "wb") as f:
         qwen27-q8)           get $Q27_Q8_REPO Qwen3.8-27B-Q8_0.gguf "$Q27/Qwen3.8-27B-Q8_0.gguf"
                              tok27 "$Q27/Qwen3.8-27B-Q8_0.gguf";;
         qwen27-vision)       get $Q27_REPO mmproj-Qwen3.8-27B-BF16.gguf "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
-        sensenova)           get $SN_REPO SenseNova-Loop-9B-Q8_0.gguf "$SN/SenseNova-Loop-9B-Q8_0.gguf"
-                             # the tokenizer and chat template, exported from the GGUF (the template is the official one)
-                             [ "$DRY_RUN" = 1 ] || [ -s "$SN/tokenizer/vocab.json" ] ||
-                                 PYTHONPATH="$R/tools/qwen" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$SN/SenseNova-Loop-9B-Q8_0.gguf" --out "$SN"
-                             [ -s "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf" ] && return   # the DFlash2 drafter, converted from sensenova's BF16
-                             get $SN_DF_REPO config.json "$M/sensenova-loop-9b-dflash2-hf/config.json"
-                             get $SN_DF_REPO model.safetensors "$M/sensenova-loop-9b-dflash2-hf/model.safetensors"
-                             [ "$DRY_RUN" = 1 ] && return
-                             # the same tensors and keys as llama.cpp's DFlash converter writes (checked byte for byte)
-                             "$PY" "$R/tools/sensenova/dflash2_gguf.py" "$M/sensenova-loop-9b-dflash2-hf" "$SN/SenseNova-Loop-9B-DFlash2-Q8_0.gguf"
-                             gio trash "$M/sensenova-loop-9b-dflash2-hf" && echo "the 1.9 GB of BF16 weights went to the trash";;
-        sensenova-vision)    get $SN_REPO mmproj-SenseNova-Loop-9B-F16.gguf "$SN/mmproj-SenseNova-Loop-9B-F16.gguf"
-                             # almond-vision reads the text model's vocabulary only, and llama.cpp does not know
-                             # sensenova_loop: the same keys under qwen35, no tensors (needs the sensenova item first)
-                             [ "$DRY_RUN" = 1 ] || [ -s "$SN/SenseNova-Loop-9B-vocab.gguf" ] ||
-                                 "$PY" "$R/tools/qwen/vocab_gguf.py" "$SN/SenseNova-Loop-9B-Q8_0.gguf" "$SN/SenseNova-Loop-9B-vocab.gguf" qwen35;;
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4)                 # the whole model from the EXL3 pack (Almond builds the trunk from it, linears made Q8_0 at load,
                              # Engram from its rings), the tokenizer from the pack's own files (tools/hy4/pack_tokenizer.py),

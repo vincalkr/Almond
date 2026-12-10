@@ -137,7 +137,7 @@ def expert_map_text(mp: dict | None, prev: dict | None, width: int) -> Text:
     if not mp or not mp.get("layers"):
         return Text.from_markup(
             "[dim]no expert map: the engine writes one with ALMOND_EXPERT_MAP set (its config's \"env\", e.g. "
-            "\"ALMOND_EXPERT_MAP\": \"local/expert-map.json\"), after each request (hy4, GLM, Qwen, DeepSeek, Inkling; a dense model - Qwen3.8-27B, SenseNova - has no experts)[/]")
+            "\"ALMOND_EXPERT_MAP\": \"local/expert-map.json\"), after each request (hy4, GLM, Qwen, DeepSeek, Inkling; a dense model - Qwen3.8-27B - has no experts)[/]")
     import math
     srcs = mp.get("sources") or ["vram", "ram"]
     pl = {x["layer"]: x for x in (prev or {}).get("layers") or []}

@@ -29,7 +29,7 @@ Rewriting the GLM GGUF in place (137.1 GB, 16 MB blocks, each read back and comp
 `check` over every model file on 2026-12-07 (GLM's server running): every file written in the last 7 days read at
 a median of 8-13 GB/s; of the files 11-44 days old, 12 (439 GB) were below 4 GB/s - GLM's NextN 0.78 and vision
 encoder 0.65, Qwen3.8-27B 0.77-1.24, Qwen3.8-Flash-Next's shards 2-4 1.04-2.26, DeepSeek's shards 1 and 3 0.91 and
-2.11, the Engram FP8 rows 2.67-2.82, SenseNova's DFlash2 2.40 - while DeepSeek's shards 2 and 4, as old (44 days),
+2.11, the Engram FP8 rows 2.67-2.82 - while DeepSeek's shards 2 and 4, as old (44 days),
 read at 8.32 and 10.25.
 
 Why old data reads slowly is not settled: either charge drift in the cells (the drive retries and corrects more on
@@ -82,7 +82,7 @@ checks a few minutes apart:
 | 4 | 12-13.5 | 5.53 |
 
 NAND 49 C, controller 70 C (`/sys/class/nvme/nvme0/hwmon1`). The same check found 16 slow files in all (275 GB), among
-them Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B, SenseNova, GLM's NextN and mmproj, written 0-41 days ago. The next morning (2026-12-10, controller 45 C) the same check read the four shards at 11.83 / 11.05 / 11.45 / 12.75
+them Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B, GLM's NextN and mmproj, written 0-41 days ago. The next morning (2026-12-10, controller 45 C) the same check read the four shards at 11.83 / 11.05 / 11.45 / 12.75
 GB/s, the Engram tables 11.57 / 12.18 and the GLM GGUF (rewritten 2026-12-07) 11.44, while GLM's NextN (never
 rewritten, 42 days) stayed at 1.75. So the evening's slow reads were transient, after ~200 GB written that day (the
 drive's own work after large writes, SLC folding or garbage collection: not verified), and a rewrite's speed holds

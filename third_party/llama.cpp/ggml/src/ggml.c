@@ -1089,7 +1089,6 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV41_KV_GATHER",
     "HOST_MOE",
     "HOST_MOE_PUBLISH",
-    "LOOP_MHC_COEF",
     "EXT_MOE",
 
     "UNARY",
@@ -1108,7 +1107,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE, DSV41_KV_GATHER
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, EXT_MOE, DSV41_KV_GATHER
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1211,7 +1210,6 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv41_kv_gather(raw, kv, widx, wmask, comp, sel, selm)",
     "host_moe(ticket, x)",
     "host_moe_publish(x, ids, w)",
-    "loop_mhc_coef(logits)",
     "ext_moe(x, ids, w)",
 
     "unary(x)",
@@ -1230,7 +1228,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");   // Almond: + HOST_MOE_PUBLISH, LOOP_MHC_COEF, EXT_MOE, DSV41_KV_GATHER
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");   // Almond: + HOST_MOE_PUBLISH, EXT_MOE, DSV41_KV_GATHER
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6619,20 +6617,6 @@ struct ggml_tensor * ggml_dsv41_hc_mixes(
     result->src[0] = mixes;
     result->src[1] = scale;
     result->src[2] = base;
-    return result;
-}
-
-struct ggml_tensor * ggml_loop_mhc_coef(
-        struct ggml_context * ctx,
-        struct ggml_tensor  * logits,
-        int                   n_iter) {
-    GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits));
-    GGML_ASSERT(logits->ne[0] == 8 || logits->ne[0] == 24);
-    GGML_ASSERT(n_iter >= 1);
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, logits->ne);
-    ggml_set_op_params_i32(result, 0, n_iter);
-    result->op     = GGML_OP_LOOP_MHC_COEF;
-    result->src[0] = logits;
     return result;
 }
 

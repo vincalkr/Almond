@@ -30,7 +30,6 @@ class Target(unittest.TestCase):
 
     def test_no_prepare(self):
         self.assertIsNone(A.target(model("glm5-next", 6144, 78))[0])
-        self.assertIsNone(A.target(model("sensenova_loop", 4096, 57))[0])   # llama-quantize cannot make it
 
 
 class Impossible(unittest.TestCase):

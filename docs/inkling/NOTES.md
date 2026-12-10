@@ -52,7 +52,7 @@ cp1250), and copied the mistake into the later calls. Measured on the fix:
 
 Every other model was checked the same way (GGUF `tokenizer.ggml.pre` against the split the server uses, and ids
 against `llama-tokenize` where upstream llama.cpp loads the GGUF): DeepSeek (joyai-llm), GLM (glm4), Qwen3.8-Flash,
-Qwen3.8-27B IQ3_S and Q8_0 (qwen35) identical; Hy4 and SenseNova (hy_v4, qwen35) the same pre as their GGUF, not
+Qwen3.8-27B IQ3_S and Q8_0 (qwen35) identical; Hy4 (hy_v4) the same pre as their GGUF, not
 loadable by upstream llama.cpp. Hy4 Maya-S reads IQ2_AH's tokenizer directory: same ids, merges and types, only 24
 special tokens are named `:opensource` instead of `:6124c78e`. Inkling numbers measured through the server before this
 date (docs/inkling/ENGINE.md) were taken with the old split.

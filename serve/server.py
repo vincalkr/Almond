@@ -313,7 +313,7 @@ def grammar_request(svc, req: dict, response_format) -> None:
     if getattr(eng, "batch", 0) or not getattr(eng, "can_grammar", False):
         if how == "asked":
             raise ValueError("almond_grammar is not supported by this model's engine (today only the dense qwen35 "
-                             "engine samples under a grammar: Qwen3.8-27B, SenseNova-Loop-9B; not with --batch)")
+                             "engine samples under a grammar: Qwen3.8-27B; not with --batch)")
         return
     text, exact = grammar_mod.schema_gbnf(grammar_mod.format_schema(response_format))
     req["_grammar"] = grammar_mod.grammar_file(text)

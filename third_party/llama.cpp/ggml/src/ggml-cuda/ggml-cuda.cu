@@ -2501,9 +2501,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                (const float *) dst->src[2]->data, (float *) dst->data, dst->src[0]->ne[0], dst->src[1]->ne[0],
                dst->src[1]->ne[1], dst->ne[1]);
             } break;
-        case GGML_OP_LOOP_MHC_COEF:
-            ggml_cuda_op_loop_mhc_coef(ctx, dst);
-            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -5978,8 +5975,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_HOST_MOE_PUBLISH:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_F32;
-        case GGML_OP_LOOP_MHC_COEF:
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;
         case GGML_OP_DSV41_HC_MIXES:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32;

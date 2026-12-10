@@ -24,7 +24,7 @@ to a `--tensor-type-file`, so llama-quantize's own mixture decides nothing. On e
 `llama-quantize --dry-run` (about 0.1 s on a 26 GB model): the types, sizes and bpw shown are the ones it will write,
 with its own exclusions (norms, routers, conv kernels, per-architecture lists) and its fallback for rows that are
 not whole blocks (e.g. Inkling's `ffn_down_exps`, rows of 1,152: Q5_K becomes IQ4_NL). When the dry run fails (an
-architecture upstream does not know, such as `sensenova_loop`) the interface shows its own estimate and says so.
+architecture upstream does not know) the interface shows its own estimate and says so.
 
 The presets (`uniform-q4`, `uniform-q8`, `dynamic-q4`, `dynamic-q3`, `moe-experts-low`) are starting points to
 edit, not measured recommendations.
@@ -107,7 +107,7 @@ Qwen4-35B-A3B (qwen4exp, n_embd 2048, `build-qwen4`, from `local/qwen4-local.jso
 (qwen35, n_embd 5120, 65 layers) the step is the configuration alone: from `local/qwen27-local.json` (one card) for
 a GGUF up to 18 GiB, `local/qwen27-q8-local.json` (two cards, `--tp`) above; its in-file MTP block comes along
 when the source has it, the tokenizer is the template's, the router entry `{"model": "qwen27", ...}`.
-SenseNova-Loop-9B is not prepared: llama-quantize does not know `sensenova_loop`. Other models get the GGUF only
+Other models get the GGUF only
 (docs/QUANT_ENGINES_PLAN.md).
 
 - The Quantize tab (and the summary) says whether the Almond engine for the model runs the plan's types, for

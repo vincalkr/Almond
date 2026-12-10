@@ -14,7 +14,7 @@ engines are built from, parsed when asked, so a kernel added to an engine shows 
   src/glm (GLM-5.3-Flash)  src/glm/kernels/cuda/glm_fast.cu moe_supported(), the gate glm_fast_path.cu applies
       to every MoE layer
   src/inkling/native (Inkling 2 Mini)  src/inkling/native/ink_native.hip row_bytes(): every tensor
-  src/qwen35 (Qwen3.8-27B, SenseNova), src/hy4 (Hy4 on its GGUF path), the image encoders (almond-vision, llama.cpp's
+  src/qwen35 (Qwen3.8-27B), src/hy4 (Hy4 on its GGUF path), the image encoders (almond-vision, llama.cpp's
       mtmd) and the embedding model (llama-server): ggml, which runs every type llama-quantize writes
 
 What is not parsed is said so (`Engine.note`). An engine may refuse a type later than these gates (a prompt-path dequantizer, say). The gates are the ones each engine checks
@@ -158,7 +158,7 @@ def engines():
 
 ARCH = {   # general.architecture -> engine
     "qwen4exp": "qwen", "deepseek41": "ds41", "glm5-next": "glm", "glm5next": "glm", "inkling2_loop": "inkling",
-    "qwen35": "qwen35", "sensenova_loop": "qwen35", "hy_v4_flash": "hy4", "hy4-dfly": "hy4",
+    "qwen35": "qwen35", "hy_v4_flash": "hy4", "hy4-dfly": "hy4",
     "clip": "ggml", "gemma-embedding2": "ggml", "deepseek4-vision": "ggml",
 }
 

@@ -19,7 +19,6 @@ Xylolabs files), named as they were then.
 | Qwen4-35B-A3B | `qwen4-35b-a3b-q4` | `local/qwen4-local.json`, UD-Q4_K_XL with the Q8_0 n-gram table, MTP, images on (docs/qwen4/PLAN.md) | 1 | 256K |
 | Qwen3.8-27B | `qwen3.8-27b` | `local/qwen27-local.json` (`-vision`), IQ3_S, MTP 3 | 1 | 192K |
 | | `qwen3.8-27b-q8` | `local/qwen27-q8-local.json`, Q8_0, `--tp` | 2 | 256K |
-| SenseNova-Loop-9B | `sensenova-loop-9b` | `local/sensenova-local.json` (`-vision`), Q8_0, MTP 3 + DFlash2 5, `--spec auto` | 1 | 256K |
 | Hy4-flash | `hy4-flash` | `local/hy4-local.json` (`-vision`), the EXL3 3.0 bpw pack, MTP + DFly2 (docs/hy4/EXL3.md) | 2 | 128K |
 | | `hy4-flash-256k` | `local/hy4-256k-local.json` (`-vision`) | 2 | 256K |
 | Inkling 2 Mini | `inkling-2-mini` | `local/inkling-local.json` (`-vision`) | 1 | 256K |
@@ -788,7 +787,7 @@ checkpoint gave identical text. What it does not change: the main agent's next t
 whole prompt (4,129 tokens, 4.1 s, with and without). There is one KV cache, and the subagent's prompt differs from
 the agent's inside the system turn (its tool list leaves out `subagent`), so it overwrites the cells the agent's
 checkpoints depend on. Sharing that part would need the subagent's system turn to start the same as the agent's
-up to a checkpoint, or KV kept per conversation. Only `src/qwen35` (Qwen3.8-27B, SenseNova-Loop-9B) has the
+up to a checkpoint, or KV kept per conversation. Only `src/qwen35` (Qwen3.8-27B) has the
 argument; the batch slots (`--batch N`) do not use it.
 
 ## Qwen3.8-Flash-Next UD-Q4_K_XL (Unsloth Dynamic 3.1, 2026-11-23)
@@ -807,93 +806,6 @@ shard holding the PLE table.
 
 Published against BF16, not measured here: mean KLD 0.047, top-1 92.3% (Unsloth's Dynamic 3.1 release). Speed and
 KL against the IQ3_S on this machine: not measured yet.
-
-## SenseNova-Loop-9B (Q8_0, `--qwen35`, 2026-11-26)
-
-SenseNova's looped dense model (GGUF architecture `sensenova_loop`): a Qwen3.5 body of 32 layers whose layers 4-27
-run twice (56 layer runs a token), each run with its own KV rows or DeltaNet state, two residual streams mixed by
-Sinkhorn routers (mHC) inside the loop, YaRN x2 RoPE; the architecture and how the GGUF lays it out in
-docs/sensenova/NOTES.md. It runs on the dense path `src/qwen35`, which switches to it from the GGUF's architecture
-(other GGUFs are read as before): repeated runs share the weight tensors and get their own state; the routers'
-coefficients (sigmoids and the 20 Sinkhorn iterations, not converged, so not replaced by the closed form) are one
-ggml op, `ggml_loop_mhc_coef` (`tools/v41/ggml/loop-mhc.patch`), the mixing DeepSeek's `hc_pre` / `hc_post` ops.
-One card; no `--tp` or images yet (the DFlash2 drafter: below). Files: `local/fetch.sh sensenova` (the official
-`sensenova/SenseNova-Loop-9B-GGUF` Q8_0, 9.8 GB, and its tokenizer exported to `models/sensenova-loop-9b/tokenizer`);
-`./almond serve --model sensenova`, `./almond -m sensenova` or the router entry (`local/sensenova-local.json`: card 0, 256K, q8_0 KV, MTP 3 + DFlash2).
-The server shim is Qwen's: its thinking levels low / medium are passed to a template that only knows thinking on or
-off.
-
-Against the reference (2026-11-26): the checkpoint's own `modeling_sensenova_loop.py` under transformers 5.18 in
-FP32 on the CPU, 768 tokens (256 each of Python code, English prose, an agent turn with tool calls in the chat
-format) read in one pass; the engine read the same ids with `--ppl FILE --ppl-ctx 768 --dump-logits` (two windows of
-512 + 256, so the second continues from the cached state), f16 KV, card 0. KL(ref || engine) per token:
-
-| GGUF | | code | prose | agent | all 768 |
-| --- | --- | --- | --- | --- | --- |
-| Q8_0 | top-1 agreement | 99.6% | 95.3% | 96.9% | 97.3% |
-| | mean KL / p99 / max | 0.0004 / 0.006 / 0.017 | 0.0024 / 0.016 / 0.035 | 0.0081 / 0.131 / 0.338 | 0.0036 / 0.076 / 0.338 |
-| Q4_K_M | top-1 agreement | 97.7% | 84.8% | 83.6% | 88.7% |
-| | mean KL / p99 / max | 0.013 / 0.18 / 0.22 | 0.101 / 0.50 / 0.63 | 0.195 / 1.96 / 6.57 | 0.103 / 1.35 / 6.57 |
-
-Perplexity of the 767 next tokens: reference 5.016, Q8_0 5.006, Q4_K_M 4.990 (a single short text: the KL is the
-measure). The Q4_K_M loses ~30x the Q8_0's KL, so the configuration is the Q8_0 and the Q4_K_M has none.
-
-Speed, card 0, q8_0 KV, `GGML_CUDA_FA_Q8_SPLITK=1`, `--bench 256 --prompt-ids` the first 512 of those ids, greedy
-(second of two runs):
-
-| GGUF | prompt 512 | decode, no MTP | decode, MTP 3 (drafts accepted) |
-| --- | --- | --- | --- |
-| Q8_0 (32K context) | 1605 tok/s | 40.4 tok/s | 72.7 tok/s (156/297) |
-| Q4_K_M (32K context) | 1475 tok/s | 50.4 tok/s | 86.9 tok/s (163/276) |
-| Q8_0, 256K context (the configuration) | 1566 tok/s | | 63.4 tok/s, 128 tokens (74/168) |
-
-A 32,768-token prompt (the 768 ids repeated) read at 1401 tok/s (Q8_0, 256K context). Weights 9.12 GiB, KV and state
-at 256K 8.65 GiB. Through the server (`serve_qwen.py` with this configuration) a short coding question answered
-with thinking and a correct function.
-
-### DFlash2 drafter (opt-in, 2026-11-26)
-
-`sensenova/SenseNova-Loop-9B-DFlash2` (967M parameters, BF16): the DFlash2 frame the engine already runs for
-`--dflash` (5 layers, block 8, conv kernels, a top-16 selector, a 2048 window) trained on this model. It reads the
-outputs of the target's *executions* 3, 27, 51 and 54 (zero-based over the 56 runs: the plain layer before the loop,
-the end of each pass, where the two streams are already averaged back to one, and the third of the last four layers)
-and, as a fifth feature, the final hidden after the output norm (`final_postnorm`, what LightLLM's integration
-appends; fc reads 5 x 4096). The engine takes the fifth feature from fc's width, so the 27B's drafters read as
-before. The last drafter layer is `full_attention` in the config, but LightLLM's DFlash2 layer applies the 2048 window
-to every layer, as the engine does. `local/fetch.sh sensenova` downloads it with the model and converts it with
-`tools/sensenova/dflash2_gguf.py` (Q8_0, 1.03 GB; tensors and keys byte for byte those of llama.cpp's DFlash
-converter, which needs a target architecture it knows). Since 2026-11-26 the configuration
-(`local/sensenova-local.json`) runs MTP 3 and DFlash2 5 drafts with `--spec auto`, which keeps per round the drafter
-whose recent drafts paid more). Greedy output with DFlash2 is the same token for token as without (256 tokens).
-
-Card 0, 256K context, q8_0 KV, greedy, `--bench 512`, prompts (chat template, thinking off): a Python ISO-8601 parser
-with tests (52 tokens) / Gated DeltaNet against softmax attention (46) / a 400-word story in Italian (42); tok/s and
-drafts accepted:
-
-| | code | technical | story | mean (harmonic) |
-| --- | --- | --- | --- | --- |
-| no drafts | 40.5 | 40.4 | 40.4 | 40.4 |
-| MTP 3 (the default) | 74.5 (319/579) | 66.7 (297/648) | 39.6 (146/1098) | 55.9 |
-| DFlash2, 3 drafts | 89.9 (346/495) | 71.2 (305/627) | 34.9 (81/1290) | 55.7 |
-| DFlash2, 5 drafts | 106.2 (385/655) | 61.1 (284/1150) | 33.0 (83/2140) | 53.5 |
-| DFlash2, 7 drafts | 103.6 (389/854) | 58.6 (294/1526) | 29.9 (83/3003) | 49.9 |
-| MTP 3 + DFlash2 5, `--spec auto` | 89.9 | 65.9 | 39.1 | 57.9 |
-| MTP 3 + DFlash2 3, `--spec auto` | 86.7 | 66.0 | 39.2 | 57.5 |
-
-(`--spec auto` rounds, 5 drafts: code 13 MTP / 134 DFlash2, technical and story all MTP.) On the 512 mixed ids of
-the accuracy check: MTP 3 72.6, DFlash2 5 96.5, DFlash2 7 99.4 tok/s.
-
-Through the server at the configuration's sampling (temperature 1.0, top_p 0.95, top_k 20), the same three prompts,
-up to 768 tokens, two requests each, decode tok/s after the first token:
-
-| | code | technical | story |
-| --- | --- | --- | --- |
-| MTP 3 only (the configuration before) | 74.0, 72.8 | 49.0, 64.2 | 39.6, 40.5 |
-| MTP 3 + DFlash2 5, `--spec auto` (the configuration) | 85.4, 77.1 | 57.2, 52.9 | 39.3, 39.5 |
-
-DFlash2 is ahead on code and level elsewhere; the story in Italian gains nothing from any drafter (MTP accepts 13% of
-its drafts). `--spec auto` measured the best harmonic mean (57.9 against 55.9 for MTP 3 alone) and level or ahead on
-every prompt through the server, so it is the configuration; `--dflash` off (MTP 3 alone) is the previous one.
 
 ## Hy4-flash (IQ2-AH, AngelSlim, `--hy4`, 2026-11-18)
 
@@ -1031,7 +943,18 @@ speed on 10.2 not measured).
 
 ### Qwen3.8-27B with several requests at once (`"parallel"`, `--batch N`, measured 2026-11-30)
 
-The qwen35 engine's request slots (docs/sensenova/NOTES.md, "Parallel requests", how they work). `local/qwen27-local.json`
+How they work: `"parallel": N` in a qwen35 configuration (the server passes `--batch N`) keeps N request slots. Each
+slot has its own attention K/V region (`--batch-ctx`, default 32768 tokens), its own DeltaNet conv window and SSM state,
+and its own position. A request goes into a slot after its prompt is read on the trunk's own state (BGEN: the prompt
+and its first token, with the prefix reuse and images as before); that state is then copied into the slot. From there
+one graph per step feeds every slot's next token: the matrix products run over N columns, attention
+(`ggml_flash_attn_ext` with ne3 = N) reads each slot's own cells, the DeltaNet ops use n_seqs = N. The slots decode
+without drafts (no MTP or DFlash); a request alone still takes the solo path with its drafts. How many slots fit is
+checked against the free VRAM, keeping `--batch-reserve-mib` (2048) free, and the engine says the number
+(`INFO batch_slots=N`). Not available with `--tp`. A prompt longer than `--batch-ctx` in a slot ends after its first
+token. Without `--batch` (or with 1) the engine runs exactly as before.
+
+Measured on `local/qwen27-local.json`
 (IQ3_S, one card, 192K, q8_0 KV, MTP 3), through the server on port 8199. Four short questions (code, prose, a list, a
 translation), temperature 0, at most 256 tokens each. Thinking was left as the template has it; the answers ran 100-230
 tokens:
@@ -1044,8 +967,7 @@ tokens:
 | `"parallel": 4`, `--batch-ctx 16384` (2.71 GiB), four at once | 28.4-31.4 tok/s | 86.5 tok/s |
 | `"parallel": 4`, two at a time | 29.9-31.4 tok/s | 54.2 tok/s |
 
-With four at once the total is 28% above the queue with MTP. SenseNova gains 62% (106.0 against 65.3 tok/s), because
-the 27B's wider products cost more per added row (42 -> 37 -> 30 tok/s per row for 1, 2 and 4, against 40 -> 35 -> 33).
+With four at once the total is 28% above the queue with MTP (42 -> 37 -> 30 tok/s per row for 1, 2 and 4).
 Two at a time are 8% below the queue, and on a 4-slot engine 20% below, because the idle slots' rows run too. Time to
 the first token: 0.4-1.2 s at four, since the prompts are read one after another. Not set in the configuration.
 
@@ -1060,7 +982,7 @@ as a layer split instead (no `--tp`, layers 0-29 on card 0, the rest on card 1, 
 (prompt reads of 3 s), 44.1 tok/s split with MTP 3, 22.9 tok/s split with `--mtp 0`. Two at a time: 33.6 tok/s on a
 2-slot engine. Four at once: 49.4-61.0 tok/s, 18-21 tok/s each. The batched step on the layer split gave a single wrong
 token now and then (`三无邪` in an English sentence, `reads's reverse`), in about one answer in four. This happened
-with HIP graphs off too, and never on one card (20 four-at-once answers on Qwen3.8-27B IQ3_S and SenseNova).
+with HIP graphs off too, and never on one card (20 four-at-once answers on Qwen3.8-27B IQ3_S and a smaller dense model since removed).
 
 Found and fixed on 2026-12-06. An engine-level test gave the four prompts to 4 slots straight through BGEN lines, which
 repeats exactly on one card. It showed that the two-card runs differed from run to run, only with MTP on (its graphs

@@ -15,7 +15,7 @@ the engine's own docs, and no step changes what an existing configuration runs (
 | `src/qwen` | Qwen4-35B-A3B, Qwen3.8-Flash-Next | grouped expert kernels, its own copy of `iq_kernels.cu` (7,064 lines) | experts gate/up 16, down 11 of llama-quantize's types (docs/QUANT.md); dense: the MMVQ list | yes (`almond_target.py`) |
 | `src/ds41` | DeepSeek-V4.1-Flash | the shared `src/kernels/cuda/iq_kernels.cu` (3,738 lines) + fork formats (`fork/fork_fmt.cuh`) | down also IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K, Q2_K, Q3_K, MXFP4 | no; its pack is GSQ-RCO's (`ds41_pack_meta.py`, geometry overlay) |
 | `src/glm` | GLM-5.3-Flash | its fast path's MoE kernels (`glm_fast.cu`, gate `moe_supported()`) | the i-quants (IQ1_S...IQ4_XS), Q2_K...Q6_K, Q8_0; not IQ4_NL, Q4_0/Q4_1/Q5_0/Q5_1, MXFP4, NVFP4 | no; pack by `tools/glm/iq_pack.py` |
-| `src/qwen35` | Qwen3.8-27B, SenseNova-Loop-9B (dense) | ggml graph on ggml-hip | every type ggml-hip has (all of llama-quantize's) | no; it reads the GGUF as it is |
+| `src/qwen35` | Qwen3.8-27B (dense) | ggml graph on ggml-hip | every type ggml-hip has (all of llama-quantize's) | no; it reads the GGUF as it is |
 | `src/hy4` | Hy4-flash | ggml `mul_mat_id` on the GGUF path; today's configuration reads the EXL3 pack | ggml's on the GGUF path; the Engram table a short list (`hy4_engine.cpp` "Engram table: unsupported type") | no |
 | `src/inkling/native` | Inkling 2 Mini | its own HIP kernels, no ggml | F32, F16, BF16, Q8_0, NVFP4 (`ink_native.hip` `row_bytes`) | no |
 
@@ -45,12 +45,12 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
    - **Done 2026-12-09.** `tools/quant/engine_types.py` (lists parsed from the sources, `test_engine_types.py`),
      `almond_target.check` / `refusal` / `impossible` for every engine, the menus' "impossible here" and "no kernel
      for it yet". `python tools/quant/engine_types.py check`: every model GGUF in `models/` that runs today passes
-     (GSQ-RCO DeepSeek and GLM, Unsloth Flash-Next and Inkling, Qwen3.8-27B Q8_0 and IQ3_S, SenseNova, the MTP files,
+     (GSQ-RCO DeepSeek and GLM, Unsloth Flash-Next and Inkling, Qwen3.8-27B Q8_0 and IQ3_S, the MTP files,
      the image encoders); refused only the Qwen4-35B BF16 source and its BF16 MTP, which are not served. Row
      lengths found: Qwen4's PLE rows 128 (no 256-value type), Inkling's experts down 1152 (likewise). No GPU used.
 
-1. **`src/qwen35` (dense: Qwen3.8-27B, SenseNova).** ggml already takes every type, so this is the prepare step
-   (a configuration from `local/qwen27-local.json` / `local/sensenova-local.json` with the new GGUF; MTP and DFlash
+1. **`src/qwen35` (dense: Qwen3.8-27B).** ggml already takes every type, so this is the prepare step
+   (a configuration from `local/qwen27-local.json` with the new GGUF; MTP and DFlash
    as they are) and a check that the engine's own kernels beside ggml (MTP head, KV) do not assume the shipped
    types. Cheapest step; shows the end-to-end path on a second engine.
    Done when: a recipe GGUF of Qwen3.8-27B in two or three unusual types (IQ2_S, Q3_K, Q5_1) is served, with KL
@@ -58,8 +58,7 @@ kernel. Step 0 lists the row lengths of every model so the menus say "not possib
    - **2026-12-09, the tools part done (no card used).** `almond_target.TARGETS` now per engine; Qwen3.8-27B
      prepared without a pack (template by size: one card up to 18 GiB, two above), router key `qwen27`. Checked:
      27B Q8_0 -> IQ4_XS on the CPU (138 s, 13.53 GiB, MTP kept), configuration written, `--describe` reads it.
-     SenseNova dropped from this step: llama-quantize does not know `sensenova_loop`, so almond-quant cannot make
-     its GGUF. Open: serving it (a card), the unusual types, KL.
+     Open: serving it (a card), the unusual types, KL.
 
 2. **`src/qwen` (Qwen4, Flash-Next): catch up with the shared kernels.** Decide by measurement between bringing
    the missing `Fmt<>`/`Split<>` entries and fork formats over into `src/qwen`'s copy, and making `src/qwen` use

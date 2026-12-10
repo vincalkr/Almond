@@ -11,7 +11,7 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   give wrong results and NaN (docs/hy4/SPEED_WORK.md, 2026-12-02; `build-gpu/gpu_stress`, docs/GPU_STRESS.md).
   Power-tune (NVMe APST and CPU C3 off, the `performance` governor) runs with a server.
 - **Engines:** `build-hip-fused/almond-engine` (DeepSeek `src/ds41`, GLM `src/glm`, Qwen3.8-Flash-Next `src/qwen`,
-  Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B and SenseNova
+  Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B
   `src/qwen35`, Hy4 `src/hy4`) on one vendored ggml; Inkling on its own engine
   (`build-inkling/almond-inkling-native`). The router (`./almond serve --router`) serves them at `127.0.0.1:8150`,
   one loaded at a time; `./almond` is the terminal chat and agent, `./almond telegram` the same on a bot.
@@ -22,7 +22,6 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
     (`qwen-1m`, YaRN x4) not measured yet.
   - Qwen4-35B-A3B: UD-Q4_K_XL on card 0, MTP, images; MTP weights of 2026-12-07 (+17% decode, docs/qwen4/PLAN.md).
   - Qwen3.8-27B: IQ3_S on one card (192K) or Q8_0 on two (`--tp`, 256K); several requests at once with `--batch`.
-  - SenseNova-Loop-9B: Q8_0, MTP 3 + DFlash2 under `--spec auto`; images since 2026-11-30 (docs/sensenova/NOTES.md).
   - Hy4-flash: the EXL3 3.0 bpw pack read by Almond (`-m DIR`, `--exl3-cache`), MTP + DFly2, 128K by default and a
     256K profile; KL 0.328 from Q8_0 (docs/hy4/EXL3.md). IQ2_AH, Maya-S and Xylolabs' files were measured and
     deleted; their numbers stay in docs/hy4/GGUF_NOTES.md.
