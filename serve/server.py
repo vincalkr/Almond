@@ -4873,6 +4873,53 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             yield "message_stop", {"type": "message_stop"}
 
 
+def anthropic_output_format(req: dict):
+    """Anthropic's structured outputs (`output_format`, or `output_config.format`: {"type": "json_schema", "schema":
+    {...}}) -> the chat path's response_format, strict (Anthropic constrains them: a grammar where the engine has one,
+    the validator in every case); None without one."""
+    fmt = req.get("output_format")
+    cfg = req.get("output_config")
+    if fmt is None and isinstance(cfg, dict):
+        fmt = cfg.get("format")
+    if fmt is None:
+        return None
+    if not isinstance(fmt, dict) or fmt.get("type") != "json_schema" or not isinstance(fmt.get("schema"), dict):
+        raise ValueError('output_format: {"type": "json_schema", "schema": {...}}')
+    return {"type": "json_schema", "json_schema": {"name": "output", "schema": fmt["schema"], "strict": True}}
+
+
+def anthropic_structured(events, validator):
+    """The message's text checked against the output schema before anything but heartbeats is sent: one text block
+    with the JSON (thinking blocks kept), or StructuredOutputError.  A turn that calls a tool is passed as it is."""
+    held = []
+    for item in events:
+        if item is None:
+            yield None
+            continue
+        held.append(item)
+    msg = anthropic_collect(iter(held))
+    if any(b.get("type") == "tool_use" for b in msg["content"]):
+        yield from held
+        return
+    text = "".join(b.get("text", "") for b in msg["content"] if b.get("type") == "text")
+    finish = {"end_turn": "stop", "max_tokens": "length"}.get(msg.get("stop_reason"), msg.get("stop_reason") or "")
+    canonical = validated_json(text, validator, finish)
+    blocks = [b for b in msg["content"] if b.get("type") == "thinking"] + [{"type": "text", "text": canonical}]
+    start = {**msg, "content": [], "stop_reason": None, "stop_sequence": None}
+    yield "message_start", {"type": "message_start", "message": {**start, "usage": {"input_tokens": msg["usage"].get("input_tokens", 0), "output_tokens": 0}}}
+    for i, b in enumerate(blocks):
+        empty = {"type": "thinking", "thinking": "", "signature": b.get("signature", "")} if b["type"] == "thinking" \
+            else {"type": "text", "text": ""}
+        delta = {"type": "thinking_delta", "thinking": b["thinking"]} if b["type"] == "thinking" \
+            else {"type": "text_delta", "text": b["text"]}
+        yield "content_block_start", {"type": "content_block_start", "index": i, "content_block": empty}
+        yield "content_block_delta", {"type": "content_block_delta", "index": i, "delta": delta}
+        yield "content_block_stop", {"type": "content_block_stop", "index": i}
+    for item in held:
+        if item[0] in ("message_delta", "message_stop"):
+            yield item
+
+
 def anthropic_collect(events) -> dict:
     msg, blocks = None, []
     for item in events:
@@ -6172,16 +6219,22 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
+            out_fmt = anthropic_output_format(req)                    # structured outputs (a bad one is a 400)
+            validator = None
+            if out_fmt is not None:
+                messages, validator = prepare_format(out_fmt, messages, with_tools=bool(tools))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            grammar_request(svc, req, None, tools, req.get("tools"), force)
+            grammar_request(svc, req, out_fmt, tools, req.get("tools"), force)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req)
             grammar_prompt(svc, req, ids, thinking, force)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
+            if validator is not None:
+                events = anthropic_structured(events, validator)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -6207,6 +6260,10 @@ def make_handler(svc: Service):
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
+                self._note(error=err["error"])
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except StructuredOutputError as e:               # the answer failed the output schema (nothing sent yet)
+                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started

@@ -945,6 +945,13 @@ nested object and arrays, 8 requests that need a call, calls checked with jsonsc
 | auto, thinking (`low`), 2 runs | 16/16, 89.8 | 16/16, 87.8 |
 | required, no thinking, 4 runs | 17/32 (invented names: `weather`, `calendar_event`, `call:get_weather`, ...) | 32/32, 94.0 |
 
+Anthropic's structured outputs on `/v1/messages` (2026-12-10): `output_format` (or `output_config.format`)
+`{"type": "json_schema", "schema": {...}}` is taken as a strict `response_format`: the schema directive in the system
+prompt, the grammar where the engine has one, and the answer checked before it is sent (one text block with the JSON,
+thinking blocks kept; a failed answer is a 502 `structured_output_failed`, or an error event in a stream). Qwen3.8-27B
+as above, a schema with `maxLength` 30, an enum array and no extra keys, "tell me about Alien in detail": 8/8 valid
+(4 without thinking, 4 with a 600-token thinking budget).
+
 Two faults this measurement found and that are fixed: a token whose text is the byte 0 read as empty text and passed
 every grammar state (a call named `crea\0te_event`: such tokens are never allowed now, as in llama.cpp), and the keys
 in the schema's order made the model leave out a parameter it wanted to write earlier (`max_price`: any order now).

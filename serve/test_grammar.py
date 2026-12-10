@@ -254,3 +254,47 @@ class ToolHttp(unittest.TestCase):
         g = Path(self.engine.last_grammar_keys.split("grammar=", 1)[1].split()[0]).read_text()
         self.assertIn("answer ::=", g)       # the JSON answer, or calls
         self.assertIn("<function=get_weather>", g)
+
+
+class AnthropicOutputFormat(unittest.TestCase):
+    """/v1/messages with Anthropic's structured outputs: validated JSON, a grammar where the engine has one."""
+    setUp, tearDown, request = _ts.Structured.setUp, _ts.Structured.tearDown, _ts.Structured.request
+    SCHEMA = {"type": "object", "properties": {"city": {"type": "string"}, "n": {"type": "integer"}},
+              "required": ["city", "n"], "additionalProperties": False}
+
+    def ask(self, script, can=True, stream=False, **kwargs):
+        self.engine = self.svc.engine = MockEngine(self.tok, script, max_context=16384)
+        self.engine.can_grammar = can
+        body = {"messages": [{"role": "user", "content": "A city and a number."}], "max_tokens": 200,
+                "output_format": {"type": "json_schema", "schema": self.SCHEMA}, "stream": stream,
+                "thinking": {"type": "disabled"}, **kwargs}
+        body = {k: v for k, v in body.items() if v is not None}
+        return self.request("/v1/messages", body)
+
+    def test_valid_answer_and_grammar(self):
+        code, reply = self.ask('{"city": "Rome", "n": 3}')
+        self.assertEqual(code, 200)
+        self.assertEqual([b["type"] for b in reply["content"]], ["text"])
+        self.assertEqual(json.loads(reply["content"][0]["text"]), {"city": "Rome", "n": 3})
+        self.assertIn("grammar=", self.engine.last_grammar_keys)
+        self.assertIn("OUTPUT FORMAT REQUIREMENT", self.tok.decode(self.engine.last_prompt))
+
+    def test_output_config_format_and_stream(self):
+        code, raw = self.ask('{"city":"Oslo","n":1}', stream=True, output_format=None,
+                             output_config={"format": {"type": "json_schema", "schema": self.SCHEMA}})
+        self.assertEqual(code, 200)
+        text = "".join(json.loads(l[6:])["delta"].get("text", "") for l in raw.splitlines()
+                       if l.startswith("data: ") and '"content_block_delta"' in l)
+        self.assertEqual(json.loads(text), {"city": "Oslo", "n": 1})
+        self.assertIn("message_stop", raw)
+
+    @unittest.skipUnless(_ts.HAVE_JSONSCHEMA, "jsonschema is not installed")
+    def test_invalid_answer(self):
+        code, reply = self.ask('{"city": "Rome"}', can=False)
+        self.assertEqual(code, 502)
+        _, raw = self.ask("not json", stream=True)
+        self.assertIn("event: error", raw)
+        self.assertNotIn("text_delta", raw)
+
+    def test_bad_format_is_400(self):
+        self.assertEqual(self.ask("{}", output_format={"type": "json_schema"})[0], 400)
