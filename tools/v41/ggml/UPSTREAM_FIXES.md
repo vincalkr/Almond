@@ -73,3 +73,10 @@ Rebuild: `mmq.cu.o` plus every TU that includes `mmq.cuh` — `quantize.cu.o`, `
 - Opt-in: `GGML_HIP_INDEXER_IU8=1` and K MXFP4 (`--kv-fp4`), one stream; otherwise the fp32 vec kernel as before.
 - Verified: `test_ds41_indexer_iu8` (37 tokens x 1000 keys, masked rows) worst error / sum|terms| 2.2e-7 against a
   double reference (the vec kernel 3.1e-7), masked scores -inf; `test_ds41_kvfp4 --cuda` 0 differ.
+
+## kv-gather-pf.patch (2026-12-11) - applied, after dsv41-kv-gather.patch
+- `GGML_OP_DSV41_KV_GATHER` for n tokens (kv [dh, n], widx / wmask SWA per token, sel / selm K per token; output K
+  [dh, m_pad, n] then the masks [m_pad, n]; n = 1 the decode layout as before) and NVFP4 compressed rows (read as
+  `dequantize_nvfp4`: ue4m3(d) * kvalues_mxfp4 in float, one round to F16). Files: ggml.c, dsv4-hc.cu, ggml-cuda.cu.
+- Verified: `test_ds41_kvgather --cuda` 40 / 40 cases bit-exact (Q8_0, BF16, F16, F32, NVFP4 x 1 and 5 tokens x 0 /
+  7 / 512 / 1,000 compressed rows).

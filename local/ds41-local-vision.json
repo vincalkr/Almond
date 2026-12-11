@@ -83,7 +83,8 @@
     "ALMOND_KV_GATHER": "1",
     "ALMOND_EXPERT_MAP": "local/expert-map-ds41-vision.json",
     "ALMOND_H2D_COUNTER": "local/h2d-ds41-vision.counter",
-    "GGML_HIP_INDEXER_IU8": "1"
+    "GGML_HIP_INDEXER_IU8": "1",
+    "ALMOND_KV_GATHER_PF": "1"
   },
   "cwd": ".",
   "tokenizer": "models/rco-iq2xxs/tokenizer",

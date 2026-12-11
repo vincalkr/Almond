@@ -5983,7 +5983,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DSV41_KV_GATHER: {
             auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
                                                          t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
-            return ok(op->src[0]) && (!op->src[4] || ok(op->src[4])) && op->src[0]->ne[0] % 32 == 0;
+            const bool comp_ok = !op->src[4] || ok(op->src[4]) || op->src[4]->type == GGML_TYPE_NVFP4;
+            return ok(op->src[0]) && comp_ok && op->src[0]->ne[0] % 64 == 0;
         }
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

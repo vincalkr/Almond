@@ -6657,7 +6657,10 @@ struct ggml_tensor * ggml_dsv41_kv_gather(
         struct ggml_tensor  * selm,
         int64_t               m_pad) {
     const int64_t dh = raw->ne[0];
-    GGML_ASSERT(kv->type == GGML_TYPE_F32 && kv->ne[0] == dh && ggml_nrows(kv) == 1);
+    // Almond 2026-12-11: n tokens (kv [dh, n]; widx / wmask SWA per token; sel / selm K per token) -> K [dh, m_pad, n]
+    // then the masks [m_pad, n]; n = 1 is the decode layout as before
+    const int64_t n_tok = ggml_nrows(kv);
+    GGML_ASSERT(kv->type == GGML_TYPE_F32 && kv->ne[0] == dh && n_tok >= 1 && ggml_nelements(widx) % n_tok == 0);
     GGML_ASSERT(widx->type == GGML_TYPE_I32 && wmask->type == GGML_TYPE_F32 && ggml_is_contiguous(widx) && ggml_is_contiguous(wmask));
     GGML_ASSERT(ggml_nelements(wmask) == ggml_nelements(widx));
     const int64_t n_sel = comp ? ggml_nelements(sel) : 0;
@@ -6665,9 +6668,9 @@ struct ggml_tensor * ggml_dsv41_kv_gather(
         GGML_ASSERT(comp->ne[0] == dh && sel->type == GGML_TYPE_I32 && selm->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_is_contiguous(sel) && ggml_is_contiguous(selm) && ggml_nelements(selm) == n_sel);
     }
-    GGML_ASSERT(m_pad >= ggml_nelements(widx) + n_sel);
-    const int64_t mask_rows = (m_pad + dh - 1) / dh;
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dh, m_pad + mask_rows);
+    GGML_ASSERT(n_sel % n_tok == 0 && m_pad >= (ggml_nelements(widx) + n_sel) / n_tok);
+    const int64_t mask_rows = (m_pad * n_tok + dh - 1) / dh;
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dh, m_pad * n_tok + mask_rows);
     ggml_set_op_params_i32(result, 0, (int32_t) m_pad);
     result->op     = GGML_OP_DSV41_KV_GATHER;
     result->src[0] = raw;

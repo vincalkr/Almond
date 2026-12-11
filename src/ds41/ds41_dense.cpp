@@ -815,15 +815,19 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     const bool kv_types_ok = [&] {
         auto ok = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 ||
                                                      t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_Q8_0; };
-        return ok(L.raw) && (!Kc_src || ok(Kc_src));
+        // NVFP4 compressed rows (--kv-fp4): read as get_rows' dequantize_nvfp4 (2026-12-11)
+        return ok(L.raw) && (!Kc_src || ok(Kc_src) || Kc_src->type == GGML_TYPE_NVFP4) && DH % 64 == 0;
     }();
-    if (kv_gather && n == 1 && !im.cpu && kv_types_ok) {
-        const int64_t M0 = SWA + (Kc_src ? ggml_nelements(Kc_sel) : 0);
+    // ALMOND_KV_GATHER_PF=1 (opt-in, 2026-12-11): the same kernel for a prompt pass's n tokens (K [DH, M, n] and the
+    // masks [M, n] in one launch), in place of the composite's per-token concat / get_rows / pad / F16 casts
+    static const bool kv_gather_pf = std::getenv("ALMOND_KV_GATHER_PF") && std::getenv("ALMOND_KV_GATHER_PF")[0] == '1';
+    if (kv_gather && (n == 1 || kv_gather_pf) && !im.cpu && kv_types_ok) {
+        const int64_t M0 = SWA + (Kc_src ? ggml_nelements(Kc_sel) / n : 0);
         const int64_t M = (M0 + 255) / 256 * 256;   // ggml-cuda's flash-attn for d 512 wants a multiple of 256
-        ggml_tensor * kg = ggml_dsv41_kv_gather(gc, L.raw, cont_if(gc, kv2), b.v1(im.i_widx, SWA, 0), b.cols2(im.i_wmask, SWA, 1, 0),
-                                                Kc_src, Kc_src ? cont_if(gc, Kc_sel) : nullptr, Kc_src ? Mc : nullptr, M);
-        k4 = ggml_view_4d(gc, kg, DH, M, 1, 1, kg->nb[1], kg->nb[1] * M, kg->nb[1] * M, 0);
-        m4 = ggml_view_4d(gc, kg, M, 1, 1, 1, (size_t) M * 2, (size_t) M * 2, (size_t) M * 2, kg->nb[1] * M);
+        ggml_tensor * kg = ggml_dsv41_kv_gather(gc, L.raw, cont_if(gc, kv2), b.v1(im.i_widx, SWA * n, (size_t) col0 * SWA * 4),
+                                                cont_if(gc, Mw), Kc_src, Kc_src ? cont_if(gc, Kc_sel) : nullptr, Kc_src ? Mc : nullptr, M);
+        k4 = ggml_view_4d(gc, kg, DH, M, 1, n, kg->nb[1], kg->nb[1] * M, kg->nb[1] * M, 0);
+        m4 = ggml_view_4d(gc, kg, M, 1, 1, n, (size_t) M * 2, (size_t) M * 2, (size_t) M * 2, kg->nb[1] * M * n);
     } else {
     ggml_tensor * Kall = Kc ? ggml_concat(gc, Kw, Kc, 1) : Kw;                                 // [DH, M, n]
     ggml_tensor * Mall = Mc ? ggml_concat(gc, Mw, Mc, 0) : Mw;                                 // [M, n]

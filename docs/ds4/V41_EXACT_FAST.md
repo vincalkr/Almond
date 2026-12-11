@@ -808,3 +808,24 @@ The 443.9 was the first run after a reboot (expert seed 24.7 s against 10-12.7, 
 64K +7-10%; at 18K no change (dense 20.3-22.0 s either way); decode within the 1-3 tok/s spread run to run. The stall
 of 2026-12-07 did not come back in 10 fp4 decodes at 64K. Both two-card configurations take `--kv-fp4` and
 `GGML_HIP_INDEXER_IU8=1`; the one-card ones keep `--kv-q8`.
+
+## The prompt's K / mask assembly as one kernel (2026-12-11, in the two-card configurations)
+
+A 63,613-token prompt traced with rocprofv3 (the configuration's flags, `--kv-fp4` + IU8 indexer, one-shot): of the
+dense part's ~52 s, the per-token K / mask assembly of the attention - `pad_f32` 5.2 s, `concat_cont` 3.9 s, the F32 ->
+F16 casts 3.4 s, the NVFP4 `get_rows` 2.9 s - took ~15 s, the work `ALMOND_KV_GATHER` already does in one kernel for a
+decode token. (The `__amd_rocclr_fillBufferUnAligned` 9 s of the earlier 64K trace, with `--kv-q8`, is gone with
+`--kv-fp4` + IU8; the indexer itself 0.9 s against 11.5.) `ALMOND_KV_GATHER_PF=1` (with `ALMOND_KV_GATHER=1`) runs
+that kernel for a prompt pass's n tokens, and it now reads NVFP4 compressed rows, so with `--kv-fp4` the decode takes
+it again too (`tools/v41/ggml/kv-gather-pf.patch`). `test_ds41_kvgather --cuda`: 40 / 40 cases bit-exact. Lucebox
+(one card, `--kv-q8`, `ALMOND_KV_GATHER=1`): ppl 10.3637 both, KL 0.0 and top-1 agreement 1.0 against the run
+without it - the same logits.
+
+One-shot, two cards, the configuration's flags, two runs each:
+
+| | 17K prompt | dense | 64K prompt | dense |
+| --- | ---: | ---: | ---: | ---: |
+| without | 496.9 / 483.2 tok/s | 16.3 / 17.0 s | 574.8 / 578.5 tok/s | 55.3 / 55.4 s |
+| `ALMOND_KV_GATHER_PF=1` | 512.9 / 561.8 tok/s | 11.8 / 11.8 s | 664.4 / 665.8 tok/s | 40.8 / 40.3 s |
+
+Both two-card configurations take it; the one-card ones are not measured and keep the composite.
