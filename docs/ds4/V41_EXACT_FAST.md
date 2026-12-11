@@ -828,4 +828,12 @@ One-shot, two cards, the configuration's flags, two runs each:
 | without | 496.9 / 483.2 tok/s | 16.3 / 17.0 s | 574.8 / 578.5 tok/s | 55.3 / 55.4 s |
 | `ALMOND_KV_GATHER_PF=1` | 512.9 / 561.8 tok/s | 11.8 / 11.8 s | 664.4 / 665.8 tok/s | 40.8 / 40.3 s |
 
-Both two-card configurations take it; the one-card ones are not measured and keep the composite.
+Through the server on `local/ds41-local.json`, alternated without / with, one server start each, a 18,459-token then
+a 63,602-token prompt, 200 tokens at temperature 0, every run with 2,085 experts in VRAM:
+
+| | prefill 18K | decode 18K | prefill 64K | decode 64K |
+| --- | ---: | ---: | ---: | ---: |
+| without | 470.2 / 467.1 | 21.0 / 20.2 | 589.8 / 594.4 | 20.4 / 19.4 |
+| `ALMOND_KV_GATHER_PF=1` | 537.7 / 539.8 | 21.4 / 20.8 | 675.9 / 675.3 | 20.2 / 19.9 |
+
+Prefill +15% at both lengths, decode the same. Both two-card configurations take it; the one-card ones are not measured and keep the composite.
