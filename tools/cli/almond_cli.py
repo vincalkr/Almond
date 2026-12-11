@@ -13,6 +13,7 @@
   ./almond models                the models downloaded (local/fetch.sh's items), their quantization, what they take on
                                  the disk, the configurations that use them; then models/ by folder and the free space
   ./almond --chats [-m MODEL]    the saved conversations (local/chats/), newest first, without starting anything
+  ./almond --clear-chats [-m MODEL]  move the saved conversations (with -m only that model's) to the trash
   ./almond -c [NAME]             resume the last saved conversation, or NAME, with the model it was saved with
                                  (loaded first); with -m MODEL: that model's last, or NAME going on with MODEL
   ./almond --cwd DIR             the working directory the agent runs in (default: the current one)
@@ -4205,12 +4206,37 @@ def chats_text(model: str | None = None) -> str:
     return "\n".join(out) + "\n\n./almond -c NAME (or the start of it) resumes one; ./almond -m MODEL -c that model's last"
 
 
-def clear_sessions() -> int:
-    """Move every model's kept conversations to the trash (gio trash); only with no engine running, which holds them."""
+def clear_chats(model: str | None = None) -> int:
+    """--clear-chats: the conversations in local/chats/ (with -m only that model's, matched as --chats does) to the
+    trash (gio trash); the engines' sessions and local/chats/compacted/ stay."""
+    rows = []
+    for f in sorted(CHATS.glob("*.json")) if CHATS.is_dir() else []:
+        try:
+            rows.append((f, json.loads(f.read_text(encoding="utf-8")).get("model", "")))
+        except (OSError, ValueError):
+            rows.append((f, ""))
+    ids = {m for _, m in rows}
+    files = [f for f, m in rows if not model or chat_model_match(m, model, ids)]
+    if not files:
+        print(f"no saved conversations{' of ' + model if model else ''} ({CHATS})")
+        return 0
+    subprocess.run(["gio", "trash", *map(str, files)], check=True)
+    print(f"{len(files)} conversation(s){' of ' + model if model else ''} moved to the trash ({CHATS})")
+    return 0
+
+
+def clear_sessions(model: str | None = None) -> int:
+    """Move every model's kept conversations to the trash (gio trash), with -m only that model's (deepseek, glm,
+    qwen or the start of one); only with no engine running, which holds them."""
+    dirs = session_dirs()
+    if model:
+        dirs = [(n, d) for n, d in dirs if n.lower().startswith(model.lower())]
+        if not dirs:
+            raise SystemExit(f"almond: no kept sessions for model '{model}' (deepseek, glm, qwen)")
     busy = subprocess.run(["pgrep", "-f", "almond-engine"], capture_output=True).returncode == 0
     if busy:
         raise SystemExit("almond: an engine is running and holds its sessions: ./stop.sh first")
-    for name, d in session_dirs():
+    for name, d in dirs:
         files = list(d.iterdir()) if d.is_dir() else []
         if not files:
             print(f"{name}: nothing on disk")
@@ -4569,7 +4595,10 @@ def main() -> int:
                          "not the saved chats: --chats)")
     ap.add_argument("--clear-sessions", action="store_true",
                     help="move the engines' conversation caches to the trash (no engine may be running; the saved "
-                         "chats stay)")
+                         "chats stay); with -m only that model's (deepseek, glm, qwen)")
+    ap.add_argument("--clear-chats", action="store_true",
+                    help="move the saved conversations (local/chats/) to the trash, with -m only that model's (the "
+                         "engines' sessions stay: --clear-sessions)")
     ap.add_argument("--chats", action="store_true",
                     help="the saved conversations (local/chats/), newest first, with -m only that model's; then "
                          "./almond -c NAME resumes one")
@@ -4620,11 +4649,13 @@ def main() -> int:
     if a.sessions:
         print(sessions_text())
         return 0
+    if a.clear_chats:
+        return clear_chats(a.model)
     if a.chats:
         print(chats_text(a.model))
         return 0
     if a.clear_sessions:
-        return clear_sessions()
+        return clear_sessions(a.model)
     api = Api(a.url, a.api_key)
     started = None
     if a.monitor:                       # a look, never a start: nothing is loaded for it

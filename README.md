@@ -489,7 +489,7 @@ keeps its conversations in `local/glm-slots` (`ALMOND_GLM_SLOT_KEEP`, docs/MODEL
 parks up to 4 conversations in RAM (8 GiB at most, sized from the free RAM; `--conversation-cache-mib`) and resumes the
 one a request continues.
 `./almond --sessions` shows those folders and their size (the engines' own caches, files named by a hash of their
-prompt, which a server reuses by itself when a conversation comes back; the chats to resume are `./almond --chats`), `./almond --clear-sessions` moves them to the trash (with no
+prompt, which a server reuses by itself when a conversation comes back; the chats to resume are `./almond --chats`, `./almond --clear-chats [-m MODEL]` moves them to the trash), `./almond --clear-sessions` moves them to the trash (`-m qwen` only Qwen's, likewise `deepseek`, `glm`; with no
 engine running), and `--monitor` shows them too.
 
 ## Power-tune (optional, root)
