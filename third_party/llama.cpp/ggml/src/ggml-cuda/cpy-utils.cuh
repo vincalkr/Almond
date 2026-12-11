@@ -186,6 +186,98 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
     y->d = sumq2 > 0 ? sumqx/sumq2 : d;
 }
 
+// ---- Almond DS4.1 FP4 KV caches (src/ds41/ds41_dense.cpp --kv-fp4).  The graph's fake-quant has already put
+// every value on an FP4 grid - the compressed KV on e2m1 x an E4M3 scale per 16 (NVFP4), the indexer keys on
+// e2m1 x a power-of-2 scale per 32 (MXFP4) - and these two quantizers pack such values EXACTLY: per (sub-)block they
+// try the scales the grid admits (amax / q, q an e2m1 magnitude, snapped to the scale format) and keep the first that
+// reproduces every value bit for bit (checked by multiplication, which is exact here; fast-math division is only used
+// to find candidates).  Values not on such a grid fall back to the q = 6 scale with nearest codes (approximate).
+static __device__ __forceinline__ float ds41_e2m1_mag(int c) {   // code 0..7 -> 0, 0.5, 1, 1.5, 2, 3, 4, 6
+    return c < 4 ? 0.5f * (float) c : (c == 4 ? 2.0f : c == 5 ? 3.0f : c == 6 ? 4.0f : 6.0f);
+}
+static __device__ __forceinline__ int ds41_e2m1_nearest(float v) {   // |v| -> the nearest e2m1 code (ties: lower code)
+    const float a = fminf(fabsf(v), 6.0f);
+    int best = 0; float err = a;
+    for (int c = 1; c < 8; ++c) { const float e = fabsf(a - ds41_e2m1_mag(c)); if (e < err) { err = e; best = c; } }
+    return best;
+}
+// value x and scale s: the code whose value * s == x exactly, or -1
+static __device__ __forceinline__ int ds41_e2m1_exact(float x, float s) {
+    const int c = ds41_e2m1_nearest(x / s);
+    const float m = ds41_e2m1_mag(c);
+    if (m * s == fabsf(x)) return c | (x < 0.0f ? 8 : 0);
+    return -1;
+}
+// x >= 0 -> the nearest E4M3 value (RNE, subnormal spacing 2^-9, saturating at 448), as float
+static __device__ __forceinline__ float ds41_round_e4m3(float x) {
+    if (!(x > 0.0f)) return 0.0f;
+    if (x >= 448.0f) return 448.0f;
+    if (x < 0x1p-6f) return rintf(x * 512.0f) * 0x1p-9f;
+    int e; frexpf(x, &e);                                    // x = m 2^e, m in [0.5, 1): spacing 2^(e-4)
+    const float u = ldexpf(1.0f, e - 4);
+    return rintf(x * ldexpf(1.0f, 4 - e)) * u;
+}
+static __device__ __forceinline__ uint8_t ds41_e4m3_bits(float s) {   // s an E4M3 value > 0
+    if (s < 0x1p-6f) return (uint8_t) (int) (s * 512.0f);
+    int e; const float m = frexpf(s, &e);                    // s = (2m) 2^(e-1)
+    return (uint8_t) (((e - 1 + 7) << 3) | ((int) ((2.0f * m - 1.0f) * 8.0f + 0.5f) & 7));
+}
+
+static __device__ void quantize_f32_nvfp4_ds41_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+    for (int sb = 0; sb < QK_NVFP4/QK_NVFP4_SUB; ++sb) {
+        const float * xs = x + sb*QK_NVFP4_SUB;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) amax = fmaxf(amax, fabsf(xs[j]));
+        float s = 0x1p-9f;
+        bool exact = amax == 0.0f;
+        if (!exact) {
+            const float qm[7] = { 6.0f, 4.0f, 3.0f, 2.0f, 1.5f, 1.0f, 0.5f };
+            for (int k = 0; k < 7 && !exact; ++k) {
+                const float c = ds41_round_e4m3(amax / qm[k]);
+                if (c <= 0.0f) continue;
+                bool ok = true;
+                for (int j = 0; j < QK_NVFP4_SUB && ok; ++j) ok = ds41_e2m1_exact(xs[j], c) >= 0;
+                if (ok) { s = c; exact = true; }
+            }
+            if (!exact) s = fmaxf(ds41_round_e4m3(amax / 6.0f), 0x1p-9f);
+        }
+        y->d[sb] = ds41_e4m3_bits(s);
+        for (int j = 0; j < QK_NVFP4_SUB/2; ++j) {
+            int c0 = ds41_e2m1_exact(xs[j], s), c1 = ds41_e2m1_exact(xs[j + QK_NVFP4_SUB/2], s);
+            if (c0 < 0) c0 = ds41_e2m1_nearest(xs[j] / s) | (xs[j] < 0.0f ? 8 : 0);
+            if (c1 < 0) c1 = ds41_e2m1_nearest(xs[j + QK_NVFP4_SUB/2] / s) | (xs[j + QK_NVFP4_SUB/2] < 0.0f ? 8 : 0);
+            y->qs[sb*(QK_NVFP4_SUB/2) + j] = (uint8_t) (c0 | (c1 << 4));
+        }
+    }
+}
+
+static __device__ void quantize_f32_mxfp4_ds41_block(const float * __restrict__ x, block_mxfp4 * __restrict__ y) {
+    float amax = 0.0f;
+    for (int j = 0; j < QK_MXFP4; ++j) amax = fmaxf(amax, fabsf(x[j]));
+    int E = -127;                                            // scale 2^E, E8M0 byte E + 127
+    if (amax > 0.0f) {
+        int e; frexpf(amax, &e);                             // amax in [2^(e-1), 2^e): the floor rule's E = e - 3
+        bool found = false;
+        for (int k = 0; k < 4 && !found; ++k) {
+            const int t = e - 3 + (k == 0 ? 0 : k == 1 ? 1 : k == 2 ? -1 : 2);
+            const float s = ldexpf(1.0f, t);
+            bool ok = true;
+            for (int j = 0; j < QK_MXFP4 && ok; ++j) ok = ds41_e2m1_exact(x[j], s) >= 0;
+            if (ok) { E = t; found = true; }
+        }
+        if (!found) { int e2; frexpf(amax / 6.0f, &e2); E = e2; }   // pow2 ceil of amax / 6 (approximate path)
+    }
+    E = max(-126, min(127, E));
+    y->e = (uint8_t) (E + 127);
+    const float s = ldexpf(1.0f, E);
+    for (int j = 0; j < QK_MXFP4/2; ++j) {
+        int c0 = ds41_e2m1_exact(x[j], s), c1 = ds41_e2m1_exact(x[j + QK_MXFP4/2], s);
+        if (c0 < 0) c0 = ds41_e2m1_nearest(x[j] / s) | (x[j] < 0.0f ? 8 : 0);
+        if (c1 < 0) c1 = ds41_e2m1_nearest(x[j + QK_MXFP4/2] / s) | (x[j + QK_MXFP4/2] < 0.0f ? 8 : 0);
+        y->qs[j] = (uint8_t) (c0 | (c1 << 4));
+    }
+}
+
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);

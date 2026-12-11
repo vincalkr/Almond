@@ -16,6 +16,7 @@
     "--stop",
     "1",
     "--kv-q8",
+    "--kv-fp4",
     "--prompt-batch",
     "8192",
     "--arena-gib",
@@ -78,9 +79,11 @@
     "ALMOND_ROUTER_FUSE": "1",
     "ALMOND_SHEXP_FUSE": "1",
     "ALMOND_FINISH_ALIAS": "1",
-    "GGML_CUDA_Q8_REUSE": "1", "ALMOND_KV_GATHER": "1",
+    "GGML_CUDA_Q8_REUSE": "1",
+    "ALMOND_KV_GATHER": "1",
     "ALMOND_EXPERT_MAP": "local/expert-map-ds41-vision.json",
-    "ALMOND_H2D_COUNTER": "local/h2d-ds41-vision.counter"
+    "ALMOND_H2D_COUNTER": "local/h2d-ds41-vision.counter",
+    "GGML_HIP_INDEXER_IU8": "1"
   },
   "cwd": ".",
   "tokenizer": "models/rco-iq2xxs/tokenizer",

@@ -699,7 +699,7 @@ Forced-ids A/B (`local/bench-v41/ab-dense-levers.sh`, chat configuration, power-
 Same text (diff counts 1 and 4-6 in both arms). Means 16.9 against 17.2 and 15.9 against 15.3: no gain beyond the
 run-to-run spread, which follows the NVMe reads (file time 0.8 -> 1.8 s across rounds). The code was removed.
 
-## FP4 KV caches (`--kv-fp4`) against `--kv-q8` (2026-12-07, measured, not kept)
+## FP4 KV caches (`--kv-fp4`) against `--kv-q8` (2026-12-07, not kept then; kept with the integer indexer on 2026-12-11, below)
 
 `--kv-fp4` stores the compressed KV as NVFP4 and the indexer keys as MXFP4, the grids the model already rounds them
 to. It needs `tools/v41/ggml/kv-fp4.patch`, which the vendored ggml had lost (the engine aborted with "set-rows.cu:
@@ -778,3 +778,33 @@ The two-card configurations took `--prompt-batch 16384` on 2026-12-11 and went b
 13 prompts read with a 12,288-13,312 batch through the server the expert cache came back with 10.7-12.8 GiB free
 (1,267-1,536 experts in VRAM, decode after it 14-16 tok/s) instead of 17.0-17.2 (~2,060); with 8192 every prompt of
 the day came back to 17.0. Not found why.
+
+## The indexer on the matrix cores over FP4 keys (2026-12-11, in the two-card configurations)
+
+With `--kv-fp4` the indexer queries (FP4_POW2_32) and keys (MXFP4) are small integers times a power of two per
+32-block, so each block's dot product is exact on RDNA3's integer WMMA; `GGML_HIP_INDEXER_IU8=1` runs it there
+(`tools/v41/ggml/indexer-iu8.patch`, ported from Maya's `index_score_tc_kernel`, MIT) instead of the fp32 vec kernel.
+`test_ds41_indexer_iu8`: worst error / sum|terms| 2.2e-7 against a double reference, the vec kernel 3.1e-7. Quality of
+`--kv-fp4` itself: the Lucebox table above (ppl 10.336 against 10.364, KL 0.0127 within the run-to-run 0.0142).
+
+One-shot engine, 63,580-token prompt, `--prompt-batch 8192`, two runs each (prompt tok/s, dense part):
+
+| | prompt | dense |
+| --- | ---: | ---: |
+| `--kv-q8` | 510.1 / 527.3 | 66.0 / 65.4 s |
+| `--kv-fp4`, vec kernel | 529.9 / 519.6 | 63.9 / 67.1 s |
+| `--kv-fp4` + IU8 | 560.4 / 579.8 | 58.1 / 55.2 s |
+
+Through the server on `local/ds41-local.json`, 63,602-token prompt then 200 tokens at temperature 0, one server start
+each, every run with the expert cache full (2,061 experts with q8, 2,086 with fp4):
+
+| | prefill tok/s | decode tok/s |
+| --- | ---: | ---: |
+| `--kv-q8` | 511.1, 540.0, 533.9, 547.1 | 18.1, 20.9, 20.7, 21.1 |
+| `--kv-fp4`, vec kernel | 505.5, 538.9 | 19.8, 19.1 |
+| `--kv-fp4` + IU8 | 553.0, 589.2, 587.1 (443.9) | 19.8, 18.2, 19.8, 20.7 |
+
+The 443.9 was the first run after a reboot (expert seed 24.7 s against 10-12.7, the files cold on the SSD). Prefill at
+64K +7-10%; at 18K no change (dense 20.3-22.0 s either way); decode within the 1-3 tok/s spread run to run. The stall
+of 2026-12-07 did not come back in 10 fp4 decodes at 64K. Both two-card configurations take `--kv-fp4` and
+`GGML_HIP_INDEXER_IU8=1`; the one-card ones keep `--kv-q8`.

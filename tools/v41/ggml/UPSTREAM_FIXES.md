@@ -55,7 +55,7 @@ Rebuild: `mmq.cu.o` plus every TU that includes `mmq.cuh` — `quantize.cu.o`, `
   as ggml's host code) - without it: `GGML_ABORT` "J_best=75" in the MoE prefill.  Identity id buffers +128 ints.
 - Verified: 512-token prefill logits bit-identical before/after AND run to run; DSpark decode 256 tokens identical.
 
-## kv-fp4.patch (2026-10-15, session 11) - NOT applied (lost in a ggml update; measured again 2026-12-07 and left out: docs/ds4/V41_EXACT_FAST.md, "FP4 KV caches")
+## kv-fp4.patch (2026-10-15, session 11) - applied again 2026-12-11 (lost in a ggml update; left out on 2026-12-07, in the two-card configurations with indexer-iu8.patch since 2026-12-11: docs/ds4/V41_EXACT_FAST.md, "FP4 KV caches")
 - The `--kv-fp4` caches: CUDA set_rows quantize-on-write for NVFP4 (`quantize_f32_nvfp4_ds41_block`) and MXFP4
   (`quantize_f32_mxfp4_ds41_block`) in `cpy-utils.cuh` - EXACT packers for values already on the DS4.1 fake-quant
   grids (they try the scales the grid admits and verify by multiplication; ggml's own MXFP4/NVFP4 rules differ);
@@ -64,3 +64,12 @@ Rebuild: `mmq.cu.o` plus every TU that includes `mmq.cuh` — `quantize.cu.o`, `
   getrows.cu, dequantize.cuh, fattn-common.cuh, lightning-indexer.cu, ggml-cuda.cu.  Apply after the others.
 - Verified: `test_ds41_kvfp4 --cuda` (5.2M fake-quantized values through set_rows/get_rows, 0 differ) and the engine
   gate (8000-token prompt, exact routing, `ALMOND_PRESTAGE_GIB=1.5` both arms): last-row logits bitwise identical.
+
+## indexer-iu8.patch (2026-12-11) - applied, after kv-fp4.patch
+- `lightning_indexer_kernel_iu8` in `lightning-indexer.cu`: the 32-head x 128 indexer over MXFP4 keys on RDNA3's integer
+  WMMA (`v_wmma_i32_16x16x16_iu8_w32`), ported from Maya's `index_score_tc_kernel` (MIT). The FP4_POW2_32 queries and
+  the MXFP4 keys are both small integers times a power of two per 32-block, so each block's dot product is exact in
+  int32; the block scales, relu, head weights and mask stay in fp32. Two query tokens per block, 128 keys.
+- Opt-in: `GGML_HIP_INDEXER_IU8=1` and K MXFP4 (`--kv-fp4`), one stream; otherwise the fp32 vec kernel as before.
+- Verified: `test_ds41_indexer_iu8` (37 tokens x 1000 keys, masked rows) worst error / sum|terms| 2.2e-7 against a
+  double reference (the vec kernel 3.1e-7), masked scores -inf; `test_ds41_kvfp4 --cuda` 0 differ.
