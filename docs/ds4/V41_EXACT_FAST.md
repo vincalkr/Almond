@@ -44,7 +44,7 @@ The order the tiers are filled in is the rank (`local/rank.bin`; `local/update-r
 
 ## The configuration (`local/ds41-local.json`)
 
-Flags: `--backend cuda --experts gpu --threads 12 --ctx 262144 --kv-q8 --prompt-batch 8192 --arena-gib 80
+Flags: `--backend cuda --experts gpu --threads 12 --ctx 262144 --kv-q8 --prompt-batch 16384 --arena-gib 80
 --arena-skip-vram --arena-adapt --vram-margin 0.5 --peer-device 1 --pf-b 0 --pcie 0 --route-bias 0
 --route-bias-file 0`, the Engram tables, the rank, `--dump-routes local/routes-rco` and the conversation pool and
 disk store (below). `--pf-b 0` turns the predicted-expert prefetch off and `--pcie 0` the PCIe-staged compute of
@@ -774,3 +774,5 @@ each, alternated, two rounds, fresh prompts (a random first line, nothing reused
 +8.8% at 18K (two batches instead of three); at 64K nothing (the dense half is 64-67 of 122-127 s there, and 6 batches
 against 8 only cut the file reads 16%). Reading each layer's experts once per prompt (all batches of a layer before
 the next layer) would cut the copies and file reads to one pass at any length; not built.
+The two-card configurations (`local/ds41-local.json`, `-vision`) take `--prompt-batch 16384` since 2026-12-11; the
+one-card ones keep 8192 (not measured).
