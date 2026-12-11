@@ -728,3 +728,22 @@ The compressed KV is already small at 8 bits: FP4 frees 0.19 GiB, 25 more expert
 four pairs (the MXFP4 indexer keys run on the fp32 vec kernel), and the second fp4 decode at 76K stalled (200 tokens
 in 304 s, expert hits and memory normal; not repeated). Not kept: no measurable gain, a prefill cost and an unexplained
 stall. `test_ds41_kvfp4 --cuda` did not run either (it printed its usage line: no CUDA backend found).
+
+## Card 1's rows summed on card 1 (2026-12-11, measured, not built)
+
+The idea (from Maya's GLM expert helper): card 1 sums its weighted expert rows and sends one vector per layer instead
+of its rows. Measured first with `ALMOND_PEER_PROF=1`, a one-shot run with the configuration's flags
+(`local/ds41-local.json`), an 18,447-token prompt, 40 decode tokens (the model stopped there), 12.05 tok/s:
+
+| | |
+| --- | ---: |
+| hand-offs (layers that used card 1) | 849, ~21 a token |
+| card 1 rows per hand-off | 1,185 / 849 = 1.4 |
+| card 0 ready after the issue | 0.527 ms on average |
+| issue -> card 1 done, when late | 0.453 ms |
+| card 1 late | 521 of 849 (61.4%) |
+| card 0 waiting on card 1 | 109.0 ms in all, 0.128 ms a hand-off (max 3.84), ~2.7 ms a token |
+
+Summing on card 1 would save 0.4 rows of 16 KB a hand-off on the 3.3 GB/s link, a few microseconds, and change the
+sum's order (no longer bit-exact). The ~2.7 ms a token are card 1's compute latency, not bytes; not built. Through
+the server the same day: 20.3 tok/s at 18,453 tokens, 22.7 on a 160-token prompt (200 tokens, temperature 0).
