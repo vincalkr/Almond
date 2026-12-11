@@ -837,3 +837,13 @@ a 63,602-token prompt, 200 tokens at temperature 0, every run with 2,085 experts
 | `ALMOND_KV_GATHER_PF=1` | 537.7 / 539.8 | 21.4 / 20.8 | 675.9 / 675.3 | 20.2 / 19.9 |
 
 Prefill +15% at both lengths, decode the same. Both two-card configurations take it; the one-card ones are not measured and keep the composite.
+
+## The prompt attention on ggml's WMMA flash-attention kernel (2026-12-11, measured, slower, not kept)
+
+After the K / mask gather the prompt's attention (`flash_attn_tile<512, 512, 1, 8>`) is the largest dense kernel left
+(~11 s at 64K). ggml-cuda sends head size 512 to the tile kernel on RDNA3: its MMA kernel compiles to `NO_DEVICE_CODE`
+for `DKQ > 256` on AMD WMMA (a call traps with an HSA hardware exception). With that guard lifted for 512 and the
+kernel selected for it, one-shot, the configuration's flags: dense 15.0 s at 17K (12.0 with the tile kernel) and 55.0
+s at 64K (38.7), prefill 477.1 against 510.5 and 571.8 against 668.6 tok/s. Each query here has its own ~768 keys
+(K [DH, M, 1, n]), so the MMA kernel's 16-column tiles hold one query's 8 heads and half of each tile is idle; not
+kept. A kernel shaped for this attention (one token's 64 heads against its own keys) is not built.
