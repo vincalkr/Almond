@@ -82,7 +82,7 @@ its Q8_0; Qwen4 KL 0.0280 from its Q8_0.
 
 ```sh
 ./setup.sh                                   # tools, .venv, the models to download, the build, power-tune, each model's context
-./almond                                     # the chat (it starts the router on 127.0.0.1:8150)
+./almond -m glm                              # the chat (it starts the router on 127.0.0.1:8150); ./almond alone: the help
 ```
 
 or by hand:
@@ -155,7 +155,7 @@ two-line chat batch answered "4" and "Roma".
 `./almond` is the chat in the terminal (it starts the router when nothing answers, and stops it on leaving):
 
 ```sh
-./almond                                   # a conversation; /help lists the commands
+./almond -m glm                            # a conversation; /help lists the commands (./almond alone: the help)
 ./almond -m glm --think-level low -p "..." # one prompt, the answer on stdout (the thinking on stderr)
 ./almond --monitor                         # the server's state, refreshed every second (no web pages)
 ./almond --session-log                     # the servers it starts log every request and answer to local/session-log/<date>.jsonl

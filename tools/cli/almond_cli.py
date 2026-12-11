@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
-"""almond - Almond's terminal chat.
+"""almond - Almond's terminal chat and agent, talking to the router (./almond serve --router) or one model's server.
 
-  ./almond                       a conversation (starts the router if nothing answers at --url, stops it on /quit)
-  ./almond -p "question"         one prompt, the answer on stdout, then exit
-  ./almond -m glm                the model (a name from /models, or the start of one: glm, deepseek, qwen, qwen27,
-                                 qwen-q4, qwen27-q8, qwen27-dspine, inkling, inkling-dspark)
-  ./almond --ctx 1m              the context window of the models it starts (tokens, or 128k / 256k / 1m; a running
-                                 server keeps its own)
-  ./almond serve [--router]      a server without the chat: one model (--model glm / qwen, DeepSeek by default) or
-                                 the router; ./almond serve --help for its options (tools/cli/launch.py)
-  ./almond stop [SECONDS]        stop this folder's servers (./stop.sh: killed if still running after 30 s)
-  ./almond models                the models downloaded (local/fetch.sh's items), their quantization, what they take on
-                                 the disk, the configurations that use them; then models/ by folder and the free space
-  ./almond --chats [-m MODEL]    the saved conversations (local/chats/), newest first, without starting anything
-  ./almond --clear-chats [-m MODEL]  move the saved conversations (with -m only that model's) to the trash
-  ./almond -c [NAME]             resume the last saved conversation, or NAME, with the model it was saved with
-                                 (loaded first); with -m MODEL: that model's last, or NAME going on with MODEL
-  ./almond --cwd DIR             the working directory the agent runs in (default: the current one)
+Usage:
+  ./almond                           this help; nothing is started
+  ./almond -m MODEL [OPTIONS]        a conversation with MODEL (the router is started if nothing answers at --url
+                                     and stopped on /quit); /help inside lists the conversation's commands
+  ./almond [OPTIONS]                 the same with the default model (GLM) when any option is given (--agent, -c ...)
+  ./almond -p "QUESTION" [-m MODEL]  one prompt, the answer on stdout (the thinking on stderr), then exit
+  ./almond -c [NAME] [-m MODEL]      resume the last saved conversation, or NAME, with its own model (or MODEL)
 
-Thinking: --nothink, --think (the model's default), --think-max, --think-level LEVEL - the levels are the model's own
-(GLM-5.3-Flash: low / high / max, it always thinks; DeepSeek-V4.1: off / low / high / max = 0 / 50 / 75 / 100;
-Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium / xhigh).  In the conversation:
+Commands:
+  ./almond serve [--router]          a server without the chat: one model (--model glm / qwen, DeepSeek by default)
+                                     or the router; ./almond serve --help for its options
+  ./almond stop [SECONDS]            stop this folder's servers (killed if still running after 30 s)
+  ./almond models                    the models downloaded, their quantization and size, the configurations using them
+  ./almond telegram                  the same chat on a Telegram bot (local/telegram.json)
+  ./almond --monitor [--plain]       the running server's state, refreshed every second
 
-  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /read FILE  /system TEXT  /ctx  /status
+Saved chats and engine sessions (nothing is started):
+  ./almond --chats [-m MODEL]          the saved conversations (local/chats/), newest first
+  ./almond --clear-chats [-m MODEL]    the saved conversations to the trash
+  ./almond --sessions                  the engines' conversation caches on disk, per model
+  ./almond --clear-sessions [-m MODEL] the engines' caches to the trash (no engine running): a chat whose cache is
+                                       gone is kept, only its prompt is read again
+
+Models (-m, a name from /models or its start): glm, deepseek, qwen, qwen27, qwen-q4, qwen27-q8, qwen27-dspine,
+inkling, inkling-dspark, hy4 ...  Thinking levels are the model's own: GLM-5.3-Flash low / high / max (it always
+thinks); DeepSeek-V4.1 off / low / high / max (= 0 / 50 / 75 / 100); Qwen3.8 off / low / medium / xhigh.
+"""
+
+CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /read FILE  /system TEXT  /ctx  /status
   /image [FILE]      an image sent with the next message (no FILE: the clipboard's), to a -vision model
   Ctrl+V             the clipboard in the line: an image as [Image #N] (several in one message), files copied in
                      the file manager as [File name] (their text sent) or [Image #N], text as a paste; a pasted
@@ -3263,7 +3270,7 @@ class Chat:
             for n, args, what in COMMANDS:
                 say(f"  /{n + (' ' + args if args else ''):<20} {DIM}{what}{RESET}")
         elif cmd == "help":
-            say(__doc__.split("In the conversation:")[1].split("It speaks")[0].strip("\n:"))
+            say(CHAT_HELP.split("It speaks")[0].strip("\n"))
         elif cmd == "models":
             self.refresh()
             for x in self.models:
@@ -4560,78 +4567,92 @@ def main() -> int:
         return 0
     if sys.argv[1:2] == ["stop"]:
         os.execv(str(ROOT / "stop.sh"), [str(ROOT / "stop.sh"), *sys.argv[2:]])
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-p", "--prompt", help="one prompt: the answer on stdout, then exit")
-    ap.add_argument("-m", "--model", help="the model (a name from /models or its start: glm, deepseek, qwen, qwen27, "
-                                                 "qwen-q4, qwen27-q8, qwen27-dspine)")
-    ap.add_argument("--url", default=os.environ.get("ALMOND_URL", "http://127.0.0.1:8150"))
-    ap.add_argument("--api-key", default=os.environ.get("ALMOND_API_KEY", ""))
-    t = ap.add_mutually_exclusive_group()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 prog="./almond", usage="./almond [-m MODEL] [OPTIONS]  (./almond alone: this help)",
+                                 epilog="In a conversation, /help lists its commands (/agent, /plan, /image, /tools ...).")
+    g0 = ap.add_argument_group("Conversation")
+    g1 = ap.add_argument_group("Thinking")
+    g2 = ap.add_argument_group("Sampling (default: the model's own)")
+    g3 = ap.add_argument_group("Agent")
+    g4 = ap.add_argument_group("Saved chats and engine sessions")
+    g5 = ap.add_argument_group("Server")
+    g6 = ap.add_argument_group("Other")
+    g0.add_argument("-p", "--prompt", help="one prompt: the answer on stdout, then exit")
+    g0.add_argument("-m", "--model", help="the model (a name from /models or its start: glm, deepseek, qwen, ...)")
+    g5.add_argument("--url", default=os.environ.get("ALMOND_URL", "http://127.0.0.1:8150"),
+                    help="the router or server (default http://127.0.0.1:8150, env ALMOND_URL)")
+    g5.add_argument("--api-key", default=os.environ.get("ALMOND_API_KEY", ""), help="env ALMOND_API_KEY")
+    t = g1.add_mutually_exclusive_group()
     t.add_argument("--nothink", action="store_true", help="answer without thinking")
     t.add_argument("--think", action="store_true", help="the model's default thinking level")
     t.add_argument("--think-max", action="store_true", help="the most thorough level")
     t.add_argument("--think-level", metavar="LEVEL", help="one of the model's levels (off / low / high / max; "
                                                           "a number 0-100 picks the nearest)")
-    ap.add_argument("--temp", type=float, default=None, help="temperature (0 = greedy; default: the model's)")
-    ap.add_argument("--top-p", type=float, default=None)
-    ap.add_argument("--top-k", type=int, default=None)
-    ap.add_argument("--min-p", type=float, default=None)
-    ap.add_argument("--repeat-penalty", type=float, default=None)
-    ap.add_argument("--presence-penalty", type=float, default=None)
-    ap.add_argument("--seed", type=int, default=None)
-    ap.add_argument("--max-tokens", type=int, default=None)
-    ap.add_argument("--session-log", nargs="?", const="local/session-log", default=None, metavar="DIR",
+    g2.add_argument("--temp", type=float, default=None, help="temperature (0 = greedy; default: the model's)")
+    g2.add_argument("--top-p", type=float, default=None)
+    g2.add_argument("--top-k", type=int, default=None)
+    g2.add_argument("--min-p", type=float, default=None)
+    g2.add_argument("--repeat-penalty", type=float, default=None)
+    g2.add_argument("--presence-penalty", type=float, default=None)
+    g2.add_argument("--seed", type=int, default=None)
+    g2.add_argument("--max-tokens", type=int, default=None)
+    g5.add_argument("--session-log", nargs="?", const="local/session-log", default=None, metavar="DIR",
                     help="the servers this starts write every request and its answer to DIR/<date>.jsonl "
                          "(default DIR: local/session-log), for debugging")
-    ap.add_argument("--ctx", type=ctx_arg, default=None, metavar="TOKENS",
+    g0.add_argument("--ctx", type=ctx_arg, default=None, metavar="TOKENS",
                     help="the context window of the models this starts (default: each configuration's); a server "
                          "already running keeps its own")
-    ap.add_argument("--monitor", action="store_true",
+    g5.add_argument("--monitor", action="store_true",
                     help="what the server's monitor shows, refreshed every second (a Textual app in a terminal)")
-    ap.add_argument("--plain", action="store_true", help="with --monitor: the old text, not the Textual app")
-    ap.add_argument("--sessions", action="store_true",
+    g5.add_argument("--plain", action="store_true", help="with --monitor: the old text, not the Textual app")
+    g4.add_argument("--sessions", action="store_true",
                     help="the engines' conversation caches on disk, per model (local/*-slots, ...: state files named "
                          "by a hash of their prompt, which a server reuses by itself when a conversation comes back; "
                          "not the saved chats: --chats)")
-    ap.add_argument("--clear-sessions", action="store_true",
+    g4.add_argument("--clear-sessions", action="store_true",
                     help="move the engines' conversation caches to the trash (no engine may be running; the saved "
                          "chats stay); with -m only that model's (deepseek, glm, qwen)")
-    ap.add_argument("--clear-chats", action="store_true",
+    g4.add_argument("--clear-chats", action="store_true",
                     help="move the saved conversations (local/chats/) to the trash, with -m only that model's (the "
                          "engines' sessions stay: --clear-sessions)")
-    ap.add_argument("--chats", action="store_true",
+    g4.add_argument("--chats", action="store_true",
                     help="the saved conversations (local/chats/), newest first, with -m only that model's; then "
                          "./almond -c NAME resumes one")
-    ap.add_argument("--system", default=None, help="a system prompt")
-    ap.add_argument("--agent", action="store_true",
+    g0.add_argument("--system", default=None, help="a system prompt")
+    g3.add_argument("--agent", action="store_true",
                     help="the model may read and edit files and run commands in the working directory (it asks first)")
-    ap.add_argument("--no-web", action="store_true",
+    g3.add_argument("--no-web", action="store_true",
                     help="with --agent: without the web_search and web_fetch tools (SearXNG with ALMOND_SEARXNG_URL, the "
                          "Brave API with BRAVE_API_KEY, else DuckDuckGo; each asks before it runs unless --yes or 'a')")
-    ap.add_argument("--tools", metavar="NAMES", default=os.environ.get("ALMOND_TOOLS"),
+    g3.add_argument("--tools", metavar="NAMES", default=os.environ.get("ALMOND_TOOLS"),
                     help="with --agent: the optional tools, comma-separated, or all: " + ", ".join(AX.EXTRA_NAMES)
                          + " (default: none; env ALMOND_TOOLS)")
-    ap.add_argument("--mcp-config", metavar="FILE", default=os.environ.get("ALMOND_MCP_CONFIG"),
+    g3.add_argument("--mcp-config", metavar="FILE", default=os.environ.get("ALMOND_MCP_CONFIG"),
                     help="with --agent: the tools of the MCP servers in FILE (Claude Desktop's format, {\"mcpServers\": "
                          "{...}}: a command to start, or a url), each call asking like a command (env ALMOND_MCP_CONFIG)")
-    ap.add_argument("--agents-md", action="store_true", default=os.environ.get("ALMOND_AGENTS_MD") == "1",
+    g3.add_argument("--agents-md", action="store_true", default=os.environ.get("ALMOND_AGENTS_MD") == "1",
                     help="with --agent: AGENTS.md (or CLAUDE.md, AGENT.md, GEMINI.md) from the repository's root to the "
                          "working directory in the system prompt, each one named on the screen (env ALMOND_AGENTS_MD=1)")
-    ap.add_argument("--yes", action="store_true", help="with --agent: do not ask before a write, an edit or a command (a path outside the directory still asks)")
-    ap.add_argument("-c", "--resume", nargs="?", const="", default=None, metavar="NAME",
+    g3.add_argument("--yes", action="store_true", help="with --agent: do not ask before a write, an edit or a command (a path outside the directory still asks)")
+    g0.add_argument("-c", "--resume", nargs="?", const="", default=None, metavar="NAME",
                     help="resume the last saved conversation, or NAME (from --chats or /sessions), with its own model; "
                          "with -m: that model's last, or NAME going on with that model")
-    ap.add_argument("--hide-thinking", action="store_true", help="do not print the thinking")
-    ap.add_argument("--think-lines", type=int, default=3,
+    g1.add_argument("--hide-thinking", action="store_true", help="do not print the thinking")
+    g1.add_argument("--think-lines", type=int, default=3,
                     help="on a terminal, the thinking as a window of its last N lines (0: all of it; /show full)")
-    ap.add_argument("--no-start", action="store_true", help="never start the router")
-    ap.add_argument("--keep", action="store_true", help="leave a router this started running on exit")
-    ap.add_argument("--allow-root", action="store_true",
+    g5.add_argument("--no-start", action="store_true", help="never start the router")
+    g5.add_argument("--keep", action="store_true", help="leave a router this started running on exit")
+    g6.add_argument("--allow-root", action="store_true",
                     help="run as root (sudo/pkexec): by default almond refuses uid 0, because the state files it "
                          "writes (local/, history, venv) would be left root-owned")
-    ap.add_argument("--cwd", metavar="DIR", default=None,
+    g0.add_argument("--cwd", metavar="DIR", default=None,
                     help="the working directory the agent runs in (default: the current one; /cd changes it during "
                          "a conversation, a resumed one goes back to its own)")
+    help_text = ap.format_help                # the header first, as the chat and a server's start show it
+    ap.format_help = lambda: (f"{CYAN}{BOLD}{LOGO.strip(chr(10))}{RESET}" if TTY else LOGO.strip("\n")) + "\n\n" + help_text()
+    if not sys.argv[1:]:                      # bare ./almond: the help, no model started
+        ap.print_help()
+        return 0
     a = ap.parse_args()
     try:
         tools_arg(a.tools)

@@ -14,7 +14,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 
 ## Running it
 
-- `./almond` starts the router on `127.0.0.1:8150` if nothing answers and chats with the default model (GLM);
+- `./almond` alone prints the help; `./almond -m glm` (or any other option) starts the router on `127.0.0.1:8150` if
+  nothing answers and chats with that model (default GLM);
   `./almond serve` one model's server (DeepSeek; `--model glm` GLM, `--model qwen` Qwen), `./almond serve --router` all
   of them
   behind one address.
