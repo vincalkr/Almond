@@ -2077,6 +2077,10 @@ int ds41_main(int argc, char ** argv) {
                 const double room = (double) frb - std::max(1.0, a.vram_margin_gib) * 1073741824.0 - 4.3 * 1073741824.0;
                 const int fit = (int) std::max<int64_t>(2, (int64_t) (room / (0.95 * 1048576.0)));
                 pb_cap = std::min(PB, std::max(SB, fit));
+                // a whole number of dense sub-batches (2026-12-11): a cap of 13581 left enc-skip a 269-column phase B
+                // whose graph buffer (2.35 GiB) did not fit in the second batch of an 18K prompt; 12288 and 10240
+                // (multiples of S = 512, phase B 0) fit with 2.9 / 4.2 GiB to spare.  PB itself is left as given.
+                if (pb_cap < PB && pb_cap > SB) pb_cap = pb_cap / SB * SB;
                 if (vram_trace) std::fprintf(stderr, "vram trace: cap free %.2f GiB room %.2f GiB fit %d -> pb_cap %d\n",
                                              frb / 1073741824.0, room / 1073741824.0, fit, pb_cap);
                 if (pb_cap < PB) std::fprintf(stderr, "serve: VRAM %.2f GiB free -> prompt batch %d (of %d)\n",

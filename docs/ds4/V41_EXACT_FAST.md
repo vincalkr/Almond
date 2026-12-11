@@ -747,3 +747,30 @@ of its rows. Measured first with `ALMOND_PEER_PROF=1`, a one-shot run with the c
 Summing on card 1 would save 0.4 rows of 16 KB a hand-off on the 3.3 GB/s link, a few microseconds, and change the
 sum's order (no longer bit-exact). The ~2.7 ms a token are card 1's compute latency, not bytes; not built. Through
 the server the same day: 20.3 tok/s at 18,453 tokens, 22.7 on a 160-token prompt (200 tokens, temperature 0).
+
+## Wider prompt batches: the cap made a whole number of sub-batches (2026-12-11)
+
+A prompt runs in layer-major batches of `--prompt-batch` tokens (8192); every batch walks the 40 layers, so each
+layer's experts are copied to the card again per batch and the file-tier ones (~3,200) read from the NVMe again: an
+18,447-token prompt made 9,960 file reads (one-shot, the configuration's flags, 429-435 tok/s: dense 18.6-19.3 s,
+experts 20.9-22.7 s of which 8.9-9.9 s file wait). `ALMOND_PRESTAGE_GIB=3.5` (a whole layer's arena experts staged
+during the dense half) gave nothing (434.0 / 369.5 against 435.0 / 429.1); `--prompt-batch` 16384 or 20000 does not
+fit one-shot (the expert cache keeps its VRAM there; a 2.3 GB graph buffer failed).
+
+Through the server the cache is lent for the batch and the width is capped by the free VRAM. With `--prompt-batch
+20000` the cap gave 13,581 and the second batch failed (`graph allocation failed`, the request answered 400):
+enc-skip split the first batch into 13,312 + a 269-column phase B, whose graph buffer (2.35 GiB) did not fit.
+`ALMOND_VRAM_TRACE=1` at 12288 and 10240 (multiples of the 512-token sub-batch, phase B 0): both fit, the lowest
+free 2.86 / 4.18 GiB. `ds41_generate.cpp` now rounds a reduced cap down to a multiple of the sub-batch.
+
+Through the server, `--prompt-batch` 8192 against 16384 (capped to 13,312 at 18K and 12,288 at 64K), one server start
+each, alternated, two rounds, fresh prompts (a random first line, nothing reused):
+
+| prompt | 8192: tok/s | file reads | 16384: tok/s | file reads |
+| --- | ---: | ---: | ---: | ---: |
+| 18,451 tokens | 456.8 / 439.3 | 9,292 / 9,327 | 486.6 / 488.1 | 6,337 / 6,296 |
+| 63,594 tokens | 522.7 / 520.1 | 19,392 / 19,380 | 519.0 / 500.1 | 16,309 / 16,381 |
+
++8.8% at 18K (two batches instead of three); at 64K nothing (the dense half is 64-67 of 122-127 s there, and 6 batches
+against 8 only cut the file reads 16%). Reading each layer's experts once per prompt (all batches of a layer before
+the next layer) would cut the copies and file reads to one pass at any length; not built.
