@@ -474,6 +474,11 @@ binary on GitHub cannot read this voice (its phoneme map needs Piper 1.5 or late
   one, word for word (docs/ASSISTANT.md).
 - Telegram, with `"voice_replies": true` in `local/telegram.json`: a voice message is answered with the text and a
   voice note.
+- A more natural voice, opt-in: choosing Voxtral at download (`local/fetch.sh voxtral`) makes the servers and the
+  Telegram bot speak with Mistral's Voxtral 4B TTS (CC BY-NC 4.0, Q8_0 4.35 GB, run by CrispASR) on the model's first
+  card, in memory the engine lends it only while it speaks (GLM, Qwen3.8-Flash, Qwen3.8-27B, Inkling; Piper speaks
+  with the others); the voices (`it_male` by default) are asked at download and kept in `local/voice.json`. A 15 s
+  Italian text in 6.4 s through the server, against 31-37 s for Voxtral on the CPU (docs/ASSISTANT.md).
 
 Measured on this machine (2026-11-29): an Italian sentence of 4.0 s spoken in 0.40 s with 240 MB of RAM; whisper
 large-v3-turbo transcribed it back word for word (`serve/test_speech.py` checks the same round trip).

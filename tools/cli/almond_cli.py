@@ -707,14 +707,26 @@ def transcribe(api, path: Path, language: str = "") -> tuple[str, str]:
 
 
 def speak(api, text: str, fmt: str = "opus") -> bytes:
-    """Text to speech: Piper here when its environment and voice are in this folder (the CPU, no server), else the
-    server's /v1/audio/speech (./almond serve --tts).  The text is cleaned for speaking (serve/speech.py)."""
+    """Text to speech.  With Voxtral chosen (local/voice.json, local/fetch.sh voxtral) the server's
+    /v1/audio/speech, which speaks with it on the model's card (Piper here if the server cannot); else Piper here
+    when its environment and voice are in this folder (the CPU, no server), else the server.  The text is cleaned for
+    speaking (serve/speech.py)."""
     sys.path.insert(0, str(ROOT))
     from serve import speech as speech_api
     voice = Path(os.environ.get("ALMOND_TTS_VOICE") or ROOT / "models/piper/it_IT-paola-medium.onnx")
-    if voice.is_file() and speech_api.default_python(ROOT).is_file():
+    here = voice.is_file() and speech_api.default_python(ROOT).is_file()
+    if here and launch.voxtral_conf() is not None:
+        try:
+            return server_speak(api, text, fmt)
+        except (OSError, RuntimeError) as e:
+            say(f"{DIM}voice: the server did not speak ({e}); Piper here{RESET}")
+    if here:
         return speech_api.Speaker(voice, speech_api.default_python(ROOT)).synth(
             {"input": text, "response_format": fmt})[1]
+    return server_speak(api, text, fmt)
+
+
+def server_speak(api, text: str, fmt: str) -> bytes:
     c = api._conn(600)
     c.request("POST", "/v1/audio/speech", body=json.dumps({"input": text, "response_format": fmt}),
               headers=api._headers())

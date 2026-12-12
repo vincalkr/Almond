@@ -51,7 +51,7 @@ HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision deepseek-engram-fp8 glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen4 qwen4-mtp qwen4-vision qwen4-q8 qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
-       inkling inkling-q8 inkling-dspark inkling-vision whisper tts embedding)
+       inkling inkling-q8 inkling-dspark inkling-vision whisper tts voxtral embedding)
 desc() {
     case $1 in
         deepseek)            echo "DeepSeek-V4.1-Flash-1017, GSQ-RCO IQ2_XXS pack + Engram IQ4_NL (ISTA-DASLab)   ~249 GB";;
@@ -79,6 +79,7 @@ desc() {
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
         embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 + its picture/sound encoder, on the CPU  0.9 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
+        voxtral)             echo "Text to speech on the GPU: Voxtral 4B TTS Q8_0 (CC BY-NC) + CrispASR, Piper behind it   4.7 GB";;
     esac
 }
 files() {   # the files that make the item present
@@ -108,6 +109,7 @@ files() {   # the files that make the item present
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
         embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf"; echo "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
+        voxtral)             echo "$M/voxtral/voxtral-4b-tts-q8_0.gguf"; echo "$R/third_party/crispasr/build-hip/bin/crispasr";;
     esac
 }
 state() {   # present / partial / missing (by the files being there; sizes are checked at download)
@@ -135,6 +137,17 @@ get() {   # get REPO PATH DEST: aria2c, resumable, size-checked
            --retry-wait=5 -m8 ${TOKEN:+--header="Authorization: Bearer $TOKEN"} \
            -d "$(dirname "$3")" -o "$(basename "$3")" "https://huggingface.co/$1/resolve/main/$2?download=true"
     [ "$(stat -c%s "$3")" = "$want" ] || { echo "fetch: $3 is short - run it again to resume" >&2; exit 1; }
+}
+voice_conf() {   # local/voice.json: Voxtral's Italian and English voices, read by ./almond (tools/cli/launch.py)
+    local it=it_male en=neutral_male v
+    if [ -t 0 ]; then
+        echo "Voxtral's voices: it_male it_female neutral_male neutral_female casual_male casual_female cheerful_female"
+        echo "  (and fr_ es_ de_ pt_ nl_ hi_ male/female, ar_male)"
+        read -r -p "  Italian voice (empty = $it): " v; [ -n "$v" ] && it=$v
+        read -r -p "  English voice (empty = $en): " v; [ -n "$v" ] && en=$v
+    fi
+    printf '{"engine": "voxtral", "voices": {"it": "%s", "en": "%s"}}\n' "$it" "$en" > "$R/local/voice.json"
+    echo "local/voice.json: Italian $it, English $en (edit it or run local/fetch.sh voxtral again to change them)"
 }
 fetch() {
     echo "== $1"
@@ -251,6 +264,23 @@ with open(sys.argv[1], "wb") as f:
                              [ "$DRY_RUN" = 1 ] || [ -x "$R/third_party/piper-venv/bin/python" ] || {
                                  python3 -m venv "$R/third_party/piper-venv" &&
                                  "$R/third_party/piper-venv/bin/pip" install -q piper-tts==1.8.0; };;
+        voxtral)             fetch tts      # Piper speaks when the engine cannot lend the card's memory
+                             echo "== voxtral"
+                             # Mistral's Voxtral 4B TTS (CC BY-NC 4.0: non-commercial), cstr's GGUF conversion
+                             get cstr/voxtral-4b-tts-GGUF voxtral-4b-tts-q8_0.gguf "$M/voxtral/voxtral-4b-tts-q8_0.gguf"
+                             # run by CrispASR (MIT, C++/ggml), built for the cards; the commit measured on 2026-12-12
+                             C=$R/third_party/crispasr
+                             [ "$DRY_RUN" = 1 ] || [ -x "$C/build-hip/bin/crispasr" ] || {
+                                 [ -d "$C/.git" ] || { git init -q "$C" &&
+                                     git -C "$C" fetch -q --depth 1 https://github.com/CrispStrobe/CrispASR \
+                                         a3dafab7cebd51a34309610ace538211f6b825c3 &&
+                                     git -C "$C" checkout -q FETCH_HEAD &&
+                                     git -C "$C" submodule update -q --init --depth 1 --recursive; }
+                                 cmake -S "$C" -B "$C/build-hip" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_HIP=ON \
+                                       -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DGPU_TARGETS=gfx1100 \
+                                       -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ >/dev/null
+                                 cmake --build "$C/build-hip" -j"$(nproc)" --target crispasr-cli; }
+                             [ "$DRY_RUN" = 1 ] || voice_conf;;
         *) echo "fetch: no item '$1' (${ITEMS[*]})" >&2; exit 2;;
     esac
 }

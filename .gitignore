@@ -134,6 +134,7 @@ local/.run-ctx-*
 local/session-log/
 local/chats/
 local/telegram.json
+local/voice.json
 local/jobs/
 # measurement outputs and their inputs, made by the tools (the documents they come from are tracked)
 local/glm-ref/*.log
@@ -157,6 +158,7 @@ local/inkling-measure/
 *.imatrix
 /third_party/whisper.cpp/
 /third_party/piper-venv/
+/third_party/crispasr/
 build-exl3-probe/
 local/expert-map-*.json
 local/expert-map-*.json.tmp

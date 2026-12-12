@@ -15,7 +15,7 @@ the bot goes into the document search, local/doc-index.sqlite), "index_dirs" (fo
 "index_every_min" minutes, 30, only the files that changed; either key lets the model search the documents, also with
 the agent off), "tools" (the CLI's optional tools for the agent, as --tools: "all" or
 "grep,glob,search_docs"; search_docs searches what /index indexed in the chat), "voice_replies" (true: a voice message is answered with a voice
-note too, spoken by Piper: local/fetch.sh tts), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
+note too, spoken by Piper (local/fetch.sh tts) or by Voxtral on the card when chosen (local/fetch.sh voxtral)), "mcp_config" (a file of MCP servers, Claude Desktop's format: their
 tools for the agent, each call asking with buttons), "url" (the router, default http://127.0.0.1:8150), "api_key".
 
 Nothing is exposed: the bot asks Telegram for updates (long polling) and talks to the router on 127.0.0.1.

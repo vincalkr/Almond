@@ -6789,6 +6789,27 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     return out
 
 
+
+def voxtral_voices_env() -> dict | None:
+    """ALMOND_TTS_VOXTRAL_VOICES: the voices chosen in local/voice.json ({"it": ..., "en": ...}), set by launch.py."""
+    try:
+        v = json.loads(os.environ.get("ALMOND_TTS_VOXTRAL_VOICES") or "null")
+    except ValueError:
+        return None
+    return {k: x for k, x in v.items() if x in speech_api.VOXTRAL_VOICES} if isinstance(v, dict) else None
+
+
+def lending_voice(a, cfg: dict):
+    """The voice run in memory the engine lends (serve/speech.py LendingSpeaker): (class, GGUF, program) or None."""
+    third = ROOT / "third_party"
+    for cls, gguf, exe in (
+            (speech_api.VoxtralSpeaker, a.tts_voxtral or cfg.get("tts_voxtral"),
+             cfg.get("tts_voxtral_exe") or os.environ.get("ALMOND_TTS_VOXTRAL_EXE")
+             or third / "crispasr" / "build-hip" / "bin" / "crispasr"),):
+        if gguf:
+            return cls, gguf, str(exe)
+    return None
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "almond"], default="mock")
@@ -6846,6 +6867,11 @@ def main() -> int:
                     help="enable POST /v1/audio/speech with this Piper voice (.onnx; the others in its folder by name), "
                          "run on the CPU (serve/speech.py; also \"tts_voice\" in the config, env ALMOND_TTS_VOICE; "
                          "default: off)")
+    ap.add_argument("--tts-voxtral", default=os.environ.get("ALMOND_TTS_VOXTRAL") or None, metavar="GGUF",
+                    help="speak with Voxtral 4B TTS (this GGUF, run by CrispASR's crispasr) on the engine's first card, "
+                         "in memory the engine lends it between requests; Piper (--tts-voice, needed) when the engine "
+                         "cannot lend (serve/speech.py; also \"tts_voxtral\" in the config, env ALMOND_TTS_VOXTRAL; "
+                         "default: off)")
     ap.add_argument("--embed-model", default=os.environ.get("ALMOND_EMBED_MODEL") or None, metavar="FILE",
                     help="enable POST /v1/embeddings with this embedding GGUF (EmbeddingGemma 2), run on the CPU by "
                          "llama.cpp's llama-server (serve/embed.py; also \"embed_model\" in the config, env "
@@ -6899,6 +6925,12 @@ def main() -> int:
             ap.error("--engine almond needs --config")
         vision = None
         env = child_env(cfg)
+        lent_voice = lending_voice(a, cfg)
+        if lent_voice and LENDERS & set(cfg.get("args") or []):
+            # the engine sizes what it can lend at load: the larger of the image encoder's need and the voice's
+            need = lent_voice[0].NEED_MB
+            for k in ("ALMOND_VISION_LEND_MB", "ALMOND_GLM_VISION_LEND_MB"):
+                env[k] = str(max(need, int(float(env.get(k) or 0))))
         if env.get("ALMOND_H2D_COUNTER") in ("", "0"):     # the configuration's switch: "" or "0" off
             env.pop("ALMOND_H2D_COUNTER", None)
             os.environ.pop("ALMOND_H2D_COUNTER", None)
@@ -7081,6 +7113,24 @@ def main() -> int:
         except ValueError as e:
             raise SystemExit(f"[almond] text to speech: {e} (./local/fetch.sh tts)")
         svc.speaker.auto_reply = cfg.get("audio_reply") or os.environ.get("ALMOND_AUDIO_REPLY") or None
+        lent_voice = lending_voice(a, cfg)
+        if lent_voice:
+            cls, gguf, vexe = lent_voice
+            try:
+                vs = cls(ROOT / gguf if not os.path.isabs(gguf) else gguf, vexe, svc.speaker,
+                         device=(gpu_list(cfg) or [0])[0] if cfg else 0,
+                         voices=cfg.get(f"tts_{cls.kind}_voices") or voxtral_voices_env())
+            except ValueError as e:
+                raise SystemExit(f"[almond] text to speech: {e} (./local/fetch.sh {cls.kind})")
+            vs.auto_reply = svc.speaker.auto_reply
+            if isinstance(engine, AlmondEngine) and LENDERS & set(cfg.get("args") or []):
+                vs.lend = lambda: engine.command("VLEND", "VLENT")
+                vs.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
+                vs.fifo, vs.ensure_loaded = svc.fifo, svc.ensure_loaded
+            svc.speaker = vs
+            print(f"[almond] text to speech: {cls.kind} {vs.model.name} on card {vs.device}"
+                  + (" in memory the engine lends it" if vs.lend else
+                     ": this engine cannot lend card memory, so Piper speaks"), flush=True)
         print(f"[almond] text to speech on: {svc.speaker.describe()}"
               + (", spoken answers to audio requests" if svc.speaker.auto_reply == "auto" else ""), flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks

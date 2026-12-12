@@ -22,6 +22,9 @@
                                  answer spoken too (message.audio), as OpenAI's "modalities": ["text", "audio"] asks
   ./almond serve --tts           POST /v1/audio/speech (Piper, it_IT-paola-medium, on the CPU; serve/speech.py);
                                  local/fetch.sh tts
+  ./almond serve --voxtral       --tts with Voxtral 4B TTS (more natural) on the model's first card, in memory the
+                                 engine lends it while it speaks (GLM, Qwen, Qwen3.8-27B, Inkling; Piper otherwise);
+                                 on by itself once chosen in local/fetch.sh voxtral (local/voice.json)
   ./almond serve --ctx 1m        the context window (tokens, or 128k / 256k / 1m), in a copy of the configuration
                                  (ALMOND_CTX the same; the router's models inherit it)
 
@@ -114,6 +117,9 @@ def parse(argv: list) -> tuple:
             os.environ["ALMOND_AUDIO_REPLY"] = "auto"
         elif a == "--tts":          # text to speech (serve/speech.py): Piper's Italian voice, on the CPU
             os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
+        elif a == "--voxtral":      # --tts with Voxtral 4B on the engine's first card, in memory it lends (Piper
+            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")   # backs it)
+            os.environ["ALMOND_TTS_VOXTRAL"] = str(ROOT / "models" / "voxtral" / "voxtral-4b-tts-q8_0.gguf")
         elif a == "--whisper":      # speech to text (serve/audio.py): the env reaches the router's children too
             os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
         else:
@@ -290,8 +296,37 @@ def others_running() -> bool:
     return subprocess.run(["pgrep", "-f", SERVERS], capture_output=True).returncode == 0
 
 
+VOICE_CONF = ROOT / "local" / "voice.json"
+VOXTRAL_GGUF = ROOT / "models" / "voxtral" / "voxtral-4b-tts-q8_0.gguf"
+VOXTRAL_EXE = ROOT / "third_party" / "crispasr" / "build-hip" / "bin" / "crispasr"
+PIPER_VOICE = ROOT / "models" / "piper" / "it_IT-paola-medium.onnx"
+
+
+def voxtral_conf() -> dict | None:
+    """local/voice.json when Voxtral was chosen at download (local/fetch.sh voxtral) and its files are here."""
+    try:
+        conf = json.loads(VOICE_CONF.read_text())
+    except (OSError, ValueError):
+        return None
+    ok = conf.get("engine") == "voxtral" and VOXTRAL_GGUF.is_file() and VOXTRAL_EXE.is_file() and PIPER_VOICE.is_file()
+    return conf if ok else None
+
+
+def voxtral_env() -> None:
+    """Voxtral chosen: every server and the router's children speak with it (Piper backs it), as --voxtral; the
+    voices from local/voice.json."""
+    conf = voxtral_conf()
+    if conf is None:
+        return
+    os.environ.setdefault("ALMOND_TTS_VOICE", str(PIPER_VOICE))
+    os.environ.setdefault("ALMOND_TTS_VOXTRAL", str(VOXTRAL_GGUF))
+    if isinstance(conf.get("voices"), dict):
+        os.environ.setdefault("ALMOND_TTS_VOXTRAL_VOICES", json.dumps(conf["voices"]))
+
+
 def serve(argv: list) -> int:
     o, rest = parse(argv)
+    voxtral_env()
     if "--describe" not in rest:
         logo()
     os.chdir(ROOT)

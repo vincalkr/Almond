@@ -167,6 +167,43 @@ saved 0.35 s for 1.9 GB of RAM held, so it is not done. The names are lost on th
 says English words with Italian sounds, which no recognizer turns back into "DeepSeek". A human voice saying them is
 the test that matters; these numbers are Piper's voice against whisper.
 
+### Voxtral: a more natural voice on the card (opt-in)
+
+Choosing Voxtral at download (`local/fetch.sh voxtral`, or its number in `./setup.sh`; it fetches Piper too) makes
+every server, the router's children and the Telegram bot speak with Mistral's Voxtral 4B TTS (CC BY-NC 4.0,
+non-commercial; the Q8_0 GGUF, 4.35 GB, run by CrispASR's `crispasr`) instead of Piper. The download asks for the
+Italian and English voices (`it_male` and `neutral_male` when left empty) and writes them in `local/voice.json`
+(`{"engine": "voxtral", "voices": {"it": ..., "en": ...}}`, read by `tools/cli/launch.py`); deleting the file goes
+back to Piper. `./almond serve --voxtral` turns it on for one server without the file.
+
+Voxtral runs on the model's first card in memory the engine lends it, as the on-demand image encoder does: the speech
+takes its turn in the server's FIFO, the engine frees the tail of its weights (`VLEND`), crispasr speaks and ends, the
+engine reads its weights back (`VRECLAIM`). The server tells the engine at load to be able to lend 5.5 GB
+(`VOXTRAL_NEED_MB`; Voxtral took 5.1 GB at most). The engines that lend are GLM, Qwen3.8-Flash, Qwen3.8-27B and
+Inkling; with DeepSeek or Hy4, a model on two cards, a refused lend or a Voxtral failure, Piper speaks. The voice
+follows the text's language; a request can name any of Voxtral's 20 voices, or a Piper voice as `piper:NAME`. The
+Telegram bot and the chat's `/voice` ask the server for the voice when Voxtral is chosen, and speak with Piper on the
+CPU when the server cannot.
+
+Five voices compared on the same Italian text of 12-17 s (2026-12-12; 12 CPU threads, an RX 7900 XTX with no model
+loaded; the time is the whole command with the model file in the page cache):
+
+| | size | where | time |
+| --- | ---: | --- | ---: |
+| Piper it_IT-paola-medium | 63 MB | CPU | 0.7 s |
+| Voxtral 4B Q8_0 | 4.35 GB | card | 3.4-4.8 s |
+| Voxtral 4B Q8_0 | 4.35 GB | CPU | 31-37 s |
+| Magpie 357M Q8_0 (NVIDIA Open Model License) | 0.62 GB | CPU / card | 7.9 s / 2.9 s |
+| Chatterbox Multilingual (MIT) | 3.3 GB | CPU / card | 31 s / 11 s warm, 60 s with its load |
+| Sibilia-TTS (CSM-1B, Italian only) | 6.6 GB | CPU / card (bf16) | 110 s / 12 s warm, 22 s with its load |
+
+Voxtral was the voice chosen by ear. Through the server with the lend, on Qwen3.8-27B IQ3_S (card 1, 192K, q8_0 KV,
+2026-12-12): `/v1/audio/speech` for the 15.4 s Italian text above 9.7 s the first time, 6.4 s after (against 3.4-4.8 s
+for Voxtral alone on a free card: the lend, Voxtral's load and the weights read back cost about 2 s); a chat answer of
+two sentences with its audio 8.5 s in all; the next text request right after answered correctly in 1.7 s. Magpie on
+the card was faster (3.0 s through the server the same way) with a less natural voice; Chatterbox and Sibilia start a
+process too slow for a speech per request (PyTorch ROCm, models/tts-trial/REPORT.md). Only Voxtral is kept.
+
 An English text spoken by each voice and transcribed back by whisper (2026-12-08, three sentences):
 
 | | Italian voice | English voice |
