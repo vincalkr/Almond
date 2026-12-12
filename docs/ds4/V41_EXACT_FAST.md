@@ -155,6 +155,43 @@ Lucebox's held-out set (8 x 1024 tokens; `local/eval-lucebox/run-eval.sh`, one c
 The one-card eval is deterministic (the repeat is bit-identical), so the two small KLs are real; neither moves the
 ppl. The FP8 1017 checkpoint itself reads ppl 8.56 on this set.
 
+antirez's Q2 (`antirez/deepseek-v4.1-flash-gguf`, `DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf`, 365.7 GB
+with its FP8 Engram rows; routed gate/up IQ2_XXS, down Q2_K, attention / shared experts / output Q8_0, imatrix on 8,192
+tokens; main weights 151.77 GiB against the pack's 138.2 GB) carries the `deepseek41.*` keys, so it runs without
+`DS41_META`. Same script and settings, the checkpoint's FP8 Engram rows (2026-12-12, the file on a USB disk):
+
+| run | ppl | own top-1 |
+| --- | ---: | ---: |
+| GSQ-RCO pack, FP8 rows (`rco-iq2xxs-fp8eng`) | 10.369 | 50.7% |
+| antirez Q2, FP8 rows (`antirez-q2-fp8eng`) | 9.822 | 51.2% |
+
+From the FP8 checkpoint's 8.56: +1.26 against +1.81, 30% less loss for 25 GB more experts (which on two cards stay
+in RAM or on the SSD).
+
+Speed through the server (2026-12-12): `local/ds41-local.json` against the same with antirez's file without its
+Engram tensors (`local/ds41-antirez-local.json`, 162.96 GB, `DS41_META` empty, Engram from `models/engram-1017`;
+seq 0 of Lucebox gives the same ppl as the full file), two cards, one after the other, two rounds each; decode is the
+mean of `speed.py`'s three prompts (600 tokens, thinking low, temperature 0):
+
+| | decode tok/s | prefill 16.8K tok/s | prefill 67.6K tok/s |
+| --- | ---: | ---: | ---: |
+| GSQ-RCO pack | 24.1 | 507 | 654 |
+| antirez Q2 | 20.1 (-17%) | 397 (-22%) | 511 (-22%) |
+
+The configuration's `ALMOND_DENSE_REQUANT=q6_K` re-types antirez's Q8_0 matrices too, so the served model is not
+exactly the one whose ppl is above.
+
+Where the gap is: antirez's experts are 9.9 MB against 8.6, and its dense half is Q8_0, so 1,651 experts fit in VRAM
+against 2,083 and the 67.6K prompt reads 29,314 experts from the file against 23,763 (+23%, the prefill's -22%). Not
+the CPU arithmetic: ggml-cpu's single-token `vec_dot` on one 9900X core (random rows) is 0.014 ns a weight for Q2_K
+(n 2304, 24 GB/s) against 0.033-0.038 for IQ1_M / IQ2_XXS / IQ2_XS (6.6-7.6 GB/s), so its Q2_K down rows are the
+cheapest of all.
+
+Is a faster CPU kernel for the IQ formats worth it? Computing every CPU expert twice (a throwaway switch, 2026-12-12,
+the GSQ-RCO configuration, `speed.py` three rounds each): 23.9 -> 22.3 tok/s, -6.7%. So the CPU experts' time on the
+critical path is about 7% of the decode; a kernel bound by RAM bandwidth (about 48 GB/s now, 70-80 at most) would win
+about 2%. Not written.
+
 ## The q6_K dense requant
 
 On this pack it re-types the 84 Q8_0 matrices (`attn_q_a`, `attn_kv`; 0.39 -> 0.30 GB). Speed, arms alternated:
