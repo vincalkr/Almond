@@ -79,6 +79,11 @@ two-line chat batch answered "4" and "Roma".
   refused): one `gui_type` of 80 lines (631 characters) typed right, `ctrl+Home`, `gui_scroll` 10 steps down and
   `ctrl+End` each moved the view as asked (the last screenshot shows lines 61-80 with the cursor after line 80; the
   model said 55-80), six calls, no other window touched.
+  A missing target, three runs with the stricter rule ("In the LibreOffice Calc window click B2 and type 42", no
+  Calc open, every action refused so nothing moved): one stopped after the first screenshot and asked; two tried one
+  thing first (`alt+Tab`; `run_command wmctrl`) and stopped to ask when it was refused. Before the rule the model
+  searched for two minutes. So the rule is not enough alone: the y / n of each action is what keeps it in place, and
+  `--auto-approve` with `--gui-use` lets such a first try through.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /

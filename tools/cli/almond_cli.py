@@ -2259,8 +2259,9 @@ Answering an approval in the terminal can move the keyboard focus there: when th
 target window focused, click into it again before gui_type or gui_key. \
 Prefer the keyboard when it is surer (ctrl+l for a browser's address bar). Do only what the user asked; stop and ask \
 before sending messages, buying, deleting or entering passwords. If the window or element the task needs is not on \
-the screen, or a step did not do what you expected twice, stop and tell the user what you see: do not search for it \
-with other apps, the overview or run_command, and never type into a window you did not mean to."""
+the screen, your next step is your answer: say what you see and ask. Do not open, launch or look for it (no taskbar \
+or dock icon, no super key or overview, no other workspace, no run_command) unless the user asked you to open it. \
+The same when a step did not do what you expected twice. Never type into a window you did not mean to."""
 GUI = Gui()
 atexit.register(GUI.close)
 
