@@ -2255,8 +2255,12 @@ AGENT_GUI_PROMPT = """
 
 You can also see the user's screen and use the mouse and keyboard with the gui_ tools. Start with gui_screenshot; \
 x and y are pixels of the latest screenshot. Each action returns a new screenshot: check it before the next step. \
+Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
+target window focused, click into it again before gui_type or gui_key. \
 Prefer the keyboard when it is surer (ctrl+l for a browser's address bar). Do only what the user asked; stop and ask \
-before sending messages, buying, deleting or entering passwords."""
+before sending messages, buying, deleting or entering passwords. If the window or element the task needs is not on \
+the screen, or a step did not do what you expected twice, stop and tell the user what you see: do not search for it \
+with other apps, the overview or run_command, and never type into a window you did not mean to."""
 GUI = Gui()
 atexit.register(GUI.close)
 

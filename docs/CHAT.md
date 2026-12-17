@@ -70,7 +70,15 @@ two-line chat batch answered "4" and "Roma".
   line typed right with no other window touched. The tools join the agent's tool list, so turning them on or off
   changes the system turn and the engine reads the conversation again once. The system prompt gets a short paragraph
   (`AGENT_GUI_PROMPT`): start with a screenshot, check each one, prefer the keyboard, ask before sending, buying,
-  deleting or passwords.
+  deleting or passwords; when the target is not on the screen, stop and say so; click into the target again before
+  typing when it is not focused. Those two rules came from a failed run (2026-12-17, `--auto-approve`): the Text
+  Editor window it was told to use had been closed, and the model looked for it for two minutes - the overview,
+  workspaces, typing into whatever had the focus, then `run_command` with wmctrl, xdotool and xwininfo. Answering
+  y / n in a terminal moves the keyboard focus to that terminal, so the next `gui_type` would land there.
+  Keys and scrolling checked the same day with Qwen3.8-27B (`--nothink`, gui actions approved, every other tool
+  refused): one `gui_type` of 80 lines (631 characters) typed right, `ctrl+Home`, `gui_scroll` 10 steps down and
+  `ctrl+End` each moved the view as asked (the last screenshot shows lines 61-80 with the cursor after line 80; the
+  model said 55-80), six calls, no other window touched.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /
