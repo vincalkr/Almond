@@ -36,7 +36,7 @@
     "mmproj": "models/qwen38-27b/mmproj-Qwen3.8-27B-BF16.gguf",
     "model": "models/qwen38-27b/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
     "gpu": true,
-    "max_tokens": 300,
+    "max_tokens": 1024,
     "no_flash_attn": true,
     "f32_matmul": true,
     "cuda_device": 0,

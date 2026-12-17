@@ -419,6 +419,14 @@ row / column-major layouts and the ne labels: right), a 2939x2499 Android Studio
 configuration's limit as for Flash-Next, its small text is not legible). MTP drafts accepted on those three: 307 /
 576, 313 / 558, 329 / 513.
 
+Since 2026-12-17 the configuration's image limit is 1024 tokens (was 300, chosen when the encoder ran on the CPU):
+a synthetic file-manager screenshot (2560x1440 with 17 px DejaVu Sans, made 1280x720 as `./almond --gui-use` sends
+it; 24 rows of name, size, date with random values), greedy, thinking off, "list every row": at 300 the picture
+took ~290 tokens and the answer had 0 of 24 rows and 18 of 72 fields right (digits made up), twice; at 1024 ~935
+tokens and 24 of 24 rows, 72 of 72 fields, twice; 7.6-10.9 s a request either way. The encoder needs 2.73 GB on
+the GPU at 1024 against 1.70 at 300, lent by the engine while it runs as before. Flash-Next (`local/qwen-local.json`)
+stays at 300: not measured on its two-card configuration.
+
 Conversations on disk (`conversation_dir`, `local/qwen27-slots`, serve_qwen.py's `SAVE` / `RESTORE` after each
 reply): the file holds the tokens, match keys, M-RoPE positions, each DeltaNet layer's live state, the KV rows of
 every attention layer up to the conversation's length, the MTP rows not paired yet and the DFlash2 ring (199 MiB for
