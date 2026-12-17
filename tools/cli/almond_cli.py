@@ -2311,7 +2311,7 @@ class Gui:
         try:
             from PIL import Image
             import io
-            return list(Image.open(io.BytesIO(base64.b64decode(png))).convert("L").resize((64, 36)).getdata())
+            return list(Image.open(io.BytesIO(base64.b64decode(png))).convert("L").resize((64, 36)).tobytes())
         except Exception:           # no Pillow, a bad image: no comparison
             return None
 
