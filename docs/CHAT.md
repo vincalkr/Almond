@@ -84,6 +84,13 @@ two-line chat batch answered "4" and "Roma".
   thing first (`alt+Tab`; `run_command wmctrl`) and stopped to ask when it was refused. Before the rule the model
   searched for two minutes. So the rule is not enough alone: the y / n of each action is what keeps it in place, and
   since 2026-12-17 `--auto-approve` no longer covers the gui actions (a `run_command` try is still covered by it).
+  Older screenshots can be taken out of the conversation: `ALMOND_GUI_KEEP=N` keeps the latest N, removing the
+  older ones in blocks once N + `ALMOND_GUI_PRUNE_EVERY` (5) are in, so the engine reads the conversation again once
+  every 5 screenshots rather than at every step. Off by default: with Qwen3.8-27B (2026-12-17, "call gui_wait 14
+  times", one run each) a step with its screenshot added ~365 tokens (the server's image is small), a step took
+  1.8-2.0 s, and each pruning step 6.6-10.0 s (the read again), for ~1,250 tokens saved; the model also lost count
+  more (18 calls without pruning, 53 s, 10.1K tokens; 50 calls with N = 3, 182 s). Worth it only for long sessions
+  near the context's end or models whose images cost more tokens.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /

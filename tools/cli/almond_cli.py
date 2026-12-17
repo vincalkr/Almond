@@ -2158,6 +2158,9 @@ GUI_TOOLS = [
 ]
 GUI_NAMES = {t["function"]["name"] for t in GUI_TOOLS}
 GUI_MAX = int(os.environ.get("ALMOND_GUI_MAX", "1280"))  # the screenshot's longest side sent to the model
+# screenshots kept in the conversation (0: all, the default: pruning measured slower and no better, docs/CHAT.md)
+GUI_KEEP = int(os.environ.get("ALMOND_GUI_KEEP", "0"))
+GUI_PRUNE_EVERY = int(os.environ.get("ALMOND_GUI_PRUNE_EVERY", "5"))  # how many more before the older go
 GUI_SETTLE = 0.6                                       # seconds after an action before its screenshot
 GUI_KEYSYMS = {"ctrl": 0xffe3, "control": 0xffe3, "shift": 0xffe1, "alt": 0xffe9, "super": 0xffeb, "meta": 0xffeb,
                "win": 0xffeb, "cmd": 0xffeb, "altgr": 0xfe03, "return": 0xff0d, "enter": 0xff0d, "escape": 0xff1b,
@@ -3436,8 +3439,23 @@ class Chat:
                     {"type": "text", "text": "[Almond, not the user] " + (
                         "The screen now" if all(p == "screen" for p, _ in pics) else
                         "The picture(s) view_image read: " + ", ".join(p for p, _ in pics))}] + [{"type": "image_url", "image_url": {"url": u}} for _, u in pics]})
+                self.prune_screens()
         say(f"{DIM}[the agent stopped after {steps} steps" + ("" if self.long else "; /long for more") + f"]{RESET}")
         return True
+
+    def prune_screens(self):
+        """--gui-use: the older screenshots out of the conversation, the latest GUI_KEEP kept.  In blocks: once more
+        than GUI_KEEP + GUI_PRUNE_EVERY are in, the older ones become a line of text, so the engine reads the
+        conversation again from the first one changed once every GUI_PRUNE_EVERY screenshots, not at every step."""
+        if GUI_KEEP <= 0:
+            return
+        shots = [m for m in self.messages if m.get("role") == "user" and isinstance(m.get("content"), list)
+                 and text_of(m["content"]).startswith("[Almond, not the user] The screen now")
+                 and images_of(m["content"])]
+        if len(shots) <= GUI_KEEP + GUI_PRUNE_EVERY:
+            return
+        for m in shots[:-GUI_KEEP]:
+            m["content"] = "[Almond, not the user] The screen now: an earlier screenshot, removed to save context"
 
     def reply(self, out):
         """One answer streamed; its tool calls ([] for none), None on an error."""
