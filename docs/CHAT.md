@@ -55,8 +55,8 @@ two-line chat batch answered "4" and "Roma".
 - `--gui-use`, or `/gui on` in the chat (both turn the agent on; `/gui off` takes the tools away and ends the
   screen sharing; `/status` says `gui use`), gives the model the screen, the mouse and the keyboard: `gui_screenshot`,
   `gui_click` (left / right / middle, double), `gui_drag`, `gui_type`, `gui_key` (`ctrl+l`, `alt+F4`, `Return`),
-  `gui_scroll`, `gui_wait`. Each action asks y / n / a like a command (`--auto-approve` does not; plan mode refuses
-  them) and answers with a new screenshot. It needs a model that reads images (the `-vision` configurations, Qwen,
+  `gui_scroll`, `gui_wait`. Each action asks y / n / a, even with `--auto-approve` ("a" allows every gui action for the
+  session; plan mode refuses them) and answers with a new screenshot. It needs a model that reads images (the `-vision` configurations, Qwen,
   Inkling, Hy4); with another one the chat says so at the start. The screen and the input go through the desktop
   portals (RemoteDesktop with a ScreenCast source) in `tools/cli/gui_portal.py`, run under the system `python3`
   (PyGObject, GStreamer's `pipewiresrc`, Pillow): Wayland without root, uinput or xdotool. The first time the desktop
@@ -83,7 +83,7 @@ two-line chat batch answered "4" and "Roma".
   Calc open, every action refused so nothing moved): one stopped after the first screenshot and asked; two tried one
   thing first (`alt+Tab`; `run_command wmctrl`) and stopped to ask when it was refused. Before the rule the model
   searched for two minutes. So the rule is not enough alone: the y / n of each action is what keeps it in place, and
-  `--auto-approve` with `--gui-use` lets such a first try through.
+  since 2026-12-17 `--auto-approve` no longer covers the gui actions (a `run_command` try is still covered by it).
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /

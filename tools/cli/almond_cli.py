@@ -2134,7 +2134,7 @@ WEB_TIMEOUT = 20
 # images).  The screen and the input go through the XDG desktop portals (RemoteDesktop + ScreenCast) in a helper,
 # tools/cli/gui_portal.py, run under the system python3 (PyGObject, GStreamer's pipewiresrc, Pillow): the desktop's
 # own dialog asks once which monitor and whether to allow control, then a restore token skips it.  The model's
-# coordinates are the last screenshot's pixels; every action asks y / n / a like a command (not with --auto-approve) and
+# coordinates are the last screenshot's pixels; every action asks y / n / a, even with --auto-approve, and
 # answers with a new screenshot.
 GUI_TOOLS = [
     _tool("gui_screenshot", "Look at the user's screen (one monitor) now. x and y in the other gui_ tools are pixels "
@@ -2724,7 +2724,11 @@ class Agent:
     def _gui_allow(self, what: str) -> bool:
         if not self.gui:
             raise ValueError("the gui tools are off (--gui-use)")
-        return self.allow("gui", "gui: " + what)
+        yes, self.yes = self.yes, False         # --auto-approve does not cover the desktop: each action asks
+        try:                                    # ("a" still allows every gui action, this session)
+            return self.allow("gui", "gui: " + what)
+        finally:
+            self.yes = yes
 
     def t_gui_screenshot(self):
         if not self.gui:
@@ -5389,7 +5393,7 @@ def main() -> int:
     g3.add_argument("--gui-use", action="store_true",
                     help="the agent (on with it) sees the screen and drives the mouse and keyboard through the "
                          "desktop portals (checked on GNOME Wayland; the desktop asks once which monitor); each action asks "
-                         "y / n / a unless --auto-approve; needs a model that reads images; env ALMOND_GUI_MAX the "
+                         "y / n / a, even with --auto-approve; needs a model that reads images; env ALMOND_GUI_MAX the "
                          "screenshot's longest side (1280)")
     g3.add_argument("--no-web", action="store_true",
                     help="with --agent: without the web_search and web_fetch tools (SearXNG with ALMOND_SEARXNG_URL, the "
