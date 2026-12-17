@@ -13942,13 +13942,18 @@ int qwen_main(int argc, char** argv) {
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
+                        // each key whole, hashed to 64 bits: the server's keys are 32 hex digits (128 bits), and
+                        // strtoull(.., 16) of one overflowed to ULLONG_MAX - every picture had the same key, so a
+                        // conversation state with another screenshot of the same size was reused (2026-12-17: three
+                        // different 1280x720 pictures answered with the first one's contents, 312 of 317 tokens reused)
                         while (*q != '\0') {
-                            char* qe = nullptr;
-                            const unsigned long long v = std::strtoull(q, &qe, 16);
+                            const char* qe = q;
+                            while (*qe != '\0' && *qe != ',') ++qe;
                             if (qe == q) { req_img_keys.clear(); break; }
-                            req_img_keys.push_back((uint64_t) v);
+                            uint64_t v = 1469598103934665603ull;          // FNV-1a over the key's characters
+                            for (const char* c = q; c < qe; ++c) { v ^= (unsigned char) *c; v *= 1099511628211ull; }
+                            req_img_keys.push_back(v);
                             q = *qe == ',' ? qe + 1 : qe;
-                            if (*qe != ',' && *qe != '\0') { req_img_keys.clear(); break; }
                         }
                     }
                     // unknown keys are skipped: the ids start at the first token without '='

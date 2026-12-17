@@ -2136,9 +2136,16 @@ WEB_TIMEOUT = 20
 # own dialog asks once which monitor and whether to allow control, then a restore token skips it.  The model's
 # coordinates are the last screenshot's pixels; every action asks y / n / a, even with --auto-approve, and
 # answers with a new screenshot.
+# the model's x and y: a 0-1000 scale of the screenshot (Qwen-VL's grounding convention) unless ALMOND_GUI_COORDS=pixels.
+# 32 buttons on synthetic 1280x720 screenshots (2026-12-17): Qwen3.8-27B 16/32 inside asked for pixels (it mixed the two
+# conventions: x at 0.78 = 1000/1280 of the right place), 29/32 asked for 0-1000 (none wrong, 3 without a call);
+# Qwen4-35B 25/32 and 26/32.  Other models not measured.
+GUI_REL = os.environ.get("ALMOND_GUI_COORDS", "").lower() not in ("pixels", "pixel", "px")
+GUI_XY = ("on a 0-1000 scale of the latest screenshot (0,0 top left, 1000,1000 bottom right)" if GUI_REL
+          else "pixels of the latest screenshot (0,0 top left)")
 GUI_TOOLS = [
-    _tool("gui_screenshot", "Look at the user's screen (one monitor) now. x and y in the other gui_ tools are pixels "
-          "of the latest screenshot (0,0 top left)."),
+    _tool("gui_screenshot", "Look at the user's screen (one monitor) now. x and y in the other gui_ tools are "
+          + GUI_XY + "."),
     _tool("gui_click", "Click at x,y of the latest screenshot; a new screenshot comes after.",
           x={"type": "integer"}, y={"type": "integer"},
           button={"type": "string", "description": "left, right or middle (left)", "optional": True},
@@ -2261,6 +2268,7 @@ class Gui:
         self.scale = None                   # (screen w / image w, screen h / image h) of the last screenshot
         self.started = False                # the portal session (screen and input) is up
         self.thumb = None                   # the latest screenshot, 64x36 grey, to tell whether an action changed it
+        self.img = None                     # the latest screenshot's size as sent to the model
 
     def ask(self, **q) -> dict:
         if self.proc is None or self.proc.poll() is not None or not self.started:
@@ -2310,9 +2318,15 @@ class Gui:
         return r
 
     def at(self, x, y) -> tuple:
+        """The model's x, y (GUI_XY) -> the frame's pixels the pointer goes to."""
         if self.scale is None:
-            raise ValueError("take a gui_screenshot first: x and y are its pixels")
-        return float(x) * self.scale[0], float(y) * self.scale[1]
+            raise ValueError("take a gui_screenshot first: never act on the screen before seeing it")
+        x, y = float(x), float(y)
+        if GUI_REL:
+            if not (0 <= x <= 1000 and 0 <= y <= 1000):
+                raise ValueError(f"x and y are on a 0-1000 scale of the screenshot; got {x:g},{y:g}")
+            x, y = x * (self.img[0] - 1) / 1000, y * (self.img[1] - 1) / 1000
+        return x * self.scale[0], y * self.scale[1]
 
     @staticmethod
     def _thumb(png: str):
@@ -2335,6 +2349,7 @@ class Gui:
         self.thumb = self._thumb(r["png"])
         sw, sh = r["screen"]
         self.scale = (sw / r["width"], sh / r["height"])
+        self.img = (r["width"], r["height"])
         return "data:image/png;base64," + r["png"], f"{r['width']}x{r['height']}"
 
     def close(self):
@@ -2357,7 +2372,7 @@ windows that expose accessibility (also those behind others); an app missing fro
 app to the front use gui_focus with its name, not dock icons, the overview or run_command. In apps that \
 expose their elements (GTK, GNOME, Qt), gui_read and gui_find give exact text and ids, and gui_act presses a button or \
 sets a field's text without focus or coordinates: prefer them there. Otherwise gui_screenshot; \
-x and y are pixels of the latest screenshot, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
+x and y are """ + GUI_XY + """, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
 Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
 target window focused, click into it again before gui_type or gui_key. \
 Prefer the keyboard when it is surer (ctrl+l for a browser's address bar). Do only what the user asked; stop and ask \
@@ -2864,7 +2879,11 @@ class Agent:
         self.images.append(("screen", url))
         return f"the screenshot ({size}) comes in the next message"
 
-    def t_gui_click(self, x, y, button="left", count=1):
+    def t_gui_click(self, x, y=None, button="left", count=1):
+        if isinstance(x, (list, tuple)) and len(x) == 2 and y is None:   # a model wrote x: [x, y] (measured)
+            x, y = x
+        if y is None:
+            raise ValueError("gui_click needs x and y")
         button = str(button or "left").lower()
         if button not in ("left", "right", "middle"):
             raise ValueError("button: left, right or middle")

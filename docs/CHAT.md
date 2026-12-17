@@ -100,6 +100,23 @@ two-line chat batch answered "4" and "Roma".
   1.8-2.0 s, and each pruning step 6.6-10.0 s (the read again), for ~1,250 tokens saved; the model also lost count
   more (18 calls without pruning, 53 s, 10.1K tokens; 50 calls with N = 3, 182 s). Worth it only for long sessions
   near the context's end or models whose images cost more tokens.
+  Where the model clicks, measured (2026-12-17): 8 synthetic 1280x720 screenshots, 32 labelled buttons, "click the
+  button labelled X" with the gui_click tool, greedy, thinking off, a hit when the point is inside the button.
+  | Model | asked for pixels | asked for a 0-1000 scale |
+  |---|---|---|
+  | Qwen3.8-27B | 16/32 (x often at 0.78 = 1000/1280 of the spot: it mixed the conventions) | 29/32 (no miss; 3 answers without a call) |
+  | Qwen4-35B-A3B | 25/32 | 26/32 |
+  | Qwen4-35B-A3B before the engine fix below | 21/32 | - |
+  So the gui tools take x and y on a 0-1000 scale of the screenshot (Qwen-VL's grounding convention), mapped to the
+  screen by the CLI; `ALMOND_GUI_COORDS=pixels` brings pixels back. Other models are not measured.
+  The engine fix: Qwen4-35B (and Qwen3.8-Flash-Next, the same `src/qwen` engine) answered about the previous
+  screenshot - three different 1280x720 pictures in turn, all three described as the first, 312 of 317 prompt
+  tokens reused. The server keys each picture by 32 hex digits of its sha256 (`img_keys=`); the engine read them with
+  `strtoull(.., 16)`, which overflowed to the same value for every picture, so a conversation state holding another
+  screenshot of the same size matched. It now hashes each key whole (FNV-1a); the three pictures got their own
+  answers, 0 tokens reused, and the same picture again still reuses 312. GLM, Qwen3.8-27B, Inkling, Hy4 and DeepSeek
+  keep the key as a string and did not have it. In computer use every screenshot has the same size, so before the
+  fix the model was often looking at an earlier screen - the Thunderbird run's clicks that changed nothing.
   The accessibility tree (AT-SPI, in the same helper, no portal session needed): `gui_windows` lists the open
   windows that expose accessibility (app, title, size, active; also those behind others or on other workspaces) and
   says that an app missing from it may still be open - Thunderbird (a snap, Gecko: no tree while the desktop's
