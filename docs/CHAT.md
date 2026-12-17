@@ -120,8 +120,16 @@ two-line chat batch answered "4" and "Roma".
   limit. `gui_portal.py` now moves absolutely to the nearest allowed point and relatively for the rest, the ratio
   taken from the portal's logical size and the latest frame's size (no fixed factor: at 100% they are equal and only
   the absolute move is used); the dock's Chrome icon and the top-right corner were reached, and the Maps run's dock
-  click, which had failed, worked. When the frames change size (the scale or resolution changed while gui use is
-  on) the helper opens a new portal session, the restore token skipping the dialog - not tried at another scale.
+  click, which had failed, worked.
+  The scale changed while gui use is on (the user changing it during a test, 2026-12-17): the frames keep their size
+  (2560x1440 at 100%, 125% and 166%), so the scale is read at each move from GNOME's DisplayConfig
+  (`org.gnome.Mutter.DisplayConfig.GetCurrentState`, the logical monitor whose mode is the frame's size; the portal's
+  size elsewhere). A session started at one scale kept its old mapping after a change (the new scale read right, the
+  pointer off the spot from then on), so when the scale differs from the session's the helper opens a new one (the
+  restore token: no dialog) once the scale reads the same twice half a second apart. Fresh sessions at 166%
+  (1536x864 logical) and 125% hit the centre, the right edge, the top-right corner and the dock exactly; in one
+  session switched 125% -> 166% -> 100% every step after a change was on the spot (06 at 166%, 08-15 at 100%), the
+  step during each change was not (GNOME still applying it; the settle wait came after that run and is not measured).
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /

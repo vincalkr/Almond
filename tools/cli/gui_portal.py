@@ -134,8 +134,7 @@ class Portal:
             raise RuntimeError("no frame from the screen cast in 5 s")
         vi = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
         if self.frame and self.frame != (vi.width, vi.height):
-            # the frames changed size (the display's scale or resolution changed): the logical size the session
-            # started with is stale, and the pointer's mapping with it - a new session (the restore token: no dialog)
+            # the frames changed size (the resolution changed): a new session (the restore token: no dialog)
             self.restart()
             return self.screenshot(most)
         self.frame = (vi.width, vi.height)
@@ -164,12 +163,49 @@ class Portal:
         of a 2560x1440 screen at 125%, the dock among them); a relative move goes in logical pixels (200 moved the
         pointer 248 x 244 frame pixels) and is not limited.  So: absolute to the nearest allowed point, then relative
         for the rest (measured 2026-12-17)."""
-        lw, lh = self.size or self.frame
-        fw, fh = self.frame or (lw, lh)
+        lw, lh = self.logical()
+        if self.size and abs(lw - self.size[0]) > 1:
+            # the scale changed since the session started: its stream keeps the old mapping (measured 2026-12-17:
+            # the new scale read right, the pointer off the spot from then on), a new session maps right.  Not while
+            # GNOME is still applying the change (the step right after each change was off): the scale read twice,
+            # half a second apart, alike first (5 s at most)
+            for _ in range(10):
+                GLib.usleep(500_000)
+                again = self.logical()
+                if abs(again[0] - lw) <= 1:
+                    break
+                lw, lh = again
+            self.restart()
+            self.screenshot(64)             # its first frame, for the frame's size
+            lw, lh = self.logical()
+        fw, fh = self.frame or self.size
         ax, ay = min(float(x), lw - 1), min(float(y), lh - 1)
         self.call(RD, "NotifyPointerMotionAbsolute", "(oa{sv}udd)", self.session, {}, self.node, ax, ay)
         if (ax, ay) != (float(x), float(y)):
             self.rel((float(x) - ax) * lw / fw, (float(y) - ay) * lh / fh)
+
+    def logical(self) -> tuple:
+        """The shared monitor's size in logical pixels now.  The display's scale can change while the session is open
+        and the frames keep their size (2560x1440 at 100%, 125% and 166%: measured 2026-12-17), so the scale is read
+        at each move from GNOME's DisplayConfig (the logical monitor whose current mode is the frame's size); the
+        portal's size, which is the one at the session's start, where that is not there (another desktop)."""
+        try:
+            r = self.bus.call_sync("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+                                   "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None,
+                                   Gio.DBusCallFlags.NONE, 500, None).unpack()
+            _, monitors, logical, _ = r
+            modes = {}
+            for spec, ms, _p in monitors:
+                for m in ms:
+                    if m[6].get("is-current"):
+                        modes[spec[0]] = (m[1], m[2])
+            fits = [lm for lm in logical if any(modes.get(mm[0]) == tuple(self.frame or ()) for mm in lm[5])]
+            if len(fits) == 1:
+                k = fits[0][2]
+                return self.frame[0] / k, self.frame[1] / k
+        except (GLib.Error, TypeError, IndexError, ValueError):
+            pass
+        return tuple(self.size or self.frame)
 
     def rel(self, dx: float, dy: float):
         self.call(RD, "NotifyPointerMotion", "(oa{sv}dd)", self.session, {}, float(dx), float(dy))
@@ -433,6 +469,8 @@ def main():
             elif op == "move":
                 p.move(q["x"], q["y"])
                 a = {"ok": True}
+            elif op == "logical":
+                a = {"ok": True, "logical": [round(v) for v in p.logical()]}
             elif op == "rel":
                 p.rel(q["dx"], q["dy"])
                 a = {"ok": True}
