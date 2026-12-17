@@ -4757,8 +4757,14 @@ class Chat:
                 sys.stdout.write(f"  {m + (' ' + args if args else ''):<20} {DIM}{w}{RESET}\n")
             else:
                 sys.stdout.write(f"  {m}\n")
-        sys.stdout.write(strip_ansi(PROMPT).replace("\001", "").replace("\002", "") + self.readline.get_line_buffer())
+        # the prompt and the line drawn again by readline itself: writing them here left readline believing the
+        # screen still showed the text before the completion, so it added the completed part again ("/thi" + Tab
+        # showed "/thinknk" with "/think" in the line) and edits made by eye went to the wrong characters ("/thi"
+        # Tab, two Backspaces, k: "/think" on the screen, "/thik" sent; the user got "/thk")
         sys.stdout.flush()
+        if not _rl_redraw():
+            sys.stdout.write(strip_ansi(PROMPT).replace("\001", "").replace("\002", "") + self.readline.get_line_buffer())
+            sys.stdout.flush()
 
     def loop(self):
         try:
@@ -5420,6 +5426,34 @@ def paste_expand(line: str) -> str:
         if k in line:
             line = line.replace(k, v)
     return line
+
+
+_RL_REDRAW = []
+
+
+def _rl_redraw() -> bool:
+    """GNU readline's rl_forced_update_display: the prompt and the line drawn anew on the current row, readline's idea
+    of the screen with them (the readline module does not export it; the library is loaded in this process).  False
+    where it is not there (libedit, no ctypes)."""
+    if not _RL_REDRAW:
+        fn = None
+        try:
+            import ctypes
+            import readline as _rl
+            for lib in (getattr(_rl, "__file__", None), None):
+                try:
+                    fn = getattr(ctypes.CDLL(lib), "rl_forced_update_display")
+                    break
+                except (OSError, AttributeError, TypeError):
+                    continue
+        except ImportError:
+            pass
+        _RL_REDRAW.append(fn)
+    fn = _RL_REDRAW[0]
+    if fn is None:
+        return False
+    fn()
+    return True
 
 
 def _input(prompt: str, readline) -> str:
