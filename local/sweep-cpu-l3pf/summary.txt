@@ -1,0 +1,8 @@
+gu 16 d 29, 12 threads, 2 experts, blob 8.66 MB, prefetch none    : compute 318.2 us/expert (27.2 GB/s), x1.00
+gu 16 d 29, 12 threads, 2 experts, blob 8.66 MB, prefetch self    : compute 279.8 us/expert (31.0 GB/s), x1.14
+gu 16 d 29, 12 threads, 2 experts, blob 8.66 MB, prefetch sameccd : compute 261.8 us/expert (33.1 GB/s), x1.22
+gu 16 d 29, 12 threads, 2 experts, blob 8.66 MB, prefetch otherccd: compute 338.6 us/expert (25.6 GB/s), x0.94
+gu 29 d 29, 12 threads, 2 experts, blob 7.74 MB, prefetch none    : compute 297.9 us/expert (26.0 GB/s), x1.00
+gu 29 d 29, 12 threads, 2 experts, blob 7.74 MB, prefetch self    : compute 271.8 us/expert (28.5 GB/s), x1.10
+gu 29 d 29, 12 threads, 2 experts, blob 7.74 MB, prefetch sameccd : compute 269.8 us/expert (28.7 GB/s), x1.10
+gu 29 d 29, 12 threads, 2 experts, blob 7.74 MB, prefetch otherccd: compute 295.6 us/expert (26.2 GB/s), x1.01

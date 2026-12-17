@@ -574,7 +574,7 @@ new experts every layer (from DRAM), hot = the same two (from L3), `local/sweep-
 | IQ2_XS / IQ1_M (9.40 MB) | 216 us (43.5 GB/s) | 148 us (63.5 GB/s) | 1.46x | 1.09x |
 
 With 12 threads the kernels' own ceiling is ~58-65 GB/s, so an expert already in L3 computes 1.4-1.6x faster; with
-6 the arithmetic is the limit. (The IQ2_XXS / IQ2_XXS case hung in the bench's barrier and was not measured.)
+6 the arithmetic is the limit. (The IQ2_XXS / IQ2_XXS case hung in the bench's barrier and was not measured; the barrier is fixed, see "An L3 prefetch of the CPU's experts, measured again".)
 
 **How well the next layer's experts are predicted.** `ALMOND_FILE_PRED=1` now also scores the experts the CPU
 computes (in the arena, not in card 0's VRAM) against `Ds41Dense::predict` from the state entering the layer (k=0,
@@ -606,6 +606,29 @@ the thread's wake-up. Off.
 when a conversation uses a few hundred? Through the server, `local/glm-ref/speed.py` (three short prompts, 600 tokens,
 temperature 0), the configuration against the same with `--ctx 32768`, two rounds alternated, mean tok/s: 262,144
 20.9 / 20.8, 32,768 18.7 / 20.9. The same: the attention works on the positions in use, not on the allocation.
+
+## An L3 prefetch of the CPU's experts, measured again: not built (2026-12-17)
+
+The estimate above (+3-6%) took the "hot" arm of `bench-cpu-expert-l3`, where every thread computes the same rows
+every layer. The pool does not: its tasks are claimed by whichever thread is free, and the 9900X has two CCDs of six
+cores, each with its own 32 MB L3. `local/bench-v41/bench-cpu-expert-l3pf.cpp` measures the prefetch the engine
+would issue under the attention: each layer, a prefetch phase (not timed) in which thread t reads the rows that
+thread map(t) will compute of the layer's new (cold) experts, then the compute phase, timed. The 1214 IQ2_XXS pack's
+bytes (shard 4), 12 threads, 2 experts a layer, 1,500 layers (`local/sweep-cpu-l3pf/summary.txt`; a download was
+running, so the RAM gave 26-27 GB/s against the 41 of October: the ratios hold, the absolute numbers do not):
+
+| gate/up / down | no prefetch | the thread itself | a thread of the same CCD | a thread of the other CCD |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_XXS / IQ1_M | 318 us an expert | 280 (x1.14) | 262 (x1.22) | 339 (x0.94) |
+| IQ1_M / IQ1_M | 298 | 272 (x1.10) | 270 (x1.10) | 296 (x1.01) |
+
+A prefetch from the other CCD gains nothing. With today's claiming about half of the rows would land there, and the
+prediction finds 60-70% of the CPU's experts, so the CPU tier would gain ~3-5% of its 7-17 ms a token: ~1% of the
+decode. Tying rows to a CCD (a change to the pool's claiming; same results) would give ~10-14% of the CPU's time,
+~2-4% of the decode - under the run-to-run spread (up to 15%). Not built.
+
+The October bench reset neither its barrier counter nor its generation between arms, so threads could run through
+the barrier: that was its hang on IQ2_XXS / IQ2_XXS. Both benches now reset them per run.
 
 ## The Engram tables, in either form
 

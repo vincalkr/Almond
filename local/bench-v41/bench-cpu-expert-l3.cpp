@@ -63,6 +63,7 @@ int main(int argc, char ** argv) {
     };
     auto run = [&](bool hot) {
         std::vector<std::thread> th;
+        bar.store(0); gen.store(0);   // each run starts its barrier count afresh (a stale gen let threads run through: the old hang)
         const auto t0 = std::chrono::steady_clock::now();
         for (int t = 0; t < T; ++t)
             th.emplace_back([&, t, hot] {
