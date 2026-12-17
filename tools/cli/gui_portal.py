@@ -44,6 +44,7 @@ class Portal:
         self.size = None                    # the stream's logical size (pointer coordinates)
         self.pipe = None
         self.sample = None
+        self.frame = None                   # the frames' size (the screenshot's full pixels)
 
     # -------------------------------------------------------------------------------- portal requests
     def request(self, iface: str, method: str, args: list, sig: str) -> dict:
@@ -132,6 +133,12 @@ class Portal:
         if sample is None:
             raise RuntimeError("no frame from the screen cast in 5 s")
         vi = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+        if self.frame and self.frame != (vi.width, vi.height):
+            # the frames changed size (the display's scale or resolution changed): the logical size the session
+            # started with is stale, and the pointer's mapping with it - a new session (the restore token: no dialog)
+            self.restart()
+            return self.screenshot(most)
+        self.frame = (vi.width, vi.height)
         buf = sample.get_buffer()
         ok, m = buf.map(Gst.MapFlags.READ)
         try:
@@ -152,7 +159,20 @@ class Portal:
 
     # -------------------------------------------------------------------------------- input
     def move(self, x: float, y: float):
-        self.call(RD, "NotifyPointerMotionAbsolute", "(oa{sv}udd)", self.session, {}, self.node, float(x), float(y))
+        """To (x, y) in the frame's pixels.  GNOME 51 with fractional scaling places an absolute move in the frame's
+        pixels but refuses one past the stream's logical size ("Invalid position": the right 512 and bottom 288 pixels
+        of a 2560x1440 screen at 125%, the dock among them); a relative move goes in logical pixels (200 moved the
+        pointer 248 x 244 frame pixels) and is not limited.  So: absolute to the nearest allowed point, then relative
+        for the rest (measured 2026-12-17)."""
+        lw, lh = self.size or self.frame
+        fw, fh = self.frame or (lw, lh)
+        ax, ay = min(float(x), lw - 1), min(float(y), lh - 1)
+        self.call(RD, "NotifyPointerMotionAbsolute", "(oa{sv}udd)", self.session, {}, self.node, ax, ay)
+        if (ax, ay) != (float(x), float(y)):
+            self.rel((float(x) - ax) * lw / fw, (float(y) - ay) * lh / fh)
+
+    def rel(self, dx: float, dy: float):
+        self.call(RD, "NotifyPointerMotion", "(oa{sv}dd)", self.session, {}, float(dx), float(dy))
 
     def button(self, name: str, state: int):
         self.call(RD, "NotifyPointerButton", "(oa{sv}iu)", self.session, {}, BUTTONS[name], state)
@@ -165,6 +185,11 @@ class Portal:
 
     def keysym(self, sym: int, state: int):
         self.call(RD, "NotifyKeyboardKeysym", "(oa{sv}iu)", self.session, {}, int(sym), state)
+
+    def restart(self):
+        self.stop()
+        self.session = self.node = self.size = self.pipe = self.sample = self.frame = None
+        self.start()
 
     def stop(self):
         if self.pipe:
@@ -407,6 +432,9 @@ def main():
                 a = p.screenshot(int(q.get("max", 1280)))
             elif op == "move":
                 p.move(q["x"], q["y"])
+                a = {"ok": True}
+            elif op == "rel":
+                p.rel(q["dx"], q["dy"])
                 a = {"ok": True}
             elif op == "button":
                 p.button(q["button"], int(q["state"]))

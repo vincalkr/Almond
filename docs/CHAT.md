@@ -110,7 +110,18 @@ two-line chat batch answered "4" and "Roma".
   `xdotool`, most of them to bring Chrome to the front (three clicks on its dock icon, the overview); with them
   `gui_windows`, a click, `ctrl+l`, the address typed with `/maps/search/...`, a wait - four actions, Chrome showing
   "Via Peppino Impastato, 87 - Google Maps". That click came before any screenshot (Chrome happened to be in front),
-  so the prompt now says never to click or type before a screenshot has shown the spot.
+  so the prompt now says never to click or type before a screenshot has shown the spot. The model still tried (the
+  next run's first click came before any screenshot), so the code refuses a click, drag, type, key or scroll until a
+  screenshot was taken, before asking for approval.
+  The pointer with fractional scaling (GNOME 51, 2560x1440 at 125%, measured 2026-12-17): an absolute move is placed
+  in the frame's pixels but refused past the stream's logical size (2048x1152) with "Invalid position" - the right
+  512 and bottom 288 pixels, the dock among them, could not be clicked (the first checks had only tried the middle
+  of the screen); a relative move goes in logical pixels (200 moved the pointer 248 x 244 frame pixels) with no such
+  limit. `gui_portal.py` now moves absolutely to the nearest allowed point and relatively for the rest, the ratio
+  taken from the portal's logical size and the latest frame's size (no fixed factor: at 100% they are equal and only
+  the absolute move is used); the dock's Chrome icon and the top-right corner were reached, and the Maps run's dock
+  click, which had failed, worked. When the frames change size (the scale or resolution changed while gui use is
+  on) the helper opens a new portal session, the restore token skipping the dialog - not tried at another scale.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /

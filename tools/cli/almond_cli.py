@@ -2760,9 +2760,11 @@ class Agent:
         self.images.append(("screen", url))
         return f"{did}; the screenshot ({size}) comes in the next message"
 
-    def _gui_allow(self, what: str) -> bool:
+    def _gui_allow(self, what: str, looks: bool = True) -> bool:
         if not self.gui:
             raise ValueError("the gui tools are off (--gui-use)")
+        if looks and GUI.scale is None:         # checked before asking: no approval for a click that cannot run
+            raise ValueError("take a gui_screenshot first: never act on the screen before seeing it")
         yes, self.yes = self.yes, False         # --auto-approve does not cover the desktop: each action asks
         try:                                    # ("a" still allows every gui action, this session)
             return self.allow("gui", "gui: " + what)
@@ -2880,7 +2882,7 @@ class Agent:
         self._gui_on()
         what = f"element {id}: " + (f"set its text to {json.dumps(str(text)[:120], ensure_ascii=False)}"
                                     if text is not None else (action or "its default action"))
-        if not self._gui_allow(what):
+        if not self._gui_allow(what, looks=False):
             return "denied by the user"
         r = GUI.tree("act", id=int(id), action=str(action or ""), **({} if text is None else {"text": str(text)}))
         time.sleep(GUI_SETTLE)
