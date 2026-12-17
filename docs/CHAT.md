@@ -65,6 +65,14 @@ two-line chat batch answered "4" and "Roma".
   longest side at 1280 pixels (`ALMOND_GUI_MAX`) and the model's x, y are its pixels. Checked on GNOME 51 (2560x1440
   at 125%): the first start with the dialog 24 s, later starts 0.2 s, a screenshot 0.1 s; the pointer lands on the
   pixel asked for once the coordinates are the stream's buffer pixels (the portal's logical size put it at 0.8x).
+  Approvals come on a desktop notification with Allow / Always / Deny (Always = "a": every computer-use action for
+  the session); the terminal says it waits there, and a notification closed without a button (or a server without
+  buttons) brings the question back to the terminal; `ALMOND_GUI_APPROVE=terminal` keeps the terminal. Why: an answer
+  typed in the terminal brought the terminal over the app the model works in - in a Thunderbird run the next
+  screenshot showed the terminal, and the model called `gui_focus` three times with clicks on other windows between.
+  A click on a notification's button moved no window (the active window the same before and after, 2026-12-17), and
+  the button came back in 2.0-3.8 s. The notification goes through D-Bus from `gui_portal.py`, not `notify-send`,
+  which in a sandboxed shell said the server had no buttons while GNOME lists them.
   In the chat these calls have their own entry, `🖥 computer use · left click at 405,692` (`type "..."`, `press
   ctrl+l`, `list the windows`, `find "Salva" in "Dati"`...), not the tool's name and its JSON; the approval reads
   `computer use: ...` and its "a" allows every computer-use action for the session; `/status` and `/agent` say

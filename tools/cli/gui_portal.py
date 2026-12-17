@@ -444,6 +444,57 @@ class Tree:
         return {"ok": True, "did": want}
 
 
+def ask(title: str, body: str, timeout: float = 300.0) -> dict:
+    """A desktop notification with Allow / Always / Deny buttons; -> {"answer": "allow"|"always"|"deny"|None}.
+    None: closed without a button, no buttons on this server, or no answer in `timeout` s.  Through D-Bus, not
+    notify-send: in a sandboxed shell notify-send said the server had no actions while GNOME lists them.  A click on a
+    button moved no window to the front (checked 2026-12-17: the active window the same before and after), unlike an
+    answer typed in the terminal, which brought the terminal over the app the model was working in."""
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    try:
+        caps = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                             "org.freedesktop.Notifications", "GetCapabilities", None, None,
+                             Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+    except GLib.Error:
+        return {"ok": True, "answer": None, "why": "no notification server"}
+    if "actions" not in caps:
+        return {"ok": True, "answer": None, "why": "the notification server shows no buttons"}
+    box = {}
+
+    def on_sig(_c, _s, _p, _i, sig, params):
+        v = params.unpack()
+        if v[0] != box.get("id"):
+            return
+        if sig == "ActionInvoked":            # comes before NotificationClosed: keep it
+            box["answer"] = v[1]
+        elif sig == "NotificationClosed":
+            box["closed"] = True
+    sub = bus.signal_subscribe("org.freedesktop.Notifications", "org.freedesktop.Notifications", None,
+                               "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, on_sig)
+    try:
+        r = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                          "org.freedesktop.Notifications", "Notify",
+                          GLib.Variant("(susssasa{sv}i)", ("Almond", 0, "dialog-question", title, body,
+                                                           ["allow", "Allow", "always", "Always", "deny", "Deny"],
+                                                           {"urgency": GLib.Variant("y", 2)}, 0)),
+                          None, Gio.DBusCallFlags.NONE, 5000, None)
+        box["id"] = r.unpack()[0]
+        ctx, end = GLib.MainContext.default(), GLib.get_monotonic_time() + int(timeout * 1e6)
+        while "answer" not in box and "closed" not in box and GLib.get_monotonic_time() < end:
+            ctx.iteration(False)
+            GLib.usleep(20_000)
+        while ctx.pending():                  # a closing signal's ActionInvoked still queued
+            ctx.iteration(False)
+        if "answer" not in box and "closed" not in box:
+            bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                          "org.freedesktop.Notifications", "CloseNotification", GLib.Variant("(u)", (box["id"],)),
+                          None, Gio.DBusCallFlags.NONE, 2000, None)
+    finally:
+        bus.signal_unsubscribe(sub)
+    a = box.get("answer")
+    return {"ok": True, "answer": a if a in ("allow", "always", "deny") else None}
+
+
 def main():
     Gst.init(None)
     p = Portal()
@@ -452,7 +503,9 @@ def main():
         try:
             q = json.loads(line)
             op = q.get("op")
-            if op.startswith("tree_"):
+            if op == "ask":
+                a = ask(str(q.get("title", "")), str(q.get("body", "")), float(q.get("timeout", 300)))
+            elif op.startswith("tree_"):
                 tree = tree or Tree()
                 args = {k: v for k, v in q.items() if k != "op"}
                 a = getattr(tree, "op_" + op[5:])(**args)

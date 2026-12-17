@@ -2190,6 +2190,9 @@ GUI_MAX = int(os.environ.get("ALMOND_GUI_MAX", "1280"))  # the screenshot's long
 # screenshots kept in the conversation (0: all, the default: pruning measured slower and no better, docs/CHAT.md)
 GUI_KEEP = int(os.environ.get("ALMOND_GUI_KEEP", "0"))
 GUI_PRUNE_EVERY = int(os.environ.get("ALMOND_GUI_PRUNE_EVERY", "5"))  # how many more before the older go
+# where a computer-use action is approved: a desktop notification with buttons (the default with --gui-use: an
+# answer typed in the terminal moved the focus off the app the model works in), "terminal" the chat's prompt
+GUI_APPROVE = "terminal" if os.environ.get("ALMOND_GUI_APPROVE", "").lower() == "terminal" else "notify"
 GUI_REPEAT = 3                                         # the same gui action this many times in a row is refused
 GUI_SETTLE = 0.6                                       # seconds after an action before its screenshot
 GUI_KEYSYMS = {"ctrl": 0xffe3, "control": 0xffe3, "shift": 0xffe1, "alt": 0xffe9, "super": 0xffeb, "meta": 0xffeb,
@@ -2292,6 +2295,12 @@ class Gui:
             self.proc = subprocess.Popen([py, str(Path(__file__).with_name("gui_portal.py"))], stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=err, text=True, bufsize=1)
         self.started = False
+
+    def notify_ask(self, title: str, body: str):
+        """Allow / Always / Deny on a desktop notification -> "allow" | "always" | "deny" | None (no answer there)."""
+        self.spawn()
+        r = self._send({"op": "ask", "title": title, "body": body, "timeout": 300})
+        return r.get("answer") if r.get("ok") else None
 
     def tree(self, op: str, **q) -> dict:
         """The accessibility tree (AT-SPI): no portal session, so no dialog and no screen cast."""
@@ -2866,6 +2875,23 @@ class Agent:
             raise ValueError(f"refused: {what} already left the screen unchanged {self.gui_repeat} times in a row. "
                              "Do not repeat it: look again (gui_windows, gui_find, a "
                              "screenshot) and try another way, or stop and tell the user what you see")
+        if "gui" in self.always:                # "a" / Always: every gui action, this session
+            return True
+        if GUI_APPROVE == "notify":
+            # a desktop notification with buttons: an answer typed in the terminal brought the terminal over the app
+            # the model works in (its next screenshot showed the terminal, and it called gui_focus again and again)
+            say(f"    {DIM}computer use: {what} - waiting for your answer on the desktop notification{RESET}")
+            try:
+                a = GUI.notify_ask("Almond: computer use", what)
+            except OSError:
+                a = None
+            if a in ("allow", "always", "deny"):
+                if a == "always":
+                    self.always.add("gui")
+                say(f"    {DIM}{'allowed' if a != 'deny' else 'denied'} on the notification"
+                    + (" (every computer-use action, this session)" if a == "always" else "") + f"{RESET}")
+                return a != "deny"
+            say(f"    {DIM}no answer on the notification: asking here{RESET}")
         yes, self.yes = self.yes, False         # --auto-approve does not cover the desktop: each action asks
         try:                                    # ("a" still allows every gui action, this session)
             return self.allow("gui", "computer use: " + what)
