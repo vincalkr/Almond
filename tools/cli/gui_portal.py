@@ -13,6 +13,7 @@ Requests: {"op": "start"} | {"op": "screenshot", "max": 1280} | {"op": "move", "
 pixels); the CLI maps the screenshot's pixels to them with the sizes the screenshot answer gives."""
 
 import base64
+import warnings
 import io
 import json
 import os
@@ -26,6 +27,7 @@ gi.require_version("Gst", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 
+warnings.simplefilter("ignore", DeprecationWarning)   # Atspi's get_text / get_action_name: still the working calls
 BUS, PATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
 RD, SC = "org.freedesktop.portal.RemoteDesktop", "org.freedesktop.portal.ScreenCast"
 TOKEN_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "almond/gui-restore-token"
@@ -175,14 +177,225 @@ class Portal:
                 pass
 
 
+# ------------------------------------------------------------------------------------ the accessibility tree
+# AT-SPI: the windows, their elements' roles, names, states and text, and their actions (a button's click, a text
+# field's contents) - with no coordinates or focus: on Wayland an element's extents are relative to its window and
+# the window's place is not known (GNOME's shell lists its windows' places, but unnamed: matching them by size failed
+# for windows of the same size and for the borders each toolkit adds, measured 2026-12-17), so an element is acted on
+# through the tree, which works in a window behind the others too.  Needs no portal session.
+class Tree:
+    ROLES_KEPT = {"push button", "button", "toggle button", "check box", "radio button", "menu item", "check menu item",
+                  "radio menu item", "entry", "text", "password text", "combo box", "list item", "table cell", "label",
+                  "link", "page tab", "heading", "spin button", "slider", "tree item", "document web", "paragraph",
+                  "static", "section"}
+    SKIP_APPS = {"gnome-shell", "ibus-extension-gtk3", "xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome",
+                 "evolution-alarm-notify", "update-notifier", "gjs", ""}
+
+    def __init__(self):
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        self.A = Atspi
+        self.ids = {}                       # id -> accessible, from the latest windows / find / read
+
+    @staticmethod
+    def kids(o, most=400):
+        try:
+            n = min(o.get_child_count(), most)
+        except GLib.Error:
+            return []
+        out = []
+        for i in range(n):
+            try:
+                c = o.get_child_at_index(i)
+            except GLib.Error:
+                c = None
+            if c is not None:
+                out.append(c)
+        return out
+
+    def windows(self) -> list:
+        """[(app name, window accessible)] of the named top-level windows."""
+        out = []
+        for app in self.kids(self.A.get_desktop(0)):
+            try:
+                name = app.get_name()
+            except GLib.Error:
+                continue
+            if name in self.SKIP_APPS:
+                continue
+            for w in self.kids(app):
+                try:
+                    if w.get_name():
+                        out.append((name, w))
+                except GLib.Error:
+                    pass
+        return out
+
+    def window(self, title: str):
+        """The window by its title: the exact one, else the app's name, else the one title that contains it."""
+        t = (title or "").lower().strip()
+        allw = self.windows()
+        for test in (lambda a, w: w.get_name().lower() == t, lambda a, w: a.lower() == t,
+                     lambda a, w: w.get_name().lower().startswith(t), lambda a, w: t in w.get_name().lower()):
+            ws = [(a, w) for a, w in allw if test(a, w)]
+            if len(ws) == 1:
+                return ws[0]
+            if len(ws) > 1:
+                raise ValueError(f"{len(ws)} windows match {title!r}: " + "; ".join(
+                    json.dumps(w.get_name()[:70], ensure_ascii=False) for _, w in ws[:6]) + " - give more of the title")
+        raise ValueError(f"no window whose title or app has {title!r} (gui_windows lists them)")
+
+    def info(self, o) -> dict:
+        ss = o.get_state_set()
+        st = [s for s, k in (("focused", "FOCUSED"), ("checked", "CHECKED"), ("selected", "SELECTED"),
+                             ("disabled", None), ("editable", "EDITABLE"), ("showing", "SHOWING"))
+              if (k and ss.contains(getattr(self.A.StateType, k))) or (s == "disabled" and not (
+                  ss.contains(self.A.StateType.ENABLED) or ss.contains(self.A.StateType.SENSITIVE)))]
+        act = o.get_action_iface()
+        acts = []
+        if act:
+            acts = [act.get_action_name(k) for k in range(act.get_n_actions())]
+            acts = [a for a in acts if not a.startswith(("clipboard.", "selection.", "link.copy", "menu.popup"))
+                    and not (a == "link.open" and o.get_role_name() != "link")]
+        d = {"role": o.get_role_name(), "name": o.get_name() or "", "states": st}
+        if acts:
+            d["actions"] = acts
+        if self.settable(o):
+            d["settable"] = True
+        t = o.get_text_iface()
+        if t:
+            text = self.text(t, 401)
+            if text:
+                d["text"] = text[:400] + ("…" if len(text) > 400 else "")
+        return d
+
+    def settable(self, o) -> bool:
+        return bool(o.get_editable_text_iface()) and o.get_state_set().contains(self.A.StateType.EDITABLE)
+
+    def text(self, t, most: int) -> str:
+        n = self.A.Text.get_character_count(t)
+        return self.A.Text.get_text(t, 0, min(n, most)) if n else ""
+
+    def keep(self, o) -> int:
+        i = len(self.ids) + 1
+        self.ids[i] = o
+        return i
+
+    def walk(self, o, depth=0, most=3000, out=None):
+        out = [] if out is None else out
+        if len(out) >= most or depth > 40:
+            return out
+        out.append((depth, o))
+        for c in self.kids(o):
+            self.walk(c, depth + 1, most, out)
+        return out
+
+    def op_windows(self) -> dict:
+        self.ids = {}
+        ws = []
+        for app, w in self.windows():
+            e = w.get_extents(self.A.CoordType.WINDOW)
+            ws.append({"id": self.keep(w), "app": app, "title": w.get_name(), "size": [e.width, e.height],
+                       "active": w.get_state_set().contains(self.A.StateType.ACTIVE)})
+        return {"ok": True, "windows": ws}
+
+    def op_find(self, query: str, window: str = "", role: str = "", most: int = 30) -> dict:
+        q, role = (query or "").lower(), (role or "").lower()
+        wins = [self.window(window)] if window else self.windows()
+        self.ids = {}
+        found = []
+        for app, w in wins:
+            for _, o in self.walk(w):
+                try:
+                    r, n = o.get_role_name(), (o.get_name() or "")
+                    if role and role not in r:
+                        continue
+                    hay = n.lower()
+                    if q and q not in hay:
+                        t = o.get_text_iface()
+                        if not (t and q in self.text(t, 2000).lower()):
+                            continue
+                    if not q and not n and not (role and self.settable(o)):
+                        continue
+                    d = self.info(o)
+                    d["id"], d["window"] = self.keep(o), w.get_name()
+                    found.append(d)
+                except GLib.Error:
+                    continue
+                if len(found) >= most:
+                    return {"ok": True, "found": found, "more": True}
+        return {"ok": True, "found": found}
+
+    def op_read(self, window: str, most: int = 400) -> dict:
+        app, w = self.window(window)
+        self.ids = {}
+        lines, base = [], None
+        for depth, o in self.walk(w):
+            try:
+                r = o.get_role_name()
+                if r not in self.ROLES_KEPT:
+                    continue
+                d = self.info(o)
+                if not d["name"] and not d.get("text") and not d.get("settable"):
+                    continue
+                if "showing" not in d["states"] and r not in ("text", "document web"):
+                    continue
+                i = self.keep(o)
+                bits = [f"[{i}] {r}", json.dumps(d["name"], ensure_ascii=False) if d["name"] else ""]
+                if d.get("text") and d["text"] != d["name"]:
+                    bits.append("text=" + json.dumps(d["text"], ensure_ascii=False))
+                st = [s for s in d["states"] if s != "showing"]
+                if st:
+                    bits.append("(" + ", ".join(st) + ")")
+                if d.get("actions"):
+                    bits.append("actions: " + ", ".join(d["actions"]))
+                if d.get("settable"):
+                    bits.append("text settable" + ("" if d.get("text") else ", empty"))
+                base = depth if base is None else min(base, depth)
+                lines.append((depth, " ".join(b for b in bits if b)))
+            except GLib.Error:
+                continue
+            if len(lines) >= most:
+                lines.append("[... more elements: gui_find narrows]")   # a str: no depth
+                break
+        lines = [x if isinstance(x, str) else "  " * min(x[0] - base, 6) + x[1] for x in lines]
+        return {"ok": True, "app": app, "title": w.get_name(), "lines": lines}
+
+    def op_act(self, id: int, action: str = "", text=None) -> dict:
+        o = self.ids.get(int(id))
+        if o is None:
+            raise ValueError(f"no element {id}: ids come from the latest gui_windows / gui_find / gui_read")
+        if text is not None:
+            et = o.get_editable_text_iface()
+            if not et:
+                raise ValueError("this element takes no text")
+            if not et.set_text_contents(str(text)):
+                raise RuntimeError("the application refused the text")
+            return {"ok": True, "did": "text set"}
+        act = o.get_action_iface()
+        names = [act.get_action_name(k) for k in range(act.get_n_actions())] if act else []
+        want = action or next((a for a in names if a in ("click", "press", "activate", "toggle", "jump", "open")),
+                              names[0] if names else "")
+        if want not in names:
+            raise ValueError(f"no action {want!r} here; it has: {', '.join(names) or 'none'}")
+        if not act.do_action(names.index(want)):
+            raise RuntimeError(f"{want}: the application did not do it")
+        return {"ok": True, "did": want}
+
+
 def main():
     Gst.init(None)
     p = Portal()
+    tree = None
     for line in sys.stdin:
         try:
             q = json.loads(line)
             op = q.get("op")
-            if op == "start":
+            if op.startswith("tree_"):
+                tree = tree or Tree()
+                args = {k: v for k, v in q.items() if k != "op"}
+                a = getattr(tree, "op_" + op[5:])(**args)
+            elif op == "start":
                 a = p.start()
             elif op == "stop":
                 p.stop()
@@ -206,7 +419,7 @@ def main():
                 a = {"ok": True}
             else:
                 raise ValueError(f"unknown op {op!r}")
-        except (RuntimeError, ValueError, KeyError, GLib.Error) as e:
+        except (RuntimeError, ValueError, KeyError, TypeError, GLib.Error) as e:
             if isinstance(e, GLib.Error) and "restore" in str(e).lower() and TOKEN_FILE.is_file():
                 TOKEN_FILE.unlink()
             a = {"ok": False, "error": str(e)}

@@ -91,6 +91,26 @@ two-line chat batch answered "4" and "Roma".
   1.8-2.0 s, and each pruning step 6.6-10.0 s (the read again), for ~1,250 tokens saved; the model also lost count
   more (18 calls without pruning, 53 s, 10.1K tokens; 50 calls with N = 3, 182 s). Worth it only for long sessions
   near the context's end or models whose images cost more tokens.
+  The accessibility tree (AT-SPI, in the same helper, no portal session needed): `gui_windows` lists the open
+  windows (app, title, size, active; also those behind others or on other workspaces), `gui_find` an element by its
+  name or text (id, role, states, text, actions; `window` and `role` narrow it), `gui_read` a window's buttons, fields,
+  labels and text as an outline with ids, `gui_act` an element's action (`click`, `toggle`...) or a text field's
+  contents - through the tree, so in a window behind others and with no focus or coordinates; it asks y / n / a like
+  the other actions. A window is picked by its exact title, then its app, then a title that starts with or contains
+  the words; more than one match is an error that lists them. Measured on GNOME 51 (2026-12-17): 11 windows listed
+  in 0.15 s, a window read in 0.03 s; Nautilus, Text Editor, Ptyxis, LACT, GitFourchette expose their elements,
+  Chrome only its window (its own accessibility is off unless started with it) and Electron apps (VS Code, Claude,
+  Docker Desktop) little. A text set with `gui_act` reached a Text Editor window behind the Claude app. No screen
+  coordinates: on Wayland an element's extents are relative to its window, and GNOME's shell lists its windows'
+  places unnamed - matching them by size failed (two windows of the same size; borders of 0 to +50 by toolkit), so
+  a click from them could land on the wrong spot. The helper's GLib warnings go to
+  `~/.local/state/almond/gui-portal.log`.
+  Google Maps, "puoi navigare su google maps e trovare la posizione crotone, via peppino impastato, 87" (Qwen3.8-27B,
+  thinking off, gui actions approved and commands refused): before the tree tools 12 actions and a refused
+  `xdotool`, most of them to bring Chrome to the front (three clicks on its dock icon, the overview); with them
+  `gui_windows`, a click, `ctrl+l`, the address typed with `/maps/search/...`, a wait - four actions, Chrome showing
+  "Via Peppino Impastato, 87 - Google Maps". That click came before any screenshot (Chrome happened to be in front),
+  so the prompt now says never to click or type before a screenshot has shown the spot.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /

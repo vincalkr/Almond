@@ -1421,7 +1421,7 @@ convert units by hand; if a conversion is needed, compute it with a command.
 Answer in the user's language, briefly and to the point; no filler, no apologies, no restating the question.
 """
 PLAN_TOOLS_REFUSED = ("write_file", "edit_file", "edit_files", "apply_patch", "job_stop", "schedule", "schedule_stop",
-                      "gui_click", "gui_drag", "gui_type", "gui_key", "gui_scroll")
+                      "gui_click", "gui_drag", "gui_type", "gui_key", "gui_scroll", "gui_act")
 # plan mode goes in the user's message, not the system prompt or the tool list: either one changed would make the
 # engine read the whole conversation again
 PLAN_NOTE = ("[Almond, plan mode: research only. Read files, list directories, search and read the web; run only "
@@ -2155,6 +2155,22 @@ GUI_TOOLS = [
           dx={"type": "integer", "description": "steps right (negative: left; 0)", "optional": True}),
     _tool("gui_wait", "Wait some seconds (a page or an app loading), then a new screenshot.",
           seconds={"type": "number", "description": "at most 10 (1)", "optional": True}),
+    _tool("gui_windows", "The open windows from the accessibility tree: app, title, size, active - also the ones "
+          "behind others or on other workspaces. Use it to know whether a window is open before looking for it."),
+    _tool("gui_find", "Elements of the windows (or of one) whose name or text contains `query`: id, role, name, "
+          "states, text, actions. No screen coordinates: act on one with gui_act.", query={"type": "string"},
+          window={"type": "string", "description": "a window's title or app, part of it (all windows)",
+                  "optional": True},
+          role={"type": "string", "description": "e.g. button, text, menu item, table cell", "optional": True}),
+    _tool("gui_read", "A window's buttons, fields, labels and text as an outline with ids, read from the "
+          "accessibility tree (exact text, no screenshot).", window={"type": "string",
+                                                                    "description": "its title or app, part of it"}),
+    _tool("gui_act", "Act on an element by its id from the latest gui_find / gui_read / gui_windows, through the "
+          "accessibility tree - it works in a window behind others, with no focus: its action (click, toggle, "
+          "activate...) or, with text, the field's whole contents set.", id={"type": "integer"},
+          action={"type": "string", "description": "one of the element's actions (its first: click, ...)",
+                  "optional": True},
+          text={"type": "string", "description": "for a text field: its new contents", "optional": True}),
 ]
 GUI_NAMES = {t["function"]["name"] for t in GUI_TOOLS}
 GUI_MAX = int(os.environ.get("ALMOND_GUI_MAX", "1280"))  # the screenshot's longest side sent to the model
@@ -2197,22 +2213,38 @@ class Gui:
     def __init__(self):
         self.proc = None
         self.scale = None                   # (screen w / image w, screen h / image h) of the last screenshot
+        self.started = False                # the portal session (screen and input) is up
 
     def ask(self, **q) -> dict:
-        if self.proc is None or self.proc.poll() is not None:
-            py = shutil.which("python3") if not os.environ.get("ALMOND_GUI_PY") else os.environ["ALMOND_GUI_PY"]
-            for cand in ("/usr/bin/python3", py):   # the system's: the venv has no PyGObject
-                if cand and Path(cand).exists():
-                    py = cand
-                    break
-            self.proc = subprocess.Popen([py, str(Path(__file__).with_name("gui_portal.py"))], stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, text=True, bufsize=1)
+        if self.proc is None or self.proc.poll() is not None or not self.started:
+            self.spawn()
             say(f"    {DIM}gui: the desktop may ask which monitor to share and to allow control (once){RESET}")
             r = self._send({"op": "start"})
             if not r.get("ok"):
                 self.close()
                 raise OSError("gui: " + r.get("error", "the helper did not start"))
+            self.started = True
         return self._send(q)
+
+    def spawn(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        py = os.environ.get("ALMOND_GUI_PY") or ("/usr/bin/python3" if Path("/usr/bin/python3").exists()
+                                                 else shutil.which("python3"))   # the system's: the venv has no PyGObject
+        log = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "almond/gui-portal.log"
+        log.parent.mkdir(parents=True, exist_ok=True)       # the helper's GLib warnings and errors, not the chat's
+        with open(log, "a") as err:
+            self.proc = subprocess.Popen([py, str(Path(__file__).with_name("gui_portal.py"))], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=err, text=True, bufsize=1)
+        self.started = False
+
+    def tree(self, op: str, **q) -> dict:
+        """The accessibility tree (AT-SPI): no portal session, so no dialog and no screen cast."""
+        self.spawn()
+        r = self._send({"op": "tree_" + op, **q})
+        if not r.get("ok"):
+            raise OSError("gui: " + r.get("error", "failed"))
+        return r
 
     def _send(self, q: dict) -> dict:
         self.proc.stdin.write(json.dumps(q) + "\n")
@@ -2252,12 +2284,16 @@ class Gui:
             except (OSError, subprocess.TimeoutExpired):
                 self.proc.kill()
             self.proc = None
+            self.started = False
 
 
 AGENT_GUI_PROMPT = """
 
-You can also see the user's screen and use the mouse and keyboard with the gui_ tools. Start with gui_screenshot; \
-x and y are pixels of the latest screenshot. Each action returns a new screenshot: check it before the next step. \
+You can also see the user's screen and use the mouse and keyboard with the gui_ tools. gui_windows lists the open \
+windows (also those behind others): call it first to know whether the window the task needs exists. In apps that \
+expose their elements (GTK, GNOME, Qt), gui_read and gui_find give exact text and ids, and gui_act presses a button or \
+sets a field's text without focus or coordinates: prefer them there. Otherwise gui_screenshot; \
+x and y are pixels of the latest screenshot, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
 Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
 target window focused, click into it again before gui_type or gui_key. \
 Prefer the keyboard when it is surer (ctrl+l for a browser's address bar). Do only what the user asked; stop and ask \
@@ -2804,6 +2840,51 @@ class Agent:
     def t_gui_wait(self, seconds=1):
         time.sleep(max(0.0, min(float(seconds or 1), 10.0)))
         return self._gui_after(f"waited {seconds} s")
+
+    def _gui_on(self):
+        if not self.gui:
+            raise ValueError("the gui tools are off (--gui-use)")
+
+    def t_gui_windows(self):
+        self._gui_on()
+        ws = GUI.tree("windows")["windows"]
+        return "\n".join(f"[{w['id']}] {w['app']}: {w['title']} ({w['size'][0]}x{w['size'][1]}"
+                         + (", active" if w["active"] else "") + ")" for w in ws) or "no windows in the tree"
+
+    def t_gui_find(self, query, window="", role=""):
+        self._gui_on()
+        r = GUI.tree("find", query=str(query), window=str(window or ""), role=str(role or ""))
+        out = []
+        for d in r["found"]:
+            bits = [f"[{d['id']}] {d['role']} {json.dumps(d['name'], ensure_ascii=False)}"]
+            if d.get("text") and d["text"] != d["name"]:
+                bits.append("text=" + json.dumps(d["text"][:200], ensure_ascii=False))
+            st = [x for x in d["states"] if x != "showing"]
+            if st:
+                bits.append("(" + ", ".join(st) + ")")
+            if d.get("actions"):
+                bits.append("actions: " + ", ".join(d["actions"]))
+            if d.get("settable"):
+                bits.append("text settable")
+            bits.append("in " + json.dumps(d["window"][:60], ensure_ascii=False))
+            out.append(" ".join(bits))
+        return ("\n".join(out) + ("\n[more: narrow the query, the window or the role]" if r.get("more") else "")) \
+            or f"nothing named or containing {query!r}" + (f" in {window!r}" if window else "")
+
+    def t_gui_read(self, window):
+        self._gui_on()
+        r = GUI.tree("read", window=str(window))
+        return f"{r['app']}: {r['title']}\n" + ("\n".join(r["lines"]) or "(no named elements: use gui_screenshot)")
+
+    def t_gui_act(self, id, action="", text=None):
+        self._gui_on()
+        what = f"element {id}: " + (f"set its text to {json.dumps(str(text)[:120], ensure_ascii=False)}"
+                                    if text is not None else (action or "its default action"))
+        if not self._gui_allow(what):
+            return "denied by the user"
+        r = GUI.tree("act", id=int(id), action=str(action or ""), **({} if text is None else {"text": str(text)}))
+        time.sleep(GUI_SETTLE)
+        return f"done ({r['did']}); gui_read or gui_screenshot to see the result"
 
     def t_edit_files(self, edits):
         if not isinstance(edits, list) or not edits:
