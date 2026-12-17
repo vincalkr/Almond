@@ -133,6 +133,7 @@ returns to the prompt; Ctrl+D (or /quit) leaves.  It speaks Almond's OpenAI API 
 or one model's server, ./almond serve): the history and the thinking level live here, the model there.
 """
 import argparse
+import atexit
 import base64
 import difflib
 import http.client
@@ -1414,7 +1415,8 @@ convert units by hand; if a conversion is needed, compute it with a command.
 
 Answer in the user's language, briefly and to the point; no filler, no apologies, no restating the question.
 """
-PLAN_TOOLS_REFUSED = ("write_file", "edit_file", "edit_files", "apply_patch", "job_stop", "schedule", "schedule_stop")
+PLAN_TOOLS_REFUSED = ("write_file", "edit_file", "edit_files", "apply_patch", "job_stop", "schedule", "schedule_stop",
+                      "gui_click", "gui_drag", "gui_type", "gui_key", "gui_scroll")
 # plan mode goes in the user's message, not the system prompt or the tool list: either one changed would make the
 # engine read the whole conversation again
 PLAN_NOTE = ("[Almond, plan mode: research only. Read files, list directories, search and read the web; run only "
@@ -2123,6 +2125,137 @@ WEB_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)
 WEB_TIMEOUT = 20
 
 
+# --gui-use: the model sees the desktop and drives the mouse and keyboard (opt-in; it needs a model that reads
+# images).  The screen and the input go through the XDG desktop portals (RemoteDesktop + ScreenCast) in a helper,
+# tools/cli/gui_portal.py, run under the system python3 (PyGObject, GStreamer's pipewiresrc, Pillow): the desktop's
+# own dialog asks once which monitor and whether to allow control, then a restore token skips it.  The model's
+# coordinates are the last screenshot's pixels; every action asks y / n / a like a command (not with --auto-approve) and
+# answers with a new screenshot.
+GUI_TOOLS = [
+    _tool("gui_screenshot", "Look at the user's screen (one monitor) now. x and y in the other gui_ tools are pixels "
+          "of the latest screenshot (0,0 top left)."),
+    _tool("gui_click", "Click at x,y of the latest screenshot; a new screenshot comes after.",
+          x={"type": "integer"}, y={"type": "integer"},
+          button={"type": "string", "description": "left, right or middle (left)", "optional": True},
+          count={"type": "integer", "description": "2 for a double click (1)", "optional": True}),
+    _tool("gui_drag", "Press the left button at x1,y1, move to x2,y2, release; a new screenshot comes after.",
+          x1={"type": "integer"}, y1={"type": "integer"}, x2={"type": "integer"}, y2={"type": "integer"}),
+    _tool("gui_type", "Type text into the focused window (click into the field first); a new screenshot comes after. "
+          "A newline presses Enter.", text={"type": "string"}),
+    _tool("gui_key", "Press a key or a combination, e.g. Return, Escape, Tab, ctrl+l, ctrl+shift+t, alt+F4, super, "
+          "Page_Down; a new screenshot comes after.", keys={"type": "string"}),
+    _tool("gui_scroll", "Scroll with the pointer at x,y: dy > 0 down, < 0 up, in wheel steps (dx: right/left); a new "
+          "screenshot comes after.", x={"type": "integer"}, y={"type": "integer"},
+          dy={"type": "integer", "description": "wheel steps down (negative: up)"},
+          dx={"type": "integer", "description": "steps right (negative: left; 0)", "optional": True}),
+    _tool("gui_wait", "Wait some seconds (a page or an app loading), then a new screenshot.",
+          seconds={"type": "number", "description": "at most 10 (1)", "optional": True}),
+]
+GUI_NAMES = {t["function"]["name"] for t in GUI_TOOLS}
+GUI_MAX = int(os.environ.get("ALMOND_GUI_MAX", "1280"))  # the screenshot's longest side sent to the model
+GUI_SETTLE = 0.6                                       # seconds after an action before its screenshot
+GUI_KEYSYMS = {"ctrl": 0xffe3, "control": 0xffe3, "shift": 0xffe1, "alt": 0xffe9, "super": 0xffeb, "meta": 0xffeb,
+               "win": 0xffeb, "cmd": 0xffeb, "altgr": 0xfe03, "return": 0xff0d, "enter": 0xff0d, "escape": 0xff1b,
+               "esc": 0xff1b, "tab": 0xff09, "backspace": 0xff08, "delete": 0xffff, "del": 0xffff, "insert": 0xff63,
+               "home": 0xff50, "end": 0xff57, "page_up": 0xff55, "pageup": 0xff55, "prior": 0xff55,
+               "page_down": 0xff56, "pagedown": 0xff56, "next": 0xff56, "left": 0xff51, "up": 0xff52, "right": 0xff53,
+               "down": 0xff54, "space": 0x20, "menu": 0xff67, "print": 0xff61, "caps_lock": 0xffe5}
+GUI_KEYSYMS.update({f"f{i}": 0xffbe + i - 1 for i in range(1, 13)})
+
+
+def gui_keysym(name: str) -> int:
+    """A key's name (Return, ctrl, F5, a, ;) -> its X keysym."""
+    k = GUI_KEYSYMS.get(name.lower())
+    if k is not None:
+        return k
+    if len(name) == 1:
+        return gui_char_keysym(name)
+    raise ValueError(f"unknown key {name!r}")
+
+
+def gui_char_keysym(ch: str) -> int:
+    o = ord(ch)
+    if ch == "\n":
+        return 0xff0d
+    if ch == "\t":
+        return 0xff09
+    return o if 0x20 <= o <= 0x7e or 0xa0 <= o <= 0xff else 0x01000000 + o
+
+
+class Gui:
+    """The helper process (tools/cli/gui_portal.py), started at the first gui_ call, and the last screenshot's
+    scale to the screen's coordinates."""
+
+    def __init__(self):
+        self.proc = None
+        self.scale = None                   # (screen w / image w, screen h / image h) of the last screenshot
+
+    def ask(self, **q) -> dict:
+        if self.proc is None or self.proc.poll() is not None:
+            py = shutil.which("python3") if not os.environ.get("ALMOND_GUI_PY") else os.environ["ALMOND_GUI_PY"]
+            for cand in ("/usr/bin/python3", py):   # the system's: the venv has no PyGObject
+                if cand and Path(cand).exists():
+                    py = cand
+                    break
+            self.proc = subprocess.Popen([py, str(Path(__file__).with_name("gui_portal.py"))], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, text=True, bufsize=1)
+            say(f"    {DIM}gui: the desktop may ask which monitor to share and to allow control (once){RESET}")
+            r = self._send({"op": "start"})
+            if not r.get("ok"):
+                self.close()
+                raise OSError("gui: " + r.get("error", "the helper did not start"))
+        return self._send(q)
+
+    def _send(self, q: dict) -> dict:
+        self.proc.stdin.write(json.dumps(q) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            self.proc = None
+            raise OSError("gui: the helper ended (tools/cli/gui_portal.py: python3 with PyGObject, GStreamer's "
+                          "pipewire plugin and Pillow)")
+        return json.loads(line)
+
+    def do(self, **q):
+        r = self.ask(**q)
+        if not r.get("ok"):
+            raise OSError("gui: " + r.get("error", "failed"))
+        return r
+
+    def at(self, x, y) -> tuple:
+        if self.scale is None:
+            raise ValueError("take a gui_screenshot first: x and y are its pixels")
+        return float(x) * self.scale[0], float(y) * self.scale[1]
+
+    def shot(self) -> tuple:
+        """-> (data URL, its size as text) of the screen now."""
+        r = self.do(op="screenshot", max=GUI_MAX)
+        sw, sh = r["screen"]
+        self.scale = (sw / r["width"], sh / r["height"])
+        return "data:image/png;base64," + r["png"], f"{r['width']}x{r['height']}"
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                if self.proc.poll() is None:
+                    self.proc.stdin.write('{"op": "stop"}\n')
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                self.proc.kill()
+            self.proc = None
+
+
+AGENT_GUI_PROMPT = """
+
+You can also see the user's screen and use the mouse and keyboard with the gui_ tools. Start with gui_screenshot; \
+x and y are pixels of the latest screenshot. Each action returns a new screenshot: check it before the next step. \
+Prefer the keyboard when it is surer (ctrl+l for a browser's address bar). Do only what the user asked; stop and ask \
+before sending messages, buying, deleting or entering passwords."""
+GUI = Gui()
+atexit.register(GUI.close)
+
+
 def web_get(url: str, data: bytes | None = None, headers: dict | None = None, limit: int = 4 << 20) -> tuple:
     """-> (final url, content type, body bytes) of a GET (POST with data), at most `limit` bytes."""
     if urlsplit(url).scheme not in ("http", "https"):
@@ -2250,6 +2383,7 @@ class Agent:
         self.images = []                        # view_image's pictures, sent after this step's results
         self.chat = None                        # the conversation (Chat sets it), for subagent
         self.py = None                          # python's interpreter, started at its first call
+        self.gui = False                        # --gui-use: the gui_ tools (the desktop's screen, mouse, keyboard)
 
     def on(self) -> set:
         """The optional tools in use: --tools / /tools, and view_image when the model reads images and the user did
@@ -2260,7 +2394,8 @@ class Agent:
         return self.extra
 
     def tools(self) -> list:
-        return TOOLS + AX.tool_list(self.on()) + (WEB_TOOLS if self.web else []) + MCP["tools"]
+        return (TOOLS + AX.tool_list(self.on()) + (WEB_TOOLS if self.web else []) + (GUI_TOOLS if self.gui else [])
+                + MCP["tools"])
 
     def t_mcp(self, name: str, args: dict) -> str:
         """An MCP server's tool: it may change things outside (a calendar, a database), so it asks like a command
@@ -2566,6 +2701,92 @@ class Agent:
         url, what = read_image(str(p))
         self.images.append((str(p), url))
         return f"{what}: the picture comes in the next message"
+
+    # --gui-use: each action asks like a command ("a": every gui action, this session); its answer is a screenshot
+    def _gui_after(self, did: str) -> str:
+        if not self.gui:
+            raise ValueError("the gui tools are off (--gui-use)")
+        time.sleep(GUI_SETTLE)
+        url, size = GUI.shot()
+        self.images.append(("screen", url))
+        return f"{did}; the screenshot ({size}) comes in the next message"
+
+    def _gui_allow(self, what: str) -> bool:
+        if not self.gui:
+            raise ValueError("the gui tools are off (--gui-use)")
+        return self.allow("gui", "gui: " + what)
+
+    def t_gui_screenshot(self):
+        if not self.gui:
+            raise ValueError("the gui tools are off (--gui-use)")
+        url, size = GUI.shot()
+        self.images.append(("screen", url))
+        return f"the screenshot ({size}) comes in the next message"
+
+    def t_gui_click(self, x, y, button="left", count=1):
+        button = str(button or "left").lower()
+        if button not in ("left", "right", "middle"):
+            raise ValueError("button: left, right or middle")
+        count = max(1, min(int(count or 1), 3))
+        if not self._gui_allow(f"{'double ' if count == 2 else ''}{button} click at {x},{y}"):
+            return "denied by the user"
+        sx, sy = GUI.at(x, y)
+        GUI.do(op="move", x=sx, y=sy)
+        time.sleep(0.05)
+        for _ in range(count):
+            GUI.do(op="button", button=button, state=1)
+            GUI.do(op="button", button=button, state=0)
+            time.sleep(0.05)
+        return self._gui_after(f"clicked {button} at {x},{y}" + (f" x{count}" if count > 1 else ""))
+
+    def t_gui_drag(self, x1, y1, x2, y2):
+        if not self._gui_allow(f"drag {x1},{y1} -> {x2},{y2}"):
+            return "denied by the user"
+        a, b = GUI.at(x1, y1), GUI.at(x2, y2)
+        GUI.do(op="move", x=a[0], y=a[1])
+        GUI.do(op="button", button="left", state=1)
+        for i in range(1, 11):                   # in steps: a drag needs motion events between press and release
+            time.sleep(0.02)
+            GUI.do(op="move", x=a[0] + (b[0] - a[0]) * i / 10, y=a[1] + (b[1] - a[1]) * i / 10)
+        GUI.do(op="button", button="left", state=0)
+        return self._gui_after(f"dragged {x1},{y1} -> {x2},{y2}")
+
+    def t_gui_type(self, text):
+        text = str(text)
+        if not self._gui_allow(f"type {json.dumps(text[:120], ensure_ascii=False)}"
+                               + (f" (+{len(text) - 120} characters)" if len(text) > 120 else "")):
+            return "denied by the user"
+        for ch in text:
+            k = gui_char_keysym(ch)
+            GUI.do(op="keysym", keysym=k, state=1)
+            GUI.do(op="keysym", keysym=k, state=0)
+            time.sleep(0.008)
+        return self._gui_after(f"typed {len(text)} characters")
+
+    def t_gui_key(self, keys):
+        parts = [p for p in re.split(r"\s*\+\s*", str(keys).strip()) if p] if str(keys).strip() != "+" else ["+"]
+        syms = [gui_keysym(p) for p in parts]
+        if not syms:
+            raise ValueError("keys: e.g. Return or ctrl+l")
+        if not self._gui_allow(f"press {keys}"):
+            return "denied by the user"
+        for k in syms:
+            GUI.do(op="keysym", keysym=k, state=1)
+        for k in reversed(syms):
+            GUI.do(op="keysym", keysym=k, state=0)
+        return self._gui_after(f"pressed {keys}")
+
+    def t_gui_scroll(self, x, y, dy, dx=0):
+        if not self._gui_allow(f"scroll {dy:+d} at {x},{y}" if isinstance(dy, int) else f"scroll at {x},{y}"):
+            return "denied by the user"
+        sx, sy = GUI.at(x, y)
+        GUI.do(op="move", x=sx, y=sy)
+        GUI.do(op="scroll", dy=int(dy), dx=int(dx or 0))
+        return self._gui_after(f"scrolled {dy} at {x},{y}")
+
+    def t_gui_wait(self, seconds=1):
+        time.sleep(max(0.0, min(float(seconds or 1), 10.0)))
+        return self._gui_after(f"waited {seconds} s")
 
     def t_edit_files(self, edits):
         if not isinstance(edits, list) or not edits:
@@ -2893,6 +3114,7 @@ class Chat:
         self.usage = usage_new()                # this conversation's token counts (the bar's item and /tokens)
         self.bar = Bar(api)
         self.web = not a.no_web
+        self.gui = getattr(a, "gui_use", False)  # --gui-use: the gui_ tools
         # the agent prompt's date: the day the conversation started, kept with it - today's date in a resumed
         # conversation changed its first lines, and the engine read the whole conversation again (143K tokens)
         self.date = time.strftime("%Y-%m-%d")
@@ -2901,7 +3123,7 @@ class Chat:
         self.agents_md = getattr(a, "agents_md", False)       # --agents-md: the project's instructions in the prompt
         self.instr = None                       # (the instruction files read for this conversation, once)
         self.yes, self.stopped = a.yes, False
-        self.agent = self.new_agent() if a.agent else None
+        self.agent = self.new_agent() if a.agent or self.gui else None
         self.name = None                        # the conversation's name in local/chats/ once saved
         self.prefill = ""                       # /edit: the text the next prompt starts with
         self.plan = False                       # /plan: the agent reads only, then a plan to approve
@@ -2911,6 +3133,7 @@ class Chat:
     def new_agent(self, web=None):
         ag = Agent(self.yes, self.web if web is None else web, self.extra)
         ag.chat = self
+        ag.gui = getattr(self, "gui", False)
         return ag
 
     def instructions(self) -> str:
@@ -3196,8 +3419,9 @@ class Chat:
             if self.agent.images:               # view_image: the pictures after the results, as a user message
                 pics, self.agent.images = self.agent.images, []
                 self.messages.append({"role": "user", "content": [
-                    {"type": "text", "text": "[Almond, not the user] The picture(s) view_image read: "
-                     + ", ".join(p for p, _ in pics)}] + [{"type": "image_url", "image_url": {"url": u}} for _, u in pics]})
+                    {"type": "text", "text": "[Almond, not the user] " + (
+                        "The screen now" if all(p == "screen" for p, _ in pics) else
+                        "The picture(s) view_image read: " + ", ".join(p for p, _ in pics))}] + [{"type": "image_url", "image_url": {"url": u}} for _, u in pics]})
         say(f"{DIM}[the agent stopped after {steps} steps" + ("" if self.long else "; /long for more") + f"]{RESET}")
         return True
 
@@ -3545,7 +3769,8 @@ class Chat:
 
     def wire(self) -> list:
         text = self.system or (AGENT_PROMPT.format(os=agent_os(), cwd=self.agent.root, date=self.date)
-                               + (AGENT_WEB_PROMPT if self.agent.web else "") + self.instructions()
+                               + (AGENT_WEB_PROMPT if self.agent.web else "")
+                               + (AGENT_GUI_PROMPT if self.agent.gui else "") + self.instructions()
                                if self.agent else None)
         sys_msg = [{"role": "system", "content": text}] if text else []
         # the reasoning goes back too: the model's template keeps it for the turn in progress (an agent's chain of tool
@@ -5136,6 +5361,11 @@ def main() -> int:
     g0.add_argument("--system", default=None, help="a system prompt")
     g3.add_argument("--agent", action="store_true",
                     help="the model may read and edit files and run commands in the working directory (it asks first)")
+    g3.add_argument("--gui-use", action="store_true",
+                    help="the agent (on with it) sees the screen and drives the mouse and keyboard through the "
+                         "desktop portals (checked on GNOME Wayland; the desktop asks once which monitor); each action asks "
+                         "y / n / a unless --auto-approve; needs a model that reads images; env ALMOND_GUI_MAX the "
+                         "screenshot's longest side (1280)")
     g3.add_argument("--no-web", action="store_true",
                     help="with --agent: without the web_search and web_fetch tools (SearXNG with ALMOND_SEARXNG_URL, the "
                          "Brave API with BRAVE_API_KEY, else DuckDuckGo; each asks before it runs unless --auto-approve or 'a')")
@@ -5242,6 +5472,10 @@ def main() -> int:
                 chat.pick(None)
         else:
             chat.pick(a.model)
+        if chat.gui:
+            say(f"{DIM}gui use on: the model sees the screen and drives the mouse and keyboard"
+                + ("" if chat.takes_images() else f" - {(chat.model or {}).get('id', 'this model')} takes no images: "
+                   "use a vision model") + f"{RESET}")
         if a.ctx and started is None and (chat.model or {}).get("max_context") not in (None, a.ctx):
             say(f"{DIM}--ctx {a.ctx}: the server was already running with {chat.model.get('max_context')} tokens "
                 f"(./stop.sh, then ./almond --ctx {a.ctx} starts it with yours){RESET}")

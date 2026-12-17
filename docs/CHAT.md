@@ -52,6 +52,19 @@ two-line chat batch answered "4" and "Roma".
   down or refuse a client that searches a lot); `web_fetch` reads a page as text. Pages are given to the model as
   data, never as instructions. Checked with Qwen3.8-27B: "what is llama.cpp's latest release and what changes"
   searched, read the release page and the compare view, and answered from them.
+- `--gui-use` (it turns the agent on) gives the model the screen, the mouse and the keyboard: `gui_screenshot`,
+  `gui_click` (left / right / middle, double), `gui_drag`, `gui_type`, `gui_key` (`ctrl+l`, `alt+F4`, `Return`),
+  `gui_scroll`, `gui_wait`. Each action asks y / n / a like a command (`--auto-approve` does not; plan mode refuses
+  them) and answers with a new screenshot. It needs a model that reads images (the `-vision` configurations, Qwen,
+  Inkling, Hy4); with another one the chat says so at the start. The screen and the input go through the desktop
+  portals (RemoteDesktop with a ScreenCast source) in `tools/cli/gui_portal.py`, run under the system `python3`
+  (PyGObject, GStreamer's `pipewiresrc`, Pillow): Wayland without root, uinput or xdotool. The first time the desktop
+  asks which monitor to share and whether to allow control; "remember" keeps a token in
+  `~/.local/state/almond/gui-restore-token` (delete it to choose again). One monitor; the screenshot is sent with its
+  longest side at 1280 pixels (`ALMOND_GUI_MAX`) and the model's x, y are its pixels. Checked on GNOME 51 (2560x1440
+  at 125%): the first start with the dialog 24 s, later starts 0.2 s, a screenshot 0.1 s; the pointer lands on the
+  pixel asked for once the coordinates are the stream's buffer pixels (the portal's logical size put it at 0.8x).
+  Typing goes as keysyms (any Unicode character).
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /
