@@ -2052,26 +2052,49 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
             std::atomic<bool> bad{false};
             std::vector<std::thread> th;
             const int dev = pg.dev;
+            // where the time goes, summed over the readers: the pread from the model file, the H2D copy, and the
+            // pinned bounce's allocation (a slow seed - 233 s for 22 GiB on 2026-12-17 against 7-12 s - showed
+            // neither in the log)
+            std::atomic<int64_t> t_read_us{0}, t_copy_us{0}, t_alloc_us{0};
+            std::atomic<int64_t> n_bytes{0};
             for (int k = 0; k < (int) std::min<size_t>(8, from_file.size()); ++k)
                 th.emplace_back([&]() {
                     uint8_t* buf = nullptr;
+                    const double ta = now_ms();
                     if (cudaSetDevice(dev) != cudaSuccess || cudaMallocHost((void**) &buf, (size_t) im.blob) != cudaSuccess) {
                         (void) cudaGetLastError();
                         bad = true;
                         return;
                     }
+                    t_alloc_us += (int64_t) ((now_ms() - ta) * 1000.0);
                     for (size_t j; !bad && (j = nx.fetch_add(1)) < from_file.size();) {
                         const size_t i = from_file[j];
+                        const size_t nb = (size_t) (pg.off[i + 1] - pg.off[i]);
+                        const double t1 = now_ms();
                         im.blobs->read(pick[i].first, pick[i].second, buf);
-                        if (cudaMemcpy((uint8_t*) pg.base + pg.off[i], buf, (size_t) (pg.off[i + 1] - pg.off[i]),
-                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                        const double t2 = now_ms();
+                        if (cudaMemcpy((uint8_t*) pg.base + pg.off[i], buf, nb, cudaMemcpyHostToDevice) != cudaSuccess) {
                             (void) cudaGetLastError();
                             bad = true;
                         }
+                        const double t3 = now_ms();
+                        t_read_us += (int64_t) ((t2 - t1) * 1000.0);
+                        t_copy_us += (int64_t) ((t3 - t2) * 1000.0);
+                        n_bytes += (int64_t) nb;
                     }
                     cudaFreeHost(buf);
                 });
             for (auto& t : th) t.join();
+            {
+                const int nth = (int) th.size();
+                const double rd = t_read_us.load() / 1e6, cp = t_copy_us.load() / 1e6, gb = n_bytes.load() / 1e9;
+                std::fprintf(stderr,
+                             "peer: %zu experts (%.2f GB) from the model file by %d readers in %.1f s: read %.1f s "
+                             "(%.2f GB/s per reader), copy to device %d %.1f s (%.2f GB/s per reader), pinned "
+                             "allocation %.2f s (summed over the readers)\n",
+                             from_file.size(), gb, nth, (now_ms() - t0) / 1000.0, rd, rd > 0 ? gb / rd : 0.0, dev, cp,
+                             cp > 0 ? gb / cp : 0.0, t_alloc_us.load() / 1e6);
+            }
             if (bad) {
                 err = "peer: the expert store's reads from the model file failed";
                 return false;
