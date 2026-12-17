@@ -101,7 +101,16 @@ two-line chat batch answered "4" and "Roma".
   more (18 calls without pruning, 53 s, 10.1K tokens; 50 calls with N = 3, 182 s). Worth it only for long sessions
   near the context's end or models whose images cost more tokens.
   The accessibility tree (AT-SPI, in the same helper, no portal session needed): `gui_windows` lists the open
-  windows (app, title, size, active; also those behind others or on other workspaces), `gui_find` an element by its
+  windows that expose accessibility (app, title, size, active; also those behind others or on other workspaces) and
+  says that an app missing from it may still be open - Thunderbird (a snap, Gecko: no tree while the desktop's
+  accessibility setting is off) was not listed while open, and Qwen4-35B took it for closed, then looked for it with
+  `run_command` (wmctrl, ps, starting it again, which did not bring it forward); GNOME's own window list
+  (`org.gnome.Shell.Introspect.GetWindows`) answers "not allowed".
+  `gui_focus(app)` brings an app forward the way GNOME does: Super, its name in the overview's search, Enter - the
+  open window comes to the front, an app not running is started (GNOME only; it asks like the other actions).
+  Checked 2026-12-17: Chrome active, `gui_focus("editor di testo")`, Text Editor active (the tree's state and the
+  screenshot). The prompt says to use it, once, instead of dock icons, the overview or `run_command`, and to stop and
+  ask when the app is still not in front. Further: `gui_find` an element by its
   name or text (id, role, states, text, actions; `window` and `role` narrow it), `gui_read` a window's buttons, fields,
   labels and text as an outline with ids, `gui_act` an element's action (`click`, `toggle`...) or a text field's
   contents - through the tree, so in a window behind others and with no focus or coordinates; it asks y / n / a like

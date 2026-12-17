@@ -1421,7 +1421,7 @@ convert units by hand; if a conversion is needed, compute it with a command.
 Answer in the user's language, briefly and to the point; no filler, no apologies, no restating the question.
 """
 PLAN_TOOLS_REFUSED = ("write_file", "edit_file", "edit_files", "apply_patch", "job_stop", "schedule", "schedule_stop",
-                      "gui_click", "gui_drag", "gui_type", "gui_key", "gui_scroll", "gui_act")
+                      "gui_click", "gui_drag", "gui_type", "gui_key", "gui_scroll", "gui_act", "gui_focus")
 # plan mode goes in the user's message, not the system prompt or the tool list: either one changed would make the
 # engine read the whole conversation again
 PLAN_NOTE = ("[Almond, plan mode: research only. Read files, list directories, search and read the web; run only "
@@ -2156,7 +2156,13 @@ GUI_TOOLS = [
     _tool("gui_wait", "Wait some seconds (a page or an app loading), then a new screenshot.",
           seconds={"type": "number", "description": "at most 10 (1)", "optional": True}),
     _tool("gui_windows", "The open windows from the accessibility tree: app, title, size, active - also the ones "
-          "behind others or on other workspaces. Use it to know whether a window is open before looking for it."),
+          "behind others or on other workspaces. Apps that do not expose accessibility (Thunderbird, Firefox as a "
+          "snap, some Electron apps) are NOT listed even when open: for those look at a screenshot or the dock."),
+    _tool("gui_focus", "Bring an app's window to the front the way GNOME does it: the overview's search for its name, "
+          "then Enter - the open window comes forward; an app that is not running is started. Use it instead of "
+          "clicking dock icons, the overview or run_command to find or raise a window.",
+          app={"type": "string", "description": "the app's name as the overview finds it, e.g. thunderbird, chrome, "
+                                                "files, text editor"}),
     _tool("gui_find", "Elements of the windows (or of one) whose name or text contains `query`: id, role, name, "
           "states, text, actions. No screen coordinates: act on one with gui_act.", query={"type": "string"},
           window={"type": "string", "description": "a window's title or app, part of it (all windows)",
@@ -2214,6 +2220,8 @@ def gui_what(name: str, args) -> str:
         return f"wait {a.get('seconds', 1)} s"
     if name == "gui_windows":
         return "list the windows"
+    if name == "gui_focus":
+        return f"bring {q(a.get('app', ''), 40)} to the front"
     if name == "gui_find":
         return f"find {q(a.get('query', ''), 40)}" + (f" in {q(a['window'], 40)}" if a.get("window") else "") + (
             f" ({a['role']})" if a.get("role") else "")
@@ -2345,17 +2353,19 @@ class Gui:
 AGENT_GUI_PROMPT = """
 
 You can also see the user's screen and use the mouse and keyboard with the gui_ tools. gui_windows lists the open \
-windows (also those behind others): call it first to know whether the window the task needs exists. In apps that \
+windows that expose accessibility (also those behind others); an app missing from it may still be open. To bring an \
+app to the front use gui_focus with its name, not dock icons, the overview or run_command. In apps that \
 expose their elements (GTK, GNOME, Qt), gui_read and gui_find give exact text and ids, and gui_act presses a button or \
 sets a field's text without focus or coordinates: prefer them there. Otherwise gui_screenshot; \
 x and y are pixels of the latest screenshot, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
 Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
 target window focused, click into it again before gui_type or gui_key. \
 Prefer the keyboard when it is surer (ctrl+l for a browser's address bar). Do only what the user asked; stop and ask \
-before sending messages, buying, deleting or entering passwords. If the window or element the task needs is not on \
-the screen, your next step is your answer: say what you see and ask. Do not open, launch or look for it (no taskbar \
-or dock icon, no super key or overview, no other workspace, no run_command) unless the user asked you to open it. \
-The same when a step did not do what you expected twice. Never type into a window you did not mean to."""
+before sending messages, buying, deleting or entering passwords. If the app the task names is not in front, gui_focus \
+it once; if it is still not there, or the window or element the task needs is not on the screen, your next step is \
+your answer: say what you see and ask. Do not look for it any other way (no dock icon, super key, overview, other \
+workspace or run_command). The same when a step did not do what you expected twice. Never type into a window you did \
+not mean to."""
 GUI = Gui()
 atexit.register(GUI.close)
 
@@ -2915,6 +2925,32 @@ class Agent:
         GUI.do(op="scroll", dy=int(dy), dx=int(dx or 0))
         return self._gui_after(f"scrolled {dy} at {x},{y}")
 
+    def t_gui_focus(self, app):
+        app = str(app).strip()
+        if not app:
+            raise ValueError("app: its name, e.g. thunderbird")
+        if "GNOME" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+            raise ValueError("gui_focus works on GNOME only; use a screenshot and the dock or taskbar")
+        if not self._gui_allow(f"bring {app!r} to the front (overview search, Enter; started if not running)",
+                               looks=False):
+            return "denied by the user"
+        GUI.ask(op="screenshot", max=64)        # the portal session up (no-op once it is)
+        for k in (0xffeb,):                     # super: the overview with its search field focused
+            GUI.do(op="keysym", keysym=k, state=1)
+            GUI.do(op="keysym", keysym=k, state=0)
+        time.sleep(0.7)
+        for ch in app:
+            k = gui_char_keysym(ch)
+            GUI.do(op="keysym", keysym=k, state=1)
+            GUI.do(op="keysym", keysym=k, state=0)
+            time.sleep(0.01)
+        time.sleep(0.9)                         # the search results
+        GUI.do(op="keysym", keysym=0xff0d, state=1)
+        GUI.do(op="keysym", keysym=0xff0d, state=0)
+        time.sleep(1.0)
+        return self._gui_after(f"searched {app!r} in the overview and pressed Enter; check the screenshot: the app's "
+                               "window should be in front")
+
     def t_gui_wait(self, seconds=1):
         time.sleep(max(0.0, min(float(seconds or 1), 10.0)))
         return self._gui_after(f"waited {seconds} s", acted=False)
@@ -2926,8 +2962,10 @@ class Agent:
     def t_gui_windows(self):
         self._gui_on()
         ws = GUI.tree("windows")["windows"]
-        return "\n".join(f"[{w['id']}] {w['app']}: {w['title']} ({w['size'][0]}x{w['size'][1]}"
-                         + (", active" if w["active"] else "") + ")" for w in ws) or "no windows in the tree"
+        return ("\n".join(f"[{w['id']}] {w['app']}: {w['title']} ({w['size'][0]}x{w['size'][1]}"
+                           + (", active" if w["active"] else "") + ")" for w in ws) or "no windows in the tree") + (
+            "\n[only apps that expose accessibility are listed: an app missing here may still be open (Thunderbird, "
+            "Firefox snap, Electron): look at a screenshot, or bring it forward with gui_focus]")
 
     def t_gui_find(self, query, window="", role=""):
         self._gui_on()
