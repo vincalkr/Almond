@@ -68,7 +68,13 @@ two-line chat batch answered "4" and "Roma".
   In the chat these calls have their own entry, `🖥 computer use · left click at 405,692` (`type "..."`, `press
   ctrl+l`, `list the windows`, `find "Salva" in "Dati"`...), not the tool's name and its JSON; the approval reads
   `computer use: ...` and its "a" allows every computer-use action for the session; `/status` and `/agent` say
-  computer use. Typing goes as keysyms (any Unicode character). With Qwen3.8-27B (`-p`, `--nothink`, `--auto-approve`, 2026-12-17)
+  computer use. A turn that acted on the desktop (a click, typing, a key, a scroll, a drag, a `gui_act`; not
+  screenshots, reads or waits) ends with a notification, whatever its length - the model often leaves another window
+  in front of the chat: "Almond: computer use done (N actions, time)" with the answer's start, on `ALMOND_NOTIFY`'s
+  channels or else the desktop's (`notify-send`); `ALMOND_GUI_NOTIFY=0` turns it off; the 120 s notice of a long
+  turn is not sent twice. The chat does not bring itself back to the front when it ends: that is the step computer
+  use gets wrong most on Wayland, and the window left in front is often what was asked for (the map, the image).
+  Typing goes as keysyms (any Unicode character). With Qwen3.8-27B (`-p`, `--nothink`, `--auto-approve`, 2026-12-17)
   "click into the empty Text Editor window and type a line" took four calls (screenshot, click, type, screenshot), the
   line typed right with no other window touched. The tools join the agent's tool list, so turning them on or off
   changes the system turn and the engine reads the conversation again once. The system prompt gets a short paragraph

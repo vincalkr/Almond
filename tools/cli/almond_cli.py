@@ -2489,6 +2489,7 @@ class Agent:
         self.py = None                          # python's interpreter, started at its first call
         self.gui = False                        # --gui-use: the gui_ tools (the desktop's screen, mouse, keyboard)
         self.gui_last, self.gui_repeat = None, 0  # the latest gui action and how many times in a row
+        self.gui_actions = 0                    # gui actions done (clicks, typing, keys, tree actions): the notice
 
     def on(self) -> set:
         """The optional tools in use: --tools / /tools, and view_image when the model reads images and the user did
@@ -2812,9 +2813,10 @@ class Agent:
         return f"{what}: the picture comes in the next message"
 
     # --gui-use: each action asks like a command ("a": every gui action, this session); its answer is a screenshot
-    def _gui_after(self, did: str) -> str:
+    def _gui_after(self, did: str, acted: bool = True) -> str:
         if not self.gui:
             raise ValueError("the gui tools are off (--gui-use)")
+        self.gui_actions += acted
         time.sleep(GUI_SETTLE)
         before = GUI.thumb
         url, size = GUI.shot()
@@ -2915,7 +2917,7 @@ class Agent:
 
     def t_gui_wait(self, seconds=1):
         time.sleep(max(0.0, min(float(seconds or 1), 10.0)))
-        return self._gui_after(f"waited {seconds} s")
+        return self._gui_after(f"waited {seconds} s", acted=False)
 
     def _gui_on(self):
         if not self.gui:
@@ -2959,6 +2961,7 @@ class Agent:
         if not self._gui_allow(what, looks=False):
             return "denied by the user"
         r = GUI.tree("act", id=int(id), action=str(action or ""), **({} if text is None else {"text": str(text)}))
+        self.gui_actions += 1
         time.sleep(GUI_SETTLE)
         return f"done ({r['did']}); gui_read or gui_screenshot to see the result"
 
@@ -3436,6 +3439,7 @@ class Chat:
     # ---- one turn
     def ask(self, text: str, out=None, images: list | None = None) -> bool:
         t0, n = time.time(), len(self.messages)
+        gui0 = self.agent.gui_actions if self.agent else 0
         try:
             ok = self._ask(text, out, images)
             if getattr(self, "voice", False) and ok and not self.stopped:
@@ -3443,7 +3447,16 @@ class Chat:
             return ok
         finally:
             took = time.time() - t0
-            if self.agent and took >= almond_notify.after_s() and almond_notify.channels():
+            gui_did = (self.agent.gui_actions - gui0) if self.agent and getattr(self.agent, "gui", False) else 0
+            if gui_did and os.environ.get("ALMOND_GUI_NOTIFY", "1") not in ("0", ""):
+                # computer use: the turn ended while the user may be looking at another window (the one the model
+                # left in front), so it says so on any length of turn - ALMOND_NOTIFY's channels, else the desktop
+                answer = next((text_of(m.get("content")) for m in reversed(self.messages[n:])
+                               if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")
+                almond_notify.send(f"Almond: computer use done ({gui_did} action{'s' if gui_did > 1 else ''}, "
+                                   f"{fmt_secs(took)})", answer.strip()[:600] or "(no answer)",
+                                   chosen=almond_notify.channels() or ["desktop"])
+            elif self.agent and took >= almond_notify.after_s() and almond_notify.channels():
                 answer = next((text_of(m.get("content")) for m in reversed(self.messages[n:])
                                if m.get("role") == "assistant" and text_of(m.get("content")).strip()), "")
                 almond_notify.send(f"Almond: {self.model['id'] if self.model else 'the agent'} answered "

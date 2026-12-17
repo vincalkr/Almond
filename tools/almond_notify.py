@@ -5,7 +5,8 @@ first allowed user) and/or on the desktop (notify-send).  Off unless ALMOND_NOTI
     ALMOND_NOTIFY_AFTER=120          the chat: an agent's turn that took at least this many seconds (default 120)
 
 What sends one: the chat's background job that ends, an agent turn that took ALMOND_NOTIFY_AFTER seconds or more
-(its answer's first line), a server batch that ends (serve/batches.py).  Standard library only; a channel that fails
+(its answer's first line), a server batch that ends (serve/batches.py), and with --gui-use a turn that acted on the
+desktop (on ALMOND_NOTIFY's channels, else the desktop's; ALMOND_GUI_NOTIFY=0 turns it off).  Standard library only; a channel that fails
 writes one line to stderr and the work goes on.
 """
 from __future__ import annotations
@@ -52,9 +53,10 @@ def _desktop(title: str, text: str):
                    capture_output=True)
 
 
-def send(title: str, text: str = "", wait: bool = False) -> list[str]:
-    """Send on every channel ALMOND_NOTIFY names (in the background unless wait); -> the channels tried."""
-    chosen = channels()
+def send(title: str, text: str = "", wait: bool = False, chosen: list[str] | None = None) -> list[str]:
+    """Send on every channel ALMOND_NOTIFY names, or on `chosen` (in the background unless wait); -> the channels
+    tried."""
+    chosen = channels() if chosen is None else [c for c in chosen if c in CHANNELS]
 
     def go():
         for c in chosen:
