@@ -549,3 +549,23 @@ Drafting only inside ``` blocks and tool calls (as `src/qwen35`'s `--spec auto`)
 went back to 69.2, but the code request fell to 71.3-73.0 tok/s, because the model writes several thousand characters
 of thinking before the block and DSpark speeds that up too.
 
+
+## Step 14, the weights decoded once a block in LDS (2026-12-17, tried and not kept)
+
+From Caldera's RDNA3 prefill GEMM (github.com/yassinsolim/caldera, `src/prefill/fp8_gemm.cu`): there the whole block
+decodes a 256-row weight tile into LDS once, and the waves read their fragments from it. Its other gain, FP8
+activations, costs quality and was not tried. Here `wmma_tile` has each wave decode its own 16 rows in registers
+(the half-waves sharing the work). The variant decoded the 64-row tile once a block into LDS (F16 values and scales),
+the products, the hi + lo activations and the order of the sums left as they were; for the experts with entry tiles
+of 32 (as now) or 64.
+
+Logits of a 1,024-token text (chunks of 1,024, q8_0 KV, `--pf-wq8`, 511 positions) identical bit for bit in the three
+builds (PPL 4.4704). Prompt speed, `--bench-prefill N --chunk 1024`, card 0, two runs alternated:
+
+| prompt | as now | LDS, tiles of 32 | LDS, tiles of 64 |
+|---|---:|---:|---:|
+| 4K | 1,615.7 / 1,617.4 tok/s | 1,594.1 / 1,596.4 | 1,307.6 / 1,307.8 |
+| 32K | 1,309.3 / 1,309.8 | 1,296.6 / 1,296.9 | 1,100.9 |
+
+1-1.3% slower with tiles of 32, 16-19% with tiles of 64 (as the 64-entry tiles of step 8): the LDS write and its two
+barriers each K step cost more than the decoding they save. The code was removed.
