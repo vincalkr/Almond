@@ -99,3 +99,26 @@ files at 12.0-13.4, GLM's NextN 13.01 (1.75 before), the DeepSeek shards 13.31-1
 Qwen4-35B's first shard 7.75 (min 5.11), `qwen38-q4-pack/dense.bin` 8.01, Hy4's shards 4 and 6 at 10.25 / 11.36 with
 single regions at 3.03 and 7.45. Left slow: `models/whisper/ggml-large-v3-turbo.bin` (11 days, 1.75 GB/s), which no
 engine reads at start.
+
+## Slow again ten days after a rewrite (2026-12-17)
+
+`check` over every model file (O_DIRECT, 6 regions of 1 GB, 8 threads, no server reading them), medians by the
+files' age:
+
+| written | median GB/s |
+| --- | --- |
+| 1-3 days ago (DeepSeek 1214 IQ2_XXS and IQ2_XS shards, Qwen4-35B Q8_0) | 11.90-13.59, regions 9.04-13.69 |
+| 7 days ago (Qwen3.8-Flash-Next, Qwen3.8-27B, Hy4, GLM's NextN) | 5.57-12.48, regions down to 4.07 |
+| 10-18 days ago | GLM GGUF 2.50 (min 1.20), Qwen4 MTP 1.70, whisper 0.91; Hy4 shards 4 and 6 (17 days) 6.73 / 7.04 with regions at 1.97 / 1.78 |
+
+The GLM GGUF, rewritten in place on 2026-12-07 and read at 12.92 GB/s on 2026-12-10, reads at 2.50 ten days after
+the rewrite. So a rewrite holds about a week, not longer: the slowdown follows the data's age on this drive (Lexar
+NM1090 PRO 2 TB, firmware Y0221A00, 82% full), whatever the download or the temperature (the DeepSeek shards read at
+12-13 GB/s the same day with the controller sensor at 72 C; the drive's own warning threshold is 82.85 C on the
+composite sensor, which read 48-53 C). Rewriting every week is not a fix; next steps are a newer firmware or a
+warranty claim with these numbers.
+
+The same day a DeepSeek start took 287 s to seed the VRAM cache (233 s of it the 22 GiB of the peer card, read from
+the model file, against 7-12 s on 2026-12-15) while the same shards read at 12-13 GB/s: that one was not the disk.
+Its readers spun at 100% CPU in user code (the HIP copy's wait), with 6 GB of RAM free; the peer seed now logs its
+read, copy and pinned-allocation times to tell next time.
