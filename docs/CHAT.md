@@ -129,7 +129,10 @@ two-line chat batch answered "4" and "Roma".
   restore token: no dialog) once the scale reads the same twice half a second apart. Fresh sessions at 166%
   (1536x864 logical) and 125% hit the centre, the right edge, the top-right corner and the dock exactly; in one
   session switched 125% -> 166% -> 100% every step after a change was on the spot (06 at 166%, 08-15 at 100%), the
-  step during each change was not (GNOME still applying it; the settle wait came after that run and is not measured).
+  step during each change was not (GNOME still applying it). With the settle wait, a second session switched
+  100% -> 133% -> 166% -> 100% -> 200% -> 125% within 40 s: on the spot at 133%, 166%, 200% and in all six steps at 125%
+  once the changes ended; the steps off the spot were those while the user moved the mouse in Settings, which moves
+  the same pointer between the move and the screenshot, so they say nothing either way.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /
