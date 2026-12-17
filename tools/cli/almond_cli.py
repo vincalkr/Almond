@@ -2177,6 +2177,7 @@ GUI_MAX = int(os.environ.get("ALMOND_GUI_MAX", "1280"))  # the screenshot's long
 # screenshots kept in the conversation (0: all, the default: pruning measured slower and no better, docs/CHAT.md)
 GUI_KEEP = int(os.environ.get("ALMOND_GUI_KEEP", "0"))
 GUI_PRUNE_EVERY = int(os.environ.get("ALMOND_GUI_PRUNE_EVERY", "5"))  # how many more before the older go
+GUI_REPEAT = 3                                         # the same gui action this many times in a row is refused
 GUI_SETTLE = 0.6                                       # seconds after an action before its screenshot
 GUI_KEYSYMS = {"ctrl": 0xffe3, "control": 0xffe3, "shift": 0xffe1, "alt": 0xffe9, "super": 0xffeb, "meta": 0xffeb,
                "win": 0xffeb, "cmd": 0xffeb, "altgr": 0xfe03, "return": 0xff0d, "enter": 0xff0d, "escape": 0xff1b,
@@ -2185,6 +2186,43 @@ GUI_KEYSYMS = {"ctrl": 0xffe3, "control": 0xffe3, "shift": 0xffe1, "alt": 0xffe9
                "page_down": 0xff56, "pagedown": 0xff56, "next": 0xff56, "left": 0xff51, "up": 0xff52, "right": 0xff53,
                "down": 0xff54, "space": 0x20, "menu": 0xff67, "print": 0xff61, "caps_lock": 0xffe5}
 GUI_KEYSYMS.update({f"f{i}": 0xffbe + i - 1 for i in range(1, 13)})
+
+
+def gui_what(name: str, args) -> str:
+    """A computer-use call in a few words (the tool line, the status bar)."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            args = {}
+    a = args if isinstance(args, dict) else {}
+    q = lambda v, n=60: json.dumps(str(v)[:n] + ("…" if len(str(v)) > n else ""), ensure_ascii=False)  # noqa: E731
+    if name == "gui_screenshot":
+        return "screenshot"
+    if name == "gui_click":
+        c = int(a.get("count") or 1)
+        return f"{'double ' if c == 2 else ''}{a.get('button') or 'left'} click at {a.get('x')},{a.get('y')}"
+    if name == "gui_drag":
+        return f"drag {a.get('x1')},{a.get('y1')} -> {a.get('x2')},{a.get('y2')}"
+    if name == "gui_type":
+        return f"type {q(a.get('text', ''))}"
+    if name == "gui_key":
+        return f"press {a.get('keys')}"
+    if name == "gui_scroll":
+        return f"scroll {a.get('dy')} at {a.get('x')},{a.get('y')}"
+    if name == "gui_wait":
+        return f"wait {a.get('seconds', 1)} s"
+    if name == "gui_windows":
+        return "list the windows"
+    if name == "gui_find":
+        return f"find {q(a.get('query', ''), 40)}" + (f" in {q(a['window'], 40)}" if a.get("window") else "") + (
+            f" ({a['role']})" if a.get("role") else "")
+    if name == "gui_read":
+        return f"read the window {q(a.get('window', ''), 50)}"
+    if name == "gui_act":
+        return f"element {a.get('id')}: " + (f"set text {q(a['text'])}" if a.get("text") is not None
+                                             else (a.get("action") or "its default action"))
+    return name
 
 
 def gui_keysym(name: str) -> int:
@@ -2214,6 +2252,7 @@ class Gui:
         self.proc = None
         self.scale = None                   # (screen w / image w, screen h / image h) of the last screenshot
         self.started = False                # the portal session (screen and input) is up
+        self.thumb = None                   # the latest screenshot, 64x36 grey, to tell whether an action changed it
 
     def ask(self, **q) -> dict:
         if self.proc is None or self.proc.poll() is not None or not self.started:
@@ -2267,9 +2306,25 @@ class Gui:
             raise ValueError("take a gui_screenshot first: x and y are its pixels")
         return float(x) * self.scale[0], float(y) * self.scale[1]
 
+    @staticmethod
+    def _thumb(png: str):
+        try:
+            from PIL import Image
+            import io
+            return list(Image.open(io.BytesIO(base64.b64decode(png))).convert("L").resize((64, 36)).getdata())
+        except Exception:           # no Pillow, a bad image: no comparison
+            return None
+
+    def same(self, before) -> bool:
+        """The latest screenshot is the one before, give or take the clock and a blinking cursor."""
+        if before is None or self.thumb is None:
+            return False
+        return sum(abs(a - b) for a, b in zip(before, self.thumb)) / len(before) < 1.0
+
     def shot(self) -> tuple:
         """-> (data URL, its size as text) of the screen now."""
         r = self.do(op="screenshot", max=GUI_MAX)
+        self.thumb = self._thumb(r["png"])
         sw, sh = r["screen"]
         self.scale = (sw / r["width"], sh / r["height"])
         return "data:image/png;base64," + r["png"], f"{r['width']}x{r['height']}"
@@ -2433,6 +2488,7 @@ class Agent:
         self.chat = None                        # the conversation (Chat sets it), for subagent
         self.py = None                          # python's interpreter, started at its first call
         self.gui = False                        # --gui-use: the gui_ tools (the desktop's screen, mouse, keyboard)
+        self.gui_last, self.gui_repeat = None, 0  # the latest gui action and how many times in a row
 
     def on(self) -> set:
         """The optional tools in use: --tools / /tools, and view_image when the model reads images and the user did
@@ -2476,7 +2532,8 @@ class Agent:
             # outside the working directory, "always" allows that one path only (never the whole tool: it would
             # open the whole disk); inside, it is for the tool
             opts = ("[y/n/a] (a: only this path, this session; /cd DIR moves the working directory)"
-                    if outside else "[y/n/a] (a: always, for this tool, this session)")
+                    if outside else "[y/n/a] (a: every computer-use action, this session)" if name == "gui"
+                    else "[y/n/a] (a: always, for this tool, this session)")
             try:
                 a = input(f"{BOLD}{what}{RESET} - allow? {opts} " if TTY else f"{what} - allow? {opts} ").strip().lower()
             except EOFError:
@@ -2543,7 +2600,10 @@ class Agent:
         if name == "run_command":
             line = f"{DIM}· {cmd_what(str(args.get('command') or ''))}{RESET}" + (
                 "" if line == "" else f" {line}")
-        say(f"\n  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
+        if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
+            say(f"\n  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
+        else:
+            say(f"\n  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
         if fn is None:
             return f"error: no tool {name}"
         if self.plan and name in PLAN_TOOLS_REFUSED:
@@ -2756,18 +2816,32 @@ class Agent:
         if not self.gui:
             raise ValueError("the gui tools are off (--gui-use)")
         time.sleep(GUI_SETTLE)
+        before = GUI.thumb
         url, size = GUI.shot()
+        self.gui_repeat = self.gui_repeat + 1 if before is not None and GUI.same(before) else 0
         self.images.append(("screen", url))
-        return f"{did}; the screenshot ({size}) comes in the next message"
+        return f"{did}; the screenshot ({size}) comes in the next message" + (
+            "; the screen did not change" if self.gui_repeat else "")
 
     def _gui_allow(self, what: str, looks: bool = True) -> bool:
         if not self.gui:
             raise ValueError("the gui tools are off (--gui-use)")
         if looks and GUI.scale is None:         # checked before asking: no approval for a click that cannot run
             raise ValueError("take a gui_screenshot first: never act on the screen before seeing it")
+        # the same action again and again with nothing changing: a model clicked an empty spot of the dock 10 times
+        # in a row, each screenshot unchanged (2026-12-17), the prompt's "stop after two tries" ignored - so the third
+        # in a row that left the screen as it was is refused here, before asking (Tab or Page_Down three times change
+        # the screen and go on; screenshots, reads and waits between them do not break the run)
+        if what != self.gui_last:
+            self.gui_repeat = 0
+        self.gui_last = what
+        if self.gui_repeat + 1 >= GUI_REPEAT:
+            raise ValueError(f"refused: {what} already left the screen unchanged {self.gui_repeat} times in a row. "
+                             "Do not repeat it: look again (gui_windows, gui_find, a "
+                             "screenshot) and try another way, or stop and tell the user what you see")
         yes, self.yes = self.yes, False         # --auto-approve does not cover the desktop: each action asks
         try:                                    # ("a" still allows every gui action, this session)
-            return self.allow("gui", "gui: " + what)
+            return self.allow("gui", "computer use: " + what)
         finally:
             self.yes = yes
 
@@ -3498,7 +3572,9 @@ class Chat:
             results = []
             try:
                 for c in calls:                 # the bar says what runs, not the answer that asked for it
-                    self.bar.draw(f"{self.model['id']}  tool {c['name']}: running (or waiting for your y / n / a)")
+                    self.bar.draw(f"{self.model['id']}  " + (
+                        "computer use: " + gui_what(c["name"], c.get("arguments")) if c["name"] in GUI_NAMES
+                        else f"tool {c['name']}") + ": running (or waiting for your y / n / a)")
                     results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
             except KeyboardInterrupt:
                 say(f"{RESET}\n{DIM}[stopped]{RESET}")
@@ -4090,7 +4166,7 @@ class Chat:
                 f"context    {self.ctx_used} of {self.model.get('max_context') or '?'} tokens, {len(self.messages)} messages\n"
                 f"sampling   {self.sampling_text()}\n"
                 f"agent      {('on in ' + str(self.agent.root)) if self.agent else 'off'}{', plan mode' if self.plan else ''}"
-                f"{', gui use' if self.agent and self.agent.gui else ''}\n"
+                f"{', computer use' if self.agent and self.agent.gui else ''}\n"
                 f"goal       {self.goal or '-'}\n"
                 f"saved as   {self.name or '-'}")
         elif cmd == "cd":
@@ -4350,7 +4426,7 @@ class Chat:
                 + (f": tools read_file, write_file, edit_file, list_dir, run_command (also in the background: /jobs), job_output, job_stop, schedule, schedule_stop"
                    + (", web_search, web_fetch" if self.agent.web else "")
                    + "".join(", " + x for x in AX.EXTRA_NAMES if x in self.agent.on())
-                   + (", gui_ (screen, mouse, keyboard)" if self.agent.gui else "")
+                   + (", computer use (gui_: screen, mouse, keyboard, accessibility tree)" if self.agent.gui else "")
                    + f" in {os.getcwd()}" if self.agent else "")
                 + RESET)
         elif cmd == "gui":

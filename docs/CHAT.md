@@ -65,7 +65,10 @@ two-line chat batch answered "4" and "Roma".
   longest side at 1280 pixels (`ALMOND_GUI_MAX`) and the model's x, y are its pixels. Checked on GNOME 51 (2560x1440
   at 125%): the first start with the dialog 24 s, later starts 0.2 s, a screenshot 0.1 s; the pointer lands on the
   pixel asked for once the coordinates are the stream's buffer pixels (the portal's logical size put it at 0.8x).
-  Typing goes as keysyms (any Unicode character). With Qwen3.8-27B (`-p`, `--nothink`, `--auto-approve`, 2026-12-17)
+  In the chat these calls have their own entry, `🖥 computer use · left click at 405,692` (`type "..."`, `press
+  ctrl+l`, `list the windows`, `find "Salva" in "Dati"`...), not the tool's name and its JSON; the approval reads
+  `computer use: ...` and its "a" allows every computer-use action for the session; `/status` and `/agent` say
+  computer use. Typing goes as keysyms (any Unicode character). With Qwen3.8-27B (`-p`, `--nothink`, `--auto-approve`, 2026-12-17)
   "click into the empty Text Editor window and type a line" took four calls (screenshot, click, type, screenshot), the
   line typed right with no other window touched. The tools join the agent's tool list, so turning them on or off
   changes the system turn and the engine reads the conversation again once. The system prompt gets a short paragraph
@@ -133,6 +136,12 @@ two-line chat batch answered "4" and "Roma".
   100% -> 133% -> 166% -> 100% -> 200% -> 125% within 40 s: on the spot at 133%, 166%, 200% and in all six steps at 125%
   once the changes ended; the steps off the spot were those while the user moved the mouse in Settings, which moves
   the same pointer between the move and the screenshot, so they say nothing either way.
+  A model stuck on one action: at 125% the dock's icons had moved and Qwen3.8-27B clicked an empty spot of it more
+  than ten times in a row, each screenshot unchanged, the prompt's rule ignored. So a third identical action in a row
+  that leaves the screen as it was (a 64x36 grey thumbnail of the screenshots before and after, mean difference under
+  1 level) is refused before asking, with "look again and try another way, or stop and tell the user"; the same key
+  three times when the screen changes (Tab, Page_Down) goes on. The next Maps run found the address with two dock
+  clicks (the first on the wrong icon).
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /
