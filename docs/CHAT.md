@@ -117,6 +117,19 @@ two-line chat batch answered "4" and "Roma".
   answers, 0 tokens reused, and the same picture again still reuses 312. GLM, Qwen3.8-27B, Inkling, Hy4 and DeepSeek
   keep the key as a string and did not have it. In computer use every screenshot has the same size, so before the
   fix the model was often looking at an earlier screen - the Thunderbird run's clicks that changed nothing.
+  Every vision model checked after the rebuild (both `build-hip-fused` and `build-qwen4`), three different 1280x720
+  pictures then the first again, "list the first row's button labels", thinking off:
+  | Model (engine) | three different pictures | the first again |
+  |---|---|---|
+  | Qwen4-35B (`src/qwen`, fixed) | each its own labels, 0 tokens reused | 312 of 317 reused |
+  | Qwen3.8-Flash-Next (`src/qwen`, fixed) | each its own, 0 reused | 299 of 306 reused |
+  | Qwen3.8-27B (`src/qwen35`) | each its own, 0 reused | 0 reused |
+  | GLM-5.3-Flash (`src/glm`) | each its own, 0 reused | 1037 of 1038 reused |
+  | Hy4-flash (`src/hy4`) | each its own, 17-18 reused (the text before the picture) | 18 reused |
+  | DeepSeek-V4.1-Flash-1214 (`src/ds41`) | each its own, 0-2 reused | 0 reused |
+  Inkling 2 Mini was not checked: its encoder (`local/fetch.sh inkling-vision`) is not downloaded here.
+  Qwen3.8-Flash-Next's clicks on the 32 buttons: 24/32 asked for 0-1000; asked for pixels it still answered on the
+  0-1000 scale (23/32 read so, 0/32 as pixels), and 8 times wrote x as [x, y] (the CLI takes that).
   The accessibility tree (AT-SPI, in the same helper, no portal session needed): `gui_windows` lists the open
   windows that expose accessibility (app, title, size, active; also those behind others or on other workspaces) and
   says that an app missing from it may still be open - Thunderbird (a snap, Gecko: no tree while the desktop's
