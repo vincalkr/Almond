@@ -211,6 +211,11 @@ two-line chat batch answered "4" and "Roma".
   conversation of its own with the same tools, only its final answer comes back) - `tools/cli/agent_extra.py`.
   Checked with Qwen3.8-27B (`--tools all --agents-md`, 2026-11-29): `view_image` named the colour of a test picture,
   and `subagent` found the file and value asked with `list_dir`, `grep` and `read_file`.
+- `--gui-use` (or `/gui on`; it turns the agent on): the model sees the screen and drives the mouse and keyboard -
+  `gui_screenshot`, `gui_click`, `gui_drag`, `gui_type`, `gui_key`, `gui_scroll`, `gui_wait` - through the desktop
+  portals (`tools/cli/gui_portal.py`; the desktop asks once which monitor). Each action asks y / n / a and answers
+  with a new screenshot; a model that reads images. Checked with Qwen3.8-27B on GNOME 51 Wayland (2026-12-17): it
+  clicked into a Text Editor window and typed a line. Details in docs/CHAT.md.
 - `--agents-md`: AGENTS.md (else CLAUDE.md, AGENT.md, GEMINI.md) of each folder from the repository's root down to
   the working directory goes in the agent's system prompt, read once per conversation, each file named on the screen
   when loaded; without it, a `read_file` of such a file is named on the screen too.

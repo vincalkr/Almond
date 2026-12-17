@@ -91,6 +91,10 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      (outline, definitions, references), apply_patch (a unified diff, all of it or nothing),
                      read_document (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB), recall (this
                      conversation's messages that compaction replaced, searched by words or read by number)
+  /gui [on|off]      gui use (--gui-use): the agent sees the screen and drives the mouse and keyboard (gui_screenshot,
+                     gui_click, gui_drag, gui_type, gui_key, gui_scroll, gui_wait) through the desktop portals; it
+                     turns the agent on; each action asks y / n / a (a: every gui action, this session); needs a model
+                     that reads images
   /revert            put back the files the agent wrote or edited in the last turn (each turn's are kept, the last 20)
   --mcp-config FILE  the tools of the MCP servers in FILE (Claude Desktop's {"mcpServers": {...}}), named
                      server__tool; each call asks y / n / a like a command (--auto-approve does not ask)
@@ -863,6 +867,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("say", "[TEXT]", "the last answer (or TEXT) spoken aloud (Piper)"),
     ("audio", "[lang=it] FILE", "an audio file transcribed (whisper.cpp), the text sent with your next message"),
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
+    ("gui", "[on|off]", "gui use: the agent sees the screen and drives the mouse and keyboard"),
     ("long", "[on|off]", "long-task mode: up to 1000 agent steps per turn instead of 50"),
     ("auto-approve", "[on|off]", "as --auto-approve (alias /yes): writes, edits and commands without asking (paths outside and plan mode still ask)"),
     ("goal", "[CONDITION|clear]", "work until CONDITION holds"),
@@ -3974,7 +3979,8 @@ class Chat:
             say(f"{self.model['id']}, thinking {self.level_text()}\n"
                 f"context    {self.ctx_used} of {self.model.get('max_context') or '?'} tokens, {len(self.messages)} messages\n"
                 f"sampling   {self.sampling_text()}\n"
-                f"agent      {('on in ' + str(self.agent.root)) if self.agent else 'off'}{', plan mode' if self.plan else ''}\n"
+                f"agent      {('on in ' + str(self.agent.root)) if self.agent else 'off'}{', plan mode' if self.plan else ''}"
+                f"{', gui use' if self.agent and self.agent.gui else ''}\n"
                 f"goal       {self.goal or '-'}\n"
                 f"saved as   {self.name or '-'}")
         elif cmd == "cd":
@@ -4234,8 +4240,22 @@ class Chat:
                 + (f": tools read_file, write_file, edit_file, list_dir, run_command (also in the background: /jobs), job_output, job_stop, schedule, schedule_stop"
                    + (", web_search, web_fetch" if self.agent.web else "")
                    + "".join(", " + x for x in AX.EXTRA_NAMES if x in self.agent.on())
+                   + (", gui_ (screen, mouse, keyboard)" if self.agent.gui else "")
                    + f" in {os.getcwd()}" if self.agent else "")
                 + RESET)
+        elif cmd == "gui":
+            if arg in ("on", "off"):
+                self.gui = arg == "on"
+                if self.gui and not self.agent:
+                    self.agent = self.new_agent()
+                elif self.agent:
+                    self.agent.gui = self.gui
+                if not self.gui:
+                    GUI.close()                 # the screen cast ends: the desktop's sharing icon goes away
+            say(f"{DIM}gui use {'on: gui_screenshot, gui_click, gui_drag, gui_type, gui_key, gui_scroll, gui_wait' if self.gui else 'off'}"
+                + ("" if not self.gui or self.takes_images() else
+                   f" - {(self.model or {}).get('id', 'this model')} takes no images: use a vision model (/model)")
+                + f"{RESET}")
         elif cmd == "goal":
             if not arg:
                 say(f"{DIM}goal: {self.goal or 'none'}{RESET}")

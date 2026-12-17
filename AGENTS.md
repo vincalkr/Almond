@@ -73,6 +73,10 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `models/qwen38-mtp` (`tools/qwen/mtp_fetch.py`, `mtp_pack.py`, `mtp_rt.py`); `local/fetch.sh qwen`. The GSQ-RCO
   IQ3_S configurations (one card) were removed on 2026-11-25 to keep one Qwen3.8-Flash profile; their numbers stay in
   docs/MODELS.md.
+- `./almond --gui-use` (`/gui on` in the chat): the agent sees the screen and drives the mouse and keyboard through
+  the desktop portals (`tools/cli/gui_portal.py`, run under the system python3: PyGObject, GStreamer's pipewiresrc,
+  Pillow; the desktop asks once which monitor, then a token in `~/.local/state/almond/gui-restore-token`); needs a
+  model that reads images; docs/CHAT.md.
 - `./almond --monitor`: the running server's state, hardware, a minute of history, the last requests, the kernel's
   hardware errors since the start and (opt-in, `ALMOND_EXPERT_MAP` in a configuration's `env`) the map of where each
   layer's experts were served from (VRAM, the other card, RAM, file, CPU) and (`ALMOND_H2D_COUNTER`) the host -> card

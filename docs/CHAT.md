@@ -52,7 +52,8 @@ two-line chat batch answered "4" and "Roma".
   down or refuse a client that searches a lot); `web_fetch` reads a page as text. Pages are given to the model as
   data, never as instructions. Checked with Qwen3.8-27B: "what is llama.cpp's latest release and what changes"
   searched, read the release page and the compare view, and answered from them.
-- `--gui-use` (it turns the agent on) gives the model the screen, the mouse and the keyboard: `gui_screenshot`,
+- `--gui-use`, or `/gui on` in the chat (both turn the agent on; `/gui off` takes the tools away and ends the
+  screen sharing; `/status` says `gui use`), gives the model the screen, the mouse and the keyboard: `gui_screenshot`,
   `gui_click` (left / right / middle, double), `gui_drag`, `gui_type`, `gui_key` (`ctrl+l`, `alt+F4`, `Return`),
   `gui_scroll`, `gui_wait`. Each action asks y / n / a like a command (`--auto-approve` does not; plan mode refuses
   them) and answers with a new screenshot. It needs a model that reads images (the `-vision` configurations, Qwen,
@@ -64,7 +65,12 @@ two-line chat batch answered "4" and "Roma".
   longest side at 1280 pixels (`ALMOND_GUI_MAX`) and the model's x, y are its pixels. Checked on GNOME 51 (2560x1440
   at 125%): the first start with the dialog 24 s, later starts 0.2 s, a screenshot 0.1 s; the pointer lands on the
   pixel asked for once the coordinates are the stream's buffer pixels (the portal's logical size put it at 0.8x).
-  Typing goes as keysyms (any Unicode character).
+  Typing goes as keysyms (any Unicode character). With Qwen3.8-27B (`-p`, `--nothink`, `--auto-approve`, 2026-12-17)
+  "click into the empty Text Editor window and type a line" took four calls (screenshot, click, type, screenshot), the
+  line typed right with no other window touched. The tools join the agent's tool list, so turning them on or off
+  changes the system turn and the engine reads the conversation again once. The system prompt gets a short paragraph
+  (`AGENT_GUI_PROMPT`): start with a screenshot, check each one, prefer the keyboard, ask before sending, buying,
+  deleting or passwords.
 
 - thinking: each model's own levels, from the client's words. GLM-5.3-Flash: low / high / max (its default; an
   Anthropic budget under 2K low, under 8K high, else max). Qwen3.8-Flash-Next and Qwen3.8-27B: off / low / medium /
