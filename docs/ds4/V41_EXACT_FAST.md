@@ -1068,6 +1068,15 @@ What the engine needed for them (all opt-in except the reader fixes, which chang
   (`local/rebuild-rank.sh`'s default); the configurations keep `local/rank-1214.bin` (a rank built for the IQ2_XS
   pack's sizes measured the same as or slower than the old one).
 
+**IQ1_S in the decode-once kernels** (2026-12-18, `Split<19>` in `src/kernels/cuda/iq_kernels.cu`, the grid table
+staged in LDS as IQ1_M's): ggml's IQ1_S dot split into the block's decode, once a row, and its dot with each column,
+the same operations in the same order. Logits of 255 tokens fed one at a time (the decode path) on the UD-IQ2_XXS
+pack, against `ALMOND_OLD_IQ_MMVQ=1` (the per-column dot): identical byte for byte, ppl 11.4680 both.
+`local/bench-v41/bench-expert-hotcold.sh` (6 experts, one token, card 0; the second of two rounds, the first paid the
+clock ramp): IQ1_S gate/up 59.9-60.0 -> 50.6-50.9 us cold (-15%), 55.3-55.6 -> 42.8-43.2 us hot (-22%); the other
+classes the same. IQ1_S gate/up is in 10 of the 40 layers: about 0.1 ms a token, under what a decode run can show.
+It is the path every build takes (the same bits).
+
 The configurations (`local/ds41-local*.json`) run the UD-IQ2_XXS with `ALMOND_MMQ_IQ1S=1 ALMOND_MMQ_Q3K=1`; checked
 through the server with text and an image (the pack carries `exp_probs_b_vl`). The other packs were deleted; their
 Lucebox runs stay in `local/eval-lucebox/`.
