@@ -1126,11 +1126,7 @@ static __global__ void mul_mat_vec_q8_0_rows(
     }
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
-        float s = acc[j];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            s += __shfl_xor(s, off, 32);
-        }
+        const float s = warp_reduce_sum<32>(acc[j]);
         if constexpr (wpr == 1) {
             if (live && lane == 0) {
                 dst[j*stride_col_dst + row] = s;

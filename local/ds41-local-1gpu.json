@@ -75,7 +75,11 @@
     "ALMOND_ASYNC_GRAPH": "1",
     "ALMOND_ASYNC_SUM": "1",
     "ALMOND_DEC_XDEV": "1",
-    "ALMOND_FILE_OVERLAP": "1"
+    "ALMOND_FILE_OVERLAP": "1",
+    "ALMOND_MMVQ_ROWS": "1",
+    "ALMOND_SHEXP_OVERLAP": "1",
+    "ALMOND_NORM_ROPE": "1",
+    "GGML_CUDA_ROPE_OFFS_FUSE": "1"
   },
   "cwd": ".",
   "tokenizer": "models/unsloth-1214-ud-iq2xxs/tokenizer",

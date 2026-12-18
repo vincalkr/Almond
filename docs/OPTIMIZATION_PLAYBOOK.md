@@ -1,8 +1,8 @@
 # Zero-Loss Inference Optimization Playbook (RX 7900 XTX / ROCm)
 
-The repeatable recipe used on 2026-12-18 to speed up DeepSeek-V4.1-Flash-1214 (`UD-IQ2_XXS`) by **+26-31% in decode**
-(`14.7-16.4 -> 18.1-21.1 tok/s`) with **zero quality loss**, and then applied across the other Almond engines
-(Inkling 2 Mini, Hy4-flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B, Qwen3.8-27B).
+The repeatable recipe used on 2026-12-18 to speed up DeepSeek-V4.1-Flash-1214 (`UD-IQ2_XXS`) by **+37-45% in decode**
+(`14.7-16.4 -> 21.5-22.5 tok/s`, across two zero-loss passes) with **zero quality loss**, and then applied across the
+other Almond engines (Inkling 2 Mini, Hy4-flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B, Qwen3.8-27B).
 
 Target hardware: 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each; card 1 behind chipset PCIe 4.0 x2 ~3.3 GB/s), AMD Ryzen 9
 9900X (12c/24t Zen 5), 122 GiB RAM (no swap), PCIe 5.0 NVMe, Ubuntu 26.10, ROCm 10.2, factory clocks and voltage.
@@ -150,11 +150,15 @@ Measuring every idea end-to-end saved us from four regressions that looked promi
 ## 4. Measured results across models (2026-12-18)
 
 - **DeepSeek-V4.1-Flash-1214 (`UD-IQ2_XXS`, `local/ds41-local.json`):**
-  - `short` decode: `14.7 / 15.7` -> **`20.8 / 18.1 tok/s`** (+28%)
-  - `18K` decode: `15.7 / 16.2` -> **`21.1 / 20.7 tok/s`** (+31%)
-  - `64K` decode: `15.3 / 16.4` -> **`19.4 / 20.5 tok/s`** (+26%); `64K` prefill `891-955` -> **`891-964 tok/s`**
-  - Card 0 VRAM after 64K: `11.49 / 14.88 GiB` (`1,310 / 1,714` experts) -> **`15.97-15.98 GiB` (`1,843-1,844` experts)**
-  - Parity: 64/64 greedy tokens identical on `huge17k.i32`, all GPU tests and 39/39 `serve/test_*.py` pass.
+  - Pass 1 (`opt80`: pool flush, async decode syncs, NVMe/CPU overlap, fast peer, DPP):
+    - `short` `14.7 / 15.7` -> `20.8 / 18.1 tok/s`; `18K` `15.7 / 16.2` -> `21.1 / 20.7 tok/s`; `64K` `15.3 / 16.4` -> `19.4 / 20.5 tok/s`
+    - Card 0 VRAM after 64K: `11.49 / 14.88 GiB` (`1,310 / 1,714` experts) -> **`15.97-15.98 GiB` (`1,843-1,844` experts)**
+  - Pass 2 (`opt2`: `ALMOND_SHEXP_OVERLAP=1` + `ALMOND_MMVQ_ROWS=1` with DPP + `ALMOND_NORM_ROPE=1` + `GGML_CUDA_ROPE_OFFS_FUSE=1`, 2 rounds alternated against `opt80` at factory clocks):
+    - `attn_router` GPU time: `29.16 -> 22.17 ms/token` (**-6.99 ms, -24.0%**, `0` greedy token diffs on `sposi.i32`)
+    - `short` decode: `19.1 / 20.6` (`19.85`) -> **`21.7 / 22.3` (`22.00 tok/s`, +10.8% vs `opt80`, +44.7% vs original)**
+    - `18K` decode: `20.5 / 18.4` (`19.45`) -> **`22.0 / 22.5` (`22.25 tok/s`, +14.4% vs `opt80`, +39.5% vs original)**
+    - `64K` decode: `20.2 / 19.5` (`19.85`) -> **`21.5 / 21.8` (`21.65 tok/s`, +9.1% vs `opt80`, +36.6% vs original)**
+  - Parity: 64/64 greedy tokens identical on `huge17k.i32` (pass 1), 65/65 identical on `sposi.i32` (pass 2), all GPU tests and 39/39 `serve/test_*.py` pass.
 - **Inkling 2 Mini (`UD-Q4_K_XL`, `build-inkling/almond-inkling-native`, RDNA3 DPP):**
   - 16K prefill (`--kv-q8 --pf-wq8 --ubatch 1024`): `1699.8 / 1698.8` -> **`1791.7 / 1793.6 tok/s`** (**+5.5%**)
   - Decode (depth 1K, 200 tokens): `91.48 / 91.87` -> **`92.88 / 93.20 tok/s`** (**+1.5%**)

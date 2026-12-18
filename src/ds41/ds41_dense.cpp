@@ -216,6 +216,7 @@ struct Ds41Dense::Impl {
 
     // ---- the pass
     int pos0 = 0, n = 0;
+    int shexp_pending_il = -1;            // ALMOND_SHEXP_OVERLAP=1: layer whose deferred shexp+hc_mixes has not run yet
     int64_t pass_cap[3] = { 0, 0, 0 };
     // ---- the layer-major prompt batch (begin_batch): S = the dense sub-batch size, batch = B, span_cap per sub-batch
     int64_t S = 1, batch = 0, col0 = 0;
@@ -649,7 +650,8 @@ static ggml_tensor * fake_quant(ggml_context * gc, ggml_tensor * x, Ds41Quant mo
 #endif
 }
 
-static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0) {
+static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
+                                bool omit_shexp = false) {
     using L_t = Ds41Dense::Impl::Layer;
     L_t & L = im.ly[(size_t) il];
     const Ds41Geometry & G = im.g;
@@ -891,8 +893,10 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
     ggml_tensor * h = ggml_dsv4_hc_post(gc, attn, x, a_post, a_comb);                       // [D, HC, n]
     ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr;
-    b.hc_mixes(h, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"),
-               &f_pre, &f_post, &f_comb);
+    if (!omit_shexp) {
+        b.hc_mixes(h, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"),
+                   &f_pre, &f_post, &f_comb);
+    }
     ggml_tensor * fn = b.rms_w(ggml_dsv4_hc_pre(gc, h, a_pre), im.BL(il, "ffn_norm.weight"));   // [D, n]
 
     // ---- router (model.py Gate): sqrt(softplus), top-k on score + bias, weights from the raw scores
@@ -973,7 +977,66 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // two products, two clamps and the swiglu (min(gate, lim), clamp(up, +-lim), silu(gate) * up: the same steps)
     static const bool shexp_fuse = std::getenv("ALMOND_SHEXP_FUSE") && std::getenv("ALMOND_SHEXP_FUSE")[0] == '1';
     ggml_tensor * se = nullptr;
-    if (shexp_fuse && lim > 0 && n == 1 && !im.cpu) {
+    if (!omit_shexp) {
+        if (shexp_fuse && lim > 0 && n == 1 && !im.cpu) {
+            ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+            ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
+            se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt, up, lim));
+        } else {
+            ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
+            ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+            if (lim > 0) {
+                up = ggml_clamp(gc, up, -lim, lim);
+                gt = ggml_clamp(gc, gt, NEG_INF, lim);
+            }
+            se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
+        }
+    }
+
+    // the results go to the persistent state: copied at the end, or (ALMOND_DENSE_ALIAS) computed in place there
+    auto out_to = [&](ggml_tensor * t, ggml_tensor * dst) { outs.push_back(alias_into(t, dst) ? t : ggml_cpy(gc, t, dst)); };
+    // the fused router first: expanding its weights visits the nodes in the order the fusion matches
+    if (fused_ids) ggml_build_forward_expand(gf, fused_wts);
+    if (wide_prompt()) outs.push_back(ggml_cpy(gc, h, b.cols3(im.hap, D, HC, n, col0)));   // hap = x_state: never in place
+    else out_to(h, b.cols3(im.hap, D, HC, n, col0));
+    if (!omit_shexp) {
+        outs.push_back(ggml_cpy(gc, f_post, b.cols2(im.post_f, HC, n, col0)));
+        out_to(f_comb, b.cols3(im.comb_f, HC, HC, n, col0));
+        out_to(se, b.cols2(im.shexp, D, n, col0));
+    }
+    out_to(fn, b.cols2(im.o_fn, D, n, col0));
+    outs.push_back(ggml_cpy(gc, ids, b.cols2(im.o_ids, im.NU, n, col0)));
+    out_to(wts, b.cols2(im.o_wts, im.NU, n, col0));
+    if (!omit_shexp)
+        outs.push_back(ggml_cpy(gc, f_pre, b.cols2(im.pre_state, HC, n, col0)));   // reads of pre_state happen above
+    for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
+    for (ggml_tensor * t : late) ggml_build_forward_expand(gf, t);
+    return gf;
+}
+
+// ALMOND_SHEXP_OVERLAP=1 (opt-in, decode n == 1 on GPU): the FFN HC mixes + shared expert split out of build_attn so
+// attn_router can read back router ids/weights/fn and start CPU/peer/NVMe experts while card 0 runs this graph async
+// on the dense stream.  Exact same ops and outputs as build_attn's tail.
+static ggml_cgraph * build_shexp(Ds41Dense::Impl & im, ggml_context * gc, int il) {
+    const Ds41Geometry & G = im.g;
+    B b { &im, gc, &G };
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 64, false);
+    const int64_t D = im.D, HC = im.HC;
+    std::vector<ggml_tensor *> outs;
+    auto out_to = [&](ggml_tensor * t, ggml_tensor * dst) { outs.push_back(alias_into(t, dst) ? t : ggml_cpy(gc, t, dst)); };
+
+    ggml_tensor * h = b.cols3(im.hap, D, HC, 1, 0);
+    ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr;
+    b.hc_mixes(h, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"),
+               &f_pre, &f_post, &f_comb);
+    outs.push_back(ggml_cpy(gc, f_post, b.cols2(im.post_f, HC, 1, 0)));
+    out_to(f_comb, b.cols3(im.comb_f, HC, HC, 1, 0));
+
+    ggml_tensor * fn = b.cols2(im.o_fn, D, 1, 0);
+    const float lim = (float) G.swiglu_limit;
+    static const bool shexp_fuse = std::getenv("ALMOND_SHEXP_FUSE") && std::getenv("ALMOND_SHEXP_FUSE")[0] == '1';
+    ggml_tensor * se = nullptr;
+    if (shexp_fuse && lim > 0 && !im.cpu) {
         ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
         ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
         se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt, up, lim));
@@ -986,22 +1049,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         }
         se = ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
     }
-
-    // the results go to the persistent state: copied at the end, or (ALMOND_DENSE_ALIAS) computed in place there
-    auto out_to = [&](ggml_tensor * t, ggml_tensor * dst) { outs.push_back(alias_into(t, dst) ? t : ggml_cpy(gc, t, dst)); };
-    // the fused router first: expanding its weights visits the nodes in the order the fusion matches
-    if (fused_ids) ggml_build_forward_expand(gf, fused_wts);
-    if (wide_prompt()) outs.push_back(ggml_cpy(gc, h, b.cols3(im.hap, D, HC, n, col0)));   // hap = x_state: never in place
-    else out_to(h, b.cols3(im.hap, D, HC, n, col0));
-    outs.push_back(ggml_cpy(gc, f_post, b.cols2(im.post_f, HC, n, col0)));
-    out_to(f_comb, b.cols3(im.comb_f, HC, HC, n, col0));
-    out_to(se, b.cols2(im.shexp, D, n, col0));
-    out_to(fn, b.cols2(im.o_fn, D, n, col0));
-    outs.push_back(ggml_cpy(gc, ids, b.cols2(im.o_ids, im.NU, n, col0)));
-    out_to(wts, b.cols2(im.o_wts, im.NU, n, col0));
-    outs.push_back(ggml_cpy(gc, f_pre, b.cols2(im.pre_state, HC, n, col0)));   // reads of pre_state happen above
+    out_to(se, b.cols2(im.shexp, D, 1, 0));
+    outs.push_back(ggml_cpy(gc, f_pre, b.cols2(im.pre_state, HC, 1, 0)));
     for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
-    for (ggml_tensor * t : late) ggml_build_forward_expand(gf, t);
     return gf;
 }
 
@@ -1319,6 +1369,7 @@ bool Ds41Dense::set_columns(int nc) {
     im.predict_out_n.clear();
     im.fpredict_out.clear();
     im.fpredict_ahead.clear();
+    im.shexp_pending_il = -1;
     for (Allo * al : { &im.allo_dec, &im.allo_pass }) {
         if (al->a) ggml_gallocr_free(al->a);
         al->a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
@@ -1704,6 +1755,7 @@ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
     if (n < 1 || n > im.NC || pos0 < 0 || pos0 + n > im.cfg.ctx_max) { im.err = "bad pass"; return false; }
     im.pos0 = pos0;
     im.n = n;
+    im.shexp_pending_il = -1;
     if (!im.upload_inputs(tids, n, pos0)) return false;
     span_pass_caps(im, pos0, n, im.pass_cap);
     // embeddings -> state
@@ -1732,7 +1784,7 @@ bool Ds41Dense::begin_batch(const int * tids, int B, int pos0) {
     Impl & im = *p_;
     if (B < 1 || B > im.cfg.prompt_batch || B > im.NC || pos0 < 0 || pos0 + B > im.cfg.ctx_max) { im.err = "bad batch"; return false; }
     if (!im.upload_inputs(tids, B, pos0)) return false;
-    im.pos0 = pos0; im.batch_pos0 = pos0; im.batch = B; im.n = B; im.col0 = 0;
+    im.pos0 = pos0; im.batch_pos0 = pos0; im.batch = B; im.n = B; im.col0 = 0; im.shexp_pending_il = -1;
     // per-sub-batch pass_cap (the compressed rows each sub-batch ranks over) - depends only on (pos0, len)
     const int64_t nb = (B + im.S - 1) / im.S;
     im.span_cap.assign((size_t) nb, { 0, 0, 0 });
@@ -1900,11 +1952,13 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     ggml_cgraph * gf = nullptr;
     ggml_context * gc = nullptr;
     const bool cached = n == 1 && !im.img_in(0, 1);   // an image row is never a cached decode graph
+    static const bool shexp_overlap = env_on("ALMOND_SHEXP_OVERLAP", false);
+    const bool omit_shexp = cached && !im.cpu && shexp_overlap;
     if (cached) {
         const Impl::GKey key { il, 1, cap, 1 };
         auto it = im.graphs.find(key);
         if (it == im.graphs.end()) {
-            it = im.graphs.emplace(key, build_attn(im, im.gctx, il, 1)).first;
+            it = im.graphs.emplace(key, build_attn(im, im.gctx, il, 1, 0, omit_shexp)).first;
             // DS41_PRINT_GRAPH=L (diagnostic): the decode attention graph of layer L, one node per line
             static const int pg_layer = std::getenv("DS41_PRINT_GRAPH") ? std::atoi(std::getenv("DS41_PRINT_GRAPH")) : -1;
             if (pg_layer == il) {
@@ -1955,7 +2009,18 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     std::memcpy(wts, im.wts_buf(), (size_t) (im.NU * n) * 4);
     *fn_host = im.fn_buf();
     if (fn_dev) *fn_dev = im.o_fn;
+    im.shexp_pending_il = omit_shexp ? il : -1;
     return true;
+}
+
+bool Ds41Dense::shexp_async(int il) {
+    Impl & im = *p_;
+    if (im.shexp_pending_il != il) return true;
+    im.shexp_pending_il = -1;
+    const Impl::GKey key { il, 7, 0, 1 };
+    auto it = im.graphs.find(key);
+    if (it == im.graphs.end()) it = im.graphs.emplace(key, build_shexp(im, im.gctx, il)).first;
+    return im.compute(it->second, true, true);
 }
 
 bool Ds41Dense::predict(int il, int * top_ids, int n_top) {
@@ -1997,6 +2062,7 @@ bool Ds41Dense::predict_multi(int il, int * top_ids) {
 
 bool Ds41Dense::finish(int il, const float * routed_sum) {
     Impl & im = *p_;
+    if (im.shexp_pending_il >= 0 && !shexp_async(im.shexp_pending_il)) return false;
     (void) il;
     const int64_t n = im.n;
     if (routed_sum) ggml_backend_tensor_set(im.routed, routed_sum, 0, (size_t) (im.D * n) * 4);
@@ -2021,6 +2087,7 @@ bool Ds41Dense::finish(int il, const float * routed_sum) {
 
 bool Ds41Dense::finish_predict(int il, const float * routed_sum, int next_il, int * top_ids, int n_top) {
     Impl & im = *p_;
+    if (im.shexp_pending_il >= 0 && !shexp_async(im.shexp_pending_il)) return false;
     (void) il;
     if (im.n != 1 || n_top < 1 || n_top > 16 || next_il < 0 || next_il >= (int) im.ly.size()) return false;
     if (routed_sum) ggml_backend_tensor_set(im.routed, routed_sum, 0, (size_t) im.D * 4);
@@ -2042,6 +2109,7 @@ bool Ds41Dense::finish_predict(int il, const float * routed_sum, int next_il, in
 bool Ds41Dense::finish_predict_ahead(int il, const float * routed_sum, int next_il, int * top_ids, int n_top, int ahead,
                                      int * ahead_ids) {
     Impl & im = *p_;
+    if (im.shexp_pending_il >= 0 && !shexp_async(im.shexp_pending_il)) return false;
     (void) il;
     if (ahead <= 0 || !ahead_ids) return finish_predict(il, routed_sum, next_il, top_ids, n_top);
     if (im.n != 1 || n_top < 1 || n_top > 16 || next_il < 0 || next_il >= (int) im.ly.size()) return false;
@@ -2118,6 +2186,7 @@ bool Ds41Dense::snapshot(int pos) {
 
 bool Ds41Dense::restore() {
     Impl & im = *p_;
+    im.shexp_pending_il = -1;
     if (im.snap_pos < 0) return false;
     for (auto & L : im.ly) {
         ggml_backend_tensor_copy(L.raw_snap, L.raw);

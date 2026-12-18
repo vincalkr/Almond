@@ -72,6 +72,8 @@ public:
     // ---- one pass (decode: n = 1; a prompt chunk: n <= max_pass)
     virtual bool begin(const int * tids, int n, int pos0) = 0;
     virtual bool attn_router(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev = nullptr) = 0;
+    /// Optional async launch of the shared expert + FFN HC mixes after attn_router (ALMOND_SHEXP_OVERLAP=1).
+    virtual bool shexp_async(int il) { (void) il; return true; }
     virtual bool finish(int il, const float * routed_sum) = 0;
     virtual bool logits(int row0, int nrows, float * out) = 0;
 

@@ -103,6 +103,9 @@ public:
     /// ids / wts: n * n_used (token-major); *fn_host: n * n_embd floats (the routed experts' input, valid until the
     /// next call).  `fn_dev` (optional): the same activations on the backend.
     bool attn_router(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev = nullptr) override;
+    /// ALMOND_SHEXP_OVERLAP=1: launch layer il's shared expert + FFN HC mixes asynchronously on the dense stream so
+    /// they overlap with the MoE tier's CPU / peer / NVMe work (no-op when ALMOND_SHEXP_OVERLAP is off).
+    bool shexp_async(int il) override;
     /// Prefetch hint for layer il of a one-token pass (call before attn_router(il)): the layer's router applied to
     /// rms_norm(hc_pre(state, pre)) * ffn_norm.weight, + the selection bias, ranked; top_ids gets n_top (<= 16).
     /// A hint only: the result does not depend on it.

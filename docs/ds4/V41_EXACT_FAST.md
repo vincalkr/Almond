@@ -1144,3 +1144,40 @@ What stays off in `local/ds41-local*.json`:
 `local/ds41-local.json` and `local/ds41-local-vision.json` enable the full `opt80` stack; `local/ds41-local-1gpu.json`
 and `local/ds41-local-1gpu-vision.json` enable the single-GPU subset (`ALMOND_CLEAR_POOL`, `ALMOND_PIN_HOST_IO`,
 `ALMOND_ASYNC_GRAPH`, `ALMOND_ASYNC_SUM`, `ALMOND_DEC_XDEV`, `ALMOND_FILE_OVERLAP`).
+
+## Second zero-loss pass: shared-expert overlap and Q8_0 row MMVQ (+9-14% more decode, 2026-12-18)
+
+Profiling `opt80` on `UD-IQ2_XXS` (`ALMOND_ATTN_PROF=1`) showed `attn_router` taking `29.16 ms/token` on card 0 while
+card 0 sat idle during most of the CPU / peer / NVMe MoE tier. Unsloth's `UD-IQ2_XXS` also uses `Q8_0` for 27 of its 40
+dense layers (attention + shared experts) and `output.weight`, where stock `mul_mat_vec_q` runs 8 waves/row with a
+shared-memory reduction.
+
+Three zero-loss levers (all opt-in, enabled in `local/ds41-local*.json`):
+
+- `ALMOND_SHEXP_OVERLAP=1` (`src/ds41/ds41_dense.cpp`, `src/ds41/ds41_dense.hpp`, `src/ds41/moe_trunk.hpp`,
+  `src/ds41/ds41_generate.cpp`): splits the FFN `hc_mixes` and `shared expert` (`~1.33 GB`/token of `Q8_0`/`Q5_K`
+  weights) out of `build_attn` into a cached decode graph (`build_shexp`, `shexp_async(l)`), launched asynchronously on
+  the non-blocking dense stream right after `attn_router` reads back `o_fn`/`o_ids`/`o_wts`. CPU / card 1 / NVMe start
+  `4.90 ms/token` sooner while `shexp` + `hc_mixes` run completely hidden behind the tier window before `finish`.
+- `ALMOND_MMVQ_ROWS=1` (`third_party/llama.cpp/ggml/src/ggml-cuda/mmvq.cu`, upgraded with `warp_reduce_sum<32>` RDNA3
+  DPP, as well as `mul_mat_vec_bf16_rows` in `mmvf.cu`): 1 wave/row on `Q8_0` decode mat-vecs (`-2.00 ms/token` on top
+  of `ALMOND_SHEXP_OVERLAP=1`).
+- `ALMOND_NORM_ROPE=1` + `GGML_CUDA_ROPE_OFFS_FUSE=1` (`src/ds41/ds41_dense.cpp`): fuses `rms_norm -> mul -> rope` on
+  `kv` and `ik` (`-0.09 ms/token`).
+
+Isolated `attn_router` GPU time and greedy parity (`sposi.i32`, 65 tokens, `--temp 0`, `--ctx 4096`):
+- `opt80` base: `29.16 ms/token`
+- `+ ALMOND_SHEXP_OVERLAP=1`: **`24.26 ms/token`** (`-4.90 ms`, `0` token diffs)
+- `+ ALMOND_MMVQ_ROWS=1`: **`22.26 ms/token`** (`-6.90 ms`, `0` token diffs)
+- `+ ALMOND_NORM_ROPE=1 GGML_CUDA_ROPE_OFFS_FUSE=1`: **`22.17 ms/token`** (`-6.99 ms`, `-24.0%`, `0` token diffs)
+
+Server A/B (`local/bench-v41/serve-ab.py`, power-tune on, `UD-IQ2_XXS`, 2 rounds alternated, 300 tokens out, `temp=0`,
+thinking off, factory clocks and voltage):
+
+| configuration | short decode | 18K prefill | 18K decode | 64K prefill | 64K decode | VRAM free after 64K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `opt80` r1 / r2 (mean) | 19.1 / 20.6 (19.85) | 586.0 / 576.5 | 20.5 / 18.4 (19.45) | 854.4 / 836.3 | 20.2 / 19.5 (19.85) | 15.97-15.98 GiB (1,843-1,844) |
+| **`opt2` (now default)** r1 / r2 (mean) | **21.7 / 22.3 (22.00)** | 581.2 / 588.2 | **22.0 / 22.5 (22.25)** | 857.3 / 822.4 | **21.5 / 21.8 (21.65)** | **15.97-15.98 GiB (1,843-1,844)** |
+
+Gain over `opt80`: **+10.8% short**, **+14.4% 18K**, **+9.1% 64K** (cumulative vs original pre-session baseline
+`14.7-16.4 tok/s`: **+37-45%**, taking `UD-IQ2_XXS` to **`21.5-22.5 tok/s`** at zero quality loss).

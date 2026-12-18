@@ -930,6 +930,7 @@ int ds41_main(int argc, char ** argv) {
             const float * fn = nullptr;
             ggml_tensor * fn_dev_t = nullptr;
             if (!dense.attn_router(l, ids1.data(), w1.data(), &fn, rdev1 ? &fn_dev_t : nullptr)) { ferr = dense.last_error(); return false; }
+            if (!dense.shexp_async(l)) { ferr = dense.last_error(); return false; }
             g_routes.add(l, ids1.data(), 1);
             if (dprof) { const double t = now_ms(); dp[2] += t - ta; ta = t; }
             if (file_pred) {

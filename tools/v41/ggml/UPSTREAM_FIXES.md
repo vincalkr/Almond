@@ -102,8 +102,9 @@ Rebuild: `mmq.cu.o` plus every TU that includes `mmq.cuh` — `quantize.cu.o`, `
 
 ## hip-dpp-reduce.patch (2026-12-18) - applied
 - RDNA3/RDNA4 (`GGML_USE_HIP && (__GFX11__ || __GFX12__) && !GGML_HIP_NO_DPP`) warp reductions in
-  `ggml/src/ggml-cuda/common.cuh` (`warp_reduce_sum` for `int`/`float`/`float2`/`half2`, `warp_reduce_max` for `float`):
-  replaces `__shfl_xor_sync` (`ds_bpermute_b32`, LDS path) with `v_permlanex16` (`offset=16`) and `v_mov_b32_dpp`
-  `row_xmask` (`offset=8,4,2,1`), matching the same butterfly reduction order.
+  `ggml/src/ggml-cuda/common.cuh` (`warp_reduce_sum` for `int`/`float`/`float2`/`half2`, `warp_reduce_max` for `float`)
+  and Almond's custom `mul_mat_vec_q8_0_rows` (`mmvq.cu`) / `mul_mat_vec_bf16_rows` (`mmvf.cu`):
+  replaces `__shfl_xor_sync` / `__shfl_xor` (`ds_bpermute_b32`, LDS path) with `v_permlanex16` (`offset=16`) and
+  `v_mov_b32_dpp` `row_xmask` (`offset=8,4,2,1`), matching the same butterfly reduction order.
 - Verified: `test_ds41_kvgather --cuda` (40/40 bit-exact), `test_ds41_indexer_iu8` (worst error 3.10e-7),
   `test_ds41_mmq_iq1m` (0 non-finite), 64/64 greedy decode tokens identical on `huge17k.i32`.
