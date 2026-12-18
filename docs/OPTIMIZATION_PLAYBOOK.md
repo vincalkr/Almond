@@ -127,14 +127,16 @@ Target hardware: 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each; card 1 behind chips
   - With `1.44 GiB` reclaimed from ROCm0 compute buffers at 128K, lower `--reserve-mib` from `3500,2000` to `1800,1500`
     in `local/hy4-local.json` and `local/hy4-local-vision.json` (leaving `0.95 GiB` free on card 0 and `2.40 GiB` free
     on card 1), growing Card 0 resident EXL3 experts from `177` to `200` per layer (`10,942 -> 11,632` total,
-    `52.1% -> 55.4%`). On 256K (`local/hy4-256k-local*.json`), enable both env flags while keeping `--reserve-mib`
-    at `5500,2000` until 256K compute-buffer peak is measured separately.
+    `52.1% -> 55.4%`). At 256K (`local/hy4-256k-local*.json`), `HY4_GATHER_NON_DFLY=1` drops ROCm0 compute buffers from
+    `~4.0 GiB` to `1,148 MiB`, so lowering `--reserve-mib` from `5500,2000` to `2800,2000` grows Card 0 resident EXL3
+    experts from `144` to `180` per layer (`9,584 -> 10,700` total, `45.7% -> 51.0%`, keeping `0.77 GiB` free on card 0
+    and `1.54 GiB` free on card 1).
 
 ---
 
 ## 3. What did NOT win (and why we kept it off)
 
-Measuring every idea end-to-end saved us from four regressions that looked promising on paper:
+Measuring every idea end-to-end saved us from several regressions and non-winners that looked promising on paper:
 
 | Idea | Why it looked promising | Measured result | Why it lost |
 | --- | --- | --- | --- |
@@ -144,6 +146,9 @@ Measuring every idea end-to-end saved us from four regressions that looked promi
 | `GGML_CUDA_Q8_REUSE=1` (Qwen3.8-27B) | Skips duplicate `quantize_row_q8_1` on parallel dense projections | `qwen27` IQ3_S `73.3-74.0` vs `76.0-78.3 tok/s` (-3.5%); `qwen27-q8` `72.6-77.1` vs `77.5-79.9 tok/s` | Interferes with `qwen35`'s single-graph HIP capture / MTP verify loop |
 | `ALMOND_HIP_WMMA=1` (Qwen3.8-Flash-Next) | Sped up QSA prompt attention 2.8x on Qwen4-35B | 18K prefill `766-800` vs `900-1476 tok/s`; 64K `1711-2165` vs `1426-2181 tok/s` | On Flash-Next (3:1 GDN:QSA), QSA is small and WMMA staging hurts 18K prefill |
 | `GGML_CUDA_GRAPH_CAPTURE_MAX=256` (Hy4-flash) | Allows more HIP graph captures before stopping | Still hit the cap (`257`) on 64K because DFly2's `dmask-25` view changes shape with `pos` | Kept at `128` to bound ROCm's ~2 MiB/capture VRAM leak |
+| `ALMOND_PEER_ADAPT_INFLIGHT=1` (DeepSeek) | Prevents 10.8 MB peer admission copies from queueing behind 21 KB activation H2Ds on card 1's PCIe 4.0 x2 link | 2-round A/B vs `INFLIGHT=8`: `short` `20.05` vs `20.95`, `18K` `21.40` vs `21.60`, `64K` `20.65` vs `21.20 tok/s` (`ADAPT=0` dropped 18K to `17.4 tok/s`) | Slows card 1 cache warm-up, adding `+2,800-4,700` extra CPU experts on `short` and `18K`; kept at `INFLIGHT=8` |
+| `ALMOND_MMVQ_ROWS_Q6K=1` + `ALMOND_HCPRE_NORM=1` (DeepSeek) | 1-wave/row `Q6_K` MMVQ + fused `DSV4_HC_PRE -> RMS_NORM -> MUL` (80 fewer kernels/tok) cut isolated `attn_router` by `-0.71 ms/tok` (`22.23 -> 21.52 ms`, `0` diffs on Q6_K, `4.85e-7` maxabs on HC-pre-norm) | 2-round server A/B (`INFLIGHT=8`): `short` `20.05` vs `21.65`, `18K` `21.45` vs `22.00`, `64K` `18.90` vs `20.75 tok/s` | `-0.71 ms/tok` is below server run-to-run variance and did not beat `opt2` end-to-end (reverted to keep vendored ggml clean) |
+| `ALMOND_MMVQ_ROWS=1` (Qwen3.8-27B `Q8_0` MTP) | 1-wave/row `Q8_0` MMVQ cut DeepSeek 1-token `attn_router` by `-2.0 ms/tok` | `qwen27-q8` (`--mtp 3`, 4-token verify): `WPR=1` 18K `51.5` vs `61.0 tok/s`; `WPR=2` `59.8` vs `61.0 tok/s` | `mul_mat_vec_q8_0_rows` wins on 1-token decode (DeepSeek), not on 4-token MTP verify batches; stays off |
 
 ---
 
@@ -176,6 +181,11 @@ Measuring every idea end-to-end saved us from four regressions that looked promi
     - `64K` decode: `20.3 / 20.1` (mean `20.2`) -> **`23.4 / 25.3` (mean `24.4 tok/s`, +20.5%)**
   - ROCm0 compute buffers: `2,149 -> 672 MiB` (-1.44 GiB); Card 0 EXL3 experts: `177 -> 200` / layer (`10,942 -> 11,632`
     total resident, `52.1% -> 55.4%`).
+  - **256K profile (`local/hy4-256k-local.json`, `--reserve-mib 5500,2000 -> 2800,2000` with `HY4_GATHER_NON_DFLY=1`):**
+    ROCm0 compute buffers `~4.0 GiB -> 1,148 MiB`, Card 0 EXL3 experts `144 -> 180` / layer (`9,584 -> 10,700`,
+    `45.7% -> 51.0%`, `0.77 GiB` free on card 0); 2-round alternated A/B (`short` `21.8 -> 23.2 tok/s` +6.4%, `18K`
+    prefill `505.1 -> 514.8 tok/s` +1.9%, `64K` prefill `413.4 -> 418.7 tok/s` +1.3%, `64K` decode `21.75 -> 22.50 tok/s`
+    +3.4%).
   - Parity: 64-token greedy 1-shot run (`--temp 0`, without drafters) byte-identical (`0` diff).
 - **GLM-5.3-Flash (`GSQ-RCO 3.5bit`, `local/glm-local.json`, RDNA3 DPP via `src/glm/include/almond/glm/hip_compat/intrinsics.hpp`):**
   - Verified clean on server (`short,18k`, factory clocks/voltage): `18K` prefill `485.7 tok/s`, decode **`33.0 tok/s`**

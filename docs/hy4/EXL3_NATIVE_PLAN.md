@@ -362,3 +362,15 @@ free on card 0 and `2.40 GiB` free on card 1.
 Parity: 64-token greedy 1-shot run (`--temp 0`) with `HY4_GATHER_NON_DFLY=1 HY4_EXL3_PIN_META=1` matches baseline
 byte for byte. Note: removing the card undervolt (-150 mV) was required for 18K/64K stability (with undervolt active,
 18K prefill hit `amdgpu` page faults and wedged card 0).
+
+On the **256K** profile (`local/hy4-256k-local.json`, `local/hy4-256k-local-vision.json`), `HY4_GATHER_NON_DFLY=1` drops
+ROCm0 compute buffers from ~4.0 GiB to `1,148 MiB` (leaving `3.38 GiB` free at `5500,2000`). Lowering `--reserve-mib`
+to `2800,2000` grows Card 0 resident EXL3 experts from `144` to `180` per layer (`9,584 -> 10,700` total, `45.7% ->
+51.0%`, keeping `0.77 GiB` free on card 0 and `1.54 GiB` free on card 1). 2-round alternated server A/B (`short,18k,64k`,
+both arms with `HY4_GATHER_NON_DFLY=1` + `HY4_EXL3_PIN_META=1`):
+
+| Case | `5500,2000` r1 / r2 (mean) | `2800,2000` r1 / r2 (mean) | Delta |
+| --- | ---: | ---: | ---: |
+| `short` prefill / decode | 81.5 / 89.2 (85.4) · 21.8 / 21.8 (21.8) | **93.0 / 92.7 (92.9)** · **24.3 / 22.1 (23.2)** | +8.8% / +6.4% |
+| `18K` prefill / decode | 502.5 / 507.7 (505.1) · 23.0 / 21.0 (22.0) | **515.2 / 514.3 (514.8)** · **23.6 / 20.6 (22.1)** | +1.9% / +0.5% |
+| `64K` prefill / decode | 416.4 / 410.4 (413.4) · 21.5 / 22.0 (21.75) | **415.8 / 421.6 (418.7)** · **22.8 / 22.2 (22.50)** | +1.3% / +3.4% |
