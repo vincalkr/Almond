@@ -224,6 +224,11 @@ Context::Context() {
     ctx_ = new ggml_backend_cuda_context(dev);
 }
 Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
+void Context::clear_pool() {
+    if (!ctx_) return;
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) ctx.pools[ctx.device][s].reset();
+}
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;

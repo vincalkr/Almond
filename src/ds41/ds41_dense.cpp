@@ -223,6 +223,13 @@ struct Ds41Dense::Impl {
     std::vector<std::array<int64_t, 3>> span_cap;   // [sub-batch][ratio] pass_cap
     std::vector<float> host_fn, host_wts, host_logits, host_emb;
     std::vector<int32_t> host_ids;
+    bool pin_fn_reg = false, pin_ids_reg = false, pin_wts_reg = false;
+    float * fn_buf() { return host_fn.data(); }
+    const float * fn_buf() const { return host_fn.data(); }
+    float * wts_buf() { return host_wts.data(); }
+    const float * wts_buf() const { return host_wts.data(); }
+    int32_t * ids_buf() { return host_ids.data(); }
+    const int32_t * ids_buf() const { return host_ids.data(); }
     const uint8_t * embd = nullptr;       // token_embd rows on the mmap
     uint32_t embd_type = 0;               // its ggml type (F16, or Q5_K in the GSQ-RCO pack)
     std::vector<std::vector<float>> eng_rows;
@@ -269,6 +276,11 @@ struct Ds41Dense::Impl {
         if (sctx) ggml_free(sctx);
         if (ictx) ggml_free(ictx);
         if (gctx) ggml_free(gctx);
+#ifdef DS41_HAVE_CUDA
+        if (pin_fn_reg && !host_fn.empty()) ggml_backend_cuda_unpin_host_buffer(host_fn.data());
+        if (pin_ids_reg && !host_ids.empty()) ggml_backend_cuda_unpin_host_buffer(host_ids.data());
+        if (pin_wts_reg && !host_wts.empty()) ggml_backend_cuda_unpin_host_buffer(host_wts.data());
+#endif
         if (own_backend && backend) ggml_backend_free(backend);
     }
     ggml_tensor * W(const std::string & n) const { return w.get(n); }
@@ -278,7 +290,7 @@ struct Ds41Dense::Impl {
         const auto it = w.t.find("blk." + std::to_string(il) + ".ffn_gate_inp_pred.weight");
         return it != w.t.end() ? it->second : BL(il, "ffn_gate_inp.weight");
     }
-    bool compute(ggml_cgraph * gf, bool cached);
+    bool compute(ggml_cgraph * gf, bool cached, bool async_ok = false);
     bool upload_inputs(const int * tids, int n, int pos0);
 };
 
@@ -551,7 +563,7 @@ static double g_dprof[8] = {};   // build, alloc, compute, engram, readback, fin
 static double dprof_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static int g_dprof_slot = -1;    // which of build/alloc/compute buckets compute() charges: set by the span callers
 
-bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached) {
+bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool async_ok) {
     Allo & a = cached ? allo_dec : allo_pass;
     const double tq0 = g_dprof_on ? dprof_now() : 0;
     bool ok_alloc = a.alloc(gf, cached && env_on("DS41_GRAPH_REUSE", true));
@@ -592,7 +604,11 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached) {
         key = std::to_string(ggml_graph_n_nodes(gf)) + " nodes, " + std::to_string(nmc) + " memcpy: " + key;
         if (seen.insert(key).second) std::fprintf(stderr, "copy stats: %s\n", key.c_str());
     }
-    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
+    static const bool async_graph = env_on("ALMOND_ASYNC_GRAPH", false);
+    const ggml_status st = (async_graph && async_ok && !cpu)
+        ? ggml_backend_graph_compute_async(backend, gf)
+        : ggml_backend_graph_compute(backend, gf);
+    if (st != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
     if (g_dprof_on && g_dprof_slot >= 0) { g_dprof[1] += tq1 - tq0; g_dprof[2] += dprof_now() - tq1; }
     return true;
 }
@@ -1454,17 +1470,19 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     im.allo_pass.a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
     if (!alloc_cols(im, im.NC, err)) return false;
     // the host mirrors are sized for the largest batch once (pinned registrations must not move)
-    im.host_fn.resize((size_t) (D * (wide_prompt() ? im.S : NCM)));   // wide: the batch's fn rows stay on the card
+    const size_t fn_n = (size_t) (D * (wide_prompt() ? im.S : NCM));   // wide: the batch's fn rows stay on the card
+    const size_t iw_n = (size_t) (im.NU * NCM);
+    const bool pin_io = !im.cpu && env_on("ALMOND_PIN_HOST_IO", false);
+    im.host_fn.resize(fn_n);
+    im.host_ids.resize(iw_n);
+    im.host_wts.resize(iw_n);
 #ifdef DS41_HAVE_CUDA
-    // pinned: the fn rows go device -> host -> the tier's device input every layer (pageable copies ran at ~2 GB/s)
-    if (!im.cpu && !im.host_fn.empty()) ggml_backend_cuda_register_host_buffer(im.host_fn.data(), im.host_fn.size() * 4);
-#endif
-    im.host_ids.resize((size_t) (im.NU * NCM));
-    im.host_wts.resize((size_t) (im.NU * NCM));
-#ifdef DS41_HAVE_CUDA
-    // pinned too: attn_router reads fn / ids / wts back with three async copies and one sync (truly async only from
-    // pinned memory)
-    if (!im.cpu) {
+    if (pin_io) {
+        if (!im.host_fn.empty()) im.pin_fn_reg = ggml_backend_cuda_pin_host_buffer(im.host_fn.data(), im.host_fn.size() * 4);
+        if (!im.host_ids.empty()) im.pin_ids_reg = ggml_backend_cuda_pin_host_buffer(im.host_ids.data(), im.host_ids.size() * 4);
+        if (!im.host_wts.empty()) im.pin_wts_reg = ggml_backend_cuda_pin_host_buffer(im.host_wts.data(), im.host_wts.size() * 4);
+    } else if (!im.cpu) {
+        if (!im.host_fn.empty()) ggml_backend_cuda_register_host_buffer(im.host_fn.data(), im.host_fn.size() * 4);
         ggml_backend_cuda_register_host_buffer(im.host_ids.data(), im.host_ids.size() * 4);
         ggml_backend_cuda_register_host_buffer(im.host_wts.data(), im.host_wts.size() * 4);
     }
@@ -1489,12 +1507,28 @@ void Ds41Dense::set_oom_hook(std::function<bool()> hook) { p_->oom_hook = std::m
 
 void Ds41Dense::release_pass() {
     Impl & im = *p_;
-    if (!im.allo_pass.a) return;
-    ggml_gallocr_free(im.allo_pass.a);
-    im.allo_pass.a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
-    im.allo_pass.graph_epoch.clear();
-    im.allo_pass.compute_bufs.clear();
-    ++im.allo_pass.epoch;
+    if (im.allo_pass.a) {
+        ggml_gallocr_free(im.allo_pass.a);
+        im.allo_pass.a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
+        im.allo_pass.graph_epoch.clear();
+        im.allo_pass.compute_bufs.clear();
+        ++im.allo_pass.epoch;
+    }
+#ifdef DS41_HAVE_CUDA
+    // ALMOND_CLEAR_POOL=1 (opt-in): flush ggml-cuda's legacy scratch pool (VMM: no on ROCm keeps prompt scratch buffers
+    // allocated forever, holding 1.3-4.7 GiB of VRAM away from the expert cache).
+    static const bool clear_pool = env_on("ALMOND_CLEAR_POOL", false);
+    if (clear_pool && !im.cpu && im.backend) {
+        ggml_backend_cuda_clear_pool(im.backend);
+    }
+#endif
+}
+
+void * Ds41Dense::cuda_stream() const {
+#ifdef DS41_HAVE_CUDA
+    if (!p_->cpu && p_->backend) return ggml_backend_cuda_get_stream(p_->backend);
+#endif
+    return nullptr;
 }
 
 // pass_cap (per ratio) of a pass of n tokens ending at pos0+n: the visible compressed rows it ranks over.
@@ -1687,7 +1721,7 @@ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
         gc = ggml_init(p);
         gf = build_init(im, gc, n);
     }
-    const bool ok = im.compute(gf, cached);
+    const bool ok = im.compute(gf, cached, cached);
     if (gc) ggml_free(gc);
     return ok;
 }
@@ -1800,16 +1834,16 @@ bool Ds41Dense::attn_router_span(int il, int col0, int n) {
     ggml_cgraph * gf = build_attn(im, gc, il, n, col0);
     lap(0);
     g_dprof_slot = 0;
-    const bool ok = im.compute(gf, false);
+    const bool ok = im.compute(gf, false, true);
     g_dprof_slot = -1;
     if (g_dprof_on) { tp = dprof_now(); g_dprof[7] += 1; }
     ggml_free(gc);
     if (!ok) return false;
     // the sub-batch's ids / wts / fn land at its own batch columns (token-major: token col0+t at t * NU / t * D)
     if (!wide_prompt())   // wide: fn stays on the card (batch_fn_dev)
-        ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data() + (size_t) col0 * im.D, (size_t) col0 * im.D * 4, (size_t) n * im.D * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) n * im.NU * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) n * im.NU * 4);
+        ggml_backend_tensor_get_async(im.backend, im.o_fn, im.fn_buf() + (size_t) col0 * im.D, (size_t) col0 * im.D * 4, (size_t) n * im.D * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.ids_buf() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) n * im.NU * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.wts_buf() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) n * im.NU * 4);
     ggml_backend_synchronize(im.backend);
     lap(4);
     return true;
@@ -1850,9 +1884,9 @@ void Ds41Dense::prof_report(const char * tag) {
 }
 
 int Ds41Dense::batch_size() const { return (int) p_->batch; }
-const int32_t * Ds41Dense::batch_ids() const { return p_->host_ids.data(); }
-const float * Ds41Dense::batch_wts() const { return p_->host_wts.data(); }
-const float * Ds41Dense::batch_fn() const { return p_->host_fn.data(); }
+const int32_t * Ds41Dense::batch_ids() const { return p_->ids_buf(); }
+const float * Ds41Dense::batch_wts() const { return p_->wts_buf(); }
+const float * Ds41Dense::batch_fn() const { return p_->fn_buf(); }
 const float * Ds41Dense::batch_fn_dev() const { return p_->cpu || !p_->o_fn ? nullptr : (const float *) p_->o_fn->data; }
 
 bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev) {
@@ -1898,7 +1932,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     static double ap[4] = {};
     double t0 = 0, t1 = 0, t2 = 0;
     if (aprof && cached) { t0 = dprof_now(); ggml_backend_synchronize(im.backend); t1 = dprof_now(); }
-    const bool ok = im.compute(gf, cached);
+    const bool ok = im.compute(gf, cached, !aprof);
     if (aprof && cached) {
         t2 = dprof_now();
         ggml_backend_synchronize(im.backend);
@@ -1913,13 +1947,13 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     if (gc) ggml_free(gc);
     if (!ok) return false;
     // one sync for the three readbacks (was one per tensor_get: 3 x 40 stream syncs per decode token)
-    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data(), 0, (size_t) (im.D * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data(), 0, (size_t) (im.NU * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data(), 0, (size_t) (im.NU * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.fn_buf(), 0, (size_t) (im.D * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.ids_buf(), 0, (size_t) (im.NU * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.wts_buf(), 0, (size_t) (im.NU * n) * 4);
     ggml_backend_synchronize(im.backend);
-    std::memcpy(ids, im.host_ids.data(), (size_t) (im.NU * n) * 4);
-    std::memcpy(wts, im.host_wts.data(), (size_t) (im.NU * n) * 4);
-    *fn_host = im.host_fn.data();
+    std::memcpy(ids, im.ids_buf(), (size_t) (im.NU * n) * 4);
+    std::memcpy(wts, im.wts_buf(), (size_t) (im.NU * n) * 4);
+    *fn_host = im.fn_buf();
     if (fn_dev) *fn_dev = im.o_fn;
     return true;
 }
@@ -1980,7 +2014,7 @@ bool Ds41Dense::finish(int il, const float * routed_sum) {
         gc = ggml_init(p);
         gf = build_finish(im, gc, n);
     }
-    const bool ok = im.compute(gf, cached);
+    const bool ok = im.compute(gf, cached, cached);
     if (gc) ggml_free(gc);
     return ok;
 }

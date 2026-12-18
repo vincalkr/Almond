@@ -5320,6 +5320,53 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     }
 }
 
+void ggml_backend_cuda_clear_pool(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *)backend->context;
+    ggml_backend_synchronize(backend);
+    ggml_cuda_set_device(ctx->device);
+#ifdef USE_CUDA_GRAPH
+    ctx->cuda_graphs.clear();
+#endif
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+        ctx->pools[ctx->device][s].reset();
+    }
+}
+
+void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *)backend->context;
+    return (void *)ctx->stream();
+}
+
+bool ggml_backend_cuda_pin_host_buffer(void * buffer, size_t size) {
+    if (!buffer || size == 0) return false;
+#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
+    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(buffer);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+void ggml_backend_cuda_unpin_host_buffer(void * buffer) {
+    if (!buffer) return;
+    cudaError_t err = cudaHostUnregister(buffer);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
 
 // backend device
 

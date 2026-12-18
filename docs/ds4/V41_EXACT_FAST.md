@@ -1080,3 +1080,67 @@ It is the path every build takes (the same bits).
 The configurations (`local/ds41-local*.json`) run the UD-IQ2_XXS with `ALMOND_MMQ_IQ1S=1 ALMOND_MMQ_Q3K=1`; checked
 through the server with text and an image (the pack carries `exp_probs_b_vl`). The other packs were deleted; their
 Lucebox runs stay in `local/eval-lucebox/`.
+
+### Decode sync, VRAM pool flush and zero-loss stack (2026-12-18)
+
+All changes below are opt-in in the engine (except the RDNA3 DPP warp butterfly, which runs the same reduction order
+with `!GGML_HIP_NO_DPP`), keeping the default path unchanged when unset and zero quality loss:
+
+- `ALMOND_CLEAR_POOL=1` (`tools/v41/ggml/cuda-pool-stream.patch`, `include/almond/prefill/moe_mmq.hpp`,
+  `src/prefill/moe_mmq.cu`, `src/ds41/ds41_dense.cpp`, `src/ds41/ds41_moe.cpp`): flushes ggml-cuda's legacy device
+  scratch pool (`VMM: no` on ROCm) and `moe_mmq`'s pool on `release_pass()` / `free_mmq()`. Previously 1.35 GiB after
+  18K and up to 4.74 GiB after 64K stayed trapped in the scratch pool, shrinking card 0's expert cache from 1,843 down
+  to 1,714 (18K) and 1,310 (64K); with `ALMOND_CLEAR_POOL=1` card 0 stays at 15.97-15.98 GiB free (1,843-1,844 experts)
+  after both 18K and 64K prompts.
+- `ALMOND_ASYNC_GRAPH=1`, `ALMOND_ASYNC_SUM=1`, `ALMOND_DEC_XDEV=1`, `ALMOND_PIN_HOST_IO=1` (`src/ds41/ds41_dense.cpp`,
+  `src/ds41/ds41_moe.cpp`, `src/ds41/ds41_generate.cpp`): runs decode `begin` / `attn_router` / `finish` with
+  `ggml_backend_graph_compute_async`, hands the expert sum to the dense stream via `cudaEventRecord` +
+  `cudaStreamWaitEvent` instead of a host sync (cutting 160 host-GPU syncs/token to 40), quantizes card 0's activation
+  directly from `o_fn` in VRAM without a host round-trip, and pins `host_fn` / `host_ids` / `host_wts` with cacheable
+  `cudaHostRegisterPortable` (upstream `ggml_backend_cuda_register_host_buffer` silently returned false without
+  `GGML_CUDA_REGISTER_HOST`).
+- `ALMOND_FILE_OVERLAP=1` (`src/ds41/ds41_moe.cpp`): uses persistent `ReadPool` threads, tracks `arena_gpu_dirty` +
+  `ev_bg` so `arena-adapt` does not sync card 0's hit kernels before issuing NVMe reads when no GPU DMA touched the
+  arena, and overlaps arena-resident CPU experts with in-flight NVMe reads when a layer has both.
+- `ALMOND_PEER_FAST=1`, `ALMOND_PEER_GIB=23.4`, `ALMOND_PEER_MARGIN_GIB=0.4` (`src/ds41/ds41_moe.cpp`): packs card 1's
+  activation and grouped metadata into a single H2D copy over the PCIe 4.0 x2 link and uses 23.40 GiB of card 1's
+  23.95 GiB free VRAM (2,332 experts vs 2,196).
+- RDNA3 DPP warp reductions (`tools/v41/ggml/hip-dpp-reduce.patch`, `src/kernels/cuda/iq_kernels.cu`,
+  `src/kernels/cuda/native_mmvq.cu`): replaces `__shfl_xor_sync` (`ds_bpermute_b32`) with `v_permlanex16` +
+  `v_mov_b32_dpp` `row_xmask` on `gfx1100`.
+
+Parity checks on `UD-IQ2_XXS`:
+- 1-shot `huge17k.i32` (64 greedy tokens, `--temp 0`, `--ctx 24576`, `ALMOND_ELASTIC_COLS=1`, no power-tune): 64/64
+  tokens identical; decode `11.03 -> 12.49 tok/s` (+13.2%), tier `1.328 -> 1.060 ms/call` (-20.2%).
+- Unit tests: `test_ds41_kvgather --cuda` (40/40 bit-exact), `test_ds41_indexer_iu8` (worst error 3.10e-7),
+  `test_ds41_mmq_iq1m` (0 non-finite), `test_ds41_engram`, `test_ds41_geometry`, and all 39 `serve/test_*.py` suites
+  pass.
+
+Server A/B (`local/bench-v41/serve-ab.py`, power-tune on, `UD-IQ2_XXS`, 300 tokens out, `temperature 0`, thinking off,
+same `--arena-gib 80 --conversation-cache-mib 4096 --threads 12` unless noted):
+
+| configuration | short decode | 18K prefill | 18K decode | 64K prefill | 64K decode | VRAM free after 64K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline (`local/ds41-local.json` before) r1 / r2 | 14.7 / 15.7 | 531.5 / 642.5 | 15.7 / 16.2 | 891.2 / 955.1 | 15.3 / 16.4 | 11.49 / 14.88 GiB (1,310 / 1,714) |
+| **stack (`opt80`, now default)** r1 / r2 / r3 (18K,64K) | **20.8 / 18.1** | 586.6 / 628.6 / 572.1 | **21.1 / 20.7** / 18.0* | **963.8 / 909.8 / 891.0** | (15.8†) / **19.4 / 20.5** | **15.97-15.98 GiB (1,843-1,844)** |
+| stack + `--arena-gib 88 --conversation-cache-mib 1024` r1 / r2 | 21.1 / 15.5‡ | 628.9 / 654.3 | 21.9 / 20.8 | 880.3 / 851.3 | 21.1 / 20.7 | 15.97 GiB (1,843) |
+| stack + `ALMOND_PEER_TIER2=1` (`arena 88`) r1 | 17.7 | 534.6 | 17.3 | 770.8 | 18.0 | 15.97 GiB (1,843) |
+| stack + `--arena-gib 83 --conversation-cache-mib 1024 --threads 20` r1 | 16.2 | 660.4 | 20.4 | 953.4 | 20.0 | 15.97 GiB (1,843) |
+
+*`opt80` r3 ran `18k,64k` only, so 18K was the first request with a cold peer cache.
+†`opt80` r1 64K ran at 20.2 tok/s through token 202 before a 4 s external desktop GPU context reset (`rustdesk` on
+`0000:03:00.0`).
+‡`arena 88` locked 89 GiB of 122 GiB RAM, leaving too little page cache during 64K and triggering Linux memory reclaim
+stalls (4 s on short r2, 33.6 s VRAM seed after 64K r2 vs 1.5-2.3 s at `arena 80`).
+
+What stays off in `local/ds41-local*.json`:
+- `ALMOND_PEER_TIER2=1` (opt-in, kept in code): slower than keeping hot non-VRAM experts in the RAM arena (`17.3-18.0`
+  vs `20.7-21.9 tok/s` decode, `770.8` vs `851-964 tok/s` 64K prefill), because `ALMOND_PEER_ADAPT=1` evicts hot Tier-2
+  experts from card 1 straight to NVMe and prefill loses those hot experts from RAM.
+- `--arena-gib 88` and `--threads 20`: `arena 80` keeps full 4 GiB conversation RAM caching and avoids kernel reclaim
+  stalls; `--threads 20` improved isolated CPU expert benchmarks (`207.9 -> 184.3 us` on `IQ2_XXS/IQ3_XXS`) but did not
+  beat `--threads 12` end-to-end (`20.4` vs `20.7-21.1 tok/s` at 18K).
+
+`local/ds41-local.json` and `local/ds41-local-vision.json` enable the full `opt80` stack; `local/ds41-local-1gpu.json`
+and `local/ds41-local-1gpu-vision.json` enable the single-GPU subset (`ALMOND_CLEAR_POOL`, `ALMOND_PIN_HOST_IO`,
+`ALMOND_ASYNC_GRAPH`, `ALMOND_ASYNC_SUM`, `ALMOND_DEC_XDEV`, `ALMOND_FILE_OVERLAP`).

@@ -1,0 +1,133 @@
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 2a8d1b8..9788e16 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -451,10 +451,68 @@ struct ggml_cuda_unroll<1> {
+     }
+ };
+ 
++#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(GGML_HIP_NO_DPP)
++template<int offset>
++static __device__ __forceinline__ int ggml_hip_xor_b32(int x) {
++    if constexpr (offset == 16) {
++        return __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false);
++    } else if constexpr (offset == 8 || offset == 4 || offset == 2 || offset == 1) {
++        return __builtin_amdgcn_update_dpp(0, x, 0x160 | offset, 0xf, 0xf, false);
++    } else {
++        return __shfl_xor_sync(0xffffffff, x, offset, WARP_SIZE);
++    }
++}
++template<int offset>
++static __device__ __forceinline__ int ggml_hip_reduce_sum_i32(int x) {
++    if constexpr (offset > 0) {
++        x += ggml_hip_xor_b32<offset>(x);
++        return ggml_hip_reduce_sum_i32<(offset >> 1)>(x);
++    }
++    return x;
++}
++template<int offset>
++static __device__ __forceinline__ float ggml_hip_reduce_sum_f32(float x) {
++    if constexpr (offset > 0) {
++        x += __builtin_bit_cast(float, ggml_hip_xor_b32<offset>(__builtin_bit_cast(int, x)));
++        return ggml_hip_reduce_sum_f32<(offset >> 1)>(x);
++    }
++    return x;
++}
++template<int offset>
++static __device__ __forceinline__ float2 ggml_hip_reduce_sum_f32x2(float2 a) {
++    if constexpr (offset > 0) {
++        a.x += __builtin_bit_cast(float, ggml_hip_xor_b32<offset>(__builtin_bit_cast(int, a.x)));
++        a.y += __builtin_bit_cast(float, ggml_hip_xor_b32<offset>(__builtin_bit_cast(int, a.y)));
++        return ggml_hip_reduce_sum_f32x2<(offset >> 1)>(a);
++    }
++    return a;
++}
++#ifdef FP16_AVAILABLE
++template<int offset>
++static __device__ __forceinline__ half2 ggml_hip_reduce_sum_f16x2(half2 a) {
++    if constexpr (offset > 0) {
++        a = __hadd2(a, __builtin_bit_cast(half2, ggml_hip_xor_b32<offset>(__builtin_bit_cast(int, a))));
++        return ggml_hip_reduce_sum_f16x2<(offset >> 1)>(a);
++    }
++    return a;
++}
++#endif
++template<int offset>
++static __device__ __forceinline__ float ggml_hip_reduce_max_f32(float x) {
++    if constexpr (offset > 0) {
++        x = fmaxf(x, __builtin_bit_cast(float, ggml_hip_xor_b32<offset>(__builtin_bit_cast(int, x))));
++        return ggml_hip_reduce_max_f32<(offset >> 1)>(x);
++    }
++    return x;
++}
++#endif
++
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+     return __reduce_add_sync(0xffffffff, x);
++#elif defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(GGML_HIP_NO_DPP)
++    return ggml_hip_reduce_sum_i32<width / 2>(x);
+ #else
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+@@ -466,31 +524,43 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float warp_reduce_sum(float x) {
++#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(GGML_HIP_NO_DPP)
++    return ggml_hip_reduce_sum_f32<width / 2>(x);
++#else
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         x += __shfl_xor_sync(0xffffffff, x, offset, width);
+     }
+     return x;
++#endif
+ }
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
++#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(GGML_HIP_NO_DPP)
++    return ggml_hip_reduce_sum_f32x2<width / 2>(a);
++#else
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         a.x += __shfl_xor_sync(0xffffffff, a.x, offset, width);
+         a.y += __shfl_xor_sync(0xffffffff, a.y, offset, width);
+     }
+     return a;
++#endif
+ }
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
+ #ifdef FP16_AVAILABLE
++#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(GGML_HIP_NO_DPP)
++    return ggml_hip_reduce_sum_f16x2<width / 2>(a);
++#else
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         a = __hadd2(a, __shfl_xor_sync(0xffffffff, a, offset, width));
+     }
+     return a;
++#endif
+ 
+ #else
+     NO_DEVICE_CODE;
+@@ -526,11 +596,15 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float warp_reduce_max(float x) {
++#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(GGML_HIP_NO_DPP)
++    return ggml_hip_reduce_max_f32<width / 2>(x);
++#else
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, width));
+     }
+     return x;
++#endif
+ }
+ 
+ template<typename T, int width = WARP_SIZE>

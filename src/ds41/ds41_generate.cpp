@@ -782,6 +782,7 @@ int ds41_main(int argc, char ** argv) {
         mc.exclude = pruned;
     }
     if (!tier.init(TG, &src, mc, err)) { std::fprintf(stderr, "ds41_generate: tier init: %s\n", err.c_str()); return 1; }
+    tier.set_dense_stream(dense.cuda_stream());
     dense.set_oom_hook([&]() { return tier.release_prestage(); });   // a prompt pass that does not fit: prestage gives way
     std::vector<std::pair<int32_t, int32_t>> ranked;
     if (!mc.cpu_only) {
@@ -927,7 +928,8 @@ int ds41_main(int argc, char ** argv) {
             }
             if (dprof) { const double t = now_ms(); dp[1] += t - ta; ta = t; }
             const float * fn = nullptr;
-            if (!dense.attn_router(l, ids1.data(), w1.data(), &fn)) { ferr = dense.last_error(); return false; }
+            ggml_tensor * fn_dev_t = nullptr;
+            if (!dense.attn_router(l, ids1.data(), w1.data(), &fn, rdev1 ? &fn_dev_t : nullptr)) { ferr = dense.last_error(); return false; }
             g_routes.add(l, ids1.data(), 1);
             if (dprof) { const double t = now_ms(); dp[2] += t - ta; ta = t; }
             if (file_pred) {
@@ -960,7 +962,7 @@ int ds41_main(int argc, char ** argv) {
                     }
                 }
             }
-            const bool tok = rdev1 ? tier.run_to_dev(l, ids1.data(), w1.data(), fn, rdev1)
+            const bool tok = rdev1 ? tier.run_to_dev(l, ids1.data(), w1.data(), fn, rdev1, fn_dev_t ? fn_dev_t->data : nullptr)
                                    : tier.run(l, ids1.data(), w1.data(), fn, routed1.data());
             if (!tok) { ferr = "tier.run failed"; return false; }
             if (dprof) { const double t = now_ms(); dp[3] += t - ta; ta = t; }

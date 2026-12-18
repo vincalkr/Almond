@@ -403,7 +403,8 @@ struct ReadPool {
 /// between layers - one pool for the reads the card computes, one for the CPU's - instead of threads created and
 /// joined for every layer that misses to the file.
 ReadPool* decode_file_pool(int which) {
-    static const bool on = std::getenv("ALMOND_FILE_POOL") && std::getenv("ALMOND_FILE_POOL")[0] == '1';
+    static const bool on = (std::getenv("ALMOND_FILE_POOL") && std::getenv("ALMOND_FILE_POOL")[0] == '1') ||
+                           (std::getenv("ALMOND_FILE_OVERLAP") && std::getenv("ALMOND_FILE_OVERLAP")[0] == '1');
     if (!on) return nullptr;
     static ReadPool card, cpu;
     return which == 0 ? &card : &cpu;
@@ -517,6 +518,11 @@ struct Gpu {
     almond::kernels::NativeExpertLayout gl;
     std::vector<almond::kernels::NativeExpertLayout> gll;   ///< per model layer (all == gl for a uniform geometry)
     cudaStream_t s = nullptr;
+    cudaStream_t s_dense = nullptr;    ///< optional dense backend stream (ALMOND_ASYNC_SUM=1)
+    cudaEvent_t ev_sum = nullptr;      ///< recorded after decode_rows_sum(_src) for async dense handoff
+    cudaEvent_t ev_bg = nullptr;       ///< recorded after any GPU DMA touching the host arena
+    bool ev_sum_pending = false;       ///< ev_sum was recorded without a subsequent host sync of gp.s
+    bool arena_gpu_dirty = false;      ///< gp.s (or gp.s_dc) has an in-flight DMA reading/writing the host arena
     void *d_meta = nullptr;            ///< run(): grouped-launch metadata (device side of h_meta)
     uint8_t* h_meta = nullptr;         ///< pinned staging for it
     uint8_t* h_fstage = nullptr;       ///< run(): file-tier misses read here (pinned), then DMA'd (kMaxParts blobs)
@@ -609,6 +615,10 @@ struct Gpu {
         m_gu = m_h = m_xg = m_xu = m_xd = m_bnd = m_iota = m_tc = nullptr;
         m_rows = 0;
         m_tc_cap = 0;
+#if defined(DS4_MOE_MMQ)
+        static const bool clear_pool = std::getenv("ALMOND_CLEAR_POOL") && std::getenv("ALMOND_CLEAR_POOL")[0] == '1';
+        if (clear_pool && m_ctx) m_ctx->clear_pool();
+#endif
     }
 
     void close() {
@@ -626,6 +636,8 @@ struct Gpu {
         if (s_pf) cudaStreamDestroy(s_pf);
         if (ev_dc) cudaEventDestroy(ev_dc);
         if (s_dc) cudaStreamDestroy(s_dc);
+        if (ev_sum) cudaEventDestroy(ev_sum);
+        if (ev_bg) cudaEventDestroy(ev_bg);
         if (s) cudaStreamDestroy(s);
         if (h_dummy) cudaFreeHost(h_dummy);
         if (h_x) cudaFreeHost(h_x);
@@ -1614,6 +1626,8 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
         gp.gll[(size_t) l] = L;
     }
     ck(cudaStreamCreate(&gp.s), "stream");
+    ck(cudaEventCreateWithFlags(&gp.ev_sum, cudaEventDisableTiming), "ev_sum");
+    ck(cudaEventCreateWithFlags(&gp.ev_bg, cudaEventDisableTiming), "ev_bg");
     const size_t H4 = (size_t) geom.n_embd * 4;
     ck(cudaMalloc(&gp.d_x, (size_t) kMaxTok * H4), "d_x");
     ck(cudaMalloc(&gp.d_xq, almond::kernels::native_q8_1_bytes((int) geom.n_embd, kMaxTok)), "d_xq");
@@ -1698,8 +1712,26 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
 }
 
 
+#if defined(DS4_MOE_CUDA)
+static double peer_budget_gib(const PeerGpu& pg) {
+    DevGuard dg(pg.dev);
+    size_t pfr = 0, ptot = 0;
+    if (cudaMemGetInfo(&pfr, &ptot) != cudaSuccess) { (void) cudaGetLastError(); pfr = 0; }
+    const char* env = std::getenv("ALMOND_PEER_GIB");
+    double want_gib = env ? std::atof(env) : 18.0;
+    if (env && want_gib <= 0.0) return 0.0;
+    const char* menv = std::getenv("ALMOND_PEER_MARGIN_GIB");
+    const double margin = menv ? std::max(0.1, std::atof(menv)) : 1.0;
+    const double free_gib = (double) pfr / 1073741824.0 - margin;
+    if (free_gib < want_gib) want_gib = free_gib;
+    return want_gib < 0.25 ? 0.0 : want_gib;
+}
+#endif
+
 /// The arena's ranking: with `arena_skip_resident`, minus the head the VRAM seed takes
 /// (the same walk as the cache seed: ranked order, up to `slots` experts or the `slot_gib` bytes).
+/// With `ALMOND_PEER_TIER2=1` (opt-in), also skips the next `peer_budget_gib` bytes so card 1 takes the hot Tier-2
+/// head right after card 0 while staying 100% disjoint from the RAM arena (same NVMe file tier, fewer CPU experts).
 std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& ranked) {
     if (!(im.cfg.arena_skip_resident && !im.cfg.no_cache && im.cfg.slots > 0)) return ranked;
     const double budget = im.cfg.slot_gib > 0 ? im.cfg.slot_gib * 1073741824.0 : (double) im.cfg.slots * (double) im.blob;
@@ -1717,6 +1749,25 @@ std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, cons
         used += (double) b;
         ++n;
     }
+#if defined(DS4_MOE_CUDA)
+    static const bool peer_tier2 = std::getenv("ALMOND_PEER_TIER2") && std::getenv("ALMOND_PEER_TIER2")[0] == '1';
+    if (peer_tier2 && im.gpu && im.gpu->peer) {
+        const double pgib = peer_budget_gib(*im.gpu->peer);
+        if (pgib > 0.0) {
+            const double pbudget = pgib * 1073741824.0;
+            double pused = 0;
+            for (const auto& le : ranked) {
+                if (!im.g.routed(le.first) || le.second < 0 || le.second >= im.g.n_experts) continue;
+                char& r = res[(size_t) (le.first * im.g.n_experts + le.second)];
+                if (r) continue;
+                const int64_t b = im.bl[(size_t) im.g.cls(le.first, le.second)];
+                if (pused + (double) b > pbudget) continue;
+                r = 1;
+                pused += (double) b;
+            }
+        }
+    }
+#endif
     std::vector<std::pair<int32_t, int32_t>> rest;
     rest.reserve(ranked.size());
     for (const auto& le : ranked)
@@ -1914,7 +1965,8 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
     Gpu& gp = *im.gpu;
     PeerGpu& pg = *gp.peer;
     if (pg.built) return true;
-    static const bool disjoint = std::getenv("ALMOND_PEER_DISJOINT") && std::getenv("ALMOND_PEER_DISJOINT")[0] == '1';
+    static const bool peer_tier2 = std::getenv("ALMOND_PEER_TIER2") && std::getenv("ALMOND_PEER_TIER2")[0] == '1';
+    static const bool disjoint = peer_tier2 || (std::getenv("ALMOND_PEER_DISJOINT") && std::getenv("ALMOND_PEER_DISJOINT")[0] == '1');
     if (disjoint && !im.blobs) {
         err = "ALMOND_PEER_DISJOINT: no model file to read the peer's experts from";
         return false;
@@ -1934,7 +1986,9 @@ bool peer_seed(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& 
         pg.built = true;
         return true;
     }
-    const double free_gib = (double) pfr / 1073741824.0 - 1.0;   // keep 1 GiB for the peer's staging / the driver
+    const char* menv = std::getenv("ALMOND_PEER_MARGIN_GIB");
+    const double margin_gib = menv ? std::max(0.1, std::atof(menv)) : 1.0;
+    const double free_gib = (double) pfr / 1073741824.0 - margin_gib;   // keep margin for the peer's staging / the driver
     if (free_gib < want_gib) want_gib = free_gib;
     if (want_gib < 0.25) {
         err = "the peer device has no free memory for an expert store";
@@ -2794,6 +2848,13 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     double tp = prof ? now_ms() : 0;
     auto mark = [&](int i) { if (prof) { const double t = now_ms(); g_prof[i] += t - tp; tp = t; } };
     Gpu& gp = *im.gpu;
+    if (gp.ev_sum_pending) {
+        if (cudaEventQuery(gp.ev_sum) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ck(cudaEventSynchronize(gp.ev_sum), "prev sum sync");
+        }
+        gp.ev_sum_pending = false;
+    }
     const int64_t H = im.g.n_embd;
     const int64_t K = im.g.top_k;
     const int64_t B = im.blob;                        // staging STRIDE (the largest blob)
@@ -2959,9 +3020,17 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     // where it lies (attn_router's output, already synchronized; this call's layer sync ends before the next graph can
     // rewrite it): no D2H, stream sync and H2D on ~39 of 40 layers a token.  The same bytes -> the same q8_1, bit for
     // bit.  ALMOND_X_HOST=1 = always through the host (the old path).
+    // ALMOND_DEC_XDEV=1 (opt-in): when the caller supplies BOTH x_host (already read back by attn_router) and x_dev
+    // (still on card 0), card 0 quantizes x_dev directly in VRAM (no H2D bounce), while CPU/peer use x_host.
     static const bool x_host_always = std::getenv("ALMOND_X_HOST") || std::getenv("DS41_CHECK_POOL_BATCH") ||
                                       std::getenv("DS4_CHECK_GPU");
-    if (x_dev && nk == 0 && npeer == 0 && !x_host_always) {
+    static const bool dec_xdev = std::getenv("ALMOND_DEC_XDEV") && std::getenv("ALMOND_DEC_XDEV")[0] == '1';
+    const float* cpu_x = gp.h_x;
+    if (dec_xdev && x_dev && x_host && !x_host_always) {
+        almond::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, gp.s);
+        cpu_x = x_host;
+        if (npeer > 0) std::memcpy(gp.h_x, x_host, (size_t) H * 4);
+    } else if (x_dev && nk == 0 && npeer == 0 && !x_host_always) {
         almond::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, gp.s);
     } else {
         if (x_dev) {
@@ -3145,11 +3214,11 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         PeerGpu& pg = *gp.peer;
         const double t_peer0 = now_ms();
         DevGuard dg(pg.dev);
-        // the activation: gp.h_x holds the same bytes the primary quantized (the branch above forces the host path
-        // whenever the peer has rows), so the peer's q8_1 rows are the primary's byte for byte
-        ck(cudaMemcpyAsync(pg.d_x, gp.h_x, (size_t) H * 4, cudaMemcpyHostToDevice, pg.s), "peer x h2d");
-        almond::kernels::native_quantize_q8_1((const float*) pg.d_x, pg.d_xq, (int) H, 1, pg.s);
-        MetaTgt pt{pg.h_meta, pg.d_meta, pg.d_xq, pg.d_scratch, pg.d_parts, pg.s, &pg.gll, 0};
+        static const bool peer_fast = std::getenv("ALMOND_PEER_FAST") && std::getenv("ALMOND_PEER_FAST")[0] == '1';
+        const size_t x_bytes = (size_t) H * 4;
+        const size_t x_off_end = (x_bytes + 255) & ~(size_t) 255;
+        const bool pack_xm = peer_fast && x_off_end + 4096 <= kMetaBytes;
+        MetaTgt pt{pg.h_meta, pg.d_meta, pg.d_xq, pg.d_scratch, pg.d_parts, pg.s, &pg.gll, pack_xm ? x_off_end : 0};
         std::vector<unsigned long long> ptr((size_t) npeer);
         std::vector<int32_t> start((size_t) npeer + 1), dst((size_t) npeer), tok((size_t) npeer, 0);
         for (int i = 0; i < npeer; ++i) {
@@ -3160,7 +3229,18 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         start[(size_t) npeer] = npeer;
         std::vector<Cls> pgs = group_classes(npeer, ptr, std::vector<int32_t>(peer_i, peer_i + npeer), dst, tok);
         for (Cls& g : pgs) g.off = pack_group1(pt, g.n, g.p2, g.s2, g.d2, g.t2);
-        ck(cudaMemcpyAsync((uint8_t*) pt.d_meta, pt.h_meta, pt.at, cudaMemcpyHostToDevice, pt.s), "peer meta");
+        if (pack_xm) {
+            // ALMOND_PEER_FAST=1: x + grouped metadata in ONE H2D copy over the PCIe x2 link
+            std::memcpy(pg.h_meta, cpu_x, x_bytes);
+            ck(cudaMemcpyAsync(pg.d_meta, pg.h_meta, pt.at, cudaMemcpyHostToDevice, pg.s), "peer xm h2d");
+            almond::kernels::native_quantize_q8_1((const float*) pg.d_meta, pg.d_xq, (int) H, 1, pg.s);
+        } else {
+            // the activation: gp.h_x holds the same bytes the primary quantized (the branch above forces the host path
+            // whenever the peer has rows), so the peer's q8_1 rows are the primary's byte for byte
+            ck(cudaMemcpyAsync(pg.d_x, gp.h_x, x_bytes, cudaMemcpyHostToDevice, pg.s), "peer x h2d");
+            almond::kernels::native_quantize_q8_1((const float*) pg.d_x, pg.d_xq, (int) H, 1, pg.s);
+            ck(cudaMemcpyAsync((uint8_t*) pt.d_meta, pt.h_meta, pt.at, cudaMemcpyHostToDevice, pt.s), "peer meta");
+        }
         for (const Cls& g : pgs) launch_group1(pt, g.c, g.n, g.off);
         ck(cudaMemcpyAsync(pg.h_parts, pg.d_parts, (size_t) npeer * (size_t) H * 4, cudaMemcpyDeviceToHost, pg.s),
            "peer parts d2h");
@@ -3206,6 +3286,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         // lru pf copy, or the pcie group's stage copy under ALMOND_DMA_OVERLAP), or the demoted blob is corrupted.
         ck(cudaMemcpyAsync((uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) into_arena],
                            gp.cache->device_slot(victim_slot), (size_t) bytes, cudaMemcpyDeviceToHost, st), "lru demote");
+        gp.arena_gpu_dirty = true;
     };
     auto lru_victim = [&](int32_t incoming) -> int32_t {
         int32_t v = -1;
@@ -3260,6 +3341,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     }
     int np_slots = 0;   // d_stage slots the PCIe rows' DMAs take (a promoted row takes its victim slot instead)
     if (np > 0) {
+        gp.arena_gpu_dirty = true;
         // ALMOND_DMA_OVERLAP (see the Gpu::s_dc comment): the copies go on the demand-copy stream so they overlap the
         // resident-expert kernels already launched on gp.s, then ONE event orders gp.s before this group's kernels.
         // Sources are this call's arena experts and destinations are d_stage (or their own victim slot); the pool's
@@ -3406,8 +3488,39 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         // threads (read_part), since one 9 MB read alone ran ~3.3 ms (FINDINGS s16).  Same bytes as acquire().
         const int64_t NX = im.g.n_experts;
         const bool direct = im.cfg.arena_adapt && gp.arena.base && !im.last_use.empty();
+        static const bool file_overlap = std::getenv("ALMOND_FILE_OVERLAP") && std::getenv("ALMOND_FILE_OVERLAP")[0] == '1';
         std::vector<uint8_t*> fdst(fi.size(), nullptr);
         std::vector<int32_t> fvic(fi.size(), -1);
+        std::vector<const uint8_t*> fst(fi.size(), nullptr);
+        ReadPool* fp_async = nullptr;
+        bool q2_done = false;
+        std::vector<char> act_done(im.nact_multi_act.size(), 0);
+        auto prep_job = [&](int i, int job_idx) {
+            const int c = im.g.cls(layer, ids6[cpu_keep[i]]);
+            const cpu::NativeFmt& fc = im.fl[(size_t) c];
+            if (cpu::q2_native_kernels(fc.gu_type)) {
+                if (!q2_done) { cpu::act_quant_any(cpu_x, (int) fc.n_embd, im.actq); q2_done = true; }
+            } else {
+                for (size_t b = 0; b < im.nact_multi_act.size(); ++b)
+                    if (im.nact_multi_act[b] == fc.gu_act && !act_done[b]) {
+                        cpu::native_quant_act(fc, cpu_x, im.nact_multi.data() + b * cpu::kNativeActBytes);
+                        act_done[b] = 1;
+                    }
+            }
+            cpu::ExpertJobMulti& j = im.jobs[(size_t) job_idx];
+            j.blob = held[(size_t) i];
+            j.fmt = &fc;
+            j.nt = 1;
+            for (int t = 0; t < cpu::MAXT; ++t) {
+                j.nact[t] = nullptr;
+                j.out[t] = nullptr;
+            }
+            j.nact[0] = nact_slot(im, fc.gu_act);
+            j.act[0] = &im.actq;
+            j.out[0] = im.parts.data() + (size_t) cpu_keep[i] * H;
+        };
+        const bool do_overlap = file_overlap && !fi.empty() && nk > (int) fi.size();
+        std::function<void(size_t)> fetch_fn;
         if (!fi.empty()) {
             if (im.ftmp.size() < (size_t) nk * (size_t) im.blob) im.ftmp.resize((size_t) nk * (size_t) im.blob);
             if (direct && gp.s_pf) ck(cudaStreamSynchronize(gp.s_pf), "pf sync");   // no prefetch DMA reads a victim
@@ -3415,9 +3528,20 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             // (layer_synced), so a vram_lru demotion (D2H into an arena slot) or a PCIe DMA (reading one) can still be in
             // flight - and the reads below write arena memory from CPU threads, outside stream order.  Found by
             // DS41_CHECK_ARENA: 1 bad swap in 2200 (the demoted expert's late D2H landing on the new one).
+            // ALMOND_FILE_OVERLAP=1: only wait when a GPU DMA actually touched the arena (tracked by arena_gpu_dirty + ev_bg),
+            // instead of blocking on card 0's hit kernels before issuing NVMe reads.
             if (direct) {
-                ck(cudaStreamSynchronize(gp.s), "arena-adapt sync");
-                if (gp.s_dc) ck(cudaStreamSynchronize(gp.s_dc), "arena-adapt dc sync");
+                if (file_overlap) {
+                    if (gp.arena_gpu_dirty) {
+                        ck(cudaEventSynchronize(gp.ev_bg), "arena-adapt bg sync");
+                        if (gp.s_dc) ck(cudaStreamSynchronize(gp.s_dc), "arena-adapt dc sync");
+                        gp.arena_gpu_dirty = false;
+                    }
+                } else {
+                    ck(cudaStreamSynchronize(gp.s), "arena-adapt sync");
+                    if (gp.s_dc) ck(cudaStreamSynchronize(gp.s_dc), "arena-adapt dc sync");
+                    gp.arena_gpu_dirty = false;
+                }
             }
             for (size_t q = 0; q < fi.size(); ++q) {
                 fdst[q] = im.ftmp.data() + (size_t) fi[q] * (size_t) im.blob;
@@ -3434,7 +3558,6 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             tf = now_ms();
             // ALMOND_SPEC_ADAPT: a blob the speculative reads already brought in is copied out of its stash slot
             // (in the same parts, by the same threads) instead of read - the same bytes, into the same destination
-            std::vector<const uint8_t*> fst(fi.size(), nullptr);
             if (spec_adapt() && gp.spec)
                 for (size_t q = 0; q < fi.size(); ++q)
                     if ((fst[q] = gp.spec->take(layer, ids6[cpu_keep[fi[q]]], im.run_seq)) != nullptr) ++im.st.spec_hits;
@@ -3442,7 +3565,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             const int parts = (int) std::max<size_t>(1, std::min<size_t>((size_t) fpar, (size_t) fpar / fi.size()));
             const size_t tasks = fi.size() * (size_t) parts;
             const int nth = (int) std::min<size_t>((size_t) fpar, tasks);
-            auto fetch = [&, parts](size_t r) {
+            fetch_fn = [&, parts](size_t r) {
                 const size_t b = r / (size_t) parts;
                 const int part = (int) (r % (size_t) parts);
                 if (!fst[b]) {
@@ -3454,20 +3577,35 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
                 std::memcpy(fdst[b] + p0, fst[b] + p0, p1 - p0);
             };
             if (ReadPool* fp = decode_file_pool(1)) {
-                fp->start(tasks, fetch);
-                fp->wait();
+                fp->start(tasks, fetch_fn);
+                if (do_overlap) fp_async = fp;
+                else fp->wait();
             } else {
                 for (int q = 0; q < nth; ++q)
                     rd.emplace_back([&, tasks]() {
-                        for (size_t r; (r = nx.fetch_add(1)) < tasks;) fetch(r);
+                        for (size_t r; (r = nx.fetch_add(1)) < tasks;) fetch_fn(r);
                     });
-                for (auto& t : rd) t.join();   // here: `fetch` and `fst` end with this block
+                if (!do_overlap)
+                    for (auto& t : rd) t.join();
             }
         }
-        for (auto& t : rd) if (t.joinable()) t.join();   // every CPU expert's bytes are home before the one batch goes out
+        double cpu_ms_acc = 0.0;
+        if (do_overlap) {
+            // Compute the arena-resident CPU experts WHILE the NVMe reads are in flight.
+            const double c0 = now_ms();
+            int na = 0;
+            for (int i = 0; i < nk; ++i)
+                if (held[(size_t) i]) prep_job(i, na++);
+            if (na > 0) im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ids6[cpu_keep[0]])], im.jobs.data(), na);
+            cpu_ms_acc += now_ms() - c0;
+            if (fp_async) fp_async->wait();
+            for (auto& t : rd) if (t.joinable()) t.join();
+        } else {
+            for (auto& t : rd) if (t.joinable()) t.join();
+        }
         if (!fi.empty()) {
             im.st.file_tier += (int64_t) fi.size();
-            im.st.file_ms += now_ms() - tf;   // the read wall, no longer overlapped with a first per-class batch
+            im.st.file_ms += now_ms() - tf;
             static const bool check_read = std::getenv("DS4_CHECK_READ") != nullptr;
             for (size_t q = 0; q < fi.size(); ++q) {
                 const int i = fi[q];
@@ -3483,39 +3621,19 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
                 }
             }
         }
-        // ---- the single batch: all `nk` CPU experts, every class, each job with its own format; the activation
-        // quantized once per DISTINCT gate/up format present (the Q2_0-native classes share `actq`) ----
+        // ---- compute the remaining (or all, when not overlapped) CPU experts ----
         const double c0 = now_ms();
-        bool q2_done = false;
-        std::vector<char> act_done(im.nact_multi_act.size(), 0);
-        for (int i = 0; i < nk; ++i) {
-            const int c = im.g.cls(layer, ids6[cpu_keep[i]]);
-            const cpu::NativeFmt& fc = im.fl[(size_t) c];
-            if (cpu::q2_native_kernels(fc.gu_type)) {
-                if (!q2_done) { cpu::act_quant_any(gp.h_x, (int) fc.n_embd, im.actq); q2_done = true; }
-            } else {
-                for (size_t b = 0; b < im.nact_multi_act.size(); ++b)
-                    if (im.nact_multi_act[b] == fc.gu_act && !act_done[b]) {
-                        cpu::native_quant_act(fc, gp.h_x, im.nact_multi.data() + b * cpu::kNativeActBytes);
-                        act_done[b] = 1;
-                    }
-            }
-            cpu::ExpertJobMulti& j = im.jobs[(size_t) i];
-            j.blob = held[(size_t) i];
-            j.fmt = &fc;
-            j.nt = 1;
-            for (int t = 0; t < cpu::MAXT; ++t) {
-                j.nact[t] = nullptr;
-                j.out[t] = nullptr;
-            }
-            j.nact[0] = nact_slot(im, fc.gu_act);
-            j.act[0] = &im.actq;
-            j.out[0] = im.parts.data() + (size_t) cpu_keep[i] * H;
+        if (do_overlap) {
+            int nf = 0;
+            for (size_t q = 0; q < fi.size(); ++q) prep_job(fi[q], nf++);
+            if (nf > 0) im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ids6[cpu_keep[fi[0]]])], im.jobs.data(), nf);
+        } else {
+            for (int i = 0; i < nk; ++i) prep_job(i, i);
+            im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ids6[cpu_keep[0]])], im.jobs.data(), nk);
         }
-        im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ids6[cpu_keep[0]])], im.jobs.data(), nk);
-        if (std::getenv("DS41_CHECK_POOL_BATCH") && !check_pool_batch(im, layer, ids6, cpu_keep, nk, held, gp.h_x))
+        if (std::getenv("DS41_CHECK_POOL_BATCH") && !check_pool_batch(im, layer, ids6, cpu_keep, nk, held, cpu_x))
             return false;
-        st.cpu_ms = now_ms() - c0;
+        st.cpu_ms = cpu_ms_acc + (now_ms() - c0);
         // arena_adapt: the blobs read above already sit in their victims' slots - publish the swaps
         std::vector<int32_t> fslot(fi.size(), -1);
         for (size_t q = 0; q < fi.size(); ++q)
@@ -3738,7 +3856,17 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         else
             almond::kernels::decode_rows_sum((const float*) gp.d_parts, (const float*) ((uint8_t*) gp.d_meta + o_w), (int) K,
                                              H, (float*) out_dev, gp.s);
-        ck(cudaStreamSynchronize(gp.s), "sum sync");
+        static const bool async_sum = std::getenv("ALMOND_ASYNC_SUM") && std::getenv("ALMOND_ASYNC_SUM")[0] == '1';
+        if (async_sum && gp.s_dense && !layer_synced && !parts_hash) {
+            ck(cudaEventRecord(gp.ev_sum, gp.s), "sum ev");
+            ck(cudaStreamWaitEvent(gp.s_dense, gp.ev_sum, 0), "dense wait sum");
+            gp.ev_sum_pending = true;
+            if (gp.arena_gpu_dirty) ck(cudaEventRecord(gp.ev_bg, gp.s), "arena bg ev");
+        } else {
+            ck(cudaStreamSynchronize(gp.s), "sum sync");
+            gp.ev_sum_pending = false;
+            gp.arena_gpu_dirty = false;
+        }
     } else {
     ck(cudaMemcpyAsync(gp.h_parts, gp.d_parts, (size_t) std::max<int64_t>(kMaxParts, K) * (size_t) H * 4,
                        cudaMemcpyDeviceToHost, gp.s), "d2h parts");
@@ -3838,6 +3966,8 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             } else {
                 ck(cudaMemcpyAsync(gp.cache->device_slot(vs), from, (size_t) bl, cudaMemcpyHostToDevice, gp.s), "vram bg dma");
             }
+            gp.arena_gpu_dirty = true;
+            ck(cudaEventRecord(gp.ev_bg, gp.s), "vram bg ev");
             gp.cache->replace(layer, v, e);
             im.vlast[(size_t) (layer * NXL + v)] = im.tick;
             im.vlast[(size_t) (layer * NXL + e)] = im.tick;
@@ -5744,16 +5874,26 @@ bool Ds41MoeTier::run(int64_t layer, const int32_t* ids6, const float* w6, const
 #endif
 }
 
-bool Ds41MoeTier::run_to_dev(int64_t layer, const int32_t* ids6, const float* w6, const float* x, void* out_dev) {
+bool Ds41MoeTier::run_to_dev(int64_t layer, const int32_t* ids6, const float* w6, const float* x, void* out_dev,
+                             const void* x_dev) {
     if (!im_->inited || !im_->pool) return false;
     if (!ids6 || !w6 || !x || !out_dev) return false;
     rebal_count(*im_, layer, ids6, im_->g.top_k);
     if (!im_->g.routed(layer)) return true;   // no routed experts: nothing to run
     if (im_->cfg.cpu_only) return false;
 #if defined(DS4_MOE_CUDA)
-    return gpu_run(*im_, layer, ids6, w6, x, nullptr, nullptr, out_dev);
+    return gpu_run(*im_, layer, ids6, w6, x, x_dev, nullptr, out_dev);
 #else
+    (void) x_dev;
     return false;
+#endif
+}
+
+void Ds41MoeTier::set_dense_stream(void* stream) {
+#if defined(DS4_MOE_CUDA)
+    if (im_ && im_->gpu) im_->gpu->s_dense = (cudaStream_t) stream;
+#else
+    (void) stream;
 #endif
 }
 

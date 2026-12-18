@@ -56,6 +56,7 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    void clear_pool();
 
 private:
     void* ctx_ = nullptr;

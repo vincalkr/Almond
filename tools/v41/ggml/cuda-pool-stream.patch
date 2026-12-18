@@ -1,0 +1,76 @@
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 73e282a..960f348 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -44,6 +44,13 @@ GGML_BACKEND_API void * ggml_backend_cuda_alloc_mapped(size_t size);
+ GGML_BACKEND_API void   ggml_backend_cuda_free_mapped(void * ptr);
+ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
+ 
++// Almond: release cached scratch buffers held by the backend's device pool (and any captured graphs referencing them),
++// expose the backend's primary stream for async cross-stream event waits, and pin cacheable host memory for D2H/H2D.
++GGML_BACKEND_API void   ggml_backend_cuda_clear_pool(ggml_backend_t backend);
++GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
++GGML_BACKEND_API bool   ggml_backend_cuda_pin_host_buffer(void * buffer, size_t size);
++GGML_BACKEND_API void   ggml_backend_cuda_unpin_host_buffer(void * buffer);
++
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
+ 
+ #ifdef  __cplusplus
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6bfebf7..5d5d709 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5320,6 +5320,53 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
+     }
+ }
+ 
++void ggml_backend_cuda_clear_pool(ggml_backend_t backend) {
++    if (!backend || !ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *)backend->context;
++    ggml_backend_synchronize(backend);
++    ggml_cuda_set_device(ctx->device);
++#ifdef USE_CUDA_GRAPH
++    ctx->cuda_graphs.clear();
++#endif
++    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
++        ctx->pools[ctx->device][s].reset();
++    }
++}
++
++void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
++    if (!backend || !ggml_backend_is_cuda(backend)) {
++        return nullptr;
++    }
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *)backend->context;
++    return (void *)ctx->stream();
++}
++
++bool ggml_backend_cuda_pin_host_buffer(void * buffer, size_t size) {
++    if (!buffer || size == 0) return false;
++#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
++    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable);
++    if (err != cudaSuccess) {
++        (void)cudaGetLastError();
++        return false;
++    }
++    return true;
++#else
++    GGML_UNUSED(buffer);
++    GGML_UNUSED(size);
++    return false;
++#endif
++}
++
++void ggml_backend_cuda_unpin_host_buffer(void * buffer) {
++    if (!buffer) return;
++    cudaError_t err = cudaHostUnregister(buffer);
++    if (err != cudaSuccess) {
++        (void)cudaGetLastError();
++    }
++}
++
+ 
+ // backend device
+ 

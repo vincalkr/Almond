@@ -66,6 +66,7 @@ public:
     virtual const TrunkInfo & info() const = 0;
     virtual int64_t n_layer() const { return info().n_layer; }
     virtual ggml_backend_t backend() const = 0;
+    virtual void * cuda_stream() const { return nullptr; }
     virtual const std::string & last_error() const = 0;
 
     // ---- one pass (decode: n = 1; a prompt chunk: n <= max_pass)

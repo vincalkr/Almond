@@ -463,8 +463,12 @@ public:
     bool run(int64_t layer, const int32_t* ids6, const float* w6, const float* x, float* out);
     /// `run` with the weighted sum computed on the card and written to the device row `out_dev` (n_embd floats, e.g.
     /// the dense half's routed tensor): the same bits as `run`'s host sum, without its parts readback and upload.
-    /// GPU tier only (false in cpu_only).
-    bool run_to_dev(int64_t layer, const int32_t* ids6, const float* w6, const float* x, void* out_dev);
+    /// GPU tier only (false in cpu_only).  Optional `x_dev` (on card 0) lets card 0 quantize `x` in VRAM without an H2D
+    /// copy while CPU / peer still read `x` on the host (ALMOND_DEC_XDEV=1).
+    bool run_to_dev(int64_t layer, const int32_t* ids6, const float* w6, const float* x, void* out_dev,
+                    const void* x_dev = nullptr);
+    /// Dense backend's CUDA/HIP stream for ALMOND_ASYNC_SUM=1 (async event wait instead of blocking sum sync).
+    void set_dense_stream(void* stream);
     /// The same with `x` already on the device (the engine's attention output).  CUDA modes only.
     bool run_dev(int64_t layer, const int32_t* ids6, const float* w6, const void* x_dev, float* out);
 

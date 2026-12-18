@@ -92,6 +92,7 @@ public:
     /// Give the prompt passes' compute buffer back to the device (rebuilt by the next multi-token pass): the deferred
     /// VRAM expert cache opens into it after the prompt.
     void release_pass() override;
+    void * cuda_stream() const override;
     /// Called when a graph's buffer cannot be allocated; return true if it freed device memory (the allocation is
     /// then retried once).  E.g. the expert tier's prestage region.
     void set_oom_hook(std::function<bool()> hook) override;

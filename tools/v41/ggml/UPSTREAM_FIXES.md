@@ -89,3 +89,21 @@ Rebuild: `mmq.cu.o` plus every TU that includes `mmq.cuh` — `quantize.cu.o`, `
   template-instances/mmq-instance-iq1_m.cu (a new file: re-run CMake so the glob takes it).
 - Verified: `test_ds41_mmq_iq1m` (384 x 2304 x 600, random IQ1_M blocks) error / sum|terms| worst 9.0e-4, mean 1.6e-4,
   the stock path 2.0e-3 / 1.3e-4.
+
+## cuda-pool-stream.patch (2026-12-18) - applied
+- Four backend helpers in `ggml/include/ggml-cuda.h` and `ggml/src/ggml-cuda/ggml-cuda.cu`:
+  - `ggml_backend_cuda_clear_pool(backend)`: synchronizes the backend, clears `ctx->cuda_graphs` (so no captured graph
+    holds stale pool pointers) and resets `ctx->pools[device][*]`. Used by `ALMOND_CLEAR_POOL=1` in `Ds41Dense::release_pass()`
+    to return 1.1-4.5 GiB of ROCm legacy-pool (`VMM: no`) prompt scratch VRAM back to the expert cache.
+  - `ggml_backend_cuda_get_stream(backend)`: returns the backend's primary stream so `ALMOND_ASYNC_SUM=1` can order
+    `Ds41MoeTier`'s expert sum into the dense stream with `cudaStreamWaitEvent` instead of a host sync.
+  - `ggml_backend_cuda_pin_host_buffer` / `ggml_backend_cuda_unpin_host_buffer`: cacheable `cudaHostRegisterPortable`
+    (independent of `GGML_CUDA_REGISTER_HOST`) for `ALMOND_PIN_HOST_IO=1`.
+
+## hip-dpp-reduce.patch (2026-12-18) - applied
+- RDNA3/RDNA4 (`GGML_USE_HIP && (__GFX11__ || __GFX12__) && !GGML_HIP_NO_DPP`) warp reductions in
+  `ggml/src/ggml-cuda/common.cuh` (`warp_reduce_sum` for `int`/`float`/`float2`/`half2`, `warp_reduce_max` for `float`):
+  replaces `__shfl_xor_sync` (`ds_bpermute_b32`, LDS path) with `v_permlanex16` (`offset=16`) and `v_mov_b32_dpp`
+  `row_xmask` (`offset=8,4,2,1`), matching the same butterfly reduction order.
+- Verified: `test_ds41_kvgather --cuda` (40/40 bit-exact), `test_ds41_indexer_iu8` (worst error 3.10e-7),
+  `test_ds41_mmq_iq1m` (0 non-finite), 64/64 greedy decode tokens identical on `huge17k.i32`.

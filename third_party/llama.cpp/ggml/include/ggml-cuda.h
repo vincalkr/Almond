@@ -44,6 +44,13 @@ GGML_BACKEND_API void * ggml_backend_cuda_alloc_mapped(size_t size);
 GGML_BACKEND_API void   ggml_backend_cuda_free_mapped(void * ptr);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
+// Almond: release cached scratch buffers held by the backend's device pool (and any captured graphs referencing them),
+// expose the backend's primary stream for async cross-stream event waits, and pin cacheable host memory for D2H/H2D.
+GGML_BACKEND_API void   ggml_backend_cuda_clear_pool(ggml_backend_t backend);
+GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
+GGML_BACKEND_API bool   ggml_backend_cuda_pin_host_buffer(void * buffer, size_t size);
+GGML_BACKEND_API void   ggml_backend_cuda_unpin_host_buffer(void * buffer);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
 #ifdef  __cplusplus
