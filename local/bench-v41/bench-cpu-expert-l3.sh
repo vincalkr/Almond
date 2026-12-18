@@ -9,7 +9,7 @@ BIN=$OUT/bench-cpu-expert-l3
 G=$HERE/third_party/llama.cpp/build-hip/ggml/src
 g++ -O2 -std=c++17 -I"$HERE/include" "$HERE/local/bench-v41/bench-cpu-expert-l3.cpp" -o "$BIN" \
     "$HERE/build-hip-fused/libalmond_kernels_cpu.a" "$G/libggml-cpu.a" "$G/libggml-base.a" -fopenmp -lpthread
-SHARD=$HERE/models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf
+SHARD=$HERE/models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf
 for c in "29 29" "16 29" "17 29" "16 16"; do
     for t in 12 6; do "$BIN" "$SHARD" $c $t "${E:-2}"; done
 done | tee "$OUT/summary.txt"

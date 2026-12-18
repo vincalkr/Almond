@@ -16,8 +16,9 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   (`build-inkling/almond-inkling-native`). The router (`./almond serve --router`) serves them at `127.0.0.1:8150`,
   one loaded at a time; `./almond` is the terminal chat and agent, `./almond telegram` the same on a bot.
 - **The models** (configurations, router names and numbers: docs/MODELS.md, "The configurations now"):
-  - DeepSeek-V4.1-Flash-1214 (since 2026-12-15; 1017 before): AtomicChat's GSQ-RCO IQ2_XXS pack, exact routing;
-    decode 19-21 tok/s through the server, Lucebox against the 1214 teacher ppl 10.61, KL 0.289.
+  - DeepSeek-V4.1-Flash-1214 (since 2026-12-15; 1017 before): since 2026-12-18 Unsloth's UD-IQ2_XXS, exact routing;
+    Lucebox against the 1214 teacher ppl 9.54, KL 0.158 (AtomicChat's IQ2_XXS before: 10.61, 0.289, decode 19-21 tok/s).
+    Open: its decode / prefill through the server are not measured yet.
   - GLM-5.3-Flash: the GSQ-RCO 3.5bit pack with MTP; 33.8 tok/s, PPL 13.51; hipBLASLt tuning file for ROCm 10.2.
   - Qwen3.8-Flash-Next: Unsloth's UD-Q4_K_XL on two cards, MTP, images on the CPU; 73.5 tok/s; a 1M profile
     (`qwen-1m`, YaRN x4) not measured yet.

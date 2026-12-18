@@ -3,17 +3,18 @@
 # this engine: one run per sequence with --ppl --dump-logits, then score.py prints the ppl and the run's own top-1 (and
 # KL / top-1 agreement against the FP8 1017 teacher's top-256 log-probs when teacher_8x1024.npz is present).  Exact
 # routing; the extra ENV=VAL pairs go to the engine (e.g. ALMOND_DENSE_REQUANT=q6_K).  The chat server must be
-# stopped.  MODEL, RANK and ENGRAM pick the files (defaults: the GSQ-RCO pack, the rank and the FP8 Engram rows of
-# local/ds41-local.json: the 1214 pack, its Engram table in shard 3, the 1214 teacher).
+# stopped.  MODEL, RANK and ENGRAM pick the files (defaults: the pack, the rank and the Engram table of
+# local/ds41-local.json: Unsloth's 1214 UD-IQ2_XXS, its Q5_K Engram table in shard 6, the 1214 teacher).
 # KEEP_LOGITS=1 keeps the logits and AGAINST=<run dir> scores this run against another run's logits (see score.py).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 TAG=$1; shift
-MODEL=${MODEL:-models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf}
+MODEL=${MODEL:-models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf}
 RANK=${RANK:-$(python3 -c 'import json; a = json.load(open("local/ds41-local.json"))["args"]; print(a[a.index("--rank") + 1])')}
-export DS41_META=${DS41_META-local/rco-1214-meta/meta.gguf}   # the pack's geometry overlay
+export DS41_META=${DS41_META-local/unsloth-1214-ud-iq2xxs-meta/meta.gguf}   # the pack's geometry overlay
+export ALMOND_MMQ_IQ1S=${ALMOND_MMQ_IQ1S-1} ALMOND_MMQ_Q3K=${ALMOND_MMQ_Q3K-1}   # the UD-IQ2_XXS pack's IQ1_S / Q3_K experts on MMQ
 # ENGRAM= (set but empty) runs without the Engram at all - that is how the table form is measured against none
-ENGRAM=${ENGRAM-models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf}
+ENGRAM=${ENGRAM-models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf}
 # the 1214 teacher (Lucebox, the same tokens) unless TEACHER names another
 export TEACHER=${TEACHER-local/eval-lucebox/teacher_8x1024-1214.npz}
 E=local/eval-lucebox; O=$E/$TAG; mkdir -p "$O"

@@ -7,6 +7,8 @@ template<> struct Fmt<10> { static constexpr int qk = 256, ipb = QI2_K / VDR_Q2_
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<11> { static constexpr int qk = 256, ipb = QI3_K / VDR_Q3_K, step = VDR_Q3_K;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q3_K_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;   // IQ1_S (Unsloth's 1214 UD-IQ1_M)
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<39> { static constexpr int qk = 32, ipb = QI_MXFP4 / VDR_MXFP4, step = VDR_MXFP4;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp4_q8_1(v, y, kbx, iqs); } };
 
@@ -20,6 +22,6 @@ template<> struct Fmt<143> { static constexpr int qk = 128, ipb = 4, step = 1;
 #endif
 // Fork formats, kept out of upstream's lists above so those stay verbatim (fewer merge conflicts): Q2_K (10,
 // DeepSeek-V4 down), Q3_K (11), MXFP4 (39), PTQ1_0 (143, ternary).  Each use site expands the _FORK list too.
-#define ALMOND_GU_FMTS_FORK(X) X(10) X(11) X(143)
-#define ALMOND_D_FMTS_FORK(X) X(10) X(11) X(39) X(143)
+#define ALMOND_GU_FMTS_FORK(X) X(10) X(11) X(143) X(19)
+#define ALMOND_D_FMTS_FORK(X) X(10) X(11) X(39) X(143) X(19)
 #define ALMOND_MMVQ_FMTS_FORK(X) X(10) X(143)

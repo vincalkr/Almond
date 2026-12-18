@@ -138,6 +138,15 @@ bool supported(int t) {
     // without it every prompt expert runs on MMVQ
     static const bool iq1m = [] { const char * e = std::getenv("ALMOND_MMQ_IQ1M"); return e && e[0] == '1'; }();
     if (t == GGML_TYPE_IQ1_M) return iq1m;
+    // ALMOND_MMQ_Q3K=1 (opt-in, 2026-12-17): Q2_K / Q3_K experts through ggml's own MMQ (the 1214 GSQ-RCO IQ2_XS
+    // pack's routed down projections are Q3_K, so without it every prompt expert of that pack runs on MMVQ)
+    static const bool q3k = [] { const char * e = std::getenv("ALMOND_MMQ_Q3K"); return e && e[0] == '1'; }();
+#ifndef ALMOND_MMQ_KQUANTS
+    if (t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K) return q3k;
+#endif
+    // ALMOND_MMQ_IQ1S=1 (opt-in, 2026-12-17): IQ1_S experts (Unsloth's 1214 UD-IQ1_M pack) through ggml's own MMQ
+    static const bool iq1s = [] { const char * e = std::getenv("ALMOND_MMQ_IQ1S"); return e && e[0] == '1'; }();
+    if (t == GGML_TYPE_IQ1_S) return iq1s;
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
 #ifdef ALMOND_ORCA_Q4KS_MMQ
@@ -269,6 +278,11 @@ void Context::run(const Product& p, void* stream) {
         case GGML_TYPE_IQ4_XS: ALMOND_MMQ_CASE(GGML_TYPE_IQ4_XS); break;
         case GGML_TYPE_Q8_0: ALMOND_MMQ_CASE(GGML_TYPE_Q8_0); break;
         case GGML_TYPE_IQ1_M: ALMOND_MMQ_CASE(GGML_TYPE_IQ1_M); break;
+#ifndef ALMOND_MMQ_KQUANTS
+        case GGML_TYPE_Q2_K: ALMOND_MMQ_CASE(GGML_TYPE_Q2_K); break;   // ALMOND_MMQ_Q3K
+        case GGML_TYPE_Q3_K: ALMOND_MMQ_CASE(GGML_TYPE_Q3_K); break;   // ALMOND_MMQ_Q3K
+#endif
+        case GGML_TYPE_IQ1_S: ALMOND_MMQ_CASE(GGML_TYPE_IQ1_S); break;   // ALMOND_MMQ_IQ1S
 #ifdef ALMOND_MMQ_KQUANTS
         case GGML_TYPE_Q4_K: ALMOND_MMQ_CASE(GGML_TYPE_Q4_K); break;
         case GGML_TYPE_Q5_K: ALMOND_MMQ_CASE(GGML_TYPE_Q5_K); break;

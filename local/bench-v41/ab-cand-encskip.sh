@@ -7,7 +7,7 @@
 # Results in local/sweep-cand/summary.txt.
 cd "$(dirname "$0")/../.."
 S=local/bench-v41/sweep.sh; O=local/sweep-cand
-export ARENA=75 MODEL=models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf RANK=${RANK:-local/rank-1214.bin}
+export ARENA=75 MODEL=models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf RANK=${RANK:-local/rank-1214.bin}
 R="--route-bias 0 --route-bias-file 0 --arena-adapt --vram-margin 0.5 --pf-b 0 --pcie 0 --peer-device 1"
 E="ALMOND_NO_LARGEPAGES=1 ALMOND_PF_NO_DUMMY=1 ALMOND_VRAM_BG=1 ALMOND_DENSE_NOCONT=1 ALMOND_DENSE_ALIAS=1 ALMOND_DENSE_REQUANT=q6_K ALMOND_PRESTAGE_GIB=1.5 HIP_VISIBLE_DEVICES=0,1 ALMOND_PEER_GIB=22 ALMOND_PEER_ADAPT=1 ALMOND_PEER_ADAPT_INFLIGHT=8 ALMOND_PEER_ADAPT_WIN=16 ALMOND_PEER_DISJOINT=1 ALMOND_ARENA_EVICT_PEER=1"
 for r in $(seq 1 ${REPS:-3}); do

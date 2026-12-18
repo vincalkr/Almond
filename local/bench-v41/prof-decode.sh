@@ -7,7 +7,7 @@
 cd "$(dirname "$0")/../.."
 S=local/bench-v41/sweep.sh; O=local/sweep-prof
 export ARENA=75
-export DS41_META=${DS41_META-local/rco-1214-meta/meta.gguf}   # the pack this box runs since 2026-10-25
+export DS41_META=${DS41_META-local/unsloth-1214-ud-iq2xxs-meta/meta.gguf}   # the pack this box runs since 2026-10-25
 R="--route-bias 0 --route-bias-file 0 --arena-adapt --vram-margin 0.5 --pf-b 0 --pcie 0 --peer-device 1"
 E="ALMOND_NO_LARGEPAGES=1 ALMOND_PF_NO_DUMMY=1 ALMOND_VRAM_BG=1 ALMOND_DENSE_NOCONT=1 ALMOND_DENSE_ALIAS=1 ALMOND_DENSE_REQUANT=q6_K ALMOND_PRESTAGE_GIB=1.5 HIP_VISIBLE_DEVICES=0,1 ALMOND_PEER_GIB=22 ALMOND_PEER_ADAPT=1 ALMOND_PEER_ADAPT_INFLIGHT=8 ALMOND_PEER_ADAPT_WIN=16 ALMOND_PEER_DISJOINT=1 ALMOND_ARENA_EVICT_PEER=1"
 mkdir -p $O
@@ -20,9 +20,9 @@ for n in 16 80; do
     rm -rf $O/trace-$n
     env $E ALMOND_FORCE_IDS=$O/ref-sposi.ids bash tools/ds4/memguard.sh 110 82 -- \
         rocprofv3 --kernel-trace --memory-copy-trace --output-format csv -d $O/trace-$n -o run -- \
-        ./build-hip-fused/almond-engine -m models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --ids-file local/prompts/sposi.i32 -n $n --temp 0 \
+        ./build-hip-fused/almond-engine -m models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --ids-file local/prompts/sposi.i32 -n $n --temp 0 \
         --backend cuda --experts gpu --arena-gib 75 --ctx 8192 --kv-q8 --threads 12 --rank local/rank-1214.bin \
-        --engram models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf --arena-skip-vram $R > $O/trace-$n.out 2>&1
+        --engram models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf --arena-skip-vram $R > $O/trace-$n.out 2>&1
 done
 for r in 2 3; do
     bash $S $O local/prompts/sposi.i32 300 base-r$r "$E" $R

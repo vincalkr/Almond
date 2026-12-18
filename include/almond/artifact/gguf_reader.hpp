@@ -214,6 +214,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
+    case 19:   // IQ1_S (block_iq1_s: d, qs[32], qh[8] - unsloth's 1214 UD-IQ1_M experts)
+        elems = 256;
+        bytes = 50;
+        return true;
     case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
         elems = 1;
         bytes = 1;
@@ -483,7 +487,12 @@ private:
             if (a->u) align = a->u;
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
-        if (data_start_ > size_) throw std::runtime_error("GGUF: data section starts past EOF");
+        if (data_start_ > size_) {
+            // A split model's metadata-only first shard (unsloth's, e.g. the 1214 UD-IQ1_M) may end at its header,
+            // before the aligned start; as in src/qwen's reader: only a file with tensors needs its data section
+            if (!tensors_.empty()) throw std::runtime_error("GGUF: data section starts past EOF");
+            data_start_ = size_;
+        }
     }
 
     std::string path_;

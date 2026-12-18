@@ -7,7 +7,7 @@ The GSQ-RCO pack carries the text router bias (`blk.N.exp_probs_b.bias`, identic
 `blk.N.exp_probs_b_vl.bias` [384] F32 in one GGUF, which the engine opens after the pack's shards when DS41_VL_BIAS
 names it.
 
-    python3 tools/v41/ds41_vl_bias.py --bias exp_probs_b_vl.f32 --out local/rco-1214-meta/vl-bias.gguf
+    python3 tools/v41/ds41_vl_bias.py --bias exp_probs_b_vl.f32 --out local/unsloth-1214-ud-iq2xxs-meta/vl-bias.gguf
 """
 import argparse
 import struct

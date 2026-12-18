@@ -33,6 +33,8 @@ namespace almond::v41 {
 /// One iq4_nl row (dim/32 blocks of 18 B: a binary16 scale + 16 nibble bytes) -> dim floats, exactly ggml's
 /// dequantize_row_iq4_nl (test_ds41_engram diffs it against ggml's own type traits).
 void ds41_dequant_iq4_nl_row(const uint8_t * w, int64_t dim, float * o);
+/// One q5_K row (dim/256 blocks of 176 B) -> dim floats, exactly ggml's dequantize_row_q5_K.
+void ds41_dequant_q5_k_row(const uint8_t * w, int64_t dim, float * o);
 
 class Ds41Engram {
 public:
@@ -77,7 +79,8 @@ public:
 private:
     // rb / sb: bytes a row takes in the weight array and in the scale array (FP8: 256 and 8; iq4_nl: 144 and none).
     struct Table { int fd_w = -1, fd_s = -1; uint64_t off_w = 0, off_s = 0; int64_t rows = 0;
-                   std::shared_ptr<RawMap> rm_w, rm_s; uint32_t rb = 0, sb = 0; bool iq4 = false; };
+                   std::shared_ptr<RawMap> rm_w, rm_s; uint32_t rb = 0, sb = 0; bool iq4 = false;
+                   bool q5k = false; };   // q5k: a q5_K table (Unsloth's 1214 UD-IQ2_XXS), 176 B a 256
     struct ReadGroup;               // one coalesced pread (defined in the .cpp)
     const Ds41Geometry * g_ = nullptr;
     std::vector<Table> tables_;

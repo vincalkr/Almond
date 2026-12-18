@@ -12,7 +12,7 @@
 #   ./local/fetch.sh --tsv      item, state, description and files, tab-separated (./almond models reads it)
 #
 # Every file goes to models/ with aria2c (CONN=4 connections, resumable); a file counts as present when its size is
-# the Hugging Face API's.  DeepSeek's pack keeps its own script (fetch-rco-1214.sh), which this
+# the Hugging Face API's.  DeepSeek's pack keeps its own script (fetch-unsloth-1214.sh), which this
 # one calls.  Env: CONN, HF_TOKEN, DRY_RUN=1 (print the plan, change nothing).
 set -euo pipefail
 export LC_ALL=C LANG=C
@@ -36,7 +36,7 @@ Q4_Q8_SHARDS=$(for i in 1 2; do echo "$Q4D/Qwen4-35B-A3B-Q8_0-0000$i-of-00002.gg
 Q27_REPO=ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF
 Q27_Q8_REPO=unsloth/Qwen3.8-27B-GGUF
 Q27=$M/qwen38-27b
-DS_SHARDS=$(for i in 1 2 3 4 5 6 7; do echo "$M/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-0000$i-of-00007.gguf"; done)
+DS_SHARDS=$(for i in 1 2 3 4 5 6; do echo "$M/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-0000$i-of-00006.gguf"; done; echo "$M/unsloth-1214-ud-iq2xxs/tokenizer")
 HY4_REPO=AngelSlim/Hy4-flash-GGUF
 INK_REPO=ggml-org/Inkling-2-Mini-GGUF
 INK_UD_REPO=unsloth/Inkling-2-Mini-GGUF
@@ -50,7 +50,7 @@ ITEMS=(deepseek deepseek-vision glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        inkling inkling-q8 inkling-dspark inkling-vision whisper tts voxtral embedding)
 desc() {
     case $1 in
-        deepseek)            echo "DeepSeek-V4.1-Flash-1214, GSQ-RCO IQ2_XXS + Engram IQ4_NL (AtomicChat)          249 GB";;
+        deepseek)            echo "DeepSeek-V4.1-Flash-1214, UD-IQ2_XXS + Engram Q5_K (Unsloth)                    301 GB";;
         deepseek-vision)     echo "DeepSeek image encoder (built from the 1214 checkpoint's vision tower)          0.9 GB";;
         glm)                 echo "GLM-5.3-Flash GSQ-RCO 3.5bit (pfeifferj) + its pack                           137 GB";;
         glm-mtp)             echo "GLM MTP draft block (from an IQ2_S quant's shard 3, 20.5 GB download, kept 3.6 GB)";;
@@ -144,7 +144,7 @@ voice_conf() {   # local/voice.json: Voxtral's Italian and English voices, read 
 fetch() {
     echo "== $1"
     case $1 in
-        deepseek)            DRY_RUN=$DRY_RUN CONN=$CONN "$R/local/fetch-rco-1214.sh";;
+        deepseek)            DRY_RUN=$DRY_RUN CONN=$CONN "$R/local/fetch-unsloth-1214.sh";;
         deepseek-vision)     [ "$DRY_RUN" = 1 ] || { mkdir -p "$M/vision-1214"
                              "$PY" "$R/tools/v41/vision/make_vision_gguf.py" --checkpoint 1214 --out "$M/vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf"; };;
         glm)                 get $GLM_REPO GLM-5.3-Flash-GSQ-RCO-3.5bit.gguf "$M/glm53-gsq-rco/GLM-5.3-Flash-GSQ-RCO-3.5bit.gguf"

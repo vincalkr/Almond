@@ -4,7 +4,7 @@
   local/encode_prompt.py "some prompt" out.i32
   local/encode_prompt.py --chat "hello" out.i32        (DeepSeek-V4.1's own chat encoder)
 
-Local helper for this machine's checkout: it uses the BPE in models/rco-1214-iq2xxs/tokenizer with llama.cpp's `joyai-llm`
+Local helper for this machine's checkout: it uses the BPE in models/unsloth-1214-ud-iq2xxs/tokenizer with llama.cpp's `joyai-llm`
 pre-split (the same tables and the same pre-tokenizer serve_ds41.py gives the server).  Not part of the engine.
 """
 import json
@@ -21,8 +21,8 @@ import almond_tokenizer as ST  # noqa: E402
 # the tokenizer in models/;
 # ALMOND_TOKENIZER=<dir> picks one
 TPATH = Path(os.environ["ALMOND_TOKENIZER"]) if os.environ.get("ALMOND_TOKENIZER") else next(
-    (d for d in (ROOT / "models" / "rco-1214-iq2xxs" / "tokenizer",) if d.is_dir()),
-    ROOT / "models" / "rco-1214-iq2xxs" / "tokenizer")
+    (d for d in (ROOT / "models" / "unsloth-1214-ud-iq2xxs" / "tokenizer",) if d.is_dir()),
+    ROOT / "models" / "unsloth-1214-ud-iq2xxs" / "tokenizer")
 
 
 class _Ds41Tokenizer(ST.Tokenizer):

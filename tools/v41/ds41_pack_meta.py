@@ -10,7 +10,7 @@ and the Engram token map/primes/multipliers are read out of the pack's own small
 come from the separate Engram IQ4_NL GGUF and must tile exactly under those primes.
 
     python3 tools/v41/ds41_pack_meta.py --pack SHARD1 --ref-keys local/rco-iq2xxs-meta/geometry-keys.json \
-        [--engram ENGRAM.gguf] --out local/rco-1214-meta/meta.gguf
+        [--engram ENGRAM.gguf] --out local/unsloth-1214-ud-iq2xxs-meta/meta.gguf
 
 Then run the engine with DS41_META=<that file>; no tensor data is touched or copied.
 """

@@ -9,7 +9,7 @@ prefill of the same prompt as closely as the batch-shape noise of a known-good c
   check_conv_reuse.py --bin build-hip-fused/almond-engine --scenario park_partial [--ref-bin B2] [--tail 20]
 
 The prompts are token runs of README.md / HANDOVER.md / docs/ds4/V41_EXACT_FAST.md, tokenized with the server's
-tokenizer (models/rco-1214-iq2xxs/tokenizer); --model and --engram default to the pack this box runs and its tables.
+tokenizer (models/unsloth-1214-ud-iq2xxs/tokenizer); --model and --engram default to the pack this box runs and its tables.
 
 Scenarios: disk (two turns, the engine restarted with the same --conversation-disk directory, then the same prompt
 and one more turn), abc (three conversations in turn - with --extra "--conversation-cache-mib N" the pool resumes them),
@@ -195,9 +195,9 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--ref-bin", help="the fresh-prefill engine (default: --bin)")
     root = Path(__file__).resolve().parents[3]
-    ap.add_argument("--model", default=str(root / "models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf"))
-    ap.add_argument("--engram", default=f"{root}/models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf")
-    ap.add_argument("--tokenizer", default=str(root / "models/rco-1214-iq2xxs/tokenizer"),
+    ap.add_argument("--model", default=str(root / "models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf"))
+    ap.add_argument("--engram", default=f"{root}/models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf")
+    ap.add_argument("--tokenizer", default=str(root / "models/unsloth-1214-ud-iq2xxs/tokenizer"),
                     help="the server's tokenizer directory (vocab.json, merges.txt, token_type.json)")
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--threads", type=int, default=12)
@@ -224,7 +224,7 @@ def main():
               "--prompt-batch", "512", "--stop", "1"] + (["--vision"] if a.vision else []) + (a.extra.split() if a.extra else [])
     env = dict(kv.split("=", 1) for kv in a.env)
     env.setdefault("ALMOND_SERVE_PARK_MIN", "64")
-    meta = root / "local/rco-1214-meta/meta.gguf"   # the GSQ-RCO pack's geometry overlay, for both engines
+    meta = root / "local/unsloth-1214-ud-iq2xxs-meta/meta.gguf"   # the GSQ-RCO pack's geometry overlay, for both engines
     meta_env = {"DS41_META": env.get("DS41_META", str(meta))} if (env.get("DS41_META") or meta.exists()) else {}
     env.update(meta_env)
     tail_env = {"ALMOND_SERVE_DUMP_TAIL": str(a.tail)} if a.tail > 0 else {}

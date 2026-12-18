@@ -59,6 +59,28 @@ int main() {
     std::printf("iq4_nl row dequant: %d of %d values bit-identical to ggml's to_float (%d differ, max abs %.3g)\n",
                 exact, total, diff, maxabs);
     if (exact != total) { std::printf("FAILED\n"); return 1; }
+    // q5_K rows (Unsloth's 1214 UD-IQ2_XXS table): random blocks, finite binary16 d / dmin, every scale and bit
+    {
+        std::vector<uint8_t> w5((size_t) (dim / 256 * 176));
+        int ex5 = 0, tot5 = 0;
+        for (int trial = 0; trial < 4000; ++trial) {
+            for (int64_t q = 0; q < dim / 256; ++q) {
+                uint8_t * blk = &w5[(size_t) q * 176];
+                for (int k = 0; k < 2; ++k) {
+                    const uint32_t e = 1 + rnd() % 30;
+                    const uint16_t h = (uint16_t) ((rnd() & 1u) << 15 | e << 10 | (rnd() & 0x3ffu));
+                    blk[2 * k] = (uint8_t) (h & 0xff);
+                    blk[2 * k + 1] = (uint8_t) (h >> 8);
+                }
+                for (int i = 4; i < 176; ++i) blk[i] = (uint8_t) rnd();
+            }
+            ds41_dequant_q5_k_row(w5.data(), dim, a.data());
+            ggml_get_type_traits(GGML_TYPE_Q5_K)->to_float(w5.data(), b.data(), (int) dim);
+            for (int64_t i = 0; i < dim; ++i) { ++tot5; ex5 += (std::memcmp(&a[(size_t) i], &b[(size_t) i], 4) == 0); }
+        }
+        std::printf("q5_K row dequant: %d of %d values bit-identical to ggml's to_float\n", ex5, tot5);
+        if (ex5 != tot5) { std::printf("FAILED\n"); return 1; }
+    }
     std::printf("all passed\n");
     return 0;
 }

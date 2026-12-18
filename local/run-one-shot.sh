@@ -13,8 +13,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-MODEL="${MODEL:-$PWD/models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf}"
-export DS41_META="${DS41_META-local/rco-1214-meta/meta.gguf}"
+MODEL="${MODEL:-$PWD/models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf}"
+export DS41_META="${DS41_META-local/unsloth-1214-ud-iq2xxs-meta/meta.gguf}"
+export ALMOND_MMQ_IQ1S=${ALMOND_MMQ_IQ1S-1} ALMOND_MMQ_Q3K=${ALMOND_MMQ_Q3K-1}   # the UD-IQ2_XXS pack's IQ1_S / Q3_K experts on MMQ
 RANK="${RANK:-$PWD/local/rank-1214.bin}"
 EXE="${EXE:-$PWD/build-hip-pre/ds41_generate}"
 ARENA="${ARENA_GIB:-60}"

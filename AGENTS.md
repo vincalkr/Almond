@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Almond is a multi-model engine for AMD RX 7900 XTX cards (ROCm/HIP), for MoE and dense models: the MoE models
-DeepSeek-V4.1-Flash-1214 (AtomicChat's GSQ-RCO IQ2_XXS pack), GLM-5.3-Flash (GSQ-RCO 3.5bit) and Qwen3.8-Flash-Next
+DeepSeek-V4.1-Flash-1214 (Unsloth's UD-IQ2_XXS), GLM-5.3-Flash (GSQ-RCO 3.5bit) and Qwen3.8-Flash-Next
 (Unsloth UD-Q4_K_XL), their experts across card 0, a second 24 GB card, pinned RAM and NVMe, and the dense Qwen3.8-27B
 (GSQ-RCO IQ3_S) on one card. One C++/HIP executable, `build-hip-fused/almond-engine` (DeepSeek's path in `src/ds41`,
 GLM's in `src/glm` when its arguments name `--glm-pack`, Qwen's in `src/qwen` when they name `--qwen`, the dense
@@ -24,11 +24,12 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   allowed user ids in `local/telegram.json`, which git ignores).
 - DeepSeek: `local/ds41-local.json` on cards 0 and 1 (`--gpu 0` / `--gpu 1`: `local/ds41-local-1gpu.json`); with the
   image encoder in `models/vision-1214` (`local/fetch.sh deepseek-vision`), the `-vision` configurations (the pack
-  carries the image routing bias). Since 2026-12-15 the 1214 checkpoint: the pack (`models/rco-1214-iq2xxs`, seven
-  shards, 249 GB, `local/fetch-rco-1214.sh`) is in llama.cpp's upstream layout, read through the geometry overlay
-  `local/rco-1214-meta/meta.gguf` (`DS41_META`, `tools/v41/ds41_pack_meta.py`); the Engram rows are the pack's own
-  iq4_nl table in shard 3; expert rank `local/rank-1214.bin`; measured in docs/ds4/V41_EXACT_FAST.md
-  ("DeepSeek-V4.1-Flash-1214"). The 1017 pack's numbers stay in that file.
+  carries the image routing bias). Since 2026-12-18 Unsloth's 1214 UD-IQ2_XXS (`models/unsloth-1214-ud-iq2xxs`, six
+  shards, 300.5 GB, `local/fetch-unsloth-1214.sh`): llama.cpp's upstream layout read through the geometry overlay
+  `local/unsloth-1214-ud-iq2xxs-meta/meta.gguf` (`DS41_META`, `tools/v41/ds41_pack_meta.py`), its IQ1_S / Q3_K experts
+  on MMQ in the prompt (`ALMOND_MMQ_IQ1S=1`, `ALMOND_MMQ_Q3K=1`), the Engram rows its own Q5_K table in shard 6; expert
+  rank `local/rank-1214.bin`; Lucebox KL 0.158 against AtomicChat's IQ2_XXS's 0.289 (docs/ds4/V41_EXACT_FAST.md, "The
+  1214 packs compared"). The 1017 and AtomicChat packs' numbers stay in that file.
 - GLM: `local/glm-local.json` (`local/glm-local-vision.json` with its encoder in `models/glm53-vision`).
 - The quantization of a model is chosen in `local/fetch.sh` (separate items, each with its configuration and router
   entry); the router leaves out an entry whose files are not downloaded.

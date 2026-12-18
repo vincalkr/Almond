@@ -15,5 +15,5 @@ c++ -w -O2 -std=c++20 -DALMOND_USE_HIP=1 -DALMOND_NATIVE_EXPERTS=1 -D__HIP_PLATF
     $B/libalmond_kernels_cpu.a $B/libalmond_core.a $B/libalmond_engine.a $B/libalmond_mmq.a $G/libggml.a \
     $G/libggml-cpu.a $G/libggml-base.a $G/ggml-hip/libggml-hip.a $B/lib_almond_ggml_prebuilt_stubs.a -Wl,--end-group \
     -L$ROCM_CORE/lib -L/opt/rocm/lib -lhipblas -lamdhip64 -lgomp -lpthread
-DS41_META=${DS41_META-local/rco-1214-meta/meta.gguf} HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES-0} \
-    $OUT models/rco-1214-iq2xxs/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf
+DS41_META=${DS41_META-local/unsloth-1214-ud-iq2xxs-meta/meta.gguf} HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES-0} \
+    $OUT models/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf

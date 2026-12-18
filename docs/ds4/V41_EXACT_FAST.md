@@ -1012,3 +1012,58 @@ rounds alternated (tok/s):
 12.5 M selections the server routed in these runs (`local/routes-1214`), ranked per byte with the 1017 pack's format
 map. 18K prefill +7%, 64K the same, decode the same: the 1214 configuration takes it. (The short answers' decode
 spread follows their length: 104-148 tokens.)
+
+## The 1214 packs compared; Unsloth's UD-IQ2_XXS the default (2026-12-17/18)
+
+Four 1214 packs on Lucebox (one card, `local/eval-lucebox/run-eval.sh`, against the 1214 teacher, its ppl 8.73) and,
+for three of them, through the server (`local/ds41-local.json`'s flags, two cards, two rounds alternated with the
+AtomicChat IQ2_XXS pack, 300 tokens at temperature 0, `local/bench-v41/serve-ab.py`). "Weights" is the experts and
+the dense half, without the Engram table (on the SSD, read a row at a time: it does not weigh on the decode).
+
+| pack | weights | ppl | KL top-256 | same top-1 | decode | prefill 18K | prefill 64K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AtomicChat GSQ-RCO IQ2_XXS (default until now) | 138.4 GB | 10.61 | 0.289 | 77.1% | 19.6-21.6 | 544-649 | 765-867 |
+| Unsloth UD-IQ1_M | 139.8 GB | 10.01 | 0.220 | 80.2% | 20.0-21.0 | 553-610 | 784-804 |
+| **Unsloth UD-IQ2_XXS** (the default now) | 165.3 GB | **9.54** | **0.158** | **83.0%** | not measured | | |
+| AtomicChat GSQ-RCO IQ2_XS, `ALMOND_MMQ_Q3K=1` | 181.6 GB | 9.51 | 0.156 | 83.5% | 15.3-16.7 | 483-524 | 696-717 |
+
+Every pack is better than the IQ2_XXS one on all 8 sequences. Their tensors (read from the files):
+
+| | RCO IQ2_XXS | RCO IQ2_XS | UD-IQ1_M | UD-IQ2_XXS |
+| --- | --- | --- | --- | --- |
+| experts gate / up | IQ2_XXS, IQ1_M, IQ2_XS | IQ2_XXS, IQ2_XS, IQ2_S | IQ1_S x20 layers, IQ2_XXS, IQ2_XS | IQ2_XXS, IQ2_S, IQ1_S x10 |
+| experts down | IQ1_M x28, IQ2_XXS, IQ2_XS | Q3_K | IQ2_XXS, IQ2_S, IQ2_XS, IQ1_S x5 | IQ3_XXS x15, IQ2_S x15, IQ2_XS, IQ2_XXS, Q2_K |
+| attention q_b / output_a / output_b | Q5_K | Q5_K | Q6_K | Q8_0 x27 layers, Q6_K x13 |
+| attention q_a / kv | Q8_0 | Q8_0 | Q6_K | Q8_0 x27 layers, Q6_K x13 |
+| shared expert, embeddings | Q5_K | Q5_K | Q8_0 x27 / Q5_K x13, Q8_0 | Q8_0 x27 / Q5_K x13, Q8_0 |
+| Engram table | IQ4_NL 110.6 GB | the same bytes | the same bytes | Q5_K 135.2 GB |
+
+The UD-IQ2_XXS has the RCO IQ2_XS's quality with 16 GB less weight; its decode through the server is still to be
+measured (a short image answer through the server, 27 tokens: 14.2 tok/s, not a measurement). antirez's 1214 Q2
+(162.3 GB of weights, the checkpoint's FP8 Engram table) was not run: on the 1017 checkpoint it lost 30% less than
+the RCO pack and decoded 17% slower (above).
+
+What the engine needed for them (all opt-in except the reader fixes, which change nothing for the other packs):
+
+- `include/almond/artifact/gguf_reader.hpp`: the IQ1_S block size (256 values in 50 bytes), and a split's first shard
+  with metadata only may end before its aligned data start (as `src/qwen`'s reader already allowed).
+- `src/kernels/cuda/iq_kernels.cu`, `fork/fork_fmt.cuh`: IQ1_S in the decode's grouped expert kernels (`Fmt<19>`, ggml's
+  `vec_dot_iq1_s_q8_1` and its dequantization). Checked: on 256 tokens the token-by-token path and the batched one
+  differ by 1.2% in ppl on the UD-IQ1_M pack, against 3.0% on the RCO pack's already-checked kernels.
+- `src/prefill/moe_mmq.cu`, `CMakeLists.txt`: the prompt's experts on ggml's MMQ for Q2_K / Q3_K (`ALMOND_MMQ_Q3K=1`)
+  and IQ1_S (`ALMOND_MMQ_IQ1S=1`). An expert runs on MMQ only when all three of its matrices do: without Q3_K, every
+  expert of the IQ2_XS pack ran on MMVQ and its prompt's expert time tripled (64K: 31-33 -> 97-98 s; prefill 465 ->
+  717 tok/s with it). Lucebox on that pack: ppl 9.495 -> 9.514, KL 0.1556 -> 0.1560 (the sums' order).
+- `src/ds41/ds41_engram.cpp`: a Q5_K Engram table (`ds41_dequant_q5_k_row`, ggml's `dequantize_row_q5_K`;
+  `test_ds41_engram`: 1,024,000 of 1,024,000 values bit-identical to ggml's `to_float`).
+- `tools/v41/gguf_tokenizer.py`: the server's tokenizer from a GGUF's metadata and the checkpoint's `tokenizer.json`
+  (identical files to the ones in use); `local/fetch-unsloth-1214.sh` downloads the pack, checks every shard against
+  the Hub's SHA256 and writes the tokenizer and the overlay (`local/unsloth-1214-ud-iq2xxs-meta/meta.gguf`).
+- `tools/v41/v41_rank.py`: IQ1_S's size, and IQ2_S / IQ3_XXS / IQ3_S had each other's block sizes (82 / 98 / 110
+  bytes); no pack ranked so far had them. `local/unsloth-1214-ud-iq2xxs-map.json` is the new pack's format map
+  (`local/rebuild-rank.sh`'s default); the configurations keep `local/rank-1214.bin` (a rank built for the IQ2_XS
+  pack's sizes measured the same as or slower than the old one).
+
+The configurations (`local/ds41-local*.json`) run the UD-IQ2_XXS with `ALMOND_MMQ_IQ1S=1 ALMOND_MMQ_Q3K=1`; checked
+through the server with text and an image (the pack carries `exp_probs_b_vl`). The other packs were deleted; their
+Lucebox runs stay in `local/eval-lucebox/`.
