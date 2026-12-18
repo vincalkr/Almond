@@ -134,6 +134,20 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if (defined(__GFX11__) || defined(__GFX12__)) && !defined(ALMOND_HIP_NO_DPP) && !defined(ALMOND_HIP_WAVE64)
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width)) {
+            int bits = __builtin_bit_cast(int, value);
+            if (lane_mask == 16 && width == 32) {
+                return __builtin_bit_cast(T, __builtin_amdgcn_permlanex16(bits, bits, 0x76543210, 0xfedcba98, false, false));
+            }
+            if (lane_mask == 8 && width >= 16) return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xf, 0xf, false));
+            if (lane_mask == 4 && width >= 8)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xf, 0xf, false));
+            if (lane_mask == 2 && width >= 4)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xf, 0xf, false));
+            if (lane_mask == 1 && width >= 2)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xf, 0xf, false));
+        }
+    }
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
 

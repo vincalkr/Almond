@@ -37,6 +37,19 @@
 // ---- ported from nasone32/Strata-EXL3-fork src/program/hy4_exl3_hip.hip (MIT, Niko1221 and the Strata contributors):
 // the gfx11 K3 mul1 grouped expert chain for the 1536-wide Hy4 routed experts, the code unchanged
 namespace k3 {
+__device__ __forceinline__ float hy4_shfl_xor(float v, int mask) {
+#if (defined(__GFX11__) || defined(__GFX12__)) && !defined(ALMOND_HIP_NO_DPP)
+    if (__builtin_constant_p(mask)) {
+        int b = __builtin_bit_cast(int, v);
+        if (mask == 16) return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(b, b, 0x76543210, 0xfedcba98, false, false));
+        if (mask == 8)  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, b, 0x168, 0xf, 0xf, false));
+        if (mask == 4)  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, b, 0x164, 0xf, 0xf, false));
+        if (mask == 2)  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, b, 0x162, 0xf, 0xf, false));
+        if (mask == 1)  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, b, 0x161, 0xf, 0xf, false));
+    }
+#endif
+    return __shfl_xor(v, mask, 32);
+}
 constexpr int HAD = 128; constexpr float Unit = 0.08838834764831845f;
 constexpr int Dim = 1536, MaxRoutes = 128;
 constexpr int kK3Tiles = Dim / 16; constexpr int kK3Parts = 6;
@@ -160,7 +173,7 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
                     float v = xrow[pos] * dev_h2f(suh[pos]);
                     #pragma unroll
                     for (int s = 1; s < 32; s <<= 1) {
-                        const float d = __shfl_xor(v, s, 32);
+                        const float d = hy4_shfl_xor(v, s);
                         v = (lane & s) ? (d - v) : (v + d);
                     }
                     raw[rd][i] = v;
@@ -179,7 +192,7 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
                 for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(raw[rd][i]));
             }
             #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, hy4_shfl_xor(amax, o));
             const float sc = (amax > 0.f) ? (amax * (1.f / 32.f)) : 1.f;
             const float inv = (amax > 0.f) ? (32.f / amax) : 0.f;
             if (lane == 0) sh_scale[wave] = sc;
@@ -270,9 +283,9 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
         #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
             if (mm >= rows) break;
-            acc0[mm] += __shfl_xor(acc0[mm], delta, 32);
-            acc1[mm] += __shfl_xor(acc1[mm], delta, 32);
-            xsum[mm] += __shfl_xor(xsum[mm], delta, 32);
+            acc0[mm] += hy4_shfl_xor(acc0[mm], delta);
+            acc1[mm] += hy4_shfl_xor(acc1[mm], delta);
+            xsum[mm] += hy4_shfl_xor(xsum[mm], delta);
         }
     }
 
@@ -565,10 +578,10 @@ __global__ void pf_gather_h128_f16_kernel(
     h0 = s0; h1 = d0; h2 = s1; h3 = d1;
 #pragma unroll
     for (int mask = 1; mask < 32; mask <<= 1) {
-        const float p0 = __shfl_xor(h0, mask, 32);
-        const float p1 = __shfl_xor(h1, mask, 32);
-        const float p2 = __shfl_xor(h2, mask, 32);
-        const float p3 = __shfl_xor(h3, mask, 32);
+        const float p0 = k3::hy4_shfl_xor(h0, mask);
+        const float p1 = k3::hy4_shfl_xor(h1, mask);
+        const float p2 = k3::hy4_shfl_xor(h2, mask);
+        const float p3 = k3::hy4_shfl_xor(h3, mask);
         h0 = (lane & mask ? -h0 : h0) + p0;
         h1 = (lane & mask ? -h1 : h1) + p1;
         h2 = (lane & mask ? -h2 : h2) + p2;
@@ -1008,6 +1021,14 @@ struct Card {
     DevBuf<k3::Mat> kmats;
     DevBuf<k3::GroupDesc> kgroups;
     DevBuf<int32_t> krows, kdst;
+    // HY4_EXL3_PIN_META=1 (opt-in): pack kgroups + krows + kdst + kmats into one contiguous pinned host / device
+    // buffer so card_loop() sends all 4 tables in one pinned H2D copy with zero per-layer heap allocations.
+    uint8_t * h_kmeta = nullptr;
+    uint8_t * d_kmeta = nullptr;
+    size_t kmeta_off_rows = 0, kmeta_off_dst = 0, kmeta_off_mats = 0, kmeta_bytes = 0;
+    bool pin_meta = false;
+    std::vector<int> ord_tmp;
+    std::vector<k3::Mat> sm_tmp;
     DevBuf<float> kz, kzd, kmid_scale, kparts;
     DevBuf<uint32_t> kmid;
     // the batched WMMA prompt path (the EXL3 prefill MoE)
@@ -1279,6 +1300,14 @@ struct CCard {
     DevBuf<k3::Mat> kmats;
     DevBuf<k3::GroupDesc> kgroups;
     DevBuf<int32_t> krows, kdst;
+    // HY4_EXL3_PIN_META=1 (opt-in): pack kgroups + krows + kdst + kmats into one contiguous pinned host / device
+    // buffer so card_loop() sends all 4 tables in one pinned H2D copy with zero per-layer heap allocations.
+    uint8_t * h_kmeta = nullptr;
+    uint8_t * d_kmeta = nullptr;
+    size_t kmeta_off_rows = 0, kmeta_off_dst = 0, kmeta_off_mats = 0, kmeta_bytes = 0;
+    bool pin_meta = false;
+    std::vector<int> ord_tmp;
+    std::vector<k3::Mat> sm_tmp;
     DevBuf<float> kz, kzd, kmid_scale, kparts;
     DevBuf<uint32_t> kmid;
     std::vector<k3::Mat> hmats;               // host side of kmats
@@ -1394,29 +1423,52 @@ void card_loop(CCard * C) {
         // routes sorted by expert: each expert's rows (tokens) in one group of up to 8, so a verify step of several
         // tokens reads an expert's weights once (the kernel accumulates each row the same way, alone or in a group)
         const int K = C->bell->k > 0 ? C->bell->k : 1;
-        C->hgr.assign((size_t) R, k3::GroupDesc{});
-        C->hrows.resize((size_t) R); C->hdst2.resize((size_t) R);
-        {
-            std::vector<int> ord((size_t) R);
-            for (int r = 0; r < R; ++r) ord[(size_t) r] = r;
-            if (C->group) std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return C->bell->ids[a] < C->bell->ids[b]; });
-            std::vector<k3::Mat> sm((size_t) 3 * R);
+        if (C->pin_meta && C->h_kmeta && C->d_kmeta && R <= k3::MaxRoutes) {
+            auto * dst_gr = (k3::GroupDesc *) C->h_kmeta;
+            auto * dst_rows = (int32_t *) (C->h_kmeta + C->kmeta_off_rows);
+            auto * dst_dst = (int32_t *) (C->h_kmeta + C->kmeta_off_dst);
+            auto * dst_mats = (k3::Mat *) (C->h_kmeta + C->kmeta_off_mats);
+            std::memset(dst_gr, 0, (size_t) R * sizeof(k3::GroupDesc));
+            C->ord_tmp.resize((size_t) R);
+            for (int r = 0; r < R; ++r) C->ord_tmp[(size_t) r] = r;
+            if (C->group) std::stable_sort(C->ord_tmp.begin(), C->ord_tmp.end(), [&](int a, int b) { return C->bell->ids[a] < C->bell->ids[b]; });
             int ng = 0;
             for (int s2 = 0; s2 < R; ++s2) {
-                const int r = ord[(size_t) s2];
-                for (int p = 0; p < 3; ++p) sm[(size_t) 3 * s2 + p] = C->hmats[(size_t) 3 * r + p];
-                C->hrows[(size_t) s2] = r / K;
-                C->hdst2[(size_t) s2] = r;
-                const bool same = C->group && s2 > 0 && C->bell->ids[ord[(size_t) s2 - 1]] == C->bell->ids[r] && C->hgr[(size_t) ng - 1].rows < 8;
-                if (same) C->hgr[(size_t) ng - 1].rows++;
-                else C->hgr[(size_t) ng++] = { sm[(size_t) 3 * s2], sm[(size_t) 3 * s2 + 1], sm[(size_t) 3 * s2 + 2], s2, 1 };
+                const int r = C->ord_tmp[(size_t) s2];
+                for (int p = 0; p < 3; ++p) dst_mats[(size_t) 3 * s2 + p] = C->hmats[(size_t) 3 * r + p];
+                dst_rows[s2] = r / K;
+                dst_dst[s2] = r;
+                const bool same = C->group && s2 > 0 && C->bell->ids[C->ord_tmp[(size_t) s2 - 1]] == C->bell->ids[r] && dst_gr[(size_t) ng - 1].rows < 8;
+                if (same) dst_gr[(size_t) ng - 1].rows++;
+                else dst_gr[(size_t) ng++] = { dst_mats[(size_t) 3 * s2], dst_mats[(size_t) 3 * s2 + 1], dst_mats[(size_t) 3 * s2 + 2], s2, 1 };
             }
-            C->hmats.swap(sm);
+            const size_t copy_bytes = C->kmeta_off_mats + (size_t) 3 * R * sizeof(k3::Mat);
+            (void) hipMemcpyAsync(C->d_kmeta, C->h_kmeta, copy_bytes, hipMemcpyHostToDevice, C->copy);
+        } else {
+            C->hgr.assign((size_t) R, k3::GroupDesc{});
+            C->hrows.resize((size_t) R); C->hdst2.resize((size_t) R);
+            {
+                std::vector<int> ord((size_t) R);
+                for (int r = 0; r < R; ++r) ord[(size_t) r] = r;
+                if (C->group) std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return C->bell->ids[a] < C->bell->ids[b]; });
+                std::vector<k3::Mat> sm((size_t) 3 * R);
+                int ng = 0;
+                for (int s2 = 0; s2 < R; ++s2) {
+                    const int r = ord[(size_t) s2];
+                    for (int p = 0; p < 3; ++p) sm[(size_t) 3 * s2 + p] = C->hmats[(size_t) 3 * r + p];
+                    C->hrows[(size_t) s2] = r / K;
+                    C->hdst2[(size_t) s2] = r;
+                    const bool same = C->group && s2 > 0 && C->bell->ids[ord[(size_t) s2 - 1]] == C->bell->ids[r] && C->hgr[(size_t) ng - 1].rows < 8;
+                    if (same) C->hgr[(size_t) ng - 1].rows++;
+                    else C->hgr[(size_t) ng++] = { sm[(size_t) 3 * s2], sm[(size_t) 3 * s2 + 1], sm[(size_t) 3 * s2 + 2], s2, 1 };
+                }
+                C->hmats.swap(sm);
+            }
+            (void) hipMemcpyAsync(C->kgroups.p, C->hgr.data(), (size_t) R * sizeof(k3::GroupDesc), hipMemcpyHostToDevice, C->copy);
+            (void) hipMemcpyAsync(C->krows.p, C->hrows.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
+            (void) hipMemcpyAsync(C->kdst.p, C->hdst2.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
+            (void) hipMemcpyAsync(C->kmats.p, C->hmats.data(), (size_t) 3 * R * sizeof(k3::Mat), hipMemcpyHostToDevice, C->copy);
         }
-        (void) hipMemcpyAsync(C->kgroups.p, C->hgr.data(), (size_t) R * sizeof(k3::GroupDesc), hipMemcpyHostToDevice, C->copy);
-        (void) hipMemcpyAsync(C->krows.p, C->hrows.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
-        (void) hipMemcpyAsync(C->kdst.p, C->hdst2.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
-        (void) hipMemcpyAsync(C->kmats.p, C->hmats.data(), (size_t) 3 * R * sizeof(k3::Mat), hipMemcpyHostToDevice, C->copy);
         (void) hipStreamSynchronize(C->copy);
         C->steps++;
         C->misses += (long) miss_e.size();
@@ -1467,13 +1519,17 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         bell_publish<<<1, 64, 0, st>>>(C->bell, ids, R, (int) k, L->layer);
         bell_wait<<<1, 1, 0, st>>>(C->bell);
         const int mr = nt > 1 && C->group ? 8 : 1;   // one token: every group has one row
+        const k3::GroupDesc * d_gr = C->pin_meta && C->d_kmeta ? (const k3::GroupDesc *) C->d_kmeta : C->kgroups.p;
+        const int32_t * d_rows = C->pin_meta && C->d_kmeta ? (const int32_t *) (C->d_kmeta + C->kmeta_off_rows) : C->krows.p;
+        const int32_t * d_dst = C->pin_meta && C->d_kmeta ? (const int32_t *) (C->d_kmeta + C->kmeta_off_dst) : C->kdst.p;
+        const k3::Mat * d_mats = C->pin_meta && C->d_kmeta ? (const k3::Mat *) (C->d_kmeta + C->kmeta_off_mats) : C->kmats.p;
         launch_rdna_k3_grouped<true>(mr, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * R)), st, x, (size_t) n_in,
-                                     C->krows.p, nullptr, nullptr, C->kgroups.p, R, C->kz.p);
+                                     d_rows, nullptr, nullptr, d_gr, R, C->kz.p);
         middle_grouped_f16_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kz.p, C->kz.p + (size_t) MaxRoutes * kK3Parts * Dim,
-                                                                      C->kmats.p, 0.0f, C->kmid.p, C->kmid_scale.p);
+                                                                      d_mats, 0.0f, C->kmid.p, C->kmid_scale.p);
         launch_rdna_k3_grouped<false>(mr, L->owner->band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(R)), st, nullptr, 0, nullptr,
-                                      C->kmid.p, C->kmid_scale.p, C->kgroups.p, R, C->kzd.p);
-        postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, C->kmats.p, C->kdst.p, C->kparts.p);
+                                      C->kmid.p, C->kmid_scale.p, d_gr, R, C->kzd.p);
+        postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, d_mats, d_dst, C->kparts.p);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
         weighted_sum_f32<<<grid, 256, 0, st>>>(C->kparts.p, w, (int) k, (int) n_out, out);
         return;
@@ -1633,6 +1689,8 @@ Exl3Experts::~Exl3Experts() {
         for (int b = 0; b < 2; ++b) if (C->pre[b]) (void) hipFree(C->pre[b]);
         if (C->copy) (void) hipStreamDestroy(C->copy);
         if (C->bell) (void) hipHostFree((void *) C->bell);
+        if (C->h_kmeta) (void) hipHostFree(C->h_kmeta);
+        if (C->d_kmeta) (void) hipFree(C->d_kmeta);
     }
     for (auto * p : arenas) if (p) (void) hipHostFree(p);
 }
@@ -1772,6 +1830,22 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 hipMalloc(&C->pfst, (size_t) kPfSlots * kRec) != hipSuccess) { err = "miss slots"; return false; }
             using namespace k3;
             C->kmats.need(3 * MaxRoutes); C->kgroups.need(MaxRoutes); C->krows.need(MaxRoutes); C->kdst.need(MaxRoutes);
+            C->pin_meta = std::getenv("HY4_EXL3_PIN_META") && std::getenv("HY4_EXL3_PIN_META")[0] == '1';
+            if (C->pin_meta) {
+                auto align256 = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+                C->kmeta_off_rows = align256((size_t) MaxRoutes * sizeof(k3::GroupDesc));
+                C->kmeta_off_dst  = align256(C->kmeta_off_rows + (size_t) MaxRoutes * 4);
+                C->kmeta_off_mats = align256(C->kmeta_off_dst  + (size_t) MaxRoutes * 4);
+                C->kmeta_bytes    = align256(C->kmeta_off_mats + (size_t) 3 * MaxRoutes * sizeof(k3::Mat));
+                void * hm = nullptr;
+                if (hipHostMalloc(&hm, C->kmeta_bytes, hipHostMallocPortable) == hipSuccess &&
+                    hipMalloc(&C->d_kmeta, C->kmeta_bytes) == hipSuccess) {
+                    C->h_kmeta = (uint8_t *) hm;
+                } else {
+                    if (hm) (void) hipHostFree(hm);
+                    C->pin_meta = false;
+                }
+            }
             C->kz.need((size_t) 2 * MaxRoutes * kK3Parts * Dim); C->kzd.need((size_t) MaxRoutes * kK3Parts * Dim);
             C->kmid.need((size_t) MaxRoutes * Dim / 2); C->kmid_scale.need(MaxRoutes); C->kparts.need((size_t) MaxRoutes * Dim);
             const size_t capr = pf::kWmmaBatchCap;

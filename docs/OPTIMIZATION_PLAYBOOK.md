@@ -1,0 +1,179 @@
+# Zero-Loss Inference Optimization Playbook (RX 7900 XTX / ROCm)
+
+The repeatable recipe used on 2026-12-18 to speed up DeepSeek-V4.1-Flash-1214 (`UD-IQ2_XXS`) by **+26-31% in decode**
+(`14.7-16.4 -> 18.1-21.1 tok/s`) with **zero quality loss**, and then applied across the other Almond engines
+(Inkling 2 Mini, Hy4-flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B, Qwen3.8-27B).
+
+Target hardware: 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each; card 1 behind chipset PCIe 4.0 x2 ~3.3 GB/s), AMD Ryzen 9
+9900X (12c/24t Zen 5), 122 GiB RAM (no swap), PCIe 5.0 NVMe, Ubuntu 26.10, ROCm 10.2, factory clocks and voltage.
+
+---
+
+## 1. Ground rules
+
+1. **Zero quality loss:** never alter routing, weights, or quantization grids by default. Every optimization must keep
+   the same arithmetic (or identical reduction order / bit-exact parity).
+2. **Opt-in in engine code:** every new runtime lever is gated behind an environment flag (default off), so the prior
+   path remains reproducible and directly A/B testable.
+3. **Measure before changing defaults:** change `local/*-local*.json` only for levers that beat baseline in **2-round
+   alternated server A/B** (`local/bench-v41/serve-ab.py`, `power-tune on`, `temperature 0`, `reasoning_effort: none`).
+   Reject anything that looks good in microbenchmarks or theory but loses end-to-end.
+4. **Always check logs and kernel events:** read second-by-second server logs (`serve-*.log`), engine logs (VRAM free,
+   expert counts, seed times, file reads), and `journalctl -k` whenever a single run shows an anomaly (GPU undervolt
+   page faults, desktop GPU resets, or Linux `kswapd` / `amdgpu_amdkfd_restore_userptr_worker` memory reclaim stalls
+   can easily mask or distort a run; on a wedged RX 7900 XTX queue, `python3 tools/gpu/gpu_reset.py 0 -y` recovers the
+   card without rebooting).
+
+---
+
+## 2. Step-by-step recipe
+
+### Step 1: Profile where every millisecond and GiB goes before editing code
+
+- Inspect real session logs (`local/serve-engine.log`) and run a 1-shot instrumented pass (`ALMOND_DEC_PROF=1`,
+  `DS4_TIER_PROF=1`, `ALMOND_PEER_PROF=1`) to split decode time into:
+  - `begin` / `finish` (embeddings, Engram, LM head)
+  - `attn_router` (dense trunk + router readback)
+  - `tier` (`gpu launch`, `cpu pool`, `file`, `peer` wait, `sum`)
+- Check VRAM free **before and after** long prompts (`18K`, `64K`): on ROCm (`VMM: no`), ggml-cuda's legacy pool keeps
+  freed prompt scratch buffers indefinitely unless explicitly flushed.
+- Microbenchmark the CPU tier (`bench-cpu-expert-l3`) against DDR5 bandwidth to verify whether CPU experts are compute-
+  or memory-bandwidth-bound before spending time on CPU kernels.
+
+### Step 2: Reclaim trapped VRAM after prompts (`ALMOND_CLEAR_POOL=1`)
+
+- **Root cause:** On ROCm with `VMM: no`, `ggml_gallocr_free` returns memory to `ggml_cuda_pool_leg` rather than the OS,
+  and `moe_mmq::Context` keeps its scratch pool across requests. On DeepSeek `UD-IQ2_XXS`, this trapped **1.35 GiB**
+  after an 18K prompt and up to **4.74 GiB** after a 64K prompt (`1,843 -> 1,310` card 0 experts).
+- **Fix:** Add `ggml_backend_cuda_clear_pool(backend)` (`tools/v41/ggml/cuda-pool-stream.patch`) — synchronize, clear
+  `ctx->cuda_graphs` (so no captured graph keeps dangling pool pointers), and reset `ctx->pools[device][*]` — plus
+  `moe_mmq::Context::clear_pool()`. Call both on `release_pass()` / `free_mmq()` under `ALMOND_CLEAR_POOL=1`.
+- **Result:** Card 0 stays at **15.97-15.98 GiB free (`1,843-1,844` experts)** after both 18K and 64K prompts instead of
+  dropping to `11.49-14.88 GiB` (`1,310-1,714` experts).
+
+### Step 3: Cut blocking host-GPU syncs and host activation round-trips
+
+- **Root cause:** Calling synchronous `ggml_backend_graph_compute` on decode `begin`, `attn_router`, and `finish`, plus
+  blocking `cudaStreamSynchronize` after the MoE expert sum, created **160 blocking host-GPU syncs per decode token**
+  (4 per layer x 40 layers). In addition:
+  - `ggml_backend_cuda_register_host_buffer` silently returned `false` unless `GGML_CUDA_REGISTER_HOST=1` was set,
+    leaving `host_fn`, `host_ids`, and `host_wts` unpinned.
+  - Using `hipHostMallocMapped` (write-combined uncached memory on ROCm) slowed CPU reads of `host_fn` during dense
+    prefill (`10.4 -> 11.9 s` at 17K).
+  - Card 0 re-uploaded `x_host` to VRAM even when `o_fn` already lived in VRAM.
+- **Fix:**
+  - `ALMOND_ASYNC_GRAPH=1`: use `ggml_backend_graph_compute_async` on decode `begin`, `attn_router`,
+    `attn_router_span`, and `finish`.
+  - `ALMOND_ASYNC_SUM=1`: expose `ggml_backend_cuda_get_stream(backend)` and order the MoE sum into the dense stream
+    via `cudaEventRecord(ev_sum)` + `cudaStreamWaitEvent(s_dense, ev_sum)` (cutting 160 syncs/token down to 40).
+  - `ALMOND_DEC_XDEV=1`: pass `o_fn`'s device pointer directly to `native_quantize_q8_1` on card 0 (zero H2D bounce),
+    while CPU and card 1 read `x_host`.
+  - `ALMOND_PIN_HOST_IO=1`: register `host_fn`, `host_ids`, `host_wts` with cacheable `cudaHostRegisterPortable`
+    (`ggml_backend_cuda_pin_host_buffer`).
+
+### Step 4: Overlap CPU arena compute with NVMe reads (`ALMOND_FILE_OVERLAP=1`)
+
+- **Root cause:** Under `--arena-adapt`, every file-tier miss synced card 0's entire compute stream before issuing NVMe
+  reads (even when no GPU DMA had touched the host arena), created fresh reader threads per call, and waited for all
+  NVMe reads to finish before running arena-resident CPU experts of the same layer.
+- **Fix:**
+  - Use persistent `ReadPool` worker threads.
+  - Track GPU-to/from-arena DMAs with `arena_gpu_dirty` + `ev_bg` and sync `ev_bg` only when dirty.
+  - When a layer has both arena-resident CPU experts and file-tier misses, launch the NVMe reads asynchronously and
+    compute the arena-resident CPU experts on the CPU pool while the NVMe reads are in flight.
+
+### Step 5: Optimize asymmetric peer-GPU hand-offs (`ALMOND_PEER_FAST=1`, `ALMOND_PEER_GIB=23.4`)
+
+- **Root cause:** Card 1 sits behind a chipset PCIe 4.0 x2 link (~3.3 GB/s) and left ~2 GiB unused under the default
+  `22 GiB` cap + `1.0 GiB` margin; every decode hand-off sent activation `x` and grouped metadata in two separate H2D
+  transfers.
+- **Fix:** Pack `x` + grouped metadata into a single pinned buffer (`ALMOND_PEER_FAST=1`) for one `cudaMemcpyAsync` H2D
+  per hand-off, and set `ALMOND_PEER_GIB=23.4` + `ALMOND_PEER_MARGIN_GIB=0.4` (`2,196 -> 2,332` peer experts on card 1).
+
+### Step 6: Replace `ds_bpermute_b32` warp shuffles with RDNA3 DPP
+
+- **Root cause:** On `gfx1100` (RDNA3 wave32), `__shfl_xor` / `__shfl_xor_sync` lowers to `ds_bpermute_b32`, which
+  routes through LDS hardware and adds latency inside tight reduction and Hadamard loops.
+- **Fix:** On `__GFX11__` / `__GFX12__` (with an opt-out macro `GGML_HIP_NO_DPP` / `ALMOND_HIP_NO_DPP`), replace
+  compile-time power-of-two XOR shuffles with:
+  - `offset == 16` (`width == 32`): `__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false)`
+  - `offset == 8, 4, 2, 1`: `__builtin_amdgcn_update_dpp(0, x, 0x160 | offset, 0xf, 0xf, false)` (`v_mov_b32_dpp`
+    `row_xmask`)
+- **Applied to:**
+  - `third_party/llama.cpp/ggml/src/ggml-cuda/common.cuh` (`tools/v41/ggml/hip-dpp-reduce.patch`) — benefits DeepSeek,
+    Hy4-flash, and Qwen3.8-27B.
+  - `src/kernels/cuda/iq_kernels.cu`, `src/kernels/cuda/native_mmvq.cu`, `include/almond/hip_compat/intrinsics.hpp` —
+    benefits DeepSeek and `src/exl3/`.
+  - `src/hy4/hy4_exl3.cu` — Hy4 EXL3 Hadamard + GEMV reductions.
+  - `src/glm/include/almond/glm/hip_compat/intrinsics.hpp` — GLM-5.3-Flash kernels.
+  - `src/qwen/include/almond/qwen/hip_compat/intrinsics.hpp` — Qwen3.8-Flash-Next and Qwen4-35B kernels.
+  - `src/inkling/native/ink_native.hip` — Inkling 2 Mini standalone native HIP engine.
+
+### Step 7: Audit per-layer scratch buffers, host metadata transfers, and VRAM headroom (Hy4-flash)
+
+- **Root cause:**
+  - In `src/hy4/hy4_engine.cpp`, `--gather-attn` checked global `dmask.empty()` instead of per-layer `!dfly_layer(il)`,
+    silently turning `--gather-attn` off across all 37 non-DFly sparse layers whenever `--dfly` was enabled. That
+    bloated ROCm0 compute buffers from `672 MiB` to `2,149 MiB` (-1.44 GiB wasted) and forced full-context attention
+    reads on long prompts.
+  - In `src/hy4/hy4_exl3.cu`, `card_loop()` allocated two heap `std::vector`s and issued four unpinned
+    `hipMemcpyAsync` metadata transfers (`kgroups`, `krows`, `kdst`, `kmats`) on every layer (41 layers/step).
+- **Fix:**
+  - `HY4_GATHER_NON_DFLY=1` (`src/hy4/hy4_engine.cpp`): enable `--gather-attn` on every sparse layer where
+    `!dfly_layer(il)`.
+  - `HY4_EXL3_PIN_META=1` (`src/hy4/hy4_exl3.cu`): pack all four EXL3 metadata arrays into one contiguous pinned
+    host/device buffer (`hipHostMallocPortable`), cutting 4 unpinned H2D copies + 2 heap allocations down to 1 pinned
+    H2D copy per layer.
+  - With `1.44 GiB` reclaimed from ROCm0 compute buffers at 128K, lower `--reserve-mib` from `3500,2000` to `1800,1500`
+    in `local/hy4-local.json` and `local/hy4-local-vision.json` (leaving `0.95 GiB` free on card 0 and `2.40 GiB` free
+    on card 1), growing Card 0 resident EXL3 experts from `177` to `200` per layer (`10,942 -> 11,632` total,
+    `52.1% -> 55.4%`). On 256K (`local/hy4-256k-local*.json`), enable both env flags while keeping `--reserve-mib`
+    at `5500,2000` until 256K compute-buffer peak is measured separately.
+
+---
+
+## 3. What did NOT win (and why we kept it off)
+
+Measuring every idea end-to-end saved us from four regressions that looked promising on paper:
+
+| Idea | Why it looked promising | Measured result | Why it lost |
+| --- | --- | --- | --- |
+| `ALMOND_PEER_TIER2=1` (DeepSeek) | Moves hot Tier-2 experts from CPU RAM onto card 1 | Decode `17.3-18.0` vs `20.7-21.9 tok/s`; 64K prefill `770.8` vs `891-964 tok/s` | `ALMOND_PEER_ADAPT=1` evicts hot Tier-2 experts from card 1 straight to NVMe (not in RAM), and prefill loses those hot experts from RAM |
+| `--arena-gib 88` (DeepSeek) | +8 GiB RAM arena -> ~800 fewer file-tier experts | Decode `20.8-21.9` when smooth, but 4 s decode stalls and 33.6 s VRAM seed stalls after 64K (`851` vs `910-964 tok/s` prefill) | Locking 89 GiB of 122 GiB RAM starves Linux page cache during 64K Engram/expert reads and triggers `amdgpu_amdkfd_restore_userptr_worker` / kernel memory reclaim |
+| `--threads 20` (DeepSeek) | Isolated CPU microbenchmark (`bench-cpu-expert-l3`) faster by 5-11% (`207.9 -> 184.3 us`) | Server 18K decode `20.4` vs `20.7-21.1 tok/s`; `short` `16.2` vs `18.1-20.8 tok/s` | SMT threads contend with the 8 NVMe `ReadPool` threads and GPU host thread during `ALMOND_FILE_OVERLAP=1` |
+| `GGML_CUDA_Q8_REUSE=1` (Qwen3.8-27B) | Skips duplicate `quantize_row_q8_1` on parallel dense projections | `qwen27` IQ3_S `73.3-74.0` vs `76.0-78.3 tok/s` (-3.5%); `qwen27-q8` `72.6-77.1` vs `77.5-79.9 tok/s` | Interferes with `qwen35`'s single-graph HIP capture / MTP verify loop |
+| `ALMOND_HIP_WMMA=1` (Qwen3.8-Flash-Next) | Sped up QSA prompt attention 2.8x on Qwen4-35B | 18K prefill `766-800` vs `900-1476 tok/s`; 64K `1711-2165` vs `1426-2181 tok/s` | On Flash-Next (3:1 GDN:QSA), QSA is small and WMMA staging hurts 18K prefill |
+| `GGML_CUDA_GRAPH_CAPTURE_MAX=256` (Hy4-flash) | Allows more HIP graph captures before stopping | Still hit the cap (`257`) on 64K because DFly2's `dmask-25` view changes shape with `pos` | Kept at `128` to bound ROCm's ~2 MiB/capture VRAM leak |
+
+---
+
+## 4. Measured results across models (2026-12-18)
+
+- **DeepSeek-V4.1-Flash-1214 (`UD-IQ2_XXS`, `local/ds41-local.json`):**
+  - `short` decode: `14.7 / 15.7` -> **`20.8 / 18.1 tok/s`** (+28%)
+  - `18K` decode: `15.7 / 16.2` -> **`21.1 / 20.7 tok/s`** (+31%)
+  - `64K` decode: `15.3 / 16.4` -> **`19.4 / 20.5 tok/s`** (+26%); `64K` prefill `891-955` -> **`891-964 tok/s`**
+  - Card 0 VRAM after 64K: `11.49 / 14.88 GiB` (`1,310 / 1,714` experts) -> **`15.97-15.98 GiB` (`1,843-1,844` experts)**
+  - Parity: 64/64 greedy tokens identical on `huge17k.i32`, all GPU tests and 39/39 `serve/test_*.py` pass.
+- **Inkling 2 Mini (`UD-Q4_K_XL`, `build-inkling/almond-inkling-native`, RDNA3 DPP):**
+  - 16K prefill (`--kv-q8 --pf-wq8 --ubatch 1024`): `1699.8 / 1698.8` -> **`1791.7 / 1793.6 tok/s`** (**+5.5%**)
+  - Decode (depth 1K, 200 tokens): `91.48 / 91.87` -> **`92.88 / 93.20 tok/s`** (**+1.5%**)
+  - Parity: PPL identical (`138464.2515` on both).
+- **Qwen3.8-27B (`IQ3_S` and `Q8_0 --tp`, RDNA3 DPP via `ggml-cuda/common.cuh`):**
+  - Verified clean on server (`77.5-79.9 tok/s` decode, `1046 tok/s` 18K prefill); `GGML_CUDA_Q8_REUSE=1` measured slower and stays off.
+- **Qwen3.8-Flash-Next (`UD-Q4_K_XL`, RDNA3 DPP via `src/qwen/include/almond/qwen/hip_compat/intrinsics.hpp`):**
+  - Verified clean on server (`63.6-67.6 tok/s` decode, up to `2181 tok/s` 64K prefill); `ALMOND_HIP_WMMA=1` measured slower at 18K and stays off.
+- **Hy4-flash (`EXL3 3.0 bpw`, `local/hy4-local.json`, RDNA3 DPP + `HY4_GATHER_NON_DFLY=1` + `HY4_EXL3_PIN_META=1` + `--reserve-mib 1800,1500`):**
+  - 2-round alternated server A/B at factory clocks and voltage (`short,18k,64k`, `temp=0`):
+    - `short` decode: `22.9 / 23.5` (mean `23.2`) -> **`24.1 / 24.1` (mean `24.1 tok/s`, +3.9%)**
+    - `18K` prefill: `483.2 / 481.9` (mean `482.6`) -> **`511.9 / 520.1` (mean `516.0 tok/s`, +6.9%)**
+    - `18K` decode: `22.2 / 25.4` (mean `23.8`) -> **`24.7 / 25.8` (mean `25.3 tok/s`, +6.1%)**
+    - `64K` prefill: `324.0 / 325.7` (mean `324.9`) -> **`419.7 / 423.5` (mean `421.6 tok/s`, +29.8%)**
+    - `64K` decode: `20.3 / 20.1` (mean `20.2`) -> **`23.4 / 25.3` (mean `24.4 tok/s`, +20.5%)**
+  - ROCm0 compute buffers: `2,149 -> 672 MiB` (-1.44 GiB); Card 0 EXL3 experts: `177 -> 200` / layer (`10,942 -> 11,632`
+    total resident, `52.1% -> 55.4%`).
+  - Parity: 64-token greedy 1-shot run (`--temp 0`, without drafters) byte-identical (`0` diff).
+- **GLM-5.3-Flash (`GSQ-RCO 3.5bit`, `local/glm-local.json`, RDNA3 DPP via `src/glm/include/almond/glm/hip_compat/intrinsics.hpp`):**
+  - Verified clean on server (`short,18k`, factory clocks/voltage): `18K` prefill `485.7 tok/s`, decode **`33.0 tok/s`**
+    over 5,594 tokens (`77.4%` cache hit, zero errors). All 5 DPP XOR masks (`16, 8, 4, 2, 1`) independently
+    hardware-verified (`0/32` errors) on `gfx1100`.

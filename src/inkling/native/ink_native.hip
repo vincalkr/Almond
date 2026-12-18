@@ -284,12 +284,31 @@ struct Gguf {
 // ---------------------------------------------------------------- kernels
 constexpr int WS = 32;   // wave32 on gfx11
 
+template <typename T>
+__device__ __forceinline__ T ink_shfl_xor(T v, int mask) {
+#if (defined(__GFX11__) || defined(__GFX12__)) && !defined(ALMOND_HIP_NO_DPP)
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(mask)) {
+            int b = __builtin_bit_cast(int, v);
+            if (mask == 16) return __builtin_bit_cast(T, __builtin_amdgcn_permlanex16(b, b, 0x76543210, 0xfedcba98, false, false));
+            if (mask == 8)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, b, 0x168, 0xf, 0xf, false));
+            if (mask == 4)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, b, 0x164, 0xf, 0xf, false));
+            if (mask == 2)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, b, 0x162, 0xf, 0xf, false));
+            if (mask == 1)  return __builtin_bit_cast(T, __builtin_amdgcn_update_dpp(0, b, 0x161, 0xf, 0xf, false));
+        }
+    }
+#endif
+    return __shfl_xor(v, mask, WS);
+}
+
 __device__ __forceinline__ float wsum(float v) {
-    for (int o = WS / 2; o > 0; o >>= 1) v += __shfl_xor(v, o);
+#pragma unroll
+    for (int o = WS / 2; o > 0; o >>= 1) v += ink_shfl_xor(v, o);
     return v;
 }
 __device__ __forceinline__ float wmax(float v) {
-    for (int o = WS / 2; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o));
+#pragma unroll
+    for (int o = WS / 2; o > 0; o >>= 1) v = fmaxf(v, ink_shfl_xor(v, o));
     return v;
 }
 // block reduction (blockDim a multiple of 32, at most 1024)
@@ -552,9 +571,10 @@ __global__ void k_route(const float * logits, const float * bias, int n_exp, int
     for (int j = 0; j < k; ++j) {
         float v = sel;
         int idx = i;
+#pragma unroll
         for (int o = WS / 2; o > 0; o >>= 1) {
-            const float v2 = __shfl_xor(v, o);
-            const int i2 = __shfl_xor(idx, o);
+            const float v2 = ink_shfl_xor(v, o);
+            const int i2 = ink_shfl_xor(idx, o);
             if (v2 > v || (v2 == v && i2 < idx)) { v = v2; idx = i2; }
         }
         if (i % WS == 0) { bv[i / WS] = v; bi[i / WS] = idx; }
@@ -944,7 +964,7 @@ __global__ void k_qkvr(float * q, const float * k, const float * v, float * r, c
         else {   // q8_0 as llama.cpp rounds it: d = amax / 127 per 32 values (one wave: blockDim = D = 128)
             float am = fabsf(y);
 #pragma unroll
-            for (int o = WS / 2; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, WS));
+            for (int o = WS / 2; o > 0; o >>= 1) am = fmaxf(am, ink_shfl_xor(am, o));
             const float d = am / 127.0f, id = d ? 1.0f / d : 0.0f;
             uint8_t * rb = (uint8_t *) dst + drow * KVQ8_ROW;
             rb[i] = (uint8_t) (int8_t) roundf(y * id);
@@ -1110,7 +1130,7 @@ __global__ void k_attn_pf(const float * q, const void * Kc, const void * Vc, int
             if (ok) sc = s[r] + (dd < ext ? bias[((size_t) tk * H + h) * ext + dd] : -sink[(size_t) tk * H + h]);
             float mx = sc;
 #pragma unroll
-            for (int o = WS / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, WS));
+            for (int o = WS / 2; o > 0; o >>= 1) mx = fmaxf(mx, ink_shfl_xor(mx, o));
             const float mn = fmaxf(m[r], mx);
             if (mn == -INFINITY) { pr[r] = 0.0f; continue; }   // nothing visible yet for this row
             const float f = expf(m[r] - mn);
@@ -1438,7 +1458,7 @@ __device__ __forceinline__ void wmma_tile(const Seg & g, int n0, int T, int t0, 
             for (int i = 0; i < 4; ++i) {
                 const uint32_t pk = (uint32_t) __builtin_bit_cast(uint16_t, own[2 * i]) |
                                     ((uint32_t) __builtin_bit_cast(uint16_t, own[2 * i + 1]) << 16);
-                const uint32_t ot = __shfl_xor(pk, 16, 32);
+                const uint32_t ot = ink_shfl_xor(pk, 16);
                 const _Float16 o0 = __builtin_bit_cast(_Float16, (uint16_t) (ot & 0xFFFF));
                 const _Float16 o1 = __builtin_bit_cast(_Float16, (uint16_t) (ot >> 16));
                 a[2 * i] = hf ? o0 : own[2 * i];
@@ -1623,7 +1643,7 @@ __global__ void k_attn_pf_w(const float * q, const void * Kc, const void * Vc, i
             if (ok) sc = S[i] + (dd < ext ? bias[(size_t) brow[i] * ext + dd] : -sink[brow[i]]);
             float mx = sc;
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, WS));
+            for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, ink_shfl_xor(mx, o));
             const float mn = fmaxf(m[i], mx);
             float p = 0.0f;
             if (mn != -INFINITY) {
@@ -1631,7 +1651,7 @@ __global__ void k_attn_pf_w(const float * q, const void * Kc, const void * Vc, i
                 p = ok ? expf(sc - mn) : 0.0f;
                 float ps = p;
 #pragma unroll
-                for (int o = 8; o > 0; o >>= 1) ps += __shfl_xor(ps, o, WS);
+                for (int o = 8; o > 0; o >>= 1) ps += ink_shfl_xor(ps, o);
                 ls[i] = ls[i] * f + ps;
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) acc[dt][i] *= f;
@@ -1766,7 +1786,7 @@ __global__ void __launch_bounds__(128) k_attn_pf_wq8(const float * q, const void
             if (ok) sc = S[i] + (dd < ext ? bias[(size_t) brow[i] * ext + dd] : -sink[brow[i]]);
             float mx = sc;
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, WS));
+            for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, ink_shfl_xor(mx, o));
             const float mn = fmaxf(m[i], mx);
             float p = 0.0f;
             if (mn != -INFINITY) {
@@ -1774,7 +1794,7 @@ __global__ void __launch_bounds__(128) k_attn_pf_wq8(const float * q, const void
                 p = ok ? expf(sc - mn) : 0.0f;
                 float ps = p;
 #pragma unroll
-                for (int o = 8; o > 0; o >>= 1) ps += __shfl_xor(ps, o, WS);
+                for (int o = 8; o > 0; o >>= 1) ps += ink_shfl_xor(ps, o);
                 ls[i] = ls[i] * f + ps;
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) acc[dt][i] *= f;
@@ -1979,9 +1999,10 @@ __global__ void k_mk_pick(const float * base, const float * bias, const float * 
         const float x = base[i] + bias[i] + b2[i];
         if (x > v) { v = x; idx = i; }
     }
+#pragma unroll
     for (int o = WS / 2; o > 0; o >>= 1) {
-        const float v2 = __shfl_xor(v, o);
-        const int i2 = __shfl_xor(idx, o);
+        const float v2 = ink_shfl_xor(v, o);
+        const int i2 = ink_shfl_xor(idx, o);
         if (v2 > v || (v2 == v && i2 < idx)) { v = v2; idx = i2; }
     }
     if (threadIdx.x % WS == 0) { bv[threadIdx.x / WS] = v; bi[threadIdx.x / WS] = idx; }

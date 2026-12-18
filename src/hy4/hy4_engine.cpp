@@ -1400,7 +1400,8 @@ struct Hy4Engine::Impl {
             // --gather-attn, a step of up to 8 tokens past top-k: attention over the picked rows only, each token its
             // own batch of n_sel rows, instead of every cache row under a mask (its cost then does not grow with the
             // context)
-            const bool gather = o.gather_attn && in.sh.index && dmask.empty();
+            static const bool gather_non_dfly = std::getenv("HY4_GATHER_NON_DFLY") && std::getenv("HY4_GATHER_NON_DFLY")[0] == '1';
+            const bool gather = o.gather_attn && in.sh.index && (gather_non_dfly ? !dfly_layer(il) : dmask.empty());
             ggml_tensor * gidx = nullptr, * glive = nullptr;
             ggml_tensor * sel = indexer(c, gf, x, qr, il, base, in, v_ik, gather ? &gidx : nullptr, gather ? &glive : nullptr);
             if (gather) {

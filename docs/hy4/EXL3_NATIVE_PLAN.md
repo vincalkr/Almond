@@ -330,3 +330,35 @@ the two runs, which changes the numerics by itself), greedy: a prompt answered w
 question, against the same prompt answered with 1 token and the same second question. Both resumed 79 tokens from
 the cache, the first through the copy (`HY4_RING_DEBUG=1`: "rings taken back"); the 300-token answers are identical
 byte for byte. With the drafters on, the answers part after about 290 characters at a near tie, both coherent.
+
+## Gather-attn on non-DFly layers, pinned EXL3 metadata, and RDNA3 DPP (2026-12-18, factory clocks)
+
+Three opt-in / zero-loss changes on the 128K EXL3 3.0 bpw path (`local/hy4-local.json`, `local/hy4-local-vision.json`,
+and the two env flags on `local/hy4-256k-local*.json`):
+
+1. `HY4_GATHER_NON_DFLY=1` (`src/hy4/hy4_engine.cpp`): `--gather-attn` previously checked global `dmask.empty()`, which
+   silently disabled it on all 37 non-DFly sparse layers whenever `--dfly` was passed. Checking `!dfly_layer(il)` drops
+   ROCm0 compute buffers from `2,149 MiB` to `672 MiB` (-1.44 GiB).
+2. `HY4_EXL3_PIN_META=1` (`src/hy4/hy4_exl3.cu`): packs `kgroups`, `krows`, `kdst`, and `kmats` into one contiguous
+   pinned host/device buffer (`hipHostMallocPortable`), replacing 4 unpinned `hipMemcpyAsync` calls and 2 heap
+   allocations per layer with 1 pinned copy.
+3. RDNA3 DPP warp reductions in `src/hy4/hy4_exl3.cu` and `third_party/llama.cpp/ggml/src/ggml-cuda/common.cuh`
+   (opt-out `ALMOND_HIP_NO_DPP` / `GGML_HIP_NO_DPP`).
+
+With 1.44 GiB freed from ROCm0 compute buffers at 128K, `--reserve-mib 1800,1500` (down from `3500,2000`) raises Card 0
+EXL3 experts from 177 to 200 per layer (`10,942 -> 11,632` total resident, `52.1% -> 55.4%`) while leaving `0.95 GiB`
+free on card 0 and `2.40 GiB` free on card 1.
+
+2-round alternated server A/B (`local/bench-v41/serve-ab.py`, `power-tune on`, `temp=0`, factory clocks and voltage):
+
+| Case | Baseline (`3500,2000`) | Optimized (`1800,1500` + env) | Delta |
+| --- | --- | --- | --- |
+| `short` decode | 22.9 / 23.5 (mean 23.2 tok/s) | 24.1 / 24.1 (mean 24.1 tok/s) | +3.9% |
+| `18K` prefill | 483.2 / 481.9 (mean 482.6 tok/s) | 511.9 / 520.1 (mean 516.0 tok/s) | +6.9% |
+| `18K` decode | 22.2 / 25.4 (mean 23.8 tok/s) | 24.7 / 25.8 (mean 25.3 tok/s) | +6.1% |
+| `64K` prefill | 324.0 / 325.7 (mean 324.9 tok/s) | 419.7 / 423.5 (mean 421.6 tok/s) | +29.8% |
+| `64K` decode | 20.3 / 20.1 (mean 20.2 tok/s) | 23.4 / 25.3 (mean 24.4 tok/s) | +20.5% |
+
+Parity: 64-token greedy 1-shot run (`--temp 0`) with `HY4_GATHER_NON_DFLY=1 HY4_EXL3_PIN_META=1` matches baseline
+byte for byte. Note: removing the card undervolt (-150 mV) was required for 18K/64K stability (with undervolt active,
+18K prefill hit `amdgpu` page faults and wedged card 0).

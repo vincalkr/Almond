@@ -569,3 +569,13 @@ builds (PPL 4.4704). Prompt speed, `--bench-prefill N --chunk 1024`, card 0, two
 
 1-1.3% slower with tiles of 32, 16-19% with tiles of 64 (as the 64-entry tiles of step 8): the LDS write and its two
 barriers each K step cost more than the decoding they save. The code was removed.
+
+## Step 13, RDNA3 DPP warp reductions (2026-12-18)
+
+`ink_shfl_xor` in `src/inkling/native/ink_native.hip` replaces compile-time power-of-two `__shfl_xor` (`ds_bpermute_b32`)
+on `gfx1100` / `gfx1200` (`!ALMOND_HIP_NO_DPP`) with `v_permlanex16` (`mask == 16`) and `v_mov_b32_dpp` `row_xmask`
+(`0x168 / 0x164 / 0x162 / 0x161`) across `wsum`, `wmax`, router top-k, q8_0 KV quant, softmax, and the WMMA lane-16
+swap. Alternating 2-round A/B on `UD-Q4_K_XL` (`--gpu 0 -c 32768 --kv-q8 --pf-wq8 --ubatch 1024`), old binary vs DPP:
+- prefill 16K (`--bench-prefill 16384`): `1699.8 / 1698.8` -> **`1791.7 / 1793.6 tok/s`** (**+5.5%**, `9.64 -> 9.13 s`);
+- decode at depth 1K (`--bench 200`): `91.48 / 91.87` -> **`92.88 / 93.20 tok/s`** (**+1.5%**);
+- PPL parity on 1,024 tokens: identical (`138464.2515` on both).

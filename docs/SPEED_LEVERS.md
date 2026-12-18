@@ -249,3 +249,9 @@ long session with the demoted duplicates in the arena.
 11. **RAM bandwidth.** The CPU tiers read at the RAM's limit (62 GB/s streaming, 47 in the kernels); the speed of
     the DIMMs (dmidecode needs root here) and the fabric clock (FCLK 2100, UCLK = MEMCLK) are worth 10-15% of that:
     1-2 ms a DeepSeek token, 2-3 ms a GLM token.
+
+---
+
+See `docs/OPTIMIZATION_PLAYBOOK.md` for the 2026-12-18 zero-loss optimization recipe (ROCm VRAM pool flush, async decode
+syncs, NVMe/CPU overlap, fast peer hand-off, and RDNA3 DPP warp reductions) and the A/B measurements across DeepSeek,
+Inkling, Qwen, GLM, and Hy4.
