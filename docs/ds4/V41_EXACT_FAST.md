@@ -1024,7 +1024,7 @@ the dense half, without the Engram table (on the SSD, read a row at a time: it d
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | AtomicChat GSQ-RCO IQ2_XXS (default until now) | 138.4 GB | 10.61 | 0.289 | 77.1% | 19.6-21.6 | 544-649 | 765-867 |
 | Unsloth UD-IQ1_M | 139.8 GB | 10.01 | 0.220 | 80.2% | 20.0-21.0 | 553-610 | 784-804 |
-| **Unsloth UD-IQ2_XXS** (the default now) | 165.3 GB | **9.54** | **0.158** | **83.0%** | not measured | | |
+| **Unsloth UD-IQ2_XXS** (the default now) | 165.3 GB | **9.54** | **0.158** | **83.0%** | 14.8-17.5 | 516-616 | 813 |
 | AtomicChat GSQ-RCO IQ2_XS, `ALMOND_MMQ_Q3K=1` | 181.6 GB | 9.51 | 0.156 | 83.5% | 15.3-16.7 | 483-524 | 696-717 |
 
 Every pack is better than the IQ2_XXS one on all 8 sequences. Their tensors (read from the files):
@@ -1038,8 +1038,12 @@ Every pack is better than the IQ2_XXS one on all 8 sequences. Their tensors (rea
 | shared expert, embeddings | Q5_K | Q5_K | Q8_0 x27 / Q5_K x13, Q8_0 | Q8_0 x27 / Q5_K x13, Q8_0 |
 | Engram table | IQ4_NL 110.6 GB | the same bytes | the same bytes | Q5_K 135.2 GB |
 
-The UD-IQ2_XXS has the RCO IQ2_XS's quality with 16 GB less weight; its decode through the server is still to be
-measured (a short image answer through the server, 27 tokens: 14.2 tok/s, not a measurement). antirez's 1214 Q2
+The UD-IQ2_XXS has the RCO IQ2_XS's quality with 16 GB less weight and decodes like it, ~20% below the IQ2_XXS pack
+(2026-12-18, `local/ds41-local.json`, one pack at a time: short 17.2 / 17.5, 18K 16.5 and 14.8-16.9, 64K 15.8 tok/s);
+its prefill stays in the IQ2_XXS pack's range. A rank built with its own layer sizes (`local/rebuild-rank.sh` with
+`local/unsloth-1214-ud-iq2xxs-map.json`; 75% of the first 1,600 experts the same as `local/rank-1214.bin`) measured
+the same at 18K, two rounds alternated: prefill 616.0 / 516.5 against 590.8 / 556.3, decode 16.0 / 16.9 against
+16.9 / 14.8; the configurations keep `local/rank-1214.bin`. antirez's 1214 Q2
 (162.3 GB of weights, the checkpoint's FP8 Engram table) was not run: on the 1017 checkpoint it lost 30% less than
 the RCO pack and decoded 17% slower (above).
 

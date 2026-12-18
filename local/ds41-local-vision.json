@@ -83,7 +83,6 @@
     "ALMOND_H2D_COUNTER": "local/h2d-ds41-vision.counter",
     "GGML_HIP_INDEXER_IU8": "1",
     "ALMOND_KV_GATHER_PF": "1",
-    "ALMOND_MMQ_IQ1M": "1",
     "ALMOND_MMQ_IQ1S": "1",
     "ALMOND_MMQ_Q3K": "1"
   },

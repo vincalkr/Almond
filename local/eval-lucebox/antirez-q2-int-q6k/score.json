@@ -1,0 +1,1 @@
+{"tokens": 8184, "ppl": 9.923113168202333, "top1_own": 0.5083088954056696, "teacher": "absent", "against": "antirez-q2-int-q8dense", "kl_against": 0.040116059029957095, "top1_against": 0.9071358748778103}

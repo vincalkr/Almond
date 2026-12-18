@@ -31,7 +31,7 @@ factory clocks.
 
 | model | decode | prompt | measured |
 | --- | ---: | ---: | --- |
-| DeepSeek-V4.1-Flash-1214 | not measured yet on the UD-IQ2_XXS (AtomicChat's IQ2_XXS: 20-21 tok/s) | (AtomicChat's IQ2_XXS: 544-649 tok/s at 18K, 765-867 at 64K) | server, 2026-12-17 ([V41_EXACT_FAST](docs/ds4/V41_EXACT_FAST.md)) |
+| DeepSeek-V4.1-Flash-1214 | 15-17.5 tok/s | 516-616 tok/s at 18K, 813 at 64K | server, 2026-12-18 ([V41_EXACT_FAST](docs/ds4/V41_EXACT_FAST.md)) |
 | GLM-5.3-Flash | 33.8 tok/s | 492-510 tok/s at 18.9K | server, 2026-11-02 / 2026-11-28 ([MODELS](docs/MODELS.md)) |
 | Qwen3.8-Flash-Next | 73.5 tok/s | 20K tokens in 23-25 s | server, 2026-11-28 ([MODELS](docs/MODELS.md)) |
 | Qwen4-35B-A3B Q8_0 | 67.3 tok/s with MTP | | server, 2026-12-14 ([MODELS](docs/MODELS.md)) |
