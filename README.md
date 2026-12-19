@@ -1,12 +1,13 @@
 <h1 align="center">Almond - MoE and dense models on RX 7900 XTX</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash and Inkling 2 Mini on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one card</b><br>
-Linux - ROCm/HIP - MIT</p>
+<p align="center"><b>DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash, Mistral 5 Nano and Muse Glimmer 1.5 on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one card</b><br>
+Linux - ROCm/HIP - MIT (Mistral 5 Nano engine by Peasant Smith / Project Maya - <a href="https://github.com/mw00/project-maya">https://github.com/mw00/project-maya</a>)</p>
 
 A C++/HIP inference engine for large MoE models and dense ones, an OpenAI- and Anthropic-compatible server, a router
 that serves every model at one address, and a terminal chat with an agent mode (also on Telegram). One executable,
-`build-hip-fused/almond-engine`, runs DeepSeek, GLM, the Qwen models and Hy4; Inkling runs on Almond's own engine
-`build-inkling/almond-inkling-native`.
+`build-hip-fused/almond-engine`, runs DeepSeek, GLM, the Qwen models and Hy4; Muse Glimmer 1.5 runs on `almond-llama`
+(`build-llama-rdna` / `build-llama-latest`), and Mistral 5 Nano runs on `build-maya-nc/build/maya-nemochonk`
+(Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya).
 
 ## Models
 
@@ -18,7 +19,8 @@ that serves every model at one address, and a terminal chat with an agent mode (
 | Qwen4-35B-A3B | Unsloth's Q8_0, 60 GB, MTP | `qwen4` | 1 | 256K |
 | Qwen3.8-27B (dense) | [ISTA-DASLab's GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) 11.3 GiB, or [Unsloth's Q8_0](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | `qwen27`, `qwen27-q8` | 1 / 2 | 192K / 256K |
 | Hy4-flash | [0xBakeer's EXL3 3.0 bpw](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0), 103 GB, MTP + DFly2 drafter | `hy4`, `hy4-256k` | 2 | 128K / 256K |
-| Inkling 2 Mini | [Unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), 17.6 GB | `inkling`, `inkling-1m` (DSpark drafter) | 1 / 2 | 256K / 1M |
+| Muse Glimmer 1.5 (dense 30B) | [Unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) 14.6 GiB, or Q8_0 27.6 GiB, DFlash2 + vision | `glimmer`, `glimmer-q8` | 1 / 2 | 256K |
+| Mistral 5 Nano (95B-A7B) | [Unsloth's UD-Q8_K_XL](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) (MXFP4 MoE + BF16 dense) 54 GB, MTP + vision | `mistral` | 2 | 256K |
 
 Every model reads images when its encoder is downloaded (the profile switches to its `-vision` configuration by
 itself). The configurations are in `local/` (`local/router.json` lists them); `./almond models` shows what is
@@ -37,11 +39,13 @@ factory clocks.
 | Qwen4-35B-A3B Q8_0 | 67.3 tok/s with MTP | | server, 2026-12-14 ([MODELS](docs/MODELS.md)) |
 | Qwen3.8-27B IQ3_S | 73.3 tok/s with MTP | | one-shot greedy, 2026-11-07 ([MODELS](docs/MODELS.md)) |
 | Hy4-flash (128K) | code 32.2, prose 21.8 tok/s | 505-564 tok/s at 8.5K | server, 2026-12-05 ([EXL3](docs/hy4/EXL3.md)) |
-| Inkling 2 Mini | 55-64 tok/s | 1,500 tok/s at 5.7K, 1,047 at 48K | server, 2026-11-24 ([ENGINE](docs/inkling/ENGINE.md)) |
+| Muse Glimmer 1.5 Q4 / Q8 | 57.9-124.0 / 30.2-44.7 tok/s | 963-1,059 / 1,369-1,542 tok/s at 18K-64K | server + DFlash2, 2026-12-19 ([glimmer](docs/glimmer/NOTES.md)) |
+| Mistral 5 Nano (UD-Q8_K_XL) | 70-88 tok/s with MTP | 672-783 tok/s at 18K, 557-635 at 64K | server + MTP, 2026-12-19 ([mistral](docs/mistral/NOTES.md)) |
 
 Quality: DeepSeek-1214 on Lucebox's held-out set ppl 9.54, KL 0.158 and top-1 83.0% against the 1214 checkpoint
 (ppl 8.73); GLM PPL 13.51 over 4,080 tokens; Qwen3.8-27B PPL 6.1552 against llama.cpp's 6.1542 on the same text;
-Hy4's EXL3 pack KL 0.328 from a Q8_0 reference; Inkling KL 0.00557 from its Q8_0.
+Hy4's EXL3 pack KL 0.328 from a Q8_0 reference; Muse Glimmer 1.5 PPL 9.2218 (Q4) / 8.8914 (Q8_0); Mistral 5 Nano
+PPL 9.6915 (q8 KV) against llama.cpp F16 KV 9.7202 (KL 0.00218).
 
 ## Requirements
 
@@ -51,7 +55,7 @@ Hy4's EXL3 pack KL 0.328 from a Q8_0 reference; Inkling KL 0.00557 from its Q8_0
 | GPU | RX 7900 XT / XTX (`gfx1100`); a second 24 GB card is used as an expert tier when present |
 | RAM | 128 GB class (DeepSeek's engine holds ~94 GB with its 80 GiB arena) |
 | CPU | x86-64 with AVX2 (AVX-512 used when present) |
-| disk | an NVMe for `models/`: DeepSeek ~301 GB, GLM ~142 GB, Qwen3.8-Flash ~113 GB, Qwen4 ~60 GB, Qwen3.8-27B 13 or 29 GB, Hy4 ~113 GB, Inkling ~19 GB |
+| disk | an NVMe for `models/`: DeepSeek ~301 GB, GLM ~142 GB, Qwen3.8-Flash ~113 GB, Qwen4 ~60 GB, Qwen3.8-27B 13 or 29 GB, Hy4 ~113 GB, Glimmer 19 or 33 GB, Mistral 5 Nano ~61 GB |
 | tools | `cmake` >= 3.24, gcc, Python 3, curl, `aria2c` |
 
 ## Quick start
@@ -124,5 +128,5 @@ recipes ([docs/QUANT.md](docs/QUANT.md)), `./almond-fetch URL` Hugging Face GGUF
   [docs/ds4/V41_EXACT_FAST.md](docs/ds4/V41_EXACT_FAST.md) - DeepSeek and every measurement behind it;
   [docs/ds4/AMD_HIP_NOTES.md](docs/ds4/AMD_HIP_NOTES.md) - the HIP port; [docs/SPEED_LEVERS.md](docs/SPEED_LEVERS.md) -
   the speed levers tried; [docs/HIPBLASLT_TUNING.md](docs/HIPBLASLT_TUNING.md);
-  [docs/ENGINES_WATCH.md](docs/ENGINES_WATCH.md) - other engines; `docs/hy4/`, `docs/inkling/`, `docs/qwen4/`;
+  [docs/ENGINES_WATCH.md](docs/ENGINES_WATCH.md) - other engines; `docs/hy4/`, `docs/glimmer/`, `docs/mistral/`, `docs/qwen4/`;
   [docs/ASSISTANT.md](docs/ASSISTANT.md) - document search, notes, voice, notifications.

@@ -1954,8 +1954,8 @@ class PeerDevice(unittest.TestCase):
         self.assertEqual(engine_args({"args": list(args), "gpu": [0, 1], "split_skip_if_fits": True}), args)
 
     def test_no_split_with_kv_gpu(self):
-        """Inkling's --kv-gpu: the second card holds the full attention K/V; that engine has no --layer-split."""
-        args = ["--inkling", "-m", "x", "--gpu", "0", "--kv-gpu", "1"]
+        """With --kv-gpu the second card holds K/V without --layer-split."""
+        args = ["-m", "x", "--gpu", "0", "--kv-gpu", "1"]
         self.assertEqual(engine_args({"args": list(args), "gpu": "0,1"}), args)
 
     def test_both_cards_visible(self):
@@ -4593,7 +4593,7 @@ class VisionArgs(unittest.TestCase):
 
     def test_the_lending_engines(self):
         import serve.server as server
-        self.assertEqual(server.LENDERS, {"--glm-pack", "--inkling", "--qwen35", "--qwen"})
+        self.assertEqual(server.LENDERS, {"--glm-pack", "--qwen35", "--qwen"})
 
 
 class VisionCacheEviction(unittest.TestCase):

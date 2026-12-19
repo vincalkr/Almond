@@ -13,7 +13,6 @@ engines are built from, parsed when asked, so a kernel added to an engine shows 
       plus src/kernels/cuda/fork/fork_fmt.cuh's *_FORK lists, within is_iq(); dense through ggml
   src/glm (GLM-5.3-Flash)  src/glm/kernels/cuda/glm_fast.cu moe_supported(), the gate glm_fast_path.cu applies
       to every MoE layer
-  src/inkling/native (Inkling 2 Mini)  src/inkling/native/ink_native.hip row_bytes(): every tensor
   src/qwen35 (Qwen3.8-27B), src/hy4 (Hy4 on its GGUF path), the image encoders (almond-vision, llama.cpp's
       mtmd) and the embedding model (llama-server): ggml, which runs every type llama-quantize writes
 
@@ -132,16 +131,6 @@ def _glm():
     return Engine("glm", "src/glm", {"gate_up": moe, "down": moe})
 
 
-def _inkling():
-    src = _read("src/inkling/native/ink_native.hip")
-    enum = {k: int(v) for k, v in re.findall(r"\b(T_\w+)\s*=\s*(\d+)", src)}
-    body = src[src.index("size_t row_bytes(uint32_t type"):]
-    body = body[:body.index("std::fprintf")]
-    ids = {enum[c] for c in re.findall(r"case (T_\w+)", body) if c in enum}
-    every = names(ids)
-    return Engine("inkling", "src/inkling/native", {r: every for r in ROLES})
-
-
 def _ggml(key, title, note=""):
     return Engine(key, title, {}, note=note or "ggml: every type")
 
@@ -149,16 +138,17 @@ def _ggml(key, title, note=""):
 def engines():
     """Fresh from the sources on every call (cheap: a few files)."""
     return {
-        "qwen": _qwen(), "ds41": _ds41(), "glm": _glm(), "inkling": _inkling(),
+        "qwen": _qwen(), "ds41": _ds41(), "glm": _glm(),
         "qwen35": _ggml("qwen35", "src/qwen35"),
         "hy4": _ggml("hy4", "src/hy4", "the GGUF path (ggml); today's configurations read the EXL3 pack"),
-        "ggml": _ggml("ggml", "llama.cpp (almond-vision / llama-server)"),
+        "ggml": _ggml("ggml", "llama.cpp (almond-llama / almond-vision / llama-server)"),
     }
 
 
 ARCH = {   # general.architecture -> engine
-    "qwen4exp": "qwen", "deepseek41": "ds41", "glm5-next": "glm", "glm5next": "glm", "inkling2_loop": "inkling",
+    "qwen4exp": "qwen", "deepseek41": "ds41", "glm5-next": "glm", "glm5next": "glm",
     "qwen35": "qwen35", "hy_v4_flash": "hy4", "hy4-dfly": "hy4",
+    "muse-glimmer": "ggml", "nemochonk": "ggml",
     "clip": "ggml", "gemma-embedding2": "ggml", "deepseek4-vision": "ggml",
 }
 

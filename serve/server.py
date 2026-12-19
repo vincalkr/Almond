@@ -2147,7 +2147,7 @@ class Vision:
             args += ["--min-tokens", str(cfg["min_tokens"])]
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
-        if cfg.get("f32_matmul"):      # hipBLAS products in F32 (Inkling's encoder on a GPU: cosine 0.95 -> 0.9999998)
+        if cfg.get("f32_matmul"):      # hipBLAS products in F32 for encoders that need F32 accumulation
             args.append("--f32-matmul")
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
@@ -2555,7 +2555,7 @@ def layer_split_value(cfg: dict) -> str:
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665);
-    with --kv-gpu (Inkling's native engine) it holds the full attention layers' K/V, and that engine has no --layer-split."""
+    with --kv-gpu it holds the full attention layers' K/V on the second card, without --layer-split."""
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"] and "--kv-gpu" not in cfg["args"]
 
 
@@ -2866,7 +2866,7 @@ def hip_env_guard(env: dict, cfg: dict) -> list[str]:
     return said
 
 
-LENDERS = {"--glm-pack", "--inkling", "--qwen35", "--qwen"}   # the engines' flags whose engines answer VLEND / VRECLAIM
+LENDERS = {"--glm-pack", "--qwen35", "--qwen"}   # the engines' flags whose engines answer VLEND / VRECLAIM
 
 
 def vision_env(cfg: dict, env: dict) -> dict:
@@ -4448,7 +4448,7 @@ class Service:
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
                             if os.environ.get("ALMOND_EXPERT_MAP") and last.get("hits") is None:
-                                # an engine whose DONE line has no expert tiers (hy4, Inkling): this request's routes
+                                # an engine whose DONE line has no expert tiers (hy4, llama, maya-nemochonk): this request's routes
                                 # from the expert map it writes right after DONE
                                 threading.Timer(0.5, self._fill_from_map, (self.history[-1],)).start()
                             t = self.totals
@@ -6935,8 +6935,8 @@ def main() -> int:
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
         # the pre-split the tokenizer directory names (tools/almond_tokenizer.py extract writes it from the GGUF's
-        # tokenizer.ggml.pre): without it every model got qwen35's, which reads digits one by one - Inkling 2 Mini
-        # (inkling2, digits in threes) then saw "100" as "1" "0" "0" and wrote "-1" for "-100" in its tool calls
+        # tokenizer.ggml.pre): without it every model got qwen35's, which reads digits one by one - inkling2/gpt4o
+        # pre-tokenizers (digits in threes, e.g. Muse Glimmer 1.5) then saw "100" as "1" "0" "0"
         pre = None
         if (tpath / "tokenizer.json").exists():
             pre = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8")).get("pre")
@@ -6980,7 +6980,7 @@ def main() -> int:
             on_demand = vcfg.get("on_demand") is True
             if on_demand and not LENDERS & set(cfg.get("args") or []):   # the engines that answer VLEND / VRECLAIM
                 raise SystemExit("[almond] images: \"on_demand\" needs an engine that lends its memory (VLEND / VRECLAIM: "
-                                 "GLM's, Inkling's, Qwen3.8-27B's on one card, Qwen3.8-Flash-Next's with --vram-elastic); "
+                                 "GLM's, Qwen3.8-27B's on one card, Qwen3.8-Flash-Next's with --vram-elastic); "
                                  "DeepSeek's engine loads its encoder itself (--vision)")
             if on_demand:                               # the GLM engine lends the encoder its expert pool's tail
                 fp = vision_footprint(vcfg, vision_env(cfg, env),

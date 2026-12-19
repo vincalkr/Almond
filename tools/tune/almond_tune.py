@@ -164,7 +164,8 @@ ENGINE_SHIMS: Dict[str, str] = {
     "hy4": "tools/hy4/serve/serve_hy4.py",
     "qwen": "tools/qwen/serve/serve_qwen.py",
     "qwen35": "tools/qwen/serve/serve_qwen.py",
-    "inkling": "tools/inkling/serve/serve_inkling.py",
+    "glimmer": "tools/glimmer/serve/serve_glimmer.py",
+    "mistral": "tools/mistral/serve/serve_mistral.py",
 }
 
 
@@ -179,8 +180,10 @@ def detect_engine(cfg: Dict[str, Any]) -> str:
         return "qwen35"
     if "--qwen" in args:
         return "qwen"
-    if "almond-inkling" in exe:
-        return "inkling"
+    if "--glimmer" in args:
+        return "glimmer"
+    if "--mistral-nano" in args or "maya-nemochonk" in exe:
+        return "mistral"
     return "ds41"
 
 
@@ -299,6 +302,11 @@ def _qwen_ram_budget_low(cfg: Dict[str, Any], hw: HostHardware) -> Tuple[bool, s
     if hw.ram_total_gib < 96.0:
         return False, f"host RAM {hw.ram_total_gib:.0f} GiB < 96 GiB"
     return True, ""
+
+
+def _maya_nc(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
+    ok = "maya-nemochonk" in str(cfg.get("exe", ""))
+    return ok, "" if ok else "applies to maya-nemochonk configs"
 
 
 def _not_mtp_verify(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
@@ -440,13 +448,14 @@ CATALOG: List[OptPack] = [
         ),
         zero_loss="bitwise exact packed Q8_0 decode layout from arch_defaults.cpp",
     ),
-    # ---- Inkling 2 Mini (inkling) ----
+    # ---- Mistral 5 Nano (mistral / maya-nemochonk) ----
     OptPack(
-        id="inkling-pf-wq8",
-        engine="inkling",
-        title="Matrix-core prompt attention on q8_0 KV cache (--pf-wq8)",
-        arg_flags=["--pf-wq8"],
-        zero_loss="KL vs Q8_0 improves (0.00706 -> 0.00619), +37% 256K prefill",
+        id="mistral-kv-resident",
+        engine="mistral",
+        title="Keep full 256K q8 KV resident in VRAM (--kv-streaming off)",
+        arg_values={"--kv-streaming": "off"},
+        when=_maya_nc,
+        zero_loss="same q8 KV (1.49 GiB at 256K); avoids >32K PCIe x2 streaming cliff",
     ),
     # ---- Qwen3.8-27B dense (qwen35) ----
     OptPack(

@@ -23,7 +23,7 @@
   ./almond serve --tts           POST /v1/audio/speech (Piper, it_IT-paola-medium, on the CPU; serve/speech.py);
                                  local/fetch.sh tts
   ./almond serve --voxtral       --tts with Voxtral 4B TTS (more natural) on the model's first card, in memory the
-                                 engine lends it while it speaks (GLM, Qwen, Qwen3.8-27B, Inkling; Piper otherwise);
+                                 engine lends it while it speaks (GLM, Qwen, Qwen3.8-27B; Piper otherwise);
                                  on by itself once chosen in local/fetch.sh voxtral (local/voice.json)
   ./almond serve --ctx 1m        the context window (tokens, or 128k / 256k / 1m), in a copy of the configuration
                                  (ALMOND_CTX the same; the router's models inherit it)
@@ -66,10 +66,10 @@ def logo():
 
 SHIMS = {"ds41": "tools/v41/serve/serve_ds41.py", "glm": "tools/glm/serve/serve_glm.py",
          "qwen": "tools/qwen/serve/serve_qwen.py", "qwen27": "tools/qwen/serve/serve_qwen.py",
-         "hy4": "tools/hy4/serve/serve_hy4.py", "inkling": "tools/inkling/serve/serve_inkling.py",
-         "glimmer": "tools/glimmer/serve/serve_glimmer.py"}
+         "hy4": "tools/hy4/serve/serve_hy4.py",
+         "glimmer": "tools/glimmer/serve/serve_glimmer.py", "mistral": "tools/mistral/serve/serve_mistral.py"}
 SERVERS = (r"tools/(v41/serve/serve_ds41|glm/serve/serve_glm|qwen/serve/serve_qwen|hy4/serve/serve_hy4|"
-           r"inkling/serve/serve_inkling|glimmer/serve/serve_glimmer|router/almond_router)[.]py")
+           r"glimmer/serve/serve_glimmer|mistral/serve/serve_mistral|router/almond_router)[.]py")
 
 
 def say(text: str):
@@ -131,6 +131,8 @@ def parse(argv: list) -> tuple:
         fail(f"--gpu takes card numbers: 0, 1 or 0,1 (got '{o['gpu']}')")
     if o["model"] == "deepseek":
         o["model"] = "ds41"
+    if o["model"] in ("mistral-nano", "nemochonk"):
+        o["model"] = "mistral"
     if o["model"] in ("muse-glimmer", "muse-glimmer-1.5"):
         o["model"] = "glimmer"
     if o["config"] and not any(a.partition("=")[0] == "--model" for a in argv):
@@ -142,11 +144,15 @@ def config_model(cfg: str, default: str) -> str:
     """The server a configuration needs when --model is not given, from the engine arguments it names (--qwen35,
     --qwen, --glm-pack): --config local/qwen27-q8-local.json alone started DeepSeek's server on the 27B."""
     try:
-        args = json.loads((ROOT / cfg).read_text() if not os.path.isabs(cfg) else open(cfg).read()).get("args", [])
+        c = json.loads((ROOT / cfg).read_text() if not os.path.isabs(cfg) else open(cfg).read())
+        args = c.get("args", [])
+        exe = str(c.get("exe") or "")
     except (OSError, ValueError, AttributeError):
         return default
+    if "maya-nemochonk" in exe:
+        return "mistral"
     for flag, model in (("--qwen35", "qwen27"), ("--qwen", "qwen"), ("--glm-pack", "glm"), ("--hy4", "hy4"),
-                        ("--inkling", "inkling"), ("--glimmer", "glimmer")):
+                        ("--glimmer", "glimmer"), ("--mistral-nano", "mistral")):
         if flag in args:
             return model
     return default
@@ -156,15 +162,16 @@ def pick_config(o: dict) -> str:
     """The configuration run for --model / --gpu when --config does not name one."""
     m = o["model"]
     if m not in SHIMS:
-        fail(f"--model takes ds41, glm, qwen, qwen27, hy4, inkling or glimmer (got '{m}')")
-    default_cfg = {"inkling": "local/inkling-local.json", "glimmer": "local/glimmer-local.json"}.get(m, "")
+        fail(f"--model takes ds41, glm, qwen, qwen27, hy4, glimmer or mistral (got '{m}')")
+    default_cfg = {"glimmer": "local/glimmer-local.json",
+                   "mistral": "local/mistral-nano-local.json"}.get(m, "")
     exe = (json.load(open(ROOT / (o.get("config") or default_cfg))).get("exe") or "") \
-        if m in ("inkling", "glimmer") and (o.get("config") or (ROOT / default_cfg).is_file()) else ""
+        if m in ("glimmer", "mistral") and (o.get("config") or (ROOT / default_cfg).is_file()) else ""
     if exe and not os.access(ROOT / exe, os.X_OK):
         fail(f"{exe} is not built (./build.sh builds it)")
-    if m not in ("ds41", "inkling", "glimmer") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
+    if m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
         fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
-    if m not in ("ds41", "qwen27", "hy4", "inkling", "glimmer"):   # the dense 27B has no experts; Hy4 places its experts by layer
+    if m not in ("ds41", "qwen27", "hy4", "glimmer", "mistral"):   # the dense 27B has no experts; Hy4 places its experts by layer
         # the expert profile the engine starts its VRAM pools from and saves what it learns into: its shipped one
         # until this machine has its own
         # until this machine has its own.  A configuration may name its own file (qwen-q4: the same model's experts in
@@ -178,13 +185,8 @@ def pick_config(o: dict) -> str:
             if not (prof.is_file() and prof.stat().st_size):
                 import shutil
                 shutil.copy(ROOT / f"tools/{m}/data/expert-profile-{m}.bin", prof)
-    ink_vision = (ROOT / "build-vision-inkling/bin/almond-vision").exists() and \
-        whole(ROOT / "models/inkling2-mini/mmproj-F32.gguf")
     if o["config"]:
-        # an Inkling configuration with a -vision twin (inkling-dspark-local.json): images on once the encoder is there
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
-        if m == "inkling" and ink_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
-            return twin
         hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
             whole(ROOT / "models/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf")
         if m == "hy4" and hy4_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
@@ -203,13 +205,10 @@ def pick_config(o: dict) -> str:
         on = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
             whole(ROOT / "models/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf")
         return str(ROOT / ("local/hy4-local-vision.json" if on else "local/hy4-local.json"))
-    if m == "inkling":
-        # Inkling 2 Mini on almond-inkling-native (src/inkling/native, our own engine), UD-Q4_K_XL on card 0; with its
-        # encoder (local/fetch.sh inkling-vision) and the almond-vision built against build-inkling/llama.cpp's mtmd
-        # (build.sh, build-vision-inkling): images on, read on the CPU
-        return str(ROOT / ("local/inkling-local-vision.json" if ink_vision else "local/inkling-local.json"))
     if m == "glimmer":
         return str(ROOT / "local/glimmer-local.json")
+    if m == "mistral":
+        return str(ROOT / "local/mistral-nano-local.json")
     if m == "qwen27":
         # the dense Qwen3.8-27B on src/qwen35 (--qwen35), one card; with its encoder (the mmproj in
         # models/qwen38-27b) and almond-vision built: images on, read on the CPU
@@ -257,7 +256,7 @@ def with_ctx(cfg: str, ctx: str) -> str:
         fail(str(e))
     c = json.load(open(cfg))
     a = c["args"]
-    flag = "--max-context" if "--glm-pack" in a or "--qwen" in a or "--qwen35" in a else ("-c" if "--inkling" in a else "--ctx")
+    flag = "--max-context" if "--glm-pack" in a or "--qwen" in a or "--qwen35" in a else "--ctx"
     if flag in a:
         a[a.index(flag) + 1] = ctx
     else:
@@ -279,9 +278,9 @@ def missing(cfg: str) -> list:
     val = lambda f: a[a.index(f) + 1] if f in a else ""
     model, pack = val("-m"), val("--glm-pack")
     qwen = [val(f) for f in ("--pack", "--native", "--ple-gguf", "--mtp") if "--qwen" in a and f in a]
-    qwen += [val("--dspark")] if "--inkling" in a and "--dspark" in a else []   # Inkling's DSpark drafter
     qwen += [val("--dflash")] if "--qwen35" in a and "--dflash" in a else []    # a dense model's DFlash2 drafter
-    qwen += [val("--draft")] if "--glimmer" in a and "--draft" in a else []
+    qwen += [val("--draft")] if ("--glimmer" in a or "--mistral-nano" in a) and "--draft" in a else []
+    qwen += [val(f) for f in ("--model", "--mtp", "--mmproj") if "maya-nemochonk" in str(c.get("exe") or "") and f in a]
     engram = val("--engram").split(":") if "--engram" in a else []
     env = c.get("env") or {}
     meta = env.get("DS41_META")               # the geometry overlay a foreign pack reads

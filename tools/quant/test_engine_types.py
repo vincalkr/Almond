@@ -60,9 +60,6 @@ class Engines(unittest.TestCase):
         for t in ("Q2_K", "Q4_K", "IQ2_XXS"):           # the GSQ-RCO 3.5bit file's expert types
             self.assertIn(t, g.roles["gate_up"] & g.roles["down"])
 
-    def test_inkling(self):
-        self.assertEqual(self.e["inkling"].roles["down"], {"F32", "F16", "BF16", "Q8_0", "NVFP4"})
-
     def test_ggml_engines_no_limit(self):
         for k in ("qwen35", "hy4", "ggml"):
             self.assertIsNone(self.e[k].runs("down", "IQ1_S"))

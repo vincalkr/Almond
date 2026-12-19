@@ -97,8 +97,8 @@ GLM4_PATTERN = (
     r"|\s+"
 )
 
-# Inkling 2 Mini (`inkling2`): llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O (src/llama-vocab.cpp, the o200k split: a word's
-# case run, digits in threes, punctuation with a trailing slash), with ignore_merges (llama-vocab.cpp's `inkling2`).
+# o200k / `inkling2` pre-tokenizer (used by Muse Glimmer 1.5 GGUFs): llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O
+# (src/llama-vocab.cpp: case run, digits in threes, punctuation with a trailing slash), with ignore_merges.
 # The active pattern is llama.cpp's, which spells the tokenizer.json lookarounds as the `regex` module reads them.
 GPT4O_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -111,6 +111,13 @@ GPT4O_PATTERN = (
 )
 
 # pre type -> the pattern list llama.cpp applies, in order.  The `pre` string in GGUF metadata selects it.
+# Mistral Tekken-num3 (NemoChonk-Nano-95B-A7B): same as tekken with right-aligned 3-digit number groups, ignore_merges=true
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 PRE_PATTERNS = {
     "qwen35": [QWEN35_PATTERN],
     # Qwen4 (tokenizer.ggml.pre "qwen4"): the same BPE vocabulary and the same pattern (Qwen/Qwen4-35B-A3B
@@ -121,8 +128,9 @@ PRE_PATTERNS = {
     "glm4": [GLM4_PATTERN],
     "glm5": [GLM4_PATTERN],
     "inkling2": [GPT4O_PATTERN],
+    "tekken-num3": [TEKKEN_NUM3_PATTERN],
 }
-IGNORE_MERGES = {"glm4", "glm5", "inkling2", "qwen4"}   # qwen4: tiktoken-encoded (llama.cpp #33626)
+IGNORE_MERGES = {"glm4", "glm5", "inkling2", "qwen4", "tekken-num3"}   # qwen4/tekken-num3: tiktoken/tekken rank-BPE
 
 
 class Tokenizer:

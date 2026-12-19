@@ -83,50 +83,36 @@ llama_tree() {   # DIR URL COMMIT
     cmake -S "$1/llama.cpp" -B "$1/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON \
         -DGGML_CUDA_FA=ON -DGGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0;bf16-bf16" -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
         -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
-    cmake --build "$1/build" -j "$JOBS" --target llama llama-common mtmd llama-bench llama-perplexity llama-server
+    cmake --build "$1/build" -j "$JOBS" --target llama llama-common mtmd llama-bench llama-perplexity llama-quantize llama-imatrix llama-server
     g++ -O2 -std=c++20 -DALMOND_VERSION="\"${1#build-}\"" -I"$1/llama.cpp/include" -I"$1/llama.cpp/common" \
         -I"$1/llama.cpp/ggml/include" src/llama_bridge/almond_llama.cpp -L"$1/build/bin" \
         -lllama -lllama-common -lggml -lggml-base -Wl,-rpath,"$PWD/$1/build/bin" -pthread -o "$1/almond-llama"
     echo "=== done: $1/almond-llama"
 }
-if [ -d models/muse-glimmer-1.5 ] || [ -n "${GLIMMER:-}" ]; then
+if [ -d models/muse-glimmer-1.5 ] || [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -n "${GLIMMER:-}" ]; then
     llama_tree build-llama-latest https://github.com/ggml-org/llama.cpp 76559a2ae2a098a09386e04b0a36d6bce6d0f2d7
     L=build-llama-latest
     g++ -O2 -std=c++17 -I"$L/llama.cpp/include" -I"$L/llama.cpp/ggml/include" -I"$L/llama.cpp/tools/mtmd" \
         -I"$L/llama.cpp/common" tools/glm/vision/vision.cpp -L"$L/build/bin" -lmtmd -lllama -lggml -lggml-base \
         -Wl,-rpath,"$PWD/$L/build/bin" -pthread -o "$L/almond-vision"
     echo "=== done: $L/almond-vision"
+fi
+if [ -d models/muse-glimmer-1.5 ] || [ -n "${GLIMMER:-}" ]; then
     llama_tree build-llama-rdna https://github.com/stew675/llama.cpp a4a57ac917a73be6b8d2a23ff45a9e7ff715aac6
 fi
-# Inkling 2 Mini (docs/inkling/): llama.cpp's inkling2_loop graph at a pinned master commit with its own ggml, and
-# almond-inkling (src/inkling) linked to it. Built when its model is downloaded (local/fetch.sh inkling) or INKLING=1,
-# and for the embeddings (local/fetch.sh embedding: serve/embed.py runs EmbeddingGemma 2 in this llama-server).
-if [ -d models/inkling2-mini ] || [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -n "${INKLING:-}" ]; then
-    VI=build-inkling/llama.cpp
-    INKLING_COMMIT=30ec35ae2e27f1eca486af02b9d3d53fa7a26950
-    echo "=== Inkling 2 Mini (build-inkling: llama.cpp $INKLING_COMMIT + almond-inkling)"
-    if [ ! -d "$VI" ]; then
-        mkdir -p "$VI" && git -C "$VI" init -q && git -C "$VI" remote add origin https://github.com/ggml-org/llama.cpp &&
-            git -C "$VI" fetch -q --depth 1 origin "$INKLING_COMMIT" && git -C "$VI" checkout -q FETCH_HEAD
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, docs/mistral/NOTES.md): standalone maya-nemochonk HIP engine
+# from Project Maya (https://github.com/mw00/project-maya, LicenseRef-Maya-Attribution-1.0) + Pixtral mmproj alias patch.
+if [ -d models/mistral-5-nano ] || [ -n "${MISTRAL:-}" ]; then
+    MN=build-maya-nc/project-maya
+    MAYA_COMMIT=3c63a56cafd8337439cfb52b659a878f877fd1b1
+    echo "=== Mistral 5 Nano (build-maya-nc: maya-nemochonk $MAYA_COMMIT)"
+    if [ ! -d "$MN" ]; then
+        mkdir -p "$MN" && git -C "$MN" init -q && git -C "$MN" remote add origin https://github.com/mw00/project-maya &&
+            git -C "$MN" fetch -q --depth 1 origin "$MAYA_COMMIT" && git -C "$MN" checkout -q FETCH_HEAD
     fi
-    cmake -S "$VI" -B "$VI/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON -DLLAMA_CURL=OFF
-    cmake --build "$VI/build" -j "$JOBS" --target llama llama-perplexity llama-bench llama-mtmd-cli llama-quantize llama-imatrix \
-        llama-server
-    g++ -O2 -std=c++17 -DALMOND_VERSION="\"inkling-$(git rev-parse --short HEAD)\"" -I"$VI/include" -I"$VI/ggml/include" \
-        src/inkling/inkling_serve.cpp -L"$VI/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$PWD/$VI/build/bin" \
-        -pthread -o build-inkling/almond-inkling
-    echo "=== done: build-inkling/almond-inkling"
-    # almond-inkling-native: Almond's own Inkling engine (src/inkling/native, docs/inkling/ENGINE.md), HIP only
-    # (with src/h2d_count.cpp: ALMOND_H2D_COUNTER, the host -> card bytes it copies, for the monitor)
-    "$CXX_HIP" -O2 -std=c++17 --offload-arch="$GFX" src/inkling/native/ink_native.hip -x hip src/h2d_count.cpp -ldl \
-        -o build-inkling/almond-inkling-native
-    echo "=== done: build-inkling/almond-inkling-native"
-    # almond-vision against this llama.cpp's mtmd (its inkling2v projector), on the GPU in memory the engine lends it:
-    # images for local/inkling-local-vision.json
-    if [ -f build-inkling/llama.cpp/tools/mtmd/models/inkling2v.cpp ]; then
-        cmake -S tools/glm/vision -B build-vision-inkling "${COMMON[@]}" -DLLAMA_DIR="$PWD/build-inkling/llama.cpp" \
-            -DALMOND_VISION_HIP=ON -DGGML_HIP_NO_VMM=ON
-        cmake --build build-vision-inkling --target almond-vision -j "$JOBS"
-        echo "=== done: build-vision-inkling/bin/almond-vision"
-    fi
+    git -C "$MN" apply --check "$PWD/tools/mistral/maya_mmproj_pixtral.patch" 2>/dev/null &&
+        git -C "$MN" apply "$PWD/tools/mistral/maya_mmproj_pixtral.patch" || true
+    ROCM_PATH="$ROCM" HIP_PATH="$ROCM" cmake -S "$MN/tests/nemochonk" -B build-maya-nc/build "${COMMON[@]}" -DMAYA_ENABLE_HIP=ON
+    cmake --build build-maya-nc/build --target maya-nemochonk -j "$JOBS"
+    echo "=== done: build-maya-nc/build/maya-nemochonk"
 fi

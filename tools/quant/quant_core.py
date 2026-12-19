@@ -10,7 +10,7 @@ patterns to a --tensor-type-file, so llama-quantize does exactly what the plan s
   python tools/quant/quant_core.py imatrix SRC.gguf CALIB.txt OUT.imatrix [--ngl 99] [--chunks N]
   python tools/quant/quant_core.py convert HF_DIR OUT.gguf [--outtype bf16]  safetensors -> GGUF (llama.cpp's script)
 
-Recipes live in local/quant/recipes/ (JSON), the tools in build-inkling/llama.cpp/build/bin (./build.sh builds them).
+Recipes live in local/quant/recipes/ (JSON), the tools in build-llama-latest/build/bin (./build.sh builds them).
 docs/QUANT.md.
 """
 import argparse
@@ -26,8 +26,10 @@ sys.path.insert(0, os.path.join(ROOT, "third_party", "llama.cpp", "gguf-py"))
 from gguf import GGUFReader  # noqa: E402
 from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType as QT  # noqa: E402
 
-LLAMA = os.environ.get("ALMOND_LLAMA_CPP", os.path.join(ROOT, "build-inkling", "llama.cpp"))
-BIN = os.path.join(LLAMA, "build", "bin")
+LLAMA = os.environ.get("ALMOND_LLAMA_CPP", os.path.join(ROOT, "build-llama-latest", "llama.cpp"))
+BIN = (os.path.join(ROOT, "build-llama-latest", "build", "bin")
+       if os.path.abspath(LLAMA) == os.path.abspath(os.path.join(ROOT, "build-llama-latest", "llama.cpp"))
+       else os.path.join(LLAMA, "build", "bin"))
 RECIPES = os.path.join(ROOT, "local", "quant", "recipes")
 WORK = os.path.join(ROOT, "local", "quant", "work")
 

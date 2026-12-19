@@ -1,5 +1,5 @@
 """serve/embed.py - text embeddings on the CPU: EmbeddingGemma 2 (Q8_0, models/embedding/) through upstream llama.cpp's
-llama-server (build-inkling/llama.cpp, --embedding, --device none), started on a free 127.0.0.1 port at the first
+llama-server (build-llama-latest/build/bin/llama-server, --embedding, --device none), started on a free 127.0.0.1 port at the first
 use and stopped with the process.  Used by the server's POST /v1/embeddings (opt-in: --embed-model, "embed_model",
 ./almond serve --embed) and by the chat's document search (tools/cli/doc_index.py).
 
@@ -31,7 +31,7 @@ AUDIO_EXT = {".wav", ".mp3", ".flac"}
 CONVERT_IMAGE = {".webp", ".heic", ".heif", ".tif", ".tiff", ".avif"}       # through ffmpeg to PNG first
 CONVERT_AUDIO = {".ogg", ".oga", ".opus", ".m4a", ".aac", ".wma", ".amr", ".webm"}   # through ffmpeg to WAV
 MAX_AUDIO_S = 300                           # what fits the model's 8,192 positions is less; longer is cut
-DEFAULT_SERVER = ROOT / "build-inkling" / "llama.cpp" / "build" / "bin" / "llama-server"
+DEFAULT_SERVER = ROOT / "build-llama-latest" / "build" / "bin" / "llama-server"
 BATCH = 16                                  # texts per request to llama-server
 MAX_CHARS = 24000                           # a text longer than this is cut (8,192 tokens is the model's context)
 

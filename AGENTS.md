@@ -52,27 +52,14 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   the image encoder in `models/hy4-iq2ah`; images with `build-vision-hy4/bin/almond-vision` (built against the PR's
   mtmd), its text side the tensor-less `models/hy4-exl3-3.0/hy4-vocab.gguf` (`tools/hy4/vocab_gguf.py`);
   docs/hy4/EXL3_NATIVE_PLAN.md, docs/hy4/GGUF_NOTES.md.
-- Inkling 2 Mini: `local/inkling-local.json` (`./almond serve --model inkling`, `./almond -m inkling`): Unsloth's
-  UD-Q4_K_XL (17.6 GB) on card 0, 256K, q8_0 KV (192K with DSpark; until 2026-11-24 128K F16, the numbers below), on Almond's own engine `build-inkling/almond-inkling-native`
-  (`src/inkling/native`, HIP, no ggml; docs/inkling/ENGINE.md): through the server 1,500 tok/s prefill at 5.7K and
-  1,047 at 48K, 55-64 tok/s decode, against 553 / 337 and 29 on llama.cpp, KL from Q8_0 0.00557 against 0.00573.
-  The llama.cpp path (`build-inkling/almond-inkling`, `src/inkling`) is no longer served (removed as slower; its
-  numbers stay in docs/inkling/); files in `models/inkling2-mini` (`local/fetch.sh inkling`), measurements in `local/inkling-measure.sh`
-  and docs/inkling/.
-  Images: `local/inkling-local-vision.json` (launch.py picks it when the encoder is there): Unsloth's mmproj F32
-  (`local/fetch.sh inkling-vision`) through `build-vision-inkling/bin/almond-vision` (built by `./build.sh` against
-  `build-inkling/llama.cpp`'s mtmd), the rows read by the native engine (`GENI`); the encoder on card 0 only while a
-  request's pictures are encoded, in the experts' memory the engine lends it (`VLEND` / `VRECLAIM`, as GLM; F32
-  products and no flash attention, `f32_matmul` / `no_flash_attn`), then the model is back byte for byte; answers
-  checked against llama.cpp's server (docs/inkling/ENGINE.md, steps 9-10).
-  `local/inkling-1m-local.json` (`./almond -m inkling-1m`, 1M, q8_0, two cards, with DSpark) and `--kv-gpu 1` puts the full attention layers' K/V and attention on card 1 for
-  contexts past 128K: logits identical, needle found at 256K (one card) and 512K, decode 28 tok/s at depth 512K, KL from Q8_0 with q8_0 KV 0.00706 against 0.00714 with F16 (docs/inkling/ENGINE.md, step 11).
-  `--pf-wq8` (in every Inkling configuration since 2026-11-25, chunks of 64 tokens or more): the q8_0 cache's prompt attention on the matrix cores, prefill
-  +37% at 256K (394.5 -> 542.4 tok/s; through the server 501 -> 661 at 189K), KL from Q8_0 0.00619 against 0.00706 (docs/inkling/ENGINE.md, step 12).
-  Unsloth's DSpark drafter (`local/fetch.sh inkling-dspark`, `--dspark`, docs/inkling/ENGINE.md step 6) is in the 1M
-  configuration only (the one-card one at 256K has 0.02 GiB left with it): through the server on the 1M configuration
-  at temperature 0.6 code 91.8-100.2 tok/s against 69.6, prose 64-65 against 70, the same distribution; requests above
-  temperature 0.8 are not drafted (no gain at 1.0). The 192K one-card DSpark configurations were removed on 2026-11-25.
+- Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): `local/mistral-nano-local.json` (`./almond -m mistral`,
+  `./almond serve --model mistral`): Unsloth's `UD-Q8_K_XL` (native MXFP4 routed experts + BF16 dense, 54.04 GiB) +
+  `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native `MMI1` vision on CPU via `--vision-cpu`,
+  with `tools/mistral/maya_mmproj_pixtral.patch`) on `build-maya-nc/build/maya-nemochonk` (Project Maya standalone HIP
+  engine, `LicenseRef-Maya-Attribution-1.0`, built by `./build.sh`), 256K `q8` KV fully resident in VRAM (`--kv-streaming
+  off`, 1.49 GiB total), asymmetric `--layer-split 24,16 --reserve-gb 0.5` (keeps card 1 behind PCIe x2 100% static in
+  VRAM, zero x2 expert traffic; 9,679 experts in VRAM + 4,657 on 12-thread AVX-512 VNNI CPU). PPL 9.6915 (q8 KV) /
+  9.7279 (f16 KV) against upstream llama.cpp's 9.7202 (KL 0.00218, top-1 96.5%). docs/mistral/NOTES.md.
 - Qwen4-35B-A3B: `local/qwen4-q8-local.json` (one card, 256K); `local/qwen4-q8-1m-local.json` (`./almond -m qwen4-1m`) two cards
   (card 1 as peer device), 1M, the GGUF's own context length (no YaRN), int8 KV with 32K resident, `--peer-prefill-rows 0` (the peer's
   prompt path made prefill 2.8x slower): 3,893 tok/s prefill at 17.6K, 3,154 at 211K (docs/MODELS.md).
@@ -98,7 +85,7 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `./almond-bench fetch` downloads the missing datasets into `local/bench/data` (`--update` newer revisions; a
   manifest keeps each one's revision and sha256; not committed), `run` works without the UI; docs/BENCH.md.
 - `./almond-quant`: per-layer quantization recipes (rules: tensor kinds x layer range -> type) made into a GGUF by
-  upstream llama.cpp's `llama-quantize` (`build-inkling/llama.cpp`), plan checked by its `--dry-run`, imatrix,
+  upstream llama.cpp's `llama-quantize` (`build-llama-latest/build/bin`), plan checked by its `--dry-run`, imatrix,
   HF -> GGUF conversion; Textual UI, `plan` / `run` / `imatrix` / `convert` without it; recipes in
   `local/quant/recipes/`; docs/QUANT.md. Only architectures upstream llama.cpp knows.
   Sources: any model / MTP / mmproj GGUF in `models/`. "Prepare for Almond" (`tools/quant/almond_target.py`, Qwen4-35B

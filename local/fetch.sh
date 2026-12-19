@@ -7,7 +7,6 @@
 #   ./local/fetch.sh qwen27-q8   the dense Qwen3.8-27B at Q8_0 (the quantization is chosen here: qwen27 or qwen27-q8)
 #   ./local/fetch.sh hy4        Hy4-flash: the EXL3 3.0 bpw pack, Tencent's MTP block, the DFly2 drafter, the tokenizer
 #   ./local/fetch.sh hy4-vision Hy4-flash's image encoder (mmproj BF16)
-#   ./local/fetch.sh inkling inkling-dspark   Inkling 2 Mini UD-Q4_K_XL (Unsloth, one card) and its DSpark drafter
 #   ./local/fetch.sh --list     the list only
 #   ./local/fetch.sh --tsv      item, state, description and files, tab-separated (./almond models reads it)
 #
@@ -38,16 +37,13 @@ Q27_Q8_REPO=unsloth/Qwen3.8-27B-GGUF
 Q27=$M/qwen38-27b
 DS_SHARDS=$(for i in 1 2 3 4 5 6; do echo "$M/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-0000$i-of-00006.gguf"; done; echo "$M/unsloth-1214-ud-iq2xxs/tokenizer")
 HY4_REPO=AngelSlim/Hy4-flash-GGUF
-INK_REPO=ggml-org/Inkling-2-Mini-GGUF
-INK_UD_REPO=unsloth/Inkling-2-Mini-GGUF
-INK=$M/inkling2-mini
 HY4M_REPO=peasantsmith/Hy4-Flash-Maya-GGUF
 HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
 HY4E=$M/hy4-exl3-3.0
 
 ITEMS=(deepseek deepseek-vision glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen4-q8 qwen4-mtp qwen4-vision qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
-       inkling inkling-q8 inkling-dspark inkling-vision whisper tts voxtral embedding)
+       whisper tts voxtral embedding)
 desc() {
     case $1 in
         deepseek)            echo "DeepSeek-V4.1-Flash-1214, UD-IQ2_XXS + Engram Q5_K (Unsloth)                    301 GB";;
@@ -66,10 +62,6 @@ desc() {
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4)                 echo "Hy4-flash EXL3 3.0 bpw, the whole model (0xBakeer) + MTP + DFly2 drafter         ~105 GB";;
-        inkling)             echo "Inkling 2 Mini UD-Q4_K_XL (Unsloth Dynamic): one card                         17.6 GB";;
-        inkling-q8)          echo "Inkling 2 Mini Q8_0 (ggml-org): the KL reference for measurements, no configuration 27.8 GB";;
-        inkling-dspark)      echo "Inkling 2 Mini DSpark drafter Q8_0 (Unsloth): needed by inkling-1m               0.5 GB";;
-        inkling-vision)      echo "Inkling 2 Mini image encoder (mmproj F32, Unsloth)                               1.3 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
         embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 + its picture/sound encoder, on the CPU  0.9 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
@@ -94,10 +86,6 @@ files() {   # the files that make the item present
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4)                 echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
-        inkling)             echo "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"; echo "$INK/tokenizer";;
-        inkling-q8)          echo "$INK/Inkling-2-Mini-Q8_0.gguf";;
-        inkling-dspark)      echo "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
-        inkling-vision)      echo "$INK/mmproj-F32.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
         embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf"; echo "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
@@ -226,12 +214,6 @@ with open(sys.argv[1], "wb") as f:
                                  PYTHONPATH="$R/third_party/llama.cpp/gguf-py" "$PY" "$R/tools/hy4/dfly_convert.py" \
                                      "$M/hy4-dfly2/model-00148-of-00148.safetensors" "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" &&
                                      gio trash "$M/hy4-dfly2/model-00148-of-00148.safetensors"; };;
-        inkling)             get $INK_UD_REPO Inkling-2-Mini-UD-Q4_K_XL.gguf "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf"
-                             [ "$DRY_RUN" = 1 ] || [ -s "$INK/tokenizer/tokenizer.json" ] ||
-                                 PYTHONPATH="$R/tools/qwen" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$INK/Inkling-2-Mini-UD-Q4_K_XL.gguf" --out "$INK";;
-        inkling-q8)          get $INK_REPO Inkling-2-Mini-Q8_0.gguf "$INK/Inkling-2-Mini-Q8_0.gguf";;
-        inkling-dspark)      get $INK_UD_REPO dspark-Inkling-2-Mini-Q8_0.gguf "$INK/unsloth/dspark-Inkling-2-Mini-Q8_0.gguf";;
-        inkling-vision)      get $INK_UD_REPO mmproj-F32.gguf "$INK/mmproj-F32.gguf";;
         whisper)             get ggerganov/whisper.cpp ggml-large-v3-turbo.bin "$M/whisper/ggml-large-v3-turbo.bin"
                              W=$R/third_party/whisper.cpp
                              [ "$DRY_RUN" = 1 ] || [ -x "$W/build/bin/whisper-cli" ] || {
@@ -242,9 +224,9 @@ with open(sys.argv[1], "wb") as f:
         embedding)           get ggml-org/embeddinggemma-2-GGUF embeddinggemma-2-Q8_0.gguf "$M/embedding/embeddinggemma-2-Q8_0.gguf"
                              # its encoder for pictures and sound: /index finds photos and recordings by meaning too
                              get ggml-org/embeddinggemma-2-GGUF mmproj-embeddinggemma-2-Q8_0.gguf "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf"
-                             # served by upstream llama.cpp's llama-server (build-inkling/llama.cpp, ./build.sh)
-                             [ -x "$R/build-inkling/llama.cpp/build/bin/llama-server" ] ||
-                                 echo "embedding: build-inkling/llama.cpp/build/bin/llama-server is missing: ./build.sh";;
+                             # served by upstream llama.cpp's llama-server (build-llama-latest, ./build.sh)
+                             [ -x "$R/build-llama-latest/build/bin/llama-server" ] ||
+                                 echo "embedding: build-llama-latest/build/bin/llama-server is missing: ./build.sh";;
         tts)                 for f in it_IT-paola-medium.onnx it_IT-paola-medium.onnx.json MODEL_CARD; do
                                  get rhasspy/piper-voices "it/it_IT/paola/medium/$f" "$M/piper/$f"; done
                              # English (CC BY 4.0): an English text is spoken by it (serve/speech.py, guess_language)
@@ -297,7 +279,6 @@ fit() {   # why an item does not fit this machine, or nothing
         qwen)                cards=2; ram=100;;   # 63.5 GiB of experts, up to 56 GiB of them in RAM
         hy4-vision)          cards=2; ram=120;;
         hy4)                 cards=2; ram=120;;   # the 52.3 GiB pinned expert arena
-        inkling-q8)          cards=2;;
         qwen4-q8)            ram=100;;            # 60 GB of weights: what card 0 does not hold stays in RAM
     esac
     [ "$CARDS" -lt $cards ] && { echo "needs $cards cards of 24 GB"; return; }
@@ -320,7 +301,7 @@ show() {
         echo "               original weights, both cards, 256K)"
     elif [ "$CARDS" = 1 ]; then
         echo "  Qwen3.8-27B: qwen27 (IQ3_S, fits one card with its MTP block); qwen27-q8 needs two cards"
-        echo "  GLM-5.3-Flash, Qwen3.8-Flash-Next, Hy4-flash and inkling-1m need two cards; DeepSeek and inkling run on one"
+        echo "  GLM-5.3-Flash, Qwen3.8-Flash-Next, Hy4-flash and Mistral 5 Nano need two cards; DeepSeek and Glimmer Q4 run on one"
     else
         echo "  no 24 GB card found (rocm-smi): Almond needs at least one RX 7900 XT / XTX"
     fi

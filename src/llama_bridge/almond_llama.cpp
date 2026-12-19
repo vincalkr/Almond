@@ -248,6 +248,7 @@ struct Engine {
     std::deque<Ckpt> ckpts;
     static constexpr size_t kMaxCkpt = 4;
     long long n_drafted = 0, n_accepted = 0;
+    bool spec_ok = true;
 
     int64_t n_ctx() const { return llama_n_ctx(ctx); }
 
@@ -257,6 +258,7 @@ struct Engine {
         hist.clear();
         hist_keys.clear();
         ckpts.clear();
+        spec_ok = true;
     }
 
     double save_ckpt() {
@@ -313,9 +315,8 @@ struct Engine {
         }
         const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, cb.get());
         if (rc != 0) { err = "llama_process failed (" + std::to_string(rc) + ")"; return false; }
-        if (spec && !common_speculative_process(spec, cb)) {
-            err = "speculative drafter failed to process batch";
-            return false;
+        if (spec && spec_ok && !common_speculative_process(spec, cb)) {
+            spec_ok = false;
         }
         for (int i = 0; i < n; ++i) {
             hist.push_back(ids[i]);
@@ -326,26 +327,33 @@ struct Engine {
 
     bool run_mixed(const llama_token * ids, const int64_t * keys, const float * const * embds,
                    int n, bool last_logits, std::string & err) {
-        cb.clear();
-        for (int i = 0; i < n; ++i) {
-            const llama_pos p = (llama_pos) (hist.size() + i);
-            const bool out = last_logits && (i == n - 1);
-            if (embds && embds[i]) {
-                llama_pos pos_arr[GGML_MROPE_SECTIONS] = {p, p, p, p};
-                cb.add_embd({embds[i], 1, (size_t) n_embd}, pos_arr, 0, out);
-            } else {
-                cb.add(ids[i], p, 0, out);
+        // Split into contiguous pure-token or pure-embedding runs (required by MTP ASSERT_EMBD_OR_TOKEN)
+        for (int at = 0; at < n;) {
+            const bool is_e = (embds && embds[at] != nullptr);
+            int len = 1;
+            while (at + len < n && len < n_batch && ((embds && embds[at + len] != nullptr) == is_e)) ++len;
+            const bool is_last_run = (at + len == n) && last_logits;
+            cb.clear();
+            for (int i = 0; i < len; ++i) {
+                const llama_pos p = (llama_pos) (hist.size() + i);
+                const bool out = is_last_run && (i == len - 1);
+                if (is_e) {
+                    llama_pos pos_arr[GGML_MROPE_SECTIONS] = {p, p, p, p};
+                    cb.add_embd({embds[at + i], 1, (size_t) n_embd}, pos_arr, 0, out);
+                } else {
+                    cb.add(ids[at + i], p, 0, out);
+                }
             }
-        }
-        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, cb.get());
-        if (rc != 0) { err = "llama_process (mixed) failed (" + std::to_string(rc) + ")"; return false; }
-        if (spec && !common_speculative_process(spec, cb)) {
-            err = "speculative drafter failed to process mixed batch";
-            return false;
-        }
-        for (int i = 0; i < n; ++i) {
-            hist.push_back(ids[i]);
-            hist_keys.push_back(keys ? keys[i] : (int64_t) ids[i]);
+            const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, cb.get());
+            if (rc != 0) { err = "llama_process (mixed) failed (" + std::to_string(rc) + ")"; return false; }
+            if (spec && spec_ok && !common_speculative_process(spec, cb)) {
+                spec_ok = false;
+            }
+            for (int i = 0; i < len; ++i) {
+                hist.push_back(ids[at + i]);
+                hist_keys.push_back(keys ? keys[at + i] : (int64_t) ids[at + i]);
+            }
+            at += len;
         }
         return true;
     }
@@ -800,7 +808,7 @@ int main(int argc, char ** argv) {
         bool more = emit(y);
 
         long long drafted = 0, accepted = 0;
-        const bool use_spec = eng.spec && more && (eng.draft_max_temp <= 0.0f || s.temp <= eng.draft_max_temp);
+        const bool use_spec = eng.spec && eng.spec_ok && more && (eng.draft_max_temp <= 0.0f || s.temp <= eng.draft_max_temp);
         if (use_spec) {
             common_speculative_begin(eng.spec, 0, eng.hist);
             const auto seq_rm_type = common_context_can_seq_rm(eng.ctx);

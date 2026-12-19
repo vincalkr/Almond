@@ -20,7 +20,7 @@ done
 TIMEOUT=${TIMEOUT:-$DEF}
 
 # this folder's servers and router only (another checkout's are left alone); keep in sync with launch.py's SERVERS
-servers() { pgrep -f "$R/tools/(v41/serve/serve_ds41|glm/serve/serve_glm|qwen/serve/serve_qwen|hy4/serve/serve_hy4|inkling/serve/serve_inkling|glimmer/serve/serve_glimmer|router/almond_router)[.]py" 2>/dev/null; }
+servers() { pgrep -f "$R/tools/(v41/serve/serve_ds41|glm/serve/serve_glm|qwen/serve/serve_qwen|hy4/serve/serve_hy4|glimmer/serve/serve_glimmer|mistral/serve/serve_mistral|router/almond_router)[.]py" 2>/dev/null; }
 
 # ./almond serve's wrapper ignores INT/TERM/HUP on purpose: it waits for its server, then switches power-tune off.
 # It exits with its server; a leftover wrapper (its server already gone) is killed below once the servers are done.
@@ -29,11 +29,12 @@ launchers() { pgrep -f "$R/tools/cli/launch[.]py" 2>/dev/null; }
 # the engine and the image encoder, matched by executable + cwd rather than by process name: the engine's threads can
 # rename the process, and a zombie child has no exe (it is reaped when its server dies).
 workers() {
-    for p in $(pgrep -f 'almond-(engine|vision|inkling|llama)' 2>/dev/null); do
+    for p in $(pgrep -f 'almond-(engine|vision|llama)|maya-nemochonk' 2>/dev/null); do
         case "$(readlink "/proc/$p/exe" 2>/dev/null)" in
-            "$R/build-hip-fused/almond-engine"|"$R/build-qwen4/almond-engine"|"$R/build-inkling/almond-inkling-native"|\
+            "$R/build-hip-fused/almond-engine"|"$R/build-qwen4/almond-engine"|\
             "$R/build-llama-latest/almond-llama"|"$R/build-llama-latest/almond-vision"|"$R/build-llama-rdna/almond-llama"|\
-            "$R/build-vision/build/bin/almond-vision"|"$R/build-vision-hy4/bin/almond-vision"|"$R/build-vision-inkling/bin/almond-vision")
+            "$R/build-maya-nc/build/maya-nemochonk"|\
+            "$R/build-vision/build/bin/almond-vision"|"$R/build-vision-hy4/bin/almond-vision")
                 [ "$(readlink "/proc/$p/cwd" 2>/dev/null)" = "$R" ] && echo "$p" ;;
         esac
     done
