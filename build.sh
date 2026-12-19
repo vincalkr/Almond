@@ -71,6 +71,33 @@ echo "=== done: build-hip-fused/almond-engine, build-vision/build/bin/almond-vis
 mkdir -p build-gpu
 "$CXX_HIP" -O2 -std=c++17 -ffp-contract=off --offload-arch="$GFX" tools/gpu/gpu_stress.hip -o build-gpu/gpu_stress
 echo "=== done: build-gpu/gpu_stress"
+# Muse Glimmer 1.5 (docs/glimmer/NOTES.md): almond-llama (src/llama_bridge, Almond's serve protocol over llama.cpp)
+# linked to two llama.cpp trees at pinned commits, each with its own ggml. Built when its model is downloaded or GLIMMER=1:
+#   build-llama-latest  upstream llama.cpp b13501: the Q8_0 on two cards (layer split), and almond-vision (the encoder)
+#   build-llama-rdna    stew675/llama.cpp rdna-boosts: the UD-Q4_K_XL on one card (RDNA3 kernels, +7.5% decode)
+llama_tree() {   # DIR URL COMMIT
+    if [ ! -d "$1/llama.cpp" ]; then
+        mkdir -p "$1/llama.cpp" && git -C "$1/llama.cpp" init -q && git -C "$1/llama.cpp" remote add origin "$2" &&
+            git -C "$1/llama.cpp" fetch -q --depth 1 origin "$3" && git -C "$1/llama.cpp" checkout -q FETCH_HEAD
+    fi
+    cmake -S "$1/llama.cpp" -B "$1/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON \
+        -DGGML_CUDA_FA=ON -DGGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0;bf16-bf16" -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
+        -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+    cmake --build "$1/build" -j "$JOBS" --target llama llama-common mtmd llama-bench llama-perplexity llama-server
+    g++ -O2 -std=c++20 -DALMOND_VERSION="\"${1#build-}\"" -I"$1/llama.cpp/include" -I"$1/llama.cpp/common" \
+        -I"$1/llama.cpp/ggml/include" src/llama_bridge/almond_llama.cpp -L"$1/build/bin" \
+        -lllama -lllama-common -lggml -lggml-base -Wl,-rpath,"$PWD/$1/build/bin" -pthread -o "$1/almond-llama"
+    echo "=== done: $1/almond-llama"
+}
+if [ -d models/muse-glimmer-1.5 ] || [ -n "${GLIMMER:-}" ]; then
+    llama_tree build-llama-latest https://github.com/ggml-org/llama.cpp 76559a2ae2a098a09386e04b0a36d6bce6d0f2d7
+    L=build-llama-latest
+    g++ -O2 -std=c++17 -I"$L/llama.cpp/include" -I"$L/llama.cpp/ggml/include" -I"$L/llama.cpp/tools/mtmd" \
+        -I"$L/llama.cpp/common" tools/glm/vision/vision.cpp -L"$L/build/bin" -lmtmd -lllama -lggml -lggml-base \
+        -Wl,-rpath,"$PWD/$L/build/bin" -pthread -o "$L/almond-vision"
+    echo "=== done: $L/almond-vision"
+    llama_tree build-llama-rdna https://github.com/stew675/llama.cpp a4a57ac917a73be6b8d2a23ff45a9e7ff715aac6
+fi
 # Inkling 2 Mini (docs/inkling/): llama.cpp's inkling2_loop graph at a pinned master commit with its own ggml, and
 # almond-inkling (src/inkling) linked to it. Built when its model is downloaded (local/fetch.sh inkling) or INKLING=1,
 # and for the embeddings (local/fetch.sh embedding: serve/embed.py runs EmbeddingGemma 2 in this llama-server).

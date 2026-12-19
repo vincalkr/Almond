@@ -11,7 +11,9 @@
     {"model": "hy4"},
     {"model": "hy4", "config": "local/hy4-256k-local.json"},
     {"model": "inkling"},
-    {"model": "inkling", "config": "local/inkling-1m-local.json"}
+    {"model": "inkling", "config": "local/inkling-1m-local.json"},
+    {"model": "glimmer"},
+    {"model": "glimmer", "config": "local/glimmer-q8-local.json"}
   ],
   "default": "glm"
 }

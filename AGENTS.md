@@ -31,6 +31,14 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   rank `local/rank-1214.bin`; Lucebox KL 0.158 against AtomicChat's IQ2_XXS's 0.289 (docs/ds4/V41_EXACT_FAST.md, "The
   1214 packs compared"). The 1017 and AtomicChat packs' numbers stay in that file.
 - GLM: `local/glm-local.json` (`local/glm-local-vision.json` with its encoder in `models/glm53-vision`).
+- Muse Glimmer 1.5 (30B dense): `local/glimmer-local.json` (`./almond -m glimmer`, `./almond serve --model glimmer`):
+  Unsloth's UD-Q4_K_XL on card 0, 256K, q8_0 KV, the DFlash2 drafter (`--spec-type draft-dflash2 --draft-max 15`) and
+  the encoder resident on card 0, on `build-llama-rdna/almond-llama` (`src/llama_bridge/almond_llama.cpp`: Almond's serve
+  protocol over stew675/llama.cpp `rdna-boosts`); `local/glimmer-q8-local.json` (`./almond -m glimmer-q8`) the Q8_0 on
+  two cards (layer split) on `build-llama-latest/almond-llama` (upstream llama.cpp b13501, faster prompt on two cards:
+  1,542 tok/s at 18K against 1,137). Through the server at 64K: Q4 963 tok/s prefill, 57.9 decode (47.4 on upstream);
+  PPL on the same 1,024 tokens 9.2218 against upstream's 9.2345 (Q4), 8.8914 against 8.9052 (Q8_0). Files in
+  `models/muse-glimmer-1.5`, built by `./build.sh` once they are there; docs/glimmer/NOTES.md.
 - The quantization of a model is chosen in `local/fetch.sh` (separate items, each with its configuration and router
   entry); the router leaves out an entry whose files are not downloaded.
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one

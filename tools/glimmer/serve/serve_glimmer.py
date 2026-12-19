@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Almond's API server (serve/server.py) in front of Muse Glimmer 1.5 on almond-llama (Stage 1) or
+almond-glimmer-native (Stage 2).
+
+Translates Muse Glimmer 1.5's message format to Almond's OutputParser conventions:
+- Stop tokens: <|eot|> (200008) and <|end_of_text|> (200001).
+- Reasoning effort: low (8), medium (32), high (256, default), xhigh (512).
+- Generation prompt ends with `<|start|>assistant`; the model emits one or more messages:
+    ` to=self<|message|>...<|eom|>`             -> reasoning (<think>...</think>)
+    ` to=commentary<|message|>...<|eom|>`       -> visible assistant text
+    ` to=user<|message|>...<|eot|>`             -> final assistant text
+    ` to=TOOL<|message|><atem:function_calls>...<|eom|>` -> <tool_call><function=...>...</function></tool_call>
+- Images: template emits `<|patch|>` (id 200092); expanded to N copies matching almond-vision's SVE1 records.
+"""
+import html
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ALMOND = Path(os.environ.get("ALMOND_HOME") or Path(__file__).resolve().parents[3])
+sys.path.insert(0, str(ALMOND))
+sys.path.insert(0, str(ALMOND / "tools"))
+
+from serve import frontend as F  # noqa: E402
+from serve import server as S  # noqa: E402
+
+EOS_ID = 200001       # <|end_of_text|>
+EOM_ID = 200007       # <|eom|>
+EOT_ID = 200008       # <|eot|>
+IMAGE_TOKEN = 200092  # <|patch|>
+
+START = "<|start|>"
+MSG = "<|message|>"
+EOM = "<|eom|>"
+EOT = "<|eot|>"
+EOS = "<|end_of_text|>"
+
+S.IM_END = EOT
+_svc_init = S.Service.__init__
+
+
+def _svc_init_glimmer(self, *a, **k):
+    _svc_init(self, *a, **k)
+    self.stop_ids = {EOS_ID, EOT_ID}
+    self.effort_end = False
+
+
+S.Service.__init__ = _svc_init_glimmer
+
+# ---- reasoning effort: Glimmer's reasoning_effort_map = {low: 8, medium: 32, high: 256, xhigh: 512}
+LEVELS = ("low", "medium", "high", "xhigh")
+ALIASES = {
+    "none": "low", "off": "low", "disabled": "low", "false": "low", "no_think": "low",
+    "minimal": "low", "auto": "high", "default": "high", "max": "xhigh", "maximum": "xhigh",
+}
+
+
+def effort_kwargs(value) -> dict:
+    if value is None or value == "":
+        return {}
+    if value is False:
+        return {"reasoning_effort": "low"}
+    key = ALIASES.get(str(value).strip().lower(), str(value).strip().lower())
+    if key not in LEVELS:
+        raise ValueError(f"unknown reasoning effort {value!r}: use {', '.join(LEVELS)}")
+    return {"reasoning_effort": key}
+
+
+def budget_effort(tokens) -> dict:
+    try:
+        n = int(tokens)
+    except (TypeError, ValueError):
+        return {}
+    return {"reasoning_effort": "low" if n < 1024 else "medium" if n < 4096 else "high" if n < 16384 else "xhigh"}
+
+
+for mod in (F, S):
+    if hasattr(mod, "effort_kwargs"):
+        mod.effort_kwargs = effort_kwargs
+    if hasattr(mod, "budget_effort"):
+        mod.budget_effort = budget_effort
+
+S.REASONING_LEVELS = [
+    ["low", "Low", "light reasoning (strength 8)"],
+    ["medium", "Medium", "moderate reasoning (strength 32)"],
+    ["high", "High", "thorough reasoning (strength 256, default)"],
+    ["xhigh", "XHigh", "maximum reasoning (strength 512)"],
+]
+S.REASONING_DEFAULT = "high"
+
+# Strip {% generation %} / {% endgeneration %} blocks if present (plain Jinja2 doesn't know them)
+_tpl_init = F.ChatTemplate.__init__
+_GEN_RE = re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
+
+
+def _tpl_init_glimmer(self, path):
+    import tempfile
+    src = Path(path).read_text(encoding="utf-8")
+    if not _GEN_RE.search(src):
+        return _tpl_init(self, path)
+    with tempfile.NamedTemporaryFile("w", suffix=".jinja", delete=False, encoding="utf-8") as f:
+        f.write(_GEN_RE.sub("", src))
+    try:
+        _tpl_init(self, f.name)
+    finally:
+        os.unlink(f.name)
+
+
+F.ChatTemplate.__init__ = _tpl_init_glimmer
+
+_render = F.ChatTemplate.render
+
+
+def _render_glimmer(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+    off = kwargs.pop("enable_thinking", True) is False
+    level = kwargs.pop("reasoning_effort", None)
+    if off:
+        level = "low"
+    elif level is None:
+        level = "high"
+    else:
+        level = ALIASES.get(str(level).strip().lower(), str(level).strip().lower())
+        if level not in LEVELS:
+            level = "high"
+    kwargs["reasoning_effort"] = level
+    msgs = []
+    for m in messages:
+        m = dict(m)
+        c = m.get("content")
+        if m.get("role") == "assistant" and isinstance(c, str) and "<think>" in c and "</think>" in c:
+            a, _, rest = c.partition("<think>")
+            think, _, after = rest.partition("</think>")
+            m["reasoning_content"] = think.strip()
+            m["content"] = (a + after).strip()
+        if m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                tc = json.loads(json.dumps(tc))
+                fn = tc.get("function", {})
+                if isinstance(fn.get("arguments"), str):
+                    try:
+                        parsed = json.loads(fn["arguments"] or "{}")
+                        fn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except ValueError:
+                        fn["arguments"] = {}
+                elif not isinstance(fn.get("arguments"), dict):
+                    fn["arguments"] = {}
+                calls.append(tc)
+            m["tool_calls"] = calls
+        msgs.append(m)
+    return _render(self, msgs, tools, add_generation_prompt, **kwargs)
+
+
+F.ChatTemplate.render = _render_glimmer
+
+
+# ---- images: expand each <|patch|> (200092) into N copies matching almond-vision's SVE1 records
+def glimmer_expand_image_tokens(self, ids, encoded):
+    out, k = [], 0
+    for t in ids:
+        if t == IMAGE_TOKEN:
+            if k == len(encoded):
+                raise ValueError("the prompt and its images do not match")
+            out += [IMAGE_TOKEN] * encoded[k][1]
+            k += 1
+        else:
+            out.append(t)
+    if k != len(encoded):
+        raise ValueError("the prompt and its images do not match")
+    return out
+
+
+S.Service.expand_image_tokens = glimmer_expand_image_tokens
+
+
+# ---- output rewriter: Muse Glimmer 1.5 headers + <atem:function_calls> -> Almond OutputParser format
+_ATEM_INVOKE_RE = re.compile(
+    r'<atem:invoke\s+name="([^"]*)"\s*>(.*?)</atem:invoke>',
+    re.DOTALL,
+)
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>',
+    re.DOTALL,
+)
+
+
+def translate_atem(default_name: str, body: str) -> str:
+    out = []
+    for m in _ATEM_INVOKE_RE.finditer(body):
+        name = html.unescape(m.group(1)).strip() or default_name.strip()
+        inner = m.group(2)
+        params = []
+        for pm in _ATEM_PARAM_RE.finditer(inner):
+            pname = html.unescape(pm.group(1))
+            pval = pm.group(2)
+            params.append(f"<parameter={pname}>\n{pval}\n</parameter>\n")
+        out.append(f"<tool_call>\n<function={name}>\n{''.join(params)}</function>\n</tool_call>")
+    if out:
+        return "".join(out)
+    return body
+
+
+class GlimmerRewriter:
+    """Rewrites Glimmer's `to=<recipient><|message|>...<|eom|>` turns into Almond's <think>/<tool_call> text."""
+
+    def __init__(self, parser=None):
+        self.hold = ""
+        self.state = "header"   # "header" (awaiting <|message|>), "self", "text", "tool"
+        self.recipient = ""
+        self.tool_buf = ""
+        self.parser = parser
+        self.reasoning = parser is None or getattr(parser, "state", "reasoning") == "reasoning"
+
+    def _enter_reasoning(self):
+        if not self.reasoning and self.parser is not None:
+            self.parser.state = "reasoning"
+        self.reasoning = True
+
+    def _leave_reasoning(self, out):
+        if self.reasoning:
+            out.append("</think>\n\n")
+            self.reasoning = False
+
+    def _parse_header(self, hdr: str) -> str:
+        # e.g. " to=self", "assistant to=user", "<|start|>assistant to=tool_name"
+        h = hdr.replace(START, "").strip()
+        idx = h.find("to=")
+        if idx >= 0:
+            return h[idx + 3:].strip()
+        return "user"
+
+    def feed(self, delta: str, final: bool) -> str:
+        buf = self.hold + delta
+        self.hold = ""
+        out = []
+
+        while buf:
+            if self.state == "header":
+                j = buf.find(MSG)
+                if j < 0:
+                    # Also handle case where model emitted <|eot|> directly
+                    if final:
+                        buf = ""
+                        break
+                    self.hold = buf
+                    return "".join(out)
+                hdr = buf[:j]
+                buf = buf[j + len(MSG):]
+                rec = self._parse_header(hdr)
+                self.recipient = rec
+                if rec == "self":
+                    self.state = "self"
+                    self._enter_reasoning()
+                elif rec in ("user", "commentary"):
+                    self.state = "text"
+                    self._leave_reasoning(out)
+                else:
+                    self.state = "tool"
+                    self.tool_buf = ""
+                    self._leave_reasoning(out)
+                continue
+
+            # Inside message body (self, text, or tool): scan for <|...|> control tokens
+            i = buf.find("<|")
+            if i < 0:
+                if not final and buf.endswith("<"):
+                    chunk, self.hold = buf[:-1], "<"
+                else:
+                    chunk, buf = buf, ""
+                if chunk:
+                    if self.state == "tool":
+                        self.tool_buf += chunk
+                    else:
+                        out.append(chunk)
+                if self.hold:
+                    return "".join(out)
+                break
+
+            if i > 0:
+                chunk = buf[:i]
+                buf = buf[i:]
+                if self.state == "tool":
+                    self.tool_buf += chunk
+                else:
+                    out.append(chunk)
+
+            k = buf.find("|>")
+            if k < 0:
+                if final:
+                    if self.state == "tool":
+                        self.tool_buf += buf
+                    else:
+                        out.append(buf)
+                    buf = ""
+                    break
+                self.hold = buf
+                return "".join(out)
+
+            tag = buf[:k + 2]
+            buf = buf[k + 2:]
+            if tag in (EOM, EOT, EOS):
+                if self.state == "self":
+                    self._leave_reasoning(out)
+                elif self.state == "tool":
+                    out.append(translate_atem(self.recipient, self.tool_buf))
+                    self.tool_buf = ""
+                self.state = "header"
+            elif tag == START:
+                if self.state == "self":
+                    self._leave_reasoning(out)
+                elif self.state == "tool":
+                    out.append(translate_atem(self.recipient, self.tool_buf))
+                    self.tool_buf = ""
+                self.state = "header"
+            else:
+                if self.state == "tool":
+                    self.tool_buf += tag
+                else:
+                    out.append(tag)
+
+        if final:
+            if self.state == "tool" and self.tool_buf:
+                out.append(translate_atem(self.recipient, self.tool_buf))
+                self.tool_buf = ""
+            elif self.state == "self":
+                self._leave_reasoning(out)
+        return "".join(out)
+
+
+_op_init, _op_feed, _op_finish = F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish
+
+
+def _op_init_glimmer(self, *a, **k):
+    _op_init(self, *a, **k)
+    self.stream_tools = False
+    self.glimmer_rw = GlimmerRewriter(self)
+
+
+def _op_feed_glimmer(self, delta: str):
+    text = self.glimmer_rw.feed(delta, False)
+    return _op_feed(self, text) if text else []
+
+
+def _op_finish_glimmer(self, reason=None):
+    text = self.glimmer_rw.feed("", True)
+    return (_op_feed(self, text) if text else []) + _op_finish(self, reason)
+
+
+F.OutputParser.__init__ = _op_init_glimmer
+F.OutputParser.feed = _op_feed_glimmer
+F.OutputParser.finish = _op_finish_glimmer
+S.OutputParser = F.OutputParser
+
+if __name__ == "__main__":
+    sys.exit(S.main())
