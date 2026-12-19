@@ -155,6 +155,28 @@ Target hardware: 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each; card 1 behind chips
   `ALMOND_GLM_DSA_SCORE2=rl2b4`, `ALMOND_GLM_MLA_ATTN2=h64lvc`) plus `ALMOND_GLM_CPU_PIN=1` (pinning each GPU's
   6-thread CPU pool to its own 6-core CCD on the Ryzen 9 9900X).
 
+### Step 9: Back 100% of prompt lendable slots in RAM and enable exact RDNA3 switches (Qwen3.8-Flash-Next & Qwen4-35B)
+
+- **Root cause:**
+  - `src/qwen/core/arch_defaults.cpp` enabled 9-19 bitwise-exact prompt/decode switches by default on `gfx12` (RDNA4)
+    and `gfx1151` (Strix Halo), but left `gfx1100` (RX 7900 XTX) with **zero** of them enabled.
+  - On `local/qwen-local.json` and `local/qwen-1m-local.json` (`Qwen3.8-Flash-Next`), `--resident-budget-gib 56` left
+    `4,252` of `4,341` (`98%`) prompt-lendable Card 0 slots unbacked in RAM, forcing disk/file-cache reads during long
+    prompts (`460 tok/s` cold 18K, up to `8.5 s` decode file wait).
+  - `build-qwen4/almond-engine` had not yet been rebuilt after the RDNA3 DPP intrinsics patch.
+- **Fix:**
+  - Raised `--resident-budget-gib 56 -> 70` on `local/qwen-local.json` and `local/qwen-1m-local.json` (`4,086 / 4,086`
+    lendable slots backed in pinned RAM, `0.0 MB` file reads on 18K/64K, ~28 GiB host RAM still free; context stays
+    at 256K / 1M).
+  - Enabled the exact bitwise RDNA3 prompt (`GDN_HEAD`, `GDN_PP=2`, `GDN_CONVL2`, `GDN_NOY`, `CVEC_FUSE`, `PF_PAD`,
+    `TOPK_REG_MIN_BLOCKS=4096`) and decode (`ATTN_LANECELL`, `ATTN_MERGE_V2`, `TSUM`, `MMVF_ROWS`, `Q6_PACKED`,
+    `LFUSE`, `GDN_SPLIT`, `QFUSE`, `PLE_BATCH`, `SH_STREAM`) switches across `qwen-local.json`, `qwen-1m-local.json`,
+    `qwen4-q8-local.json`, and `qwen4-q8-1m-local.json`, plus `ALMOND_Q8_PACKED=1` on Flash-Next 2-GPU (kept off on
+    Qwen4-35B where `+1.9 GiB` VRAM stole Card 0 expert slots).
+  - Rebuilt `build-qwen4/almond-engine` with RDNA3 DPP reductions.
+  - Added `./almond-tune` (`tools/tune/almond_tune.py`, Textual TUI `tools/tune/tune_ui.py`, `docs/TUNE.md`) to audit
+    hardware/configs/logs and run automated non-destructive sweeps and ABBA A/B + greedy parity checks for any model.
+
 ---
 
 ## 3. What did NOT win (and why we kept it off)
@@ -172,6 +194,7 @@ Measuring every idea end-to-end saved us from several regressions and non-winner
 | `ALMOND_PEER_ADAPT_INFLIGHT=1` (DeepSeek) | Prevents 10.8 MB peer admission copies from queueing behind 21 KB activation H2Ds on card 1's PCIe 4.0 x2 link | 2-round A/B vs `INFLIGHT=8`: `short` `20.05` vs `20.95`, `18K` `21.40` vs `21.60`, `64K` `20.65` vs `21.20 tok/s` (`ADAPT=0` dropped 18K to `17.4 tok/s`) | Slows card 1 cache warm-up, adding `+2,800-4,700` extra CPU experts on `short` and `18K`; kept at `INFLIGHT=8` |
 | `ALMOND_MMVQ_ROWS_Q6K=1` + `ALMOND_HCPRE_NORM=1` (DeepSeek) | 1-wave/row `Q6_K` MMVQ + fused `DSV4_HC_PRE -> RMS_NORM -> MUL` (80 fewer kernels/tok) cut isolated `attn_router` by `-0.71 ms/tok` (`22.23 -> 21.52 ms`, `0` diffs on Q6_K, `4.85e-7` maxabs on HC-pre-norm) | 2-round server A/B (`INFLIGHT=8`): `short` `20.05` vs `21.65`, `18K` `21.45` vs `22.00`, `64K` `18.90` vs `20.75 tok/s` | `-0.71 ms/tok` is below server run-to-run variance and did not beat `opt2` end-to-end (reverted to keep vendored ggml clean) |
 | `ALMOND_MMVQ_ROWS=1` (Qwen3.8-27B `Q8_0` MTP) | 1-wave/row `Q8_0` MMVQ cut DeepSeek 1-token `attn_router` by `-2.0 ms/tok` | `qwen27-q8` (`--mtp 3`, 4-token verify): `WPR=1` 18K `51.5` vs `61.0 tok/s`; `WPR=2` `59.8` vs `61.0 tok/s` | `mul_mat_vec_q8_0_rows` wins on 1-token decode (DeepSeek), not on 4-token MTP verify batches; stays off |
+| `ALMOND_Q8_PACKED=1` (Qwen4-35B `Q8_0`) | Packed `Q8_0` decode matrices won `+8.2%` 18K decode on Flash-Next 2-GPU | Qwen4 256K ABBA: `short` prefill `-4.8%`, `18K` decode `-1.8%` (`108.0 -> 106.0`); without `Q8_PACKED`, `18K` decode jumped `+9.1%` (`104.4 -> 113.8`) | `+1.9 GiB` packed weights steal Card 0 expert cache slots (pushing experts to RAM or slow PCIe x2 Card 1); kept on Flash-Next 2-GPU only |
 
 ---
 
@@ -193,8 +216,16 @@ Measuring every idea end-to-end saved us from several regressions and non-winner
   - Parity: PPL identical (`138464.2515` on both).
 - **Qwen3.8-27B (`IQ3_S` and `Q8_0 --tp`, RDNA3 DPP via `ggml-cuda/common.cuh`):**
   - Verified clean on server (`77.5-79.9 tok/s` decode, `1046 tok/s` 18K prefill); `GGML_CUDA_Q8_REUSE=1` measured slower and stays off.
-- **Qwen3.8-Flash-Next (`UD-Q4_K_XL`, RDNA3 DPP via `src/qwen/include/almond/qwen/hip_compat/intrinsics.hpp`):**
-  - Verified clean on server (`63.6-67.6 tok/s` decode, up to `2181 tok/s` 64K prefill); `ALMOND_HIP_WMMA=1` measured slower at 18K and stays off.
+- **Qwen3.8-Flash-Next (`UD-Q4_K_XL`, `local/qwen-local.json` & `local/qwen-1m-local.json`, RDNA3 DPP + `--resident-budget-gib 70` + exact RDNA3 prompt/decode switches + `ALMOND_Q8_PACKED=1`):**
+  - 2-round ABBA server A/B (`short,18k,64k`, 300 tokens out, `temp=0`, factory clocks/voltage, 2026-12-19):
+    - `short` (~132 tok) prefill: `83.5 / 36.0` (`59.8`) -> **`93.7 / 96.2` (`95.0 tok/s`, +58.9%)**
+    - `18K` (17,542 tok) prefill: `1572.1 / 1561.7` (`1,566.9`) -> **`1906.3 / 1904.8` (`1,905.6 tok/s`, +21.6%)**; decode `69.3 / 69.0` (`69.2`) -> **`74.6 / 75.0` (`74.8 tok/s`, +8.2%)**
+    - `64K` (66,277 tok) prefill: `1701.3 / 1711.4` (`1,706.4`) -> **`1925.4 / 1925.9` (`1,925.7 tok/s`, +12.9%)**; decode `66.4 / 70.1` (`68.3`) -> `65.2 / 69.8` (`67.5 tok/s`, tie)
+    - Lendable Card 0 slots in pinned RAM: `89 / 4,341` -> **`4,086 / 4,086` (`100%`, `0.0 MB` file reads, `0` major faults on 18K/64K)**.
+  - `ALMOND_HIP_WMMA=1` measured slower at 18K and stays off on Flash-Next.
+- **Qwen4-35B-A3B (`Q8_0`, `build-qwen4/almond-engine` rebuilt with RDNA3 DPP + exact zero-VRAM RDNA3 prompt/decode switches, via `./almond-tune ab --rounds 2 --parity`, 2026-12-19):**
+  - **256K single-GPU (`local/qwen4-q8-local.json`):** `short` `241.3 / 86.7` -> `240.3 / 86.4` (tie); `18K` prefill `4,131.6` -> **`4,298.9 tok/s` (+4.0%)**, decode `104.4` -> **`113.8 tok/s` (+9.1%)**; `64K` prefill `3,855.9` -> **`4,008.3 tok/s` (+4.0%)**, decode `100.0` -> **`104.0 tok/s` (+4.0%)**; greedy parity **IDENTICAL**.
+  - **1M two-GPU (`local/qwen4-q8-1m-local.json`):** `18K` prefill `4,048.8` -> **`4,200.6 tok/s` (+3.8%)**, decode `105.7` -> **`107.5 tok/s` (+1.8%)**; `64K` prefill `3,801.0` -> **`3,943.3 tok/s` (+3.7%)**, decode `91.5` -> **`97.2 tok/s` (+6.1%)** (single noisy `short` decode R2 sample `108.2 / 96.7` vs `109.7 / 103.4`); greedy parity **IDENTICAL**.
 - **Hy4-flash (`EXL3 3.0 bpw`, `local/hy4-local.json`, RDNA3 DPP + `HY4_GATHER_NON_DFLY=1` + `HY4_EXL3_PIN_META=1` + `--reserve-mib 1800,1500`):**
   - 2-round alternated server A/B at factory clocks and voltage (`short,18k,64k`, `temp=0`):
     - `short` decode: `22.9 / 23.5` (mean `23.2`) -> **`24.1 / 24.1` (mean `24.1 tok/s`, +3.9%)**

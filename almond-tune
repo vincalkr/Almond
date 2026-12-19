@@ -1,0 +1,17 @@
+#!/bin/sh
+# almond-tune - audit, sweep, and ABBA A/B test zero-loss engine optimizations (tools/tune/)
+#   ./almond-tune                                      interactive Textual UI (Audit / Tune / Reports)
+#   ./almond-tune audit [CONFIG...]                    inspect hardware, missing flags, and engine logs
+#   ./almond-tune list                                 show registered zero-loss packs and anti-patterns
+#   ./almond-tune sweep CONFIG [--only short,18k,64k]  benchmark baseline and applicable packs
+#   ./almond-tune ab CONFIG [--rounds 2] [--parity] [--apply]  alternated ABBA server A/B
+R=$(cd "$(dirname "$0")" && pwd) || exit 1
+PY=${ALMOND_PY:-$R/.venv/bin/python}
+[ -x "$PY" ] || PY=python3
+case "$1" in
+    -h|--help) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    audit|list|sweep|ab) exec "$PY" "$R/tools/tune/almond_tune.py" "$@" ;;
+    ui) shift ;;
+esac
+"$PY" -c "import textual" 2>/dev/null || { echo "almond-tune: the interface needs textual ($PY -m pip install textual); 'audit' / 'sweep' / 'ab' work without it" >&2; exit 1; }
+exec "$PY" "$R/tools/tune/tune_ui.py" "$@"

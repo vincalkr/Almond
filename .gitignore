@@ -155,6 +155,7 @@ local/sweep-*/ref-*.ids
 
 # almond-bench: downloaded benchmark datasets (their own licences), runs and KL results
 /local/bench/
+/local/tune/
 local/inkling-measure/
 
 # almond-quant (docs/QUANT.md): the dry-run and type files, and importance matrices

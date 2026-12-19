@@ -99,6 +99,9 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 - `./almond-fetch URL` (`tools/fetch/hf_fetch.py`): lists a Hugging Face GGUF repository's quantizations, a
   checklist to tick one or more (with the mmproj / MTP files apart) and a folder field (default
   `models/<repo-name>/`), downloads them with aria2c (4 connections, resumable) with a progress bar per file; `--list`, `-q QUANT` without the UI; docs/FETCH.md.
+- `./almond-tune` (`tools/tune/almond_tune.py`, Textual UI `tools/tune/tune_ui.py`): audits hardware, missing zero-loss
+  packs, anti-patterns, and engine logs for any config in `local/`; runs non-destructive server `sweep` and alternated
+  2-round ABBA `ab` benchmarks with optional greedy `--parity` check and `--apply`; docs/TUNE.md.
 - `build-gpu/gpu_stress` (`tools/gpu/gpu_stress.hip`, built by `./build.sh`): stability test of the cards under
   overclock / undervolt (VRAM patterns, FP32/integer chains, matrix cores, every result checked); docs/GPU_STRESS.md.
 - `tools/disk/model_read_check.py`: cold (O_DIRECT) read speed of the model files, `check --rewrite` rewrites the
