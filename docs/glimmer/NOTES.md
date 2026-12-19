@@ -1,56 +1,50 @@
 # Muse Glimmer 1.5 (30B dense)
 
+Native implementation inside Almond's single C++/HIP executable `build-hip-fused/almond-engine` (`--glimmer`, `src/glimmer/glimmer.cpp`, `src/glimmer/glimmer_vision.cpp`).
+
 Measured on 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each, factory clocks/voltage; Card 0 PCIe 4.0 x16, Card 1 PCIe 4.0 x2), Ryzen 9 9900X, ROCm 10.2.
 
 ## Configurations
 
 - **`local/glimmer-local.json`** (`./almond -m glimmer`, `./almond serve --model glimmer`):
-  - `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (14.61 GiB) on Card 0 (`HIP_VISIBLE_DEVICES=0`), 256K `q8_0` KV, `--ubatch 1024 --batch 4096`.
-  - Engine: `build-llama-rdna/almond-llama` (`src/llama_bridge/almond_llama.cpp` linked against `stew675/llama.cpp` `rdna-boosts` `a4a57ac`, built for `gfx1100` with HIP graphs, RDNA3 MMVQ/MMB/FA).
-  - Speculative drafter: `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`--spec-type draft-dflash2 --draft-max 15`, 1.75 GiB).
-  - Vision: `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (1.91 GiB) resident on GPU 0 via `build-llama-latest/almond-vision` (~61 ms per image).
+  - `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (14.61 GiB) on Card 0 (`HIP_VISIBLE_DEVICES=0`), 256K `q8_0` KV (`1.89 GiB`), `--ubatch 512`.
+  - Engine: `build-hip-fused/almond-engine --glimmer` (52-layer hybrid SWA-2048 + Global NoPE on Almond's vendored `ggml-hip`).
+  - Speculative drafter: native DFlash2 (`--dflash models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --dflash-n 15`, 1.75 GiB, `GGML_ROPE_TYPE_NEOX`).
+  - Vision: native 50-layer Muse Glimmer ViT (`--mmproj models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, 1.91 GiB) running in-process on GPU via `MMI1` protocol (`tools/glimmer/serve/serve_glimmer.py`).
 - **`local/glimmer-q8-local.json`** (`./almond -m glimmer-q8`):
-  - `Muse-Glimmer-1.5-30B-Q8_0.gguf` (27.58 GiB) across Cards 0 and 1 (`HIP_VISIBLE_DEVICES=0,1`), `--split layer --tensor-split 0.5,0.5`, 256K `q8_0` KV, `--ubatch 512 --batch 2048`.
-  - Engine: `build-llama-latest/almond-llama` (upstream `llama.cpp` `b13501` `76559a2`), which overlaps 4 microbatches of 512 across both GPUs via 2-GPU pipeline parallelism (`1,818 tok/s` `pp2048` vs `1,278` on `rdna-boosts` layer split).
-  - Speculative drafter: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`--spec-type draft-dflash2 --draft-max 15`, 2.76 GiB).
-  - Vision: `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` resident on GPU 0.
+  - `Muse-Glimmer-1.5-30B-Q8_0.gguf` (27.58 GiB) across Cards 0 and 1 (`HIP_VISIBLE_DEVICES=0,1`), 2-GPU layer split (`--split 26`, optional `--tp`), 256K `q8_0` KV, `--ubatch 512`.
+  - Speculative drafter: native DFlash2 (`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`, `--dflash-n 15`, 2.76 GiB).
+  - Vision: native in-process GPU ViT (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`).
 
-## Measured Performance & Zero-Loss Parity
+## Measured Performance & Zero-Loss Quality
 
-### Reference PPL (1024 tokens of `docs/OPTIMIZATION_PLAYBOOK.md`, 511 scored, `q8_0` KV)
+### PPL (1,024 tokens of `docs/OPTIMIZATION_PLAYBOOK.md`, BOS=200000, 511 scored tokens)
 
-| Model | Engine | Split | PPL | Notes |
+| Model | Mode | KV | PPL | Notes |
 |---|---|---|---:|---|
-| Q8_0 | `build-llama-latest` | `layer` | 8.9052 | Reference |
-| Q8_0 | `build-llama-rdna` | `tensor` | 8.8914 | no loss (lower than the reference) |
-| UD-Q4_K_XL | `build-llama-latest` | 1-GPU | 9.2345 | KL(Q8_0 \|\| Q4) = 0.04687, top-1 92.19% |
-| UD-Q4_K_XL | `build-llama-rdna` | 1-GPU | 9.2218 | no loss (lower than the reference) |
+| Q8_0 | 2-GPU `--tp` | `q8_0` | **8.9010** | Zero loss (bit-exact greedy parity vs layer split) |
+| Q8_0 | 2-GPU layer split | `q8_0` | **8.9098** | Reference Q8_0: 8.9052 |
+| UD-Q4_K_XL | 1-GPU | `f16` | **9.2532** | — |
+| UD-Q4_K_XL | 1-GPU | `q8_0` | **9.2544** | Zero loss vs `f16` KV; bit-exact greedy parity with DFlash2 |
 
-### Raw Target Throughput (`llama-bench`, `q8_0` KV, FA=1, no drafter)
+### Direct `--bench 128` (1,024-token prompt, DFlash2 active, `q8_0` KV)
 
-| Config | Engine | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) |
-|---|---|---:|---:|---:|
-| Q4 1-GPU (`ub=512`) | `build-llama-latest` | 1,096.6 | 1,086.4 | 43.17 |
-| Q4 1-GPU (`ub=1024`) | `build-llama-rdna` | **1,133.6** | **1,161.1** (+6.9%) | **46.39** (+7.5%) |
-| Q8 2-GPU `layer` (`ub=512`) | `build-llama-latest` | 1,149.9 | **1,818.2** | 24.87 |
-| Q8 2-GPU `layer` (`ub=1024`) | `build-llama-rdna` | 1,178.5 | 1,278.4 | 24.55 |
-| Q8 2-GPU `tensor` (`ub=1024`) | `build-llama-rdna` | 874.3 | 917.4 | **41.39** |
-
-### End-to-End Server Throughput (`serve-ab.py`, `temp=0`, 300 tokens out, DFlash2 active, 256K ctx)
-
-| Config | `short` pp / tg | `18k` (16,574 tok) pp / tg | `64k` (60,401 tok) pp / tg |
+| Config | Prefill (tok/s) | Decode (tok/s) | DFlash2 drafts accepted |
 |---|---:|---:|---:|
-| Q4 1-GPU (`build-llama-latest`, `ub=512`) | 636.0 / 79.7 | 1,005.0 / 63.6 | 894.7 / 47.4 |
-| **Q4 1-GPU (`build-llama-rdna`, `ub=1024`)** | 390.7* / 56.6* | **1,059.1 / 124.0** | **963.4 / 57.9** (+22%) |
-| **Q8 2-GPU `layer` (`build-llama-latest`, `ub=512`)** | **427.8 / 44.7** | **1,541.9 / 41.8** | **1,369.1 / 30.2** |
-| Q8 2-GPU `layer` (`build-llama-rdna`, `ub=1024`) | 434.3 / 36.1 | 1,137.1 / 40.3 | 1,025.3 / 35.7 |
-| Q8 2-GPU `tensor` (`build-llama-rdna`, `ub=1024`) | 391.2 / 33.8 | 790.3 / 37.1 | 756.1 / 48.3 |
+| Q4 1-GPU | **1,119** | **58.9** | 88 / 585 |
+| Q8 2-GPU layer split | **1,101** | **60.8** | 98 / 435 |
+| Q8 2-GPU `--tp` | 752 | **68.4** | 98 / 435 |
 
-\* First request includes cold HIP graph capture and session-dependent draft acceptance.
+### End-to-End Server Throughput (`serve_glimmer.py`, `temp=0`, 256K ctx, DFlash2 + in-process GPU Vision)
+
+| Config | Vision (146 tok) | `short` tg | `18k` pp / tg | `64k` pp / tg |
+|---|---:|---:|---:|---:|
+| **`glimmer` (Q4 1-GPU)** | `"A yellow square is centered on a blue background."` (**134.5 tok/s**) | **66.2 tok/s** | **983.4 / 60.3** | **823.9 / 50.1** |
+| **`glimmer-q8` (Q8 2-GPU)** | `"A yellow square is centered on a blue background."` (**116.3 tok/s**) | **47.6 tok/s** | **962.5 / 47.7** | **798.5 / 50.3** |
 
 ## Architecture Notes
 
-- `52` dense layers (`d=6656`, `F=19968`, `32` Q / `2` KV heads, `head_dim=128`), SWA 2048 on `[T,T,T,F]` x 13, Global NoPE on `il%4==3`.
+- `52` dense layers (`d=6656`, `F=19968`, `32` Q / `2` KV heads, `head_dim=128`), weightless `embd_norm` after image embedding substitution, SWA 2048 (`GGML_ROPE_TYPE_NORMAL`) on `[T,T,T,F]` x 13, Global NoPE on `il%4==3`, attention output sigmoid gate (`attn_gate`), `post_attn_norm` / `post_ffn_norm` (`eps=1e-8`), `logit_scale=0.196116`, `softcap=20.0`.
+- DFlash2 drafter runs with `GGML_ROPE_TYPE_NEOX` and verifies greedily with 100% bit-exact parity against target-only decode.
 - Tokenizer pre-regex is `inkling2` (`tools/almond_tokenizer.py`), chat template emits `to=self` / `to=commentary` / `to=user` / `to=<tool>` + `<atem:function_calls>` (translated in `tools/glimmer/serve/serve_glimmer.py`).
-- Vision uses `<|patch|>` (id `200092`) expanded to the SVE1 image token count from `almond-vision`.
-- A prototype native HIP engine (`almond-glimmer-native`) was also evaluated (`38.3 tok/s` Q4 1-GPU, `39.3 tok/s` decode / `433 tok/s` prefill Q8 TP=2) and dropped because `build-llama-rdna` beat it across every metric while retaining full DFlash2 and vision support.
+- Vision uses `<|patch|>` (id `200092`) packed via `MMI1` (`w, h, RGB` resized to multiples of 28) and encoded directly in-process by `src/glimmer/glimmer_vision.cpp`.

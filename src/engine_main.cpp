@@ -10,8 +10,22 @@ int glm_main(int argc, char ** argv);
 int qwen_main(int argc, char ** argv);
 int qwen35_main(int argc, char ** argv);
 int hy4_main(int argc, char ** argv);
+int glimmer_main(int argc, char ** argv);
+int mistral_main(int argc, char ** argv);
 
 int main(int argc, char ** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--mistral") == 0) {       // Mistral 5 Nano (src/mistral)
+            for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
+            argv[argc - 1] = nullptr;
+            return mistral_main(argc - 1, argv);
+        }
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--glimmer") == 0) {       // Muse Glimmer 1.5 (src/glimmer)
+            for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
+            argv[argc - 1] = nullptr;
+            return glimmer_main(argc - 1, argv);
+        }
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--hy4") == 0) {            // Hy4-flash (src/hy4), Fase 0: GGUF inspection
             for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];

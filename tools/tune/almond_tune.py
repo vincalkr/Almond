@@ -182,7 +182,7 @@ def detect_engine(cfg: Dict[str, Any]) -> str:
         return "qwen"
     if "--glimmer" in args:
         return "glimmer"
-    if "--mistral-nano" in args or "maya-nemochonk" in exe:
+    if "--mistral" in args:
         return "mistral"
     return "ds41"
 
@@ -304,9 +304,9 @@ def _qwen_ram_budget_low(cfg: Dict[str, Any], hw: HostHardware) -> Tuple[bool, s
     return True, ""
 
 
-def _maya_nc(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
-    ok = "maya-nemochonk" in str(cfg.get("exe", ""))
-    return ok, "" if ok else "applies to maya-nemochonk configs"
+def _mistral_native(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
+    ok = "--mistral" in [str(a) for a in cfg.get("args", [])]
+    return ok, "" if ok else "applies to native --mistral configs"
 
 
 def _not_mtp_verify(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
@@ -448,14 +448,14 @@ CATALOG: List[OptPack] = [
         ),
         zero_loss="bitwise exact packed Q8_0 decode layout from arch_defaults.cpp",
     ),
-    # ---- Mistral 5 Nano (mistral / maya-nemochonk) ----
+    # ---- Mistral 5 Nano (native --mistral) ----
     OptPack(
-        id="mistral-kv-resident",
+        id="mistral-layer-split-25-15",
         engine="mistral",
-        title="Keep full 256K q8 KV resident in VRAM (--kv-streaming off)",
-        arg_values={"--kv-streaming": "off"},
-        when=_maya_nc,
-        zero_loss="same q8 KV (1.49 GiB at 256K); avoids >32K PCIe x2 streaming cliff",
+        title="Keep Card 1 100% static VRAM (--layer-split 25,15)",
+        arg_values={"--layer-split": "25,15"},
+        when=_mistral_native,
+        zero_loss="same BF16 + MXFP4 weights and resident 256K q8_0 KV; avoids PCIe x2 spill on Card 1",
     ),
     # ---- Qwen3.8-27B dense (qwen35) ----
     OptPack(

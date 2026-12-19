@@ -32,13 +32,12 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   1214 packs compared"). The 1017 and AtomicChat packs' numbers stay in that file.
 - GLM: `local/glm-local.json` (`local/glm-local-vision.json` with its encoder in `models/glm53-vision`).
 - Muse Glimmer 1.5 (30B dense): `local/glimmer-local.json` (`./almond -m glimmer`, `./almond serve --model glimmer`):
-  Unsloth's UD-Q4_K_XL on card 0, 256K, q8_0 KV, the DFlash2 drafter (`--spec-type draft-dflash2 --draft-max 15`) and
-  the encoder resident on card 0, on `build-llama-rdna/almond-llama` (`src/llama_bridge/almond_llama.cpp`: Almond's serve
-  protocol over stew675/llama.cpp `rdna-boosts`); `local/glimmer-q8-local.json` (`./almond -m glimmer-q8`) the Q8_0 on
-  two cards (layer split) on `build-llama-latest/almond-llama` (upstream llama.cpp b13501, faster prompt on two cards:
-  1,542 tok/s at 18K against 1,137). Through the server at 64K: Q4 963 tok/s prefill, 57.9 decode (47.4 on upstream);
-  PPL on the same 1,024 tokens 9.2218 against upstream's 9.2345 (Q4), 8.8914 against 8.9052 (Q8_0). Files in
-  `models/muse-glimmer-1.5`, built by `./build.sh` once they are there; docs/glimmer/NOTES.md.
+  Unsloth's UD-Q4_K_XL on card 0, 256K, `q8_0` KV (`1.89 GiB`), native DFlash2 drafter (`--dflash`, `--dflash-n 15`)
+  and native 50-layer GPU ViT (`--mmproj`, `MMI1`) inside `build-hip-fused/almond-engine` (`src/glimmer`, `--glimmer`);
+  `local/glimmer-q8-local.json` (`./almond -m glimmer-q8`) the Q8_0 on two cards (layer split, optional `--tp`).
+  Through the server at 18K-64K: Q4 983-824 tok/s prefill, 60.3-50.1 decode (134.5 on vision); Q8 963-799 prefill,
+  47.7-50.3 decode; PPL on 1,024 tokens 9.2544 (Q4), 8.9098 layer / 8.9010 `--tp` (Q8_0). Files in
+  `models/muse-glimmer-1.5`; docs/glimmer/NOTES.md.
 - The quantization of a model is chosen in `local/fetch.sh` (separate items, each with its configuration and router
   entry); the router leaves out an entry whose files are not downloaded.
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one
@@ -54,12 +53,12 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   docs/hy4/EXL3_NATIVE_PLAN.md, docs/hy4/GGUF_NOTES.md.
 - Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): `local/mistral-nano-local.json` (`./almond -m mistral`,
   `./almond serve --model mistral`): Unsloth's `UD-Q8_K_XL` (native MXFP4 routed experts + BF16 dense, 54.04 GiB) +
-  `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native `MMI1` vision on CPU via `--vision-cpu`,
-  with `tools/mistral/maya_mmproj_pixtral.patch`) on `build-maya-nc/build/maya-nemochonk` (Project Maya standalone HIP
-  engine, `LicenseRef-Maya-Attribution-1.0`, built by `./build.sh`), 256K `q8` KV fully resident in VRAM (`--kv-streaming
-  off`, 1.49 GiB total), asymmetric `--layer-split 24,16 --reserve-gb 0.5` (keeps card 1 behind PCIe x2 100% static in
-  VRAM, zero x2 expert traffic; 9,679 experts in VRAM + 4,657 on 12-thread AVX-512 VNNI CPU). PPL 9.6915 (q8 KV) /
-  9.7279 (f16 KV) against upstream llama.cpp's 9.7202 (KL 0.00218, top-1 96.5%). docs/mistral/NOTES.md.
+  `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native Pixtral ViT `MMI1` vision on CPU, zero
+  VRAM cost) inside `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV fully resident in
+  VRAM (`1.49 GiB` total), asymmetric `--layer-split 25,15 --reserve-gb 0.5` (keeps card 1 behind PCIe x2 100% static
+  in VRAM, zero x2 expert traffic; 11,410 experts in VRAM in 16-byte aligned SoA `uint4` layout + 3,438 on 12-thread
+  AVX-512 VNNI CPU overlapped with GPU), MTP + n-gram lookup speculative decoding with lossless GDP state rollback.
+  PPL 9.6381 over 511 tokens. docs/mistral/NOTES.md.
 - Qwen4-35B-A3B: `local/qwen4-q8-local.json` (one card, 256K); `local/qwen4-q8-1m-local.json` (`./almond -m qwen4-1m`) two cards
   (card 1 as peer device), 1M, the GGUF's own context length (no YaRN), int8 KV with 32K resident, `--peer-prefill-rows 0` (the peer's
   prompt path made prefill 2.8x slower): 3,893 tok/s prefill at 17.6K, 3,154 at 211K (docs/MODELS.md).

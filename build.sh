@@ -71,48 +71,16 @@ echo "=== done: build-hip-fused/almond-engine, build-vision/build/bin/almond-vis
 mkdir -p build-gpu
 "$CXX_HIP" -O2 -std=c++17 -ffp-contract=off --offload-arch="$GFX" tools/gpu/gpu_stress.hip -o build-gpu/gpu_stress
 echo "=== done: build-gpu/gpu_stress"
-# Muse Glimmer 1.5 (docs/glimmer/NOTES.md): almond-llama (src/llama_bridge, Almond's serve protocol over llama.cpp)
-# linked to two llama.cpp trees at pinned commits, each with its own ggml. Built when its model is downloaded or GLIMMER=1:
-#   build-llama-latest  upstream llama.cpp b13501: the Q8_0 on two cards (layer split), and almond-vision (the encoder)
-#   build-llama-rdna    stew675/llama.cpp rdna-boosts: the UD-Q4_K_XL on one card (RDNA3 kernels, +7.5% decode)
-llama_tree() {   # DIR URL COMMIT
-    if [ ! -d "$1/llama.cpp" ]; then
-        mkdir -p "$1/llama.cpp" && git -C "$1/llama.cpp" init -q && git -C "$1/llama.cpp" remote add origin "$2" &&
-            git -C "$1/llama.cpp" fetch -q --depth 1 origin "$3" && git -C "$1/llama.cpp" checkout -q FETCH_HEAD
+# Optional upstream llama.cpp tools (llama-quantize, llama-imatrix, llama-server for almond-quant and embeddings)
+if [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -n "${LLAMA_TOOLS:-}" ]; then
+    L=build-llama-latest
+    if [ ! -d "$L/llama.cpp" ]; then
+        mkdir -p "$L/llama.cpp" && git -C "$L/llama.cpp" init -q && git -C "$L/llama.cpp" remote add origin https://github.com/ggml-org/llama.cpp &&
+            git -C "$L/llama.cpp" fetch -q --depth 1 origin 76559a2ae2a098a09386e04b0a36d6bce6d0f2d7 && git -C "$L/llama.cpp" checkout -q FETCH_HEAD
     fi
-    cmake -S "$1/llama.cpp" -B "$1/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON \
+    cmake -S "$L/llama.cpp" -B "$L/build" "${COMMON[@]}" -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_NO_VMM=ON \
         -DGGML_CUDA_FA=ON -DGGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0;bf16-bf16" -DGGML_NATIVE=ON -DGGML_OPENMP=ON \
         -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
-    cmake --build "$1/build" -j "$JOBS" --target llama llama-common mtmd llama-bench llama-perplexity llama-quantize llama-imatrix llama-server
-    g++ -O2 -std=c++20 -DALMOND_VERSION="\"${1#build-}\"" -I"$1/llama.cpp/include" -I"$1/llama.cpp/common" \
-        -I"$1/llama.cpp/ggml/include" src/llama_bridge/almond_llama.cpp -L"$1/build/bin" \
-        -lllama -lllama-common -lggml -lggml-base -Wl,-rpath,"$PWD/$1/build/bin" -pthread -o "$1/almond-llama"
-    echo "=== done: $1/almond-llama"
-}
-if [ -d models/muse-glimmer-1.5 ] || [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -n "${GLIMMER:-}" ]; then
-    llama_tree build-llama-latest https://github.com/ggml-org/llama.cpp 76559a2ae2a098a09386e04b0a36d6bce6d0f2d7
-    L=build-llama-latest
-    g++ -O2 -std=c++17 -I"$L/llama.cpp/include" -I"$L/llama.cpp/ggml/include" -I"$L/llama.cpp/tools/mtmd" \
-        -I"$L/llama.cpp/common" tools/glm/vision/vision.cpp -L"$L/build/bin" -lmtmd -lllama -lggml -lggml-base \
-        -Wl,-rpath,"$PWD/$L/build/bin" -pthread -o "$L/almond-vision"
-    echo "=== done: $L/almond-vision"
-fi
-if [ -d models/muse-glimmer-1.5 ] || [ -n "${GLIMMER:-}" ]; then
-    llama_tree build-llama-rdna https://github.com/stew675/llama.cpp a4a57ac917a73be6b8d2a23ff45a9e7ff715aac6
-fi
-# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, docs/mistral/NOTES.md): standalone maya-nemochonk HIP engine
-# from Project Maya (https://github.com/mw00/project-maya, LicenseRef-Maya-Attribution-1.0) + Pixtral mmproj alias patch.
-if [ -d models/mistral-5-nano ] || [ -n "${MISTRAL:-}" ]; then
-    MN=build-maya-nc/project-maya
-    MAYA_COMMIT=3c63a56cafd8337439cfb52b659a878f877fd1b1
-    echo "=== Mistral 5 Nano (build-maya-nc: maya-nemochonk $MAYA_COMMIT)"
-    if [ ! -d "$MN" ]; then
-        mkdir -p "$MN" && git -C "$MN" init -q && git -C "$MN" remote add origin https://github.com/mw00/project-maya &&
-            git -C "$MN" fetch -q --depth 1 origin "$MAYA_COMMIT" && git -C "$MN" checkout -q FETCH_HEAD
-    fi
-    git -C "$MN" apply --check "$PWD/tools/mistral/maya_mmproj_pixtral.patch" 2>/dev/null &&
-        git -C "$MN" apply "$PWD/tools/mistral/maya_mmproj_pixtral.patch" || true
-    ROCM_PATH="$ROCM" HIP_PATH="$ROCM" cmake -S "$MN/tests/nemochonk" -B build-maya-nc/build "${COMMON[@]}" -DMAYA_ENABLE_HIP=ON
-    cmake --build build-maya-nc/build --target maya-nemochonk -j "$JOBS"
-    echo "=== done: build-maya-nc/build/maya-nemochonk"
+    cmake --build "$L/build" -j "$JOBS" --target llama-quantize llama-imatrix llama-server
+    echo "=== done: $L/build/bin/{llama-quantize,llama-imatrix,llama-server}"
 fi

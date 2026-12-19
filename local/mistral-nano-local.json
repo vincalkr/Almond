@@ -1,31 +1,27 @@
 {
-  "exe": "build-maya-nc/build/maya-nemochonk",
+  "exe": "build-hip-fused/almond-engine",
   "args": [
-    "--model",
+    "--mistral",
+    "-m",
     "models/mistral-5-nano/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
     "--mtp",
     "models/mistral-5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
     "--mmproj",
     "models/mistral-5-nano/mmproj-BF16.gguf",
-    "--vision-cpu",
-    "--backend",
-    "hip",
     "--gpus",
     "0,1",
     "--layer-split",
-    "24,16",
+    "25,15",
     "--reserve-gb",
     "0.5",
     "--ctx",
     "262144",
-    "--kv",
-    "q8",
-    "--kv-streaming",
-    "off",
-    "--drafting",
-    "auto",
-    "--cpu-threads",
-    "12"
+    "--ubatch",
+    "256",
+    "--threads",
+    "12",
+    "--spec-steps",
+    "2"
   ],
   "cwd": ".",
   "tokenizer": "models/mistral-5-nano/tokenizer",
@@ -46,6 +42,7 @@
     "max_tokens": 3080
   },
   "env": {
-    "HIP_VISIBLE_DEVICES": "0,1"
+    "HIP_VISIBLE_DEVICES": "0,1",
+    "ALMOND_H2D_COUNTER": "local/h2d-mistral.bin"
   }
 }

@@ -22,8 +22,8 @@ class TestAlmondTune(unittest.TestCase):
         self.assertEqual(at.detect_engine({"args": ["--hy4", "-m", "x"]}), "hy4")
         self.assertEqual(at.detect_engine({"args": ["--qwen", "--pack", "x"]}), "qwen")
         self.assertEqual(at.detect_engine({"args": ["--qwen35", "-m", "x"]}), "qwen35")
-        self.assertEqual(at.detect_engine({"exe": "build-llama-rdna/almond-llama", "args": ["--glimmer", "-m", "x"]}), "glimmer")
-        self.assertEqual(at.detect_engine({"exe": "build-maya-nc/build/maya-nemochonk", "args": ["--model", "x"]}), "mistral")
+        self.assertEqual(at.detect_engine({"exe": "build-hip-fused/almond-engine", "args": ["--glimmer", "-m", "x"]}), "glimmer")
+        self.assertEqual(at.detect_engine({"exe": "build-hip-fused/almond-engine", "args": ["--mistral", "-m", "x"]}), "mistral")
         self.assertEqual(at.detect_engine({"exe": "build-hip-fused/almond-engine", "args": ["--model", "x"]}), "ds41")
 
     def test_apply_packs_and_missing_changes(self):

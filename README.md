@@ -1,13 +1,11 @@
 <h1 align="center">Almond - MoE and dense models on RX 7900 XTX</h1>
 
 <p align="center"><b>DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash, Mistral 5 Nano and Muse Glimmer 1.5 on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one card</b><br>
-Linux - ROCm/HIP - MIT (Mistral 5 Nano engine by Peasant Smith / Project Maya - <a href="https://github.com/mw00/project-maya">https://github.com/mw00/project-maya</a>)</p>
+Linux - ROCm/HIP - MIT</p>
 
 A C++/HIP inference engine for large MoE models and dense ones, an OpenAI- and Anthropic-compatible server, a router
 that serves every model at one address, and a terminal chat with an agent mode (also on Telegram). One executable,
-`build-hip-fused/almond-engine`, runs DeepSeek, GLM, the Qwen models and Hy4; Muse Glimmer 1.5 runs on `almond-llama`
-(`build-llama-rdna` / `build-llama-latest`), and Mistral 5 Nano runs on `build-maya-nc/build/maya-nemochonk`
-(Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya).
+`build-hip-fused/almond-engine`, runs DeepSeek, GLM, the Qwen models, Hy4, Muse Glimmer 1.5 and Mistral 5 Nano.
 
 ## Models
 
@@ -39,13 +37,13 @@ factory clocks.
 | Qwen4-35B-A3B Q8_0 | 67.3 tok/s with MTP | | server, 2026-12-14 ([MODELS](docs/MODELS.md)) |
 | Qwen3.8-27B IQ3_S | 73.3 tok/s with MTP | | one-shot greedy, 2026-11-07 ([MODELS](docs/MODELS.md)) |
 | Hy4-flash (128K) | code 32.2, prose 21.8 tok/s | 505-564 tok/s at 8.5K | server, 2026-12-05 ([EXL3](docs/hy4/EXL3.md)) |
-| Muse Glimmer 1.5 Q4 / Q8 | 57.9-124.0 / 30.2-44.7 tok/s | 963-1,059 / 1,369-1,542 tok/s at 18K-64K | server + DFlash2, 2026-12-19 ([glimmer](docs/glimmer/NOTES.md)) |
-| Mistral 5 Nano (UD-Q8_K_XL) | 70-88 tok/s with MTP | 672-783 tok/s at 18K, 557-635 at 64K | server + MTP, 2026-12-19 ([mistral](docs/mistral/NOTES.md)) |
+| Muse Glimmer 1.5 Q4 / Q8 | 50.1-66.2 / 47.6-50.3 tok/s | 824-983 / 799-963 tok/s at 18K-64K | server + DFlash2, 2026-12-19 ([glimmer](docs/glimmer/NOTES.md)) |
+| Mistral 5 Nano (UD-Q8_K_XL) | 29.8-46.7 tok/s with MTP | 330.5 tok/s at 45K, 428.0 on 1K bench | server + MTP, 2026-12-19 ([mistral](docs/mistral/NOTES.md)) |
 
 Quality: DeepSeek-1214 on Lucebox's held-out set ppl 9.54, KL 0.158 and top-1 83.0% against the 1214 checkpoint
 (ppl 8.73); GLM PPL 13.51 over 4,080 tokens; Qwen3.8-27B PPL 6.1552 against llama.cpp's 6.1542 on the same text;
-Hy4's EXL3 pack KL 0.328 from a Q8_0 reference; Muse Glimmer 1.5 PPL 9.2218 (Q4) / 8.8914 (Q8_0); Mistral 5 Nano
-PPL 9.6915 (q8 KV) against llama.cpp F16 KV 9.7202 (KL 0.00218).
+Hy4's EXL3 pack KL 0.328 from a Q8_0 reference; Muse Glimmer 1.5 PPL 9.2544 (Q4) / 8.9010 (Q8_0); Mistral 5 Nano
+PPL 9.6381 (`q8_0` KV) over 511 tokens.
 
 ## Requirements
 

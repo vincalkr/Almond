@@ -141,7 +141,7 @@ def engines():
         "qwen": _qwen(), "ds41": _ds41(), "glm": _glm(),
         "qwen35": _ggml("qwen35", "src/qwen35"),
         "hy4": _ggml("hy4", "src/hy4", "the GGUF path (ggml); today's configurations read the EXL3 pack"),
-        "ggml": _ggml("ggml", "llama.cpp (almond-llama / almond-vision / llama-server)"),
+        "ggml": _ggml("ggml", "ggml / llama.cpp tools (almond-vision / llama-server)"),
     }
 
 

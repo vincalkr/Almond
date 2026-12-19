@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Almond's API server (serve/server.py) in front of Muse Glimmer 1.5 on almond-llama (Stage 1) or
-almond-glimmer-native (Stage 2).
+"""Almond's API server (serve/server.py) in front of Muse Glimmer 1.5 on almond-engine (--glimmer).
 
 Translates Muse Glimmer 1.5's message format to Almond's OutputParser conventions:
 - Stop tokens: <|eot|> (200008) and <|end_of_text|> (200001).
@@ -10,13 +9,21 @@ Translates Muse Glimmer 1.5's message format to Almond's OutputParser convention
     ` to=commentary<|message|>...<|eom|>`       -> visible assistant text
     ` to=user<|message|>...<|eot|>`             -> final assistant text
     ` to=TOOL<|message|><atem:function_calls>...<|eom|>` -> <tool_call><function=...>...</function></tool_call>
-- Images: template emits `<|patch|>` (id 200092); expanded to N copies matching almond-vision's SVE1 records.
+- Images: template emits `<|patch|>` (id 200092); packed as native MMI1 RGB records and encoded in-process by
+  almond-engine (--glimmer --mmproj).
 """
+import base64
+import contextlib
+import hashlib
 import html
+import io
 import json
+import math
 import os
 import re
+import struct
 import sys
+import tempfile
 from pathlib import Path
 
 ALMOND = Path(os.environ.get("ALMOND_HOME") or Path(__file__).resolve().parents[3])
@@ -156,7 +163,85 @@ def _render_glimmer(self, messages, tools=None, add_generation_prompt=True, **kw
 F.ChatTemplate.render = _render_glimmer
 
 
-# ---- images: expand each <|patch|> (200092) into N copies matching almond-vision's SVE1 records
+# ---- images: native MMI1 packer (almond-engine --glimmer --mmproj) or SVE1 fallback
+_GLIMMER_FACTOR = 28  # patch 14 * spatial merge 2
+
+
+def _glimmer_resize_dims(w: int, h: int, max_tokens: int = 1024) -> tuple[int, int]:
+    """Aspect-preserving resize to multiples of 28 with (w/28)*(h/28) <= max_tokens."""
+    f = _GLIMMER_FACTOR
+    max_px = max_tokens * f * f
+    rw = max(f, int(round(w / f)) * f)
+    rh = max(f, int(round(h / f)) * f)
+    if rw * rh > max_px:
+        scale = math.sqrt(max_px / float(w * h))
+        rw = max(f, int(math.floor(w * scale / f)) * f)
+        rh = max(f, int(math.floor(h * scale / f)) * f)
+    return rw, rh
+
+
+def _read_image_bytes(src: str) -> bytes:
+    if src.startswith("data:"):
+        _, _, b64 = src.partition(",")
+        return base64.b64decode(b64)
+    return Path(src).read_bytes()
+
+
+class GlimmerMMI1Vision:
+    """Lightweight server-side MMI1 picture packer for almond-engine --glimmer --mmproj."""
+
+    def __init__(self, vcfg: dict, **_kw):
+        self.dir = Path(tempfile.mkdtemp(prefix="almond-glimmer-mmi1-"))
+        self.on_demand = False
+        self.max_tokens = int(vcfg.get("max_tokens") or 1024)
+        self._meta: dict[str, tuple[int, int, int]] = {}  # path -> (w, h, n_tok)
+
+    def active(self):
+        return contextlib.nullcontext(self)
+
+    def encode(self, src: str) -> tuple[str, int]:
+        from PIL import Image, ImageOps
+        raw = _read_image_bytes(src)
+        digest = hashlib.sha256(raw).hexdigest()[:32]
+        out_path = self.dir / f"{digest}.mmi1"
+        if str(out_path) in self._meta and out_path.is_file():
+            return str(out_path), self._meta[str(out_path)][2]
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode != "RGB":
+                if im.mode != "RGBA":
+                    im = im.convert("RGBA")
+                bg = Image.new("RGBA", im.size, "WHITE")
+                bg.paste(im, (0, 0), im)
+                im = bg.convert("RGB")
+            rw, rh = _glimmer_resize_dims(im.width, im.height, self.max_tokens)
+            if (im.width, im.height) != (rw, rh):
+                im = im.resize((rw, rh), Image.Resampling.LANCZOS)
+            rgb = im.tobytes()
+        n_tok = (rw // _GLIMMER_FACTOR) * (rh // _GLIMMER_FACTOR)
+        out_path.write_bytes(b"MMI1" + struct.pack("<II", rw, rh) + rgb)
+        self._meta[str(out_path)] = (rw, rh, n_tok)
+        return str(out_path), n_tok
+
+    def close(self):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+_orig_vision_cls = S.Vision
+
+
+def _glimmer_vision_factory(vcfg, *a, **k):
+    if isinstance(vcfg, dict) and vcfg.get("mode") == "mmi1":
+        return GlimmerMMI1Vision(vcfg)
+    return _orig_vision_cls(vcfg, *a, **k)
+
+
+S.Vision = _glimmer_vision_factory
+
+
 def glimmer_expand_image_tokens(self, ids, encoded):
     out, k = [], 0
     for t in ids:

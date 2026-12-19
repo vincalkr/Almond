@@ -29,11 +29,9 @@ launchers() { pgrep -f "$R/tools/cli/launch[.]py" 2>/dev/null; }
 # the engine and the image encoder, matched by executable + cwd rather than by process name: the engine's threads can
 # rename the process, and a zombie child has no exe (it is reaped when its server dies).
 workers() {
-    for p in $(pgrep -f 'almond-(engine|vision|llama)|maya-nemochonk' 2>/dev/null); do
+    for p in $(pgrep -f 'almond-(engine|vision)' 2>/dev/null); do
         case "$(readlink "/proc/$p/exe" 2>/dev/null)" in
             "$R/build-hip-fused/almond-engine"|"$R/build-qwen4/almond-engine"|\
-            "$R/build-llama-latest/almond-llama"|"$R/build-llama-latest/almond-vision"|"$R/build-llama-rdna/almond-llama"|\
-            "$R/build-maya-nc/build/maya-nemochonk"|\
             "$R/build-vision/build/bin/almond-vision"|"$R/build-vision-hy4/bin/almond-vision")
                 [ "$(readlink "/proc/$p/cwd" 2>/dev/null)" = "$R" ] && echo "$p" ;;
         esac

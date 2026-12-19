@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Almond's API server (serve/server.py) in front of Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
-on almond-llama (build-llama-latest/almond-llama).
+on native almond-engine (build-hip-fused/almond-engine --mistral).
 
 Translates Mistral InstructTokenizerV15 wire format to Almond's OutputParser conventions:
 - Stop token: </s> (id 2).
@@ -122,7 +122,7 @@ def _render_mistral(self, messages, tools=None, add_generation_prompt=True, **kw
 F.ChatTemplate.render = _render_mistral
 
 
-# ---- images: native MMI1 (maya-nemochonk --mmproj) or SVE1 fallback (almond-llama)
+# ---- images: native MMI1 (almond-engine --mistral --mmproj) or SVE1 fallback
 _MMI1_MAX_SIZE = 1540
 _MMI1_FACTOR = 28  # patch 14 * spatial merge 2
 
@@ -143,7 +143,7 @@ def _read_image_bytes(src: str) -> bytes:
 
 
 class MistralMMI1Vision:
-    """Lightweight server-side MMI1 picture packer for maya-nemochonk (--mmproj)."""
+    """Lightweight server-side MMI1 picture packer for almond-engine --mistral (--mmproj)."""
 
     def __init__(self, vcfg: dict, **_kw):
         self.dir = Path(tempfile.mkdtemp(prefix="almond-mmi1-"))

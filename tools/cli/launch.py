@@ -149,10 +149,8 @@ def config_model(cfg: str, default: str) -> str:
         exe = str(c.get("exe") or "")
     except (OSError, ValueError, AttributeError):
         return default
-    if "maya-nemochonk" in exe:
-        return "mistral"
     for flag, model in (("--qwen35", "qwen27"), ("--qwen", "qwen"), ("--glm-pack", "glm"), ("--hy4", "hy4"),
-                        ("--glimmer", "glimmer"), ("--mistral-nano", "mistral")):
+                        ("--glimmer", "glimmer"), ("--mistral", "mistral")):
         if flag in args:
             return model
     return default
@@ -278,9 +276,8 @@ def missing(cfg: str) -> list:
     val = lambda f: a[a.index(f) + 1] if f in a else ""
     model, pack = val("-m"), val("--glm-pack")
     qwen = [val(f) for f in ("--pack", "--native", "--ple-gguf", "--mtp") if "--qwen" in a and f in a]
-    qwen += [val("--dflash")] if "--qwen35" in a and "--dflash" in a else []    # a dense model's DFlash2 drafter
-    qwen += [val("--draft")] if ("--glimmer" in a or "--mistral-nano" in a) and "--draft" in a else []
-    qwen += [val(f) for f in ("--model", "--mtp", "--mmproj") if "maya-nemochonk" in str(c.get("exe") or "") and f in a]
+    qwen += [val(f) for f in ("--dflash", "--mmproj") if ("--qwen35" in a or "--glimmer" in a) and f in a]
+    qwen += [val(f) for f in ("--mtp", "--mmproj") if "--mistral" in a and f in a]
     engram = val("--engram").split(":") if "--engram" in a else []
     env = c.get("env") or {}
     meta = env.get("DS41_META")               # the geometry overlay a foreign pack reads

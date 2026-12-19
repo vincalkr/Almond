@@ -175,6 +175,23 @@ if(TARGET ds41_generate)
   target_compile_definitions(qwen35_program PRIVATE ALMOND_VERSION="${PROJECT_VERSION}")
   target_link_libraries(qwen35_program PUBLIC ggml ggml-base)
   target_link_libraries(ds41_generate PRIVATE "$<LINK_ONLY:qwen35_program>")
+  # Muse Glimmer 1.5 path (src/glimmer, GGUF architecture muse-glimmer): SWA+NoPE dense + DFlash2 + ViT
+  add_library(glimmer_program STATIC src/glimmer/glimmer.cpp src/glimmer/glimmer_vision.cpp)
+  target_compile_definitions(glimmer_program PRIVATE ALMOND_VERSION="${PROJECT_VERSION}")
+  target_link_libraries(glimmer_program PUBLIC ggml ggml-base)
+  target_link_libraries(ds41_generate PRIVATE "$<LINK_ONLY:glimmer_program>")
+  # Mistral 5 Nano path (src/mistral, GGUF architecture nemochonk): 3-stream HC + GDP P=3 + Sparse MQA + MXFP4 MoE + MTP + Pixtral ViT
+  set_source_files_properties(src/mistral/mistral_kernels.cu PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(src/mistral/mistral_cpu_moe.cpp PROPERTIES COMPILE_OPTIONS "${_almond_avx512}")
+  add_library(mistral_program STATIC
+      src/mistral/mistral_model.cpp
+      src/mistral/mistral_cpu_moe.cpp
+      src/mistral/mistral_vision.cpp
+      src/mistral/mistral_kernels.cu
+      src/mistral/mistral_engine.cpp)
+  target_compile_definitions(mistral_program PRIVATE ALMOND_VERSION="${PROJECT_VERSION}")
+  target_link_libraries(mistral_program PUBLIC ggml ggml-base hip::host roc::hipblas Threads::Threads)
+  target_link_libraries(ds41_generate PRIVATE "$<LINK_ONLY:mistral_program>")
   # Hy4-flash path (src/hy4, GGUF architecture hy_v4_flash): the engine on the cards (hy4_engine.cpp), its serve
   # protocol, and the CPU reference blocks with their tests (docs/hy4/GGUF_NOTES.md)
   add_library(hy4_program STATIC src/hy4/hy4_generate.cpp src/hy4/hy4_graph.cpp src/hy4/hy4_hc.cpp src/hy4/hy4_attn.cpp src/hy4/hy4_moe.cpp src/hy4/hy4_layer.cpp src/hy4/hy4_forward.cpp src/hy4/hy4_engine.cpp src/hy4/hy4_serve.cpp)

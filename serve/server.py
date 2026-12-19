@@ -4448,7 +4448,7 @@ class Service:
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
                             if os.environ.get("ALMOND_EXPERT_MAP") and last.get("hits") is None:
-                                # an engine whose DONE line has no expert tiers (hy4, llama, maya-nemochonk): this request's routes
+                                # an engine whose DONE line has no expert tiers (hy4, glimmer, mistral): this request's routes
                                 # from the expert map it writes right after DONE
                                 threading.Timer(0.5, self._fill_from_map, (self.history[-1],)).start()
                             t = self.totals

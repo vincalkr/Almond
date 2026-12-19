@@ -1,0 +1,1819 @@
+// src/mistral/mistral_engine.cpp - native Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) path of almond-engine:
+// 40 blocks (32 GDP P=3 Householder recurrent + 8 Sparse MQA DSA top-2048), 3-stream HyperConnections,
+// 28 Latent-Shortcut MXFP4 MoE layers + 4 dense clamped-ReLU^2 FFN layers + 8 no-FFN layers,
+// 256K resident Q8_0 KV cache, asymmetric 2-GPU layer split (Card 1 100% static VRAM, Card 0 VRAM experts +
+// 12-thread AVX-512 VNNI CPU expert pool overlapped with GPU), native MTP (blk.40) speculative decoding with
+// lossless GDP state rollback, and native Pixtral ViT vision encoder on CPU (MMI1).
+//
+// Dispatched via --mistral in src/engine_main.cpp.
+#include "mistral_cpu_moe.hpp"
+#include "mistral_kernels.cuh"
+#include "mistral_model.hpp"
+#include "mistral_vision.hpp"
+
+#include "../grammar/gmask.h"
+
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+[[noreturn]] void die(const std::string& m) {
+    std::fprintf(stderr, "mistral: %s\n", m.c_str());
+    std::printf("ERR %s\n", m.c_str());
+    std::fflush(stdout);
+    std::exit(1);
+}
+
+#define HIP_CHECK(expr)                                                                                 \
+    do {                                                                                                \
+        hipError_t _e = (expr);                                                                         \
+        if (_e != hipSuccess)                                                                           \
+            die(std::string(#expr) + " failed: " + hipGetErrorString(_e));                              \
+    } while (0)
+
+using namespace almond::mistral;
+
+constexpr int MAX_UBATCH = 256;
+constexpr int IDX_CHUNK = 16;   // slice indexer scoring into <=16 rows to keep idx_scores <= 16 MiB at 256K
+constexpr int MAX_SPEC = 6;     // max speculative verify window (1 + up to 5 drafts)
+constexpr int32_t kImgToken = 10;
+
+struct Opts {
+    std::string model;
+    std::string mtp;
+    std::string mmproj;
+    std::vector<int> gpus = {0, 1};
+    int split_l0 = 24;   // layers 0..split_l0-1 on gpu[0], split_l0..39 + output + MTP on gpu[1]
+    double reserve_gb = 0.5;
+    int64_t max_ctx = 262144;
+    int ubatch = 128;
+    int cpu_threads = 12;
+    int spec_steps = 3;
+    bool serve = false;
+    int bench = 0;
+    std::string ppl_file;
+    int ppl_ctx = 1024;
+    std::string dump_logits;
+    std::string prompt_ids;
+    std::vector<int32_t> eos = {2};
+};
+
+struct LayerGpu {
+    int dev_idx = 0;
+    MixerKind mixer = MixerKind::GDP;
+    FfnKind ffn = FfnKind::None;
+    bool is_mtp = false;
+
+    float *attn_norm = nullptr, *ffn_norm = nullptr;
+    float *hc_attn_read = nullptr, *hc_attn_ret = nullptr, *hc_attn_write = nullptr;
+    float *hc_ffn_read = nullptr, *hc_ffn_ret = nullptr, *hc_ffn_write = nullptr;
+    float *hc_moe_read = nullptr;
+
+    // Attention / GDP weights
+    DevMat wqkv;        // GDP: fused [16896, 3072] BF16
+    DevMat wq, wk, wv;  // SparseMQA
+    DevMat wgate, wo;
+    DevMat ssm_alpha, ssm_beta;
+    float *ssm_conv1d = nullptr, *ssm_a = nullptr, *ssm_dt = nullptr, *ssm_norm = nullptr;
+
+    // Indexer
+    DevMat idx_q_b, idx_k, idx_proj;
+    float *idx_q_norm_w = nullptr, *idx_q_norm_b = nullptr;
+    float *idx_k_norm_w = nullptr, *idx_k_norm_b = nullptr;
+
+    // Dense FFN
+    DevMat ffn_up, ffn_down;
+
+    // MoE
+    float *ffn_pre_exp_norm = nullptr, *exp_probs_b = nullptr, *ffn_routed_norm = nullptr;
+    DevMat ffn_gate_inp, ffn_latent_down, ffn_latent_up;
+    DevMat ffn_up_shexp, ffn_down_shexp;
+
+    // Routed MXFP4 experts split between VRAM (16-byte aligned uint4 SoA) and CPU RAM
+    int n_vram_exps = 0;
+    uint4* gpu_up_qs = nullptr;        // [n_vram_exps, exp_ff, latent/32]
+    uint8_t* gpu_up_e = nullptr;       // [n_vram_exps, exp_ff, latent/32]
+    uint4* gpu_down_qs = nullptr;      // [n_vram_exps, latent, exp_ff/32]
+    uint8_t* gpu_down_e = nullptr;     // [n_vram_exps, latent, exp_ff/32]
+    int32_t* d_exp_vram_idx = nullptr; // [512] -> slot in gpu_*_qs/e, or -1 if CPU
+    std::vector<uint8_t> h_on_gpu;     // [512] 1=VRAM, 0=CPU
+    const uint8_t* host_up_exps = nullptr;
+    const uint8_t* host_down_exps = nullptr;
+
+    // MTP
+    DevMat nextn_eh_proj;
+    float *nextn_enorm = nullptr, *nextn_hnorm = nullptr, *nextn_head_norm = nullptr;
+
+    // Per-layer persistent state on GPU
+    float* gdp_conv_hist = nullptr;  // [3, 16896]
+    float* gdp_state = nullptr;      // [24, 64, 128]
+    // Speculative verify snapshots (MAX_SPEC slots)
+    float* gdp_conv_snap = nullptr;  // [MAX_SPEC, 3, 16896]
+    float* gdp_state_snap = nullptr; // [MAX_SPEC, 24, 64, 128]
+
+    // Sparse MQA resident Q8_0 KV cache
+    uint8_t* k_cache = nullptr;      // [max_ctx, 256/32 * 34]
+    uint8_t* v_cache = nullptr;      // [max_ctx, 256/32 * 34]
+    uint8_t* k_idx_cache = nullptr;  // [max_ctx, 128/32 * 34]
+};
+
+struct DevCtx {
+    int hip_id = 0;
+    hipStream_t stream = nullptr;
+    hipblasHandle_t blas = nullptr;
+    GpuScratch sc;
+    std::vector<void*> allocs;
+
+    // Reusable activation buffers [MAX_UBATCH, ...]
+    float* streams = nullptr;        // [MAX_UBATCH, 3, E]
+    float* x_norm = nullptr;         // [MAX_UBATCH, E]
+    float* shortcut = nullptr;       // [MAX_UBATCH, E]
+    float* mixer_out = nullptr;      // [MAX_UBATCH, E]
+    float* qkv = nullptr;            // [MAX_UBATCH, 16896]
+    float* conv_out = nullptr;       // [MAX_UBATCH, 16896]
+    float* gate = nullptr;           // [MAX_UBATCH, 1536]
+    float* decay = nullptr;          // [MAX_UBATCH, 24]
+    float* beta = nullptr;           // [MAX_UBATCH, 72]
+    float* gdp_o = nullptr;          // [MAX_UBATCH, 1536]
+    float* gdp_onorm = nullptr;      // [MAX_UBATCH, 1536]
+
+    float* sp_q = nullptr;           // [MAX_UBATCH, 4096]
+    float* sp_k = nullptr;           // [MAX_UBATCH, 256]
+    float* sp_v = nullptr;           // [MAX_UBATCH, 256]
+    float* sp_attn = nullptr;        // [MAX_UBATCH, 4096]
+    float* idx_qin = nullptr;        // [MAX_UBATCH, 3072]
+    float* idx_q = nullptr;          // [MAX_UBATCH, 512]
+    float* idx_k = nullptr;          // [MAX_UBATCH, 128]
+    float* idx_w = nullptr;          // [MAX_UBATCH, 4]
+
+    float* ffn_mid = nullptr;        // [MAX_UBATCH, 12288]
+    float* ffn_out = nullptr;        // [MAX_UBATCH, E]
+    float* router_logits = nullptr;  // [MAX_UBATCH, 512]
+    int32_t* topk_ids = nullptr;     // [MAX_UBATCH, 10]
+    float* topk_w = nullptr;         // [MAX_UBATCH, 10]
+    float* latent_in = nullptr;      // [MAX_UBATCH, 768]
+    float* latent_sum = nullptr;     // [MAX_UBATCH, 768]
+    float* latent_cpu = nullptr;     // [MAX_UBATCH, 768]
+    float* latent_norm = nullptr;    // [MAX_UBATCH, 768]
+    float* routed_out = nullptr;     // [MAX_UBATCH, E]
+    float* shared_hid = nullptr;     // [MAX_UBATCH, 4096]
+    float* shared_out = nullptr;     // [MAX_UBATCH, E]
+
+    // Head / MTP scratch (on last GPU)
+    float* final_h = nullptr;        // [MAX_UBATCH, E]
+    float* logits = nullptr;         // [MAX_UBATCH, V] (allocated lazily for up to 16 rows or 1 row)
+    int32_t* argmax = nullptr;       // [MAX_UBATCH]
+    float* mtp_e = nullptr;          // [MAX_UBATCH, E]
+    float* mtp_h = nullptr;          // [MAX_UBATCH, E]
+    float* mtp_eh = nullptr;         // [MAX_UBATCH, 2*E]
+    float* mtp_x = nullptr;          // [MAX_UBATCH, E]
+    float* mtp_res = nullptr;        // [MAX_UBATCH, E]
+    float* mtp_last_h = nullptr;     // [E]
+    float* mtp_draft_h = nullptr;    // [E]
+    int logits_cap_rows = 0;
+
+    // Grouped MoE prefill device buffers (up to 8 tokens per expert group)
+    int32_t *d_grp_slot = nullptr, *d_grp_toks = nullptr, *d_grp_pairs = nullptr, *d_grp_cnt = nullptr;
+    float* d_grp_w = nullptr;
+    hipEvent_t ev_d2h = nullptr;
+
+    // Pinned host staging for overlapped CPU MoE + fast D2H/H2D
+    float* h_pin_latent = nullptr;
+    int32_t* h_pin_ids = nullptr;
+    float* h_pin_w = nullptr;
+    float* h_pin_cpu_out = nullptr;
+    float* h_pin_streams = nullptr;
+
+    void* dalloc(size_t bytes) {
+        if (bytes == 0) return nullptr;
+        void* p = nullptr;
+        HIP_CHECK(hipSetDevice(hip_id));
+        HIP_CHECK(hipMalloc(&p, bytes));
+        allocs.push_back(p);
+        return p;
+    }
+
+    ~DevCtx() {
+        (void) hipSetDevice(hip_id);
+        for (void* p : allocs) (void) hipFree(p);
+        if (h_pin_latent) (void) hipHostFree(h_pin_latent);
+        if (h_pin_ids) (void) hipHostFree(h_pin_ids);
+        if (h_pin_w) (void) hipHostFree(h_pin_w);
+        if (h_pin_cpu_out) (void) hipHostFree(h_pin_cpu_out);
+        if (h_pin_streams) (void) hipHostFree(h_pin_streams);
+        if (ev_d2h) (void) hipEventDestroy(ev_d2h);
+        if (blas) (void) hipblasDestroy(blas);
+        if (stream) (void) hipStreamDestroy(stream);
+    }
+};
+
+struct Sampling {
+    float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    int top_k = 64;
+    float rep = 1.0f, freq = 0.0f, pres = 0.0f;
+    int last_n = 64;
+    uint64_t seed = 0;
+    int grammar_feed = -1, grammar_after = -1;
+    std::string grammar;
+};
+
+struct Sampler {
+    std::mt19937_64 rng{12345};
+    std::vector<std::pair<float, int>> cand;
+    int sample(float* lg, int V, const Sampling& s, const std::vector<int32_t>& hist) {
+        if (s.rep != 1.0f || s.freq != 0.0f || s.pres != 0.0f) {
+            std::map<int, int> cnt;
+            const size_t from = hist.size() > (size_t) s.last_n ? hist.size() - s.last_n : 0;
+            for (size_t i = from; i < hist.size(); ++i) cnt[hist[i]]++;
+            for (auto [t, k] : cnt) {
+                if (t < 0 || t >= V) continue;
+                float& x = lg[t];
+                if (s.rep != 1.0f) x = x > 0 ? x / s.rep : x * s.rep;
+                x -= s.freq * k + s.pres;
+            }
+        }
+        if (s.temp <= 0.0f) return (int) (std::max_element(lg, lg + V) - lg);
+        const int k = std::clamp(s.top_k, 1, 64);
+        cand.clear();
+        float thr = -INFINITY;
+        for (int i = 0; i < V; ++i) {
+            if (lg[i] <= thr) continue;
+            cand.emplace_back(lg[i], i);
+            if ((int) cand.size() >= 4 * k) {
+                std::nth_element(cand.begin(), cand.begin() + (k - 1), cand.end(),
+                                 [](auto& a, auto& b) { return a.first > b.first; });
+                cand.resize(k);
+                thr = std::min_element(cand.begin(), cand.end())->first;
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        if ((int) cand.size() > k) cand.resize(k);
+        const float mx = cand[0].first;
+        double sum = 0;
+        std::vector<double> p(cand.size());
+        for (size_t i = 0; i < cand.size(); ++i) sum += p[i] = std::exp((cand[i].first - mx) / s.temp);
+        for (auto& x : p) x /= sum;
+        size_t keep = cand.size();
+        if (s.top_p < 1.0f) {
+            double acc = 0;
+            for (size_t i = 0; i < cand.size(); ++i) {
+                acc += p[i];
+                if (acc >= s.top_p) { keep = i + 1; break; }
+            }
+        }
+        if (s.min_p > 0.0f)
+            for (size_t i = 1; i < keep; ++i)
+                if (p[i] < s.min_p * p[0]) { keep = i; break; }
+        double tot = 0;
+        for (size_t i = 0; i < keep; ++i) tot += p[i];
+        double u = std::uniform_real_distribution<double>(0.0, tot)(rng);
+        for (size_t i = 0; i < keep; ++i) {
+            u -= p[i];
+            if (u <= 0) return cand[i].second;
+        }
+        return cand[keep - 1].second;
+    }
+};
+
+// Host BF16 -> F32 embedding lookup
+inline float host_bf16_to_f32(uint16_t u) {
+    uint32_t bits = (uint32_t) u << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+class MistralEngine {
+public:
+    Opts o;
+    ModelHost host;
+    std::vector<std::unique_ptr<DevCtx>> devs;
+    std::vector<LayerGpu> lgpu;  // 0..39, plus 40 if MTP
+    float* d_output_norm = nullptr;
+    float* d_hc_head_read = nullptr;
+    DevMat d_output;
+
+    std::unique_ptr<CpuMoePool> cpu_pool;
+    VisionEncoder vision;
+
+    Sampler smp;
+    GrammarVocab gvoc;
+    GrammarMask gm;
+    std::vector<float> gbuf;
+    bool gcut = false;
+    std::atomic<bool>* stop = nullptr;
+
+    // Live sequence state
+    std::vector<int32_t> cache;
+    std::vector<int64_t> ckey;
+    int64_t mtp_len = 0;
+    bool mtp_ready = false;
+    std::vector<float> last_h_host;    // [E] trunk h at cache.size()-1
+    std::vector<float> prev_h_buf;     // [MAX_SPEC, E] trunk h of last verify window
+
+    // Request image overrides
+    std::vector<float> img_buf;
+    const int64_t* rq_key = nullptr;
+    const int32_t* rq_img = nullptr;
+
+    int64_t drafts_offered = 0, drafts_accepted = 0;
+    int64_t stat_vram_exps = 0, stat_cpu_exps = 0;
+    bool prof = std::getenv("ALMOND_MISTRAL_PROF") != nullptr;
+    double t_gdp_lin = 0, t_gdp_rec = 0, t_sparse = 0, t_dense = 0, t_moe_gpu = 0, t_moe_cpu = 0, t_head = 0, t_mtp = 0;
+    double t_moe_pre = 0, t_moe_mxfp4 = 0, t_moe_shexp = 0, t_moe_post = 0;
+    void prof_reset() {
+        t_gdp_lin = t_gdp_rec = t_sparse = t_dense = t_moe_gpu = t_moe_cpu = t_head = t_mtp = 0;
+        t_moe_pre = t_moe_mxfp4 = t_moe_shexp = t_moe_post = 0;
+    }
+    void prof_dump(const char* tag) const {
+        if (!prof) return;
+        std::fprintf(stderr, "prof %-6s: gdp_lin=%.1f gdp_rec=%.1f sparse=%.1f dense=%.1f moe=%.1f (pre=%.1f mxfp4=%.1f shexp=%.1f cpu_w=%.1f post=%.1f) head=%.1f mtp=%.1f ms\n",
+                     tag, t_gdp_lin, t_gdp_rec, t_sparse, t_dense, t_moe_gpu,
+                     t_moe_pre, t_moe_mxfp4, t_moe_shexp, t_moe_cpu, t_moe_post, t_head, t_mtp);
+    }
+
+    int last_dev() const { return (int) devs.size() - 1; }
+
+    void embed_tokens_host(const int32_t* tok, int T, const int32_t* img_rows, std::vector<float>& out) const {
+        const int E = host.hp.n_embd;
+        out.resize((size_t) T * E);
+        const uint16_t* emb_bf16 = reinterpret_cast<const uint16_t*>(host.tok_embd.data);
+        for (int t = 0; t < T; ++t) {
+            float* dst = out.data() + (size_t) t * E;
+            if (img_rows && img_rows[t] >= 0) {
+                std::memcpy(dst, img_buf.data() + (size_t) img_rows[t] * E, (size_t) E * sizeof(float));
+            } else {
+                const int32_t id = std::clamp(tok[t], 0, host.hp.n_vocab - 1);
+                const uint16_t* src = emb_bf16 + (size_t) id * E;
+                for (int i = 0; i < E; ++i) dst[i] = host_bf16_to_f32(src[i]);
+            }
+        }
+    }
+
+    DevMat upload_mat(DevCtx& dc, const HostTensor& ht) {
+        DevMat m;
+        m.type = ht.type;
+        m.n_in = (int) ht.ne[0];
+        m.n_out = (int) ht.ne[1];
+        m.nbytes = ht.nbytes;
+        m.row_bytes = m.n_out > 0 ? m.nbytes / m.n_out : 0;
+        m.ptr = dc.dalloc(m.nbytes);
+        HIP_CHECK(hipMemcpy(m.ptr, ht.data, m.nbytes, hipMemcpyHostToDevice));
+        return m;
+    }
+
+    float* upload_f32(DevCtx& dc, const HostTensor& ht) {
+        if (!ht.valid()) return nullptr;
+        float* p = (float*) dc.dalloc(ht.nbytes);
+        HIP_CHECK(hipMemcpy(p, ht.data, ht.nbytes, hipMemcpyHostToDevice));
+        return p;
+    }
+
+    float* upload_hc_diag(DevCtx& dc, const HostTensor& ht) {
+        const float* src = reinterpret_cast<const float*>(ht.data);
+        float diag[3] = {src[0], src[4], src[8]};
+        float* p = (float*) dc.dalloc(3 * sizeof(float));
+        HIP_CHECK(hipMemcpy(p, diag, 3 * sizeof(float), hipMemcpyHostToDevice));
+        return p;
+    }
+
+    void init_dev_workspace(DevCtx& dc, bool is_last) {
+        HIP_CHECK(hipSetDevice(dc.hip_id));
+        const HParams& hp = host.hp;
+        const int E = hp.n_embd;
+
+        // Scratch for hipblas BF16 prefill & Q8 dequant
+        dc.sc.bf16_a_bytes = (size_t) MAX_UBATCH * 16896 * 2;
+        dc.sc.bf16_b_bytes = (size_t) MAX_UBATCH * 16896 * 2;
+        dc.sc.q8_deq_bytes = (size_t) 6144 * 4096 * 2;
+        dc.sc.bf16_a = dc.dalloc(dc.sc.bf16_a_bytes);
+        dc.sc.bf16_b = dc.dalloc(dc.sc.bf16_b_bytes);
+        if (is_last && host.has_mtp) dc.sc.q8_deq = dc.dalloc(dc.sc.q8_deq_bytes);
+
+        dc.sc.idx_scores = (float*) dc.dalloc((size_t) IDX_CHUNK * o.max_ctx * sizeof(float));
+        dc.sc.idx_topk = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_topk * sizeof(int32_t));
+        dc.sc.idx_hist = (uint32_t*) dc.dalloc((size_t) IDX_CHUNK * 256 * sizeof(uint32_t));
+        dc.sc.idx_meta = (uint32_t*) dc.dalloc((size_t) IDX_CHUNK * 8 * sizeof(uint32_t));
+        dc.sc.attn_partial = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.n_head * 8 * (hp.head_dim + 2) * sizeof(float));
+        dc.sc.moe_hid = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * hp.exp_ff * sizeof(float));
+
+        dc.streams = (float*) dc.dalloc((size_t) MAX_UBATCH * 3 * E * sizeof(float));
+        dc.x_norm = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+        dc.shortcut = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+        dc.mixer_out = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+        dc.qkv = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_channels() * sizeof(float));
+        dc.conv_out = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_channels() * sizeof(float));
+        dc.gate = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_inner * sizeof(float));
+        dc.decay = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_heads * sizeof(float));
+        dc.beta = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_heads * hp.gdp_p * sizeof(float));
+        dc.gdp_o = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_inner * sizeof(float));
+        dc.gdp_onorm = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_inner * sizeof(float));
+
+        dc.sp_q = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.n_head * hp.head_dim * sizeof(float));
+        dc.sp_k = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.head_dim * sizeof(float));
+        dc.sp_v = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.head_dim * sizeof(float));
+        dc.sp_attn = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.n_head * hp.head_dim * sizeof(float));
+        dc.idx_qin = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+        dc.idx_q = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_heads * hp.idx_dim * sizeof(float));
+        dc.idx_k = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_dim * sizeof(float));
+        dc.idx_w = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_heads * sizeof(float));
+
+        dc.ffn_mid = (float*) dc.dalloc((size_t) MAX_UBATCH * 12288 * sizeof(float));
+        dc.ffn_out = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+        dc.router_logits = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.n_experts * sizeof(float));
+        dc.topk_ids = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * sizeof(int32_t));
+        dc.topk_w = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * sizeof(float));
+        dc.latent_in = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.moe_latent * sizeof(float));
+        dc.latent_sum = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.moe_latent * sizeof(float));
+        dc.latent_cpu = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.moe_latent * sizeof(float));
+        dc.latent_norm = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.moe_latent * sizeof(float));
+        dc.routed_out = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+        dc.shared_hid = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.exp_ff * sizeof(float));
+        dc.shared_out = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+
+        if (is_last) {
+            dc.final_h = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+            dc.argmax = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * sizeof(int32_t));
+            dc.logits_cap_rows = MAX_SPEC;
+            dc.logits = (float*) dc.dalloc((size_t) dc.logits_cap_rows * hp.n_vocab * sizeof(float));
+            if (host.has_mtp) {
+                dc.mtp_e = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+                dc.mtp_h = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+                dc.mtp_eh = (float*) dc.dalloc((size_t) MAX_UBATCH * 2 * E * sizeof(float));
+                dc.mtp_x = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+                dc.mtp_res = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
+                dc.mtp_last_h = (float*) dc.dalloc((size_t) E * sizeof(float));
+                dc.mtp_draft_h = (float*) dc.dalloc((size_t) E * sizeof(float));
+            }
+        }
+
+        dc.d_grp_slot = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * sizeof(int32_t));
+        dc.d_grp_toks = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * 8 * sizeof(int32_t));
+        dc.d_grp_pairs = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * 8 * sizeof(int32_t));
+        dc.d_grp_cnt = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * sizeof(int32_t));
+        dc.d_grp_w = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * 8 * sizeof(float));
+        HIP_CHECK(hipEventCreateWithFlags(&dc.ev_d2h, hipEventDisableTiming));
+
+        HIP_CHECK(hipHostMalloc(&dc.h_pin_latent, (size_t) MAX_UBATCH * hp.moe_latent * sizeof(float)));
+        HIP_CHECK(hipHostMalloc(&dc.h_pin_ids, (size_t) MAX_UBATCH * hp.top_k * sizeof(int32_t)));
+        HIP_CHECK(hipHostMalloc(&dc.h_pin_w, (size_t) MAX_UBATCH * hp.top_k * sizeof(float)));
+        HIP_CHECK(hipHostMalloc(&dc.h_pin_cpu_out, (size_t) MAX_UBATCH * hp.moe_latent * sizeof(float)));
+        HIP_CHECK(hipHostMalloc(&dc.h_pin_streams, (size_t) MAX_UBATCH * 3 * E * sizeof(float)));
+    }
+
+    void ensure_logits_rows(int rows) {
+        DevCtx& dc = *devs[last_dev()];
+        if (rows <= dc.logits_cap_rows) return;
+        HIP_CHECK(hipSetDevice(dc.hip_id));
+        dc.logits = (float*) dc.dalloc((size_t) rows * host.hp.n_vocab * sizeof(float));
+        dc.logits_cap_rows = rows;
+    }
+
+    void load_and_init() {
+        const auto t0 = Clock::now();
+        if (std::string err = host.load(o.model, o.mtp); !err.empty()) die(err);
+        const HParams& hp = host.hp;
+
+        int dev_count = 0;
+        HIP_CHECK(hipGetDeviceCount(&dev_count));
+        if (dev_count <= 0) die("no HIP devices found");
+        if (o.gpus.empty()) o.gpus = {0};
+        if ((int) o.gpus.size() > dev_count) o.gpus.resize(dev_count);
+        const int ng = (int) o.gpus.size();
+
+        for (int g : o.gpus) {
+            auto dc = std::make_unique<DevCtx>();
+            dc->hip_id = g;
+            HIP_CHECK(hipSetDevice(g));
+            HIP_CHECK(hipStreamCreate(&dc->stream));
+            if (hipblasCreate(&dc->blas) != HIPBLAS_STATUS_SUCCESS) die("hipblasCreate failed");
+            devs.push_back(std::move(dc));
+        }
+
+        // Layer-to-GPU assignment: asymmetric 24,16 keeps Card 1 100% static VRAM
+        const int total_layers = (int) host.layers.size();
+        const int split = (ng == 2) ? std::clamp(o.split_l0, 1, hp.n_layer - 1) : hp.n_layer;
+        lgpu.resize(total_layers);
+
+        // Pass 1: upload ALL dense weights, norms, KV caches, GDP states, and head/MTP weights first
+        for (int il = 0; il < total_layers; ++il) {
+            const LayerHost& lh = host.layers[il];
+            LayerGpu& lg = lgpu[il];
+            lg.is_mtp = lh.is_mtp;
+            lg.mixer = lh.mixer;
+            lg.ffn = lh.ffn;
+            lg.dev_idx = (ng == 2 && (il >= split || lh.is_mtp)) ? 1 : 0;
+            DevCtx& dc = *devs[lg.dev_idx];
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+
+            lg.attn_norm = upload_f32(dc, lh.attn_norm);
+            if (!lh.is_mtp) {
+                lg.hc_attn_read = upload_f32(dc, lh.hc_attn_read);
+                lg.hc_attn_ret = upload_hc_diag(dc, lh.hc_attn_mix);
+                lg.hc_attn_write = upload_f32(dc, lh.hc_attn_write);
+            } else {
+                lg.nextn_eh_proj = upload_mat(dc, lh.nextn_eh_proj);
+                lg.nextn_enorm = upload_f32(dc, lh.nextn_enorm);
+                lg.nextn_hnorm = upload_f32(dc, lh.nextn_hnorm);
+                lg.nextn_head_norm = upload_f32(dc, lh.nextn_head_norm);
+            }
+
+            lg.wo = upload_mat(dc, lh.wo);
+            if (lh.mixer == MixerKind::GDP) {
+                // Fuse wq [3072, E] + wk [9216, E] + wv [4608, E] -> wqkv [16896, E] BF16
+                lg.wqkv.type = lh.wq.type;
+                lg.wqkv.n_in = hp.n_embd;
+                lg.wqkv.n_out = hp.gdp_channels();
+                lg.wqkv.nbytes = lh.wq.nbytes + lh.wk.nbytes + lh.wv.nbytes;
+                lg.wqkv.row_bytes = lg.wqkv.nbytes / lg.wqkv.n_out;
+                lg.wqkv.ptr = dc.dalloc(lg.wqkv.nbytes);
+                uint8_t* dst = (uint8_t*) lg.wqkv.ptr;
+                HIP_CHECK(hipMemcpy(dst, lh.wq.data, lh.wq.nbytes, hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(dst + lh.wq.nbytes, lh.wk.data, lh.wk.nbytes, hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(dst + lh.wq.nbytes + lh.wk.nbytes, lh.wv.data, lh.wv.nbytes, hipMemcpyHostToDevice));
+
+                lg.wgate = upload_mat(dc, lh.wgate);
+                lg.ssm_alpha = upload_mat(dc, lh.ssm_alpha);
+                lg.ssm_beta = upload_mat(dc, lh.ssm_beta);
+                lg.ssm_conv1d = upload_f32(dc, lh.ssm_conv1d);
+                lg.ssm_a = upload_f32(dc, lh.ssm_a);
+                lg.ssm_dt = upload_f32(dc, lh.ssm_dt);
+                lg.ssm_norm = upload_f32(dc, lh.ssm_norm);
+
+                const size_t ch_bytes = (size_t) 3 * hp.gdp_channels() * sizeof(float);
+                const size_t st_bytes = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim * sizeof(float);
+                lg.gdp_conv_hist = (float*) dc.dalloc(ch_bytes);
+                lg.gdp_state = (float*) dc.dalloc(st_bytes);
+                lg.gdp_conv_snap = (float*) dc.dalloc(ch_bytes * MAX_SPEC);
+                lg.gdp_state_snap = (float*) dc.dalloc(st_bytes * MAX_SPEC);
+                HIP_CHECK(hipMemset(lg.gdp_conv_hist, 0, ch_bytes));
+                HIP_CHECK(hipMemset(lg.gdp_state, 0, st_bytes));
+            } else {
+                lg.wq = upload_mat(dc, lh.wq);
+                lg.wk = upload_mat(dc, lh.wk);
+                lg.wv = upload_mat(dc, lh.wv);
+                lg.idx_q_b = upload_mat(dc, lh.idx_q_b);
+                lg.idx_k = upload_mat(dc, lh.idx_k);
+                lg.idx_proj = upload_mat(dc, lh.idx_proj);
+                lg.idx_q_norm_w = upload_f32(dc, lh.idx_q_norm_w);
+                lg.idx_q_norm_b = upload_f32(dc, lh.idx_q_norm_b);
+                lg.idx_k_norm_w = upload_f32(dc, lh.idx_k_norm_w);
+                lg.idx_k_norm_b = upload_f32(dc, lh.idx_k_norm_b);
+
+                // Resident Q8_0 KV caches for full max_ctx
+                const size_t kv_row = (size_t) (hp.head_dim / 32) * 34;
+                const size_t idx_row = (size_t) (hp.idx_dim / 32) * 34;
+                lg.k_cache = (uint8_t*) dc.dalloc((size_t) o.max_ctx * kv_row);
+                lg.v_cache = (uint8_t*) dc.dalloc((size_t) o.max_ctx * kv_row);
+                lg.k_idx_cache = (uint8_t*) dc.dalloc((size_t) o.max_ctx * idx_row);
+            }
+
+            if (lh.ffn != FfnKind::None) {
+                lg.ffn_norm = upload_f32(dc, lh.ffn_norm);
+                if (!lh.is_mtp) {
+                    lg.hc_ffn_read = upload_f32(dc, lh.hc_ffn_read);
+                    lg.hc_ffn_ret = upload_hc_diag(dc, lh.hc_ffn_mix);
+                    lg.hc_ffn_write = upload_f32(dc, lh.hc_ffn_write);
+                }
+                if (lh.ffn == FfnKind::Dense) {
+                    lg.ffn_up = upload_mat(dc, lh.ffn_up);
+                    lg.ffn_down = upload_mat(dc, lh.ffn_down);
+                } else {
+                    if (!lh.is_mtp) lg.hc_moe_read = upload_f32(dc, lh.hc_moe_read);
+                    lg.ffn_pre_exp_norm = upload_f32(dc, lh.ffn_pre_exp_norm);
+                    lg.exp_probs_b = upload_f32(dc, lh.exp_probs_b);
+                    lg.ffn_routed_norm = upload_f32(dc, lh.ffn_routed_norm);
+                    lg.ffn_gate_inp = upload_mat(dc, lh.ffn_gate_inp);
+                    lg.ffn_latent_down = upload_mat(dc, lh.ffn_latent_down);
+                    lg.ffn_latent_up = upload_mat(dc, lh.ffn_latent_up);
+                    lg.ffn_up_shexp = upload_mat(dc, lh.ffn_up_shexp);
+                    lg.ffn_down_shexp = upload_mat(dc, lh.ffn_down_shexp);
+                    lg.host_up_exps = lh.ffn_up_exps.data;
+                    lg.host_down_exps = lh.ffn_down_exps.data;
+                }
+            }
+        }
+
+        // Head weights on last GPU
+        {
+            DevCtx& last = *devs[last_dev()];
+            HIP_CHECK(hipSetDevice(last.hip_id));
+            d_output_norm = upload_f32(last, host.output_norm);
+            d_hc_head_read = upload_f32(last, host.hc_head_read);
+            d_output = upload_mat(last, host.output);
+        }
+
+        // Allocate activation workspaces BEFORE expert placement so free VRAM measurement is exact
+        for (int d = 0; d < ng; ++d) init_dev_workspace(*devs[d], d == last_dev());
+
+        // Pass 2: Place MXFP4 routed experts into remaining free VRAM per card (keeping reserve_gb free).
+        // Each expert is repacked into 16-byte aligned uint4 SoA (qs + e) for coalesced 128-bit GPU bursts.
+        const size_t up_exp_blocks = (size_t) hp.exp_ff * (hp.moe_latent / 32);
+        const size_t down_exp_blocks = (size_t) hp.moe_latent * (hp.exp_ff / 32);
+        const size_t up_exp_bytes = up_exp_blocks * 17;
+        const size_t down_exp_bytes = down_exp_blocks * 17;
+        const size_t pair_bytes = up_exp_bytes + down_exp_bytes;
+        const size_t reserve_bytes = (size_t) (o.reserve_gb * 1073741824.0);
+
+        // Parallel AoS (17-byte blocks) -> SoA (uint4 qs + uint8 e) repacker using o.cpu_threads
+        auto repack_mxfp4_soa = [&](const uint8_t* src, size_t n_blocks, std::vector<uint4>& dst_qs,
+                                    std::vector<uint8_t>& dst_e) {
+            dst_qs.resize(n_blocks);
+            dst_e.resize(n_blocks);
+            const int nt = std::max(1, std::min(o.cpu_threads, 12));
+            std::vector<std::thread> ths;
+            ths.reserve(nt);
+            for (int t = 0; t < nt; ++t) {
+                const size_t b0 = (n_blocks * (size_t) t) / (size_t) nt;
+                const size_t b1 = (n_blocks * (size_t) (t + 1)) / (size_t) nt;
+                ths.emplace_back([src, &dst_qs, &dst_e, b0, b1]() {
+                    uint8_t* qs_bytes = reinterpret_cast<uint8_t*>(dst_qs.data());
+                    uint8_t* e_out = dst_e.data();
+                    for (size_t b = b0; b < b1; ++b) {
+                        const uint8_t* blk = src + b * 17;
+                        e_out[b] = blk[0];
+                        std::memcpy(qs_bytes + b * 16, blk + 1, 16);
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+        };
+
+        std::vector<uint4> tmp_qs;
+        std::vector<uint8_t> tmp_e;
+
+        int total_vram_exps = 0, total_cpu_exps = 0;
+        for (int d = 0; d < ng; ++d) {
+            DevCtx& dc = *devs[d];
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+            size_t fr = 0, tot = 0;
+            HIP_CHECK(hipMemGetInfo(&fr, &tot));
+            size_t avail = fr > reserve_bytes ? (fr - reserve_bytes) : 0;
+
+            std::vector<int> moe_layers;
+            // Prioritize MTP layer first so speculative drafting is always 100% VRAM with zero CPU stalls!
+            for (int il = 0; il < total_layers; ++il)
+                if (lgpu[il].dev_idx == d && lgpu[il].ffn == FfnKind::MoE && lgpu[il].is_mtp) moe_layers.push_back(il);
+            for (int il = 0; il < total_layers; ++il)
+                if (lgpu[il].dev_idx == d && lgpu[il].ffn == FfnKind::MoE && !lgpu[il].is_mtp) moe_layers.push_back(il);
+
+            // Total experts needed on this card
+            const int max_exps_fit = (int) (avail / pair_bytes);
+            const int total_need = (int) moe_layers.size() * hp.n_experts;
+            int rem_fit = std::min(max_exps_fit, total_need);
+            const bool balanced = std::getenv("ALMOND_MISTRAL_PACK_FULL") == nullptr;
+            int card_vram = 0, card_cpu = 0;
+
+            for (size_t idx = 0; idx < moe_layers.size(); ++idx) {
+                const int il = moe_layers[idx];
+                LayerGpu& lg = lgpu[il];
+                int take = 0;
+                if (lg.is_mtp || !balanced) {
+                    take = std::min(hp.n_experts, rem_fit);
+                } else {
+                    const int rem_layers = (int) (moe_layers.size() - idx);
+                    take = std::min(hp.n_experts, (rem_fit + rem_layers - 1) / rem_layers);
+                }
+                rem_fit -= take;
+                lg.n_vram_exps = take;
+                lg.h_on_gpu.assign(hp.n_experts, 0);
+                std::vector<int32_t> h_idx(hp.n_experts, -1);
+                if (take > 0) {
+                    const size_t n_up = (size_t) take * up_exp_blocks;
+                    const size_t n_down = (size_t) take * down_exp_blocks;
+                    lg.gpu_up_qs = (uint4*) dc.dalloc(n_up * sizeof(uint4));
+                    lg.gpu_up_e = (uint8_t*) dc.dalloc(n_up);
+                    lg.gpu_down_qs = (uint4*) dc.dalloc(n_down * sizeof(uint4));
+                    lg.gpu_down_e = (uint8_t*) dc.dalloc(n_down);
+
+                    repack_mxfp4_soa(lg.host_up_exps, n_up, tmp_qs, tmp_e);
+                    HIP_CHECK(hipMemcpy(lg.gpu_up_qs, tmp_qs.data(), n_up * sizeof(uint4), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(lg.gpu_up_e, tmp_e.data(), n_up, hipMemcpyHostToDevice));
+
+                    repack_mxfp4_soa(lg.host_down_exps, n_down, tmp_qs, tmp_e);
+                    HIP_CHECK(hipMemcpy(lg.gpu_down_qs, tmp_qs.data(), n_down * sizeof(uint4), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(lg.gpu_down_e, tmp_e.data(), n_down, hipMemcpyHostToDevice));
+
+                    for (int e = 0; e < take; ++e) {
+                        lg.h_on_gpu[e] = 1;
+                        h_idx[e] = e;
+                    }
+                }
+                lg.d_exp_vram_idx = (int32_t*) dc.dalloc((size_t) hp.n_experts * sizeof(int32_t));
+                HIP_CHECK(hipMemcpy(lg.d_exp_vram_idx, h_idx.data(), (size_t) hp.n_experts * sizeof(int32_t), hipMemcpyHostToDevice));
+                total_vram_exps += take;
+                total_cpu_exps += (hp.n_experts - take);
+                card_vram += take;
+                card_cpu += (hp.n_experts - take);
+            }
+            std::fprintf(stderr, "mistral: gpu%d (%zu MoE layers): %d VRAM + %d CPU experts (avail %.2f GiB)\n",
+                         dc.hip_id, moe_layers.size(), card_vram, card_cpu, avail / 1073741824.0);
+        }
+
+        cpu_pool = std::make_unique<CpuMoePool>(o.cpu_threads);
+        last_h_host.assign(hp.n_embd, 0.0f);
+        prev_h_buf.assign((size_t) MAX_SPEC * hp.n_embd, 0.0f);
+
+        if (!o.mmproj.empty() && o.ppl_file.empty()) {
+            if (std::string err = vision.load(o.mmproj, o.cpu_threads); !err.empty()) die("mmproj: " + err);
+        }
+
+        std::fprintf(stderr,
+                     "mistral: 40 layers (split %d,%d), ctx %lld q8_0 KV, %d VRAM experts + %d CPU experts (%dT AVX-512), "
+                     "mtp=%d, vision=%d; loaded in %.1f s\n",
+                     split, hp.n_layer - split, (long long) o.max_ctx, total_vram_exps, total_cpu_exps, o.cpu_threads,
+                     host.has_mtp ? 1 : 0, vision.loaded() ? 1 : 0, ms_since(t0) / 1000.0);
+    }
+
+    void clear() {
+        cache.clear();
+        ckey.clear();
+        mtp_len = 0;
+        mtp_ready = false;
+        const HParams& hp = host.hp;
+        const size_t ch_bytes = (size_t) 3 * hp.gdp_channels() * sizeof(float);
+        const size_t st_bytes = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim * sizeof(float);
+        for (int il = 0; il < hp.n_layer; ++il) {
+            LayerGpu& lg = lgpu[il];
+            if (lg.mixer != MixerKind::GDP) continue;
+            DevCtx& dc = *devs[lg.dev_idx];
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+            HIP_CHECK(hipMemsetAsync(lg.gdp_conv_hist, 0, ch_bytes, dc.stream));
+            HIP_CHECK(hipMemsetAsync(lg.gdp_state, 0, st_bytes, dc.stream));
+        }
+        for (auto& dc : devs) {
+            HIP_CHECK(hipSetDevice(dc->hip_id));
+            HIP_CHECK(hipStreamSynchronize(dc->stream));
+        }
+    }
+
+    // Run one MoE block (GPU VRAM experts overlapped with CPU AVX-512 VNNI experts + shared expert)
+    void run_moe(DevCtx& dc, LayerGpu& lg, const float* shortcut_in, const float* normed_ffn, int T, float* out_ffn) {
+        const HParams& hp = host.hp;
+        const int E = hp.n_embd, L = hp.moe_latent, F = hp.exp_ff, K = hp.top_k;
+        hipStream_t s = dc.stream;
+
+        auto psync = [&]() { if (prof) HIP_CHECK(hipStreamSynchronize(s)); };
+        const auto tp0 = Clock::now();
+        // 1. Router + Latent down projection
+        launch_linear(s, dc.blas, dc.sc, lg.ffn_gate_inp, shortcut_in, T, dc.router_logits);
+        launch_moe_router_topk(s, dc.router_logits, lg.exp_probs_b, T, hp.n_experts, K, hp.routed_scale,
+                               hp.bias_score_space, dc.topk_ids, dc.topk_w);
+        launch_linear(s, dc.blas, dc.sc, lg.ffn_latent_down, shortcut_in, T, dc.latent_in);
+
+        const bool need_cpu = (lg.n_vram_exps < hp.n_experts);
+        const bool use_grouped = (T >= 8 && lg.n_vram_exps > 0);
+        CpuMoePool::Job cjob;
+        if (need_cpu) {
+            cjob.up_exps = lg.host_up_exps;
+            cjob.down_exps = lg.host_down_exps;
+            cjob.latent = L;
+            cjob.exp_ff = F;
+            cjob.clamp_scale = hp.clamp_scale;
+            cjob.n_tokens = T;
+            cjob.top_k = K;
+            cjob.x_latent = dc.h_pin_latent;
+            cjob.topk_ids = dc.h_pin_ids;
+            cjob.topk_w = dc.h_pin_w;
+            cjob.on_gpu = lg.h_on_gpu.data();
+            cjob.out_sum = dc.h_pin_cpu_out;
+        }
+        if (need_cpu || use_grouped) {
+            HIP_CHECK(hipMemcpyAsync(dc.h_pin_ids, dc.topk_ids, (size_t) T * K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+            HIP_CHECK(hipMemcpyAsync(dc.h_pin_w, dc.topk_w, (size_t) T * K * sizeof(float), hipMemcpyDeviceToHost, s));
+            if (need_cpu)
+                HIP_CHECK(hipMemcpyAsync(dc.h_pin_latent, dc.latent_in, (size_t) T * L * sizeof(float), hipMemcpyDeviceToHost, s));
+            HIP_CHECK(hipEventRecord(dc.ev_d2h, s));
+        }
+
+        if (use_grouped) {
+            HIP_CHECK(hipEventSynchronize(dc.ev_d2h));
+            if (prof) t_moe_pre += ms_since(tp0);
+            if (need_cpu) cpu_pool->launch(cjob);
+            // Bucket (tok, pair, weight) by expert id for all VRAM experts -> tiles of up to 8 tokens per expert
+            static thread_local std::vector<int32_t> head, nxt, g_slot, g_toks, g_pairs, g_cnt;
+            static thread_local std::vector<float> g_w;
+            head.assign(hp.n_experts, -1);
+            const int np = T * K;
+            nxt.assign(np, -1);
+            for (int p = 0; p < np; ++p) {
+                const int e = dc.h_pin_ids[p];
+                if (e >= 0 && lg.h_on_gpu[e]) {
+                    nxt[p] = head[e];
+                    head[e] = p;
+                }
+            }
+            g_slot.clear(); g_toks.clear(); g_pairs.clear(); g_cnt.clear(); g_w.clear();
+            for (int e = 0; e < hp.n_experts; ++e) {
+                int p = head[e];
+                while (p >= 0) {
+                    int c = 0;
+                    int32_t tk[8] = {}, pr[8] = {};
+                    float wt[8] = {};
+                    while (p >= 0 && c < 8) {
+                        tk[c] = p / K;
+                        pr[c] = p;
+                        wt[c] = dc.h_pin_w[p];
+                        p = nxt[p];
+                        ++c;
+                    }
+                    g_slot.push_back(e);
+                    g_cnt.push_back(c);
+                    for (int i = 0; i < 8; ++i) {
+                        g_toks.push_back(tk[i]);
+                        g_pairs.push_back(pr[i]);
+                        g_w.push_back(wt[i]);
+                    }
+                }
+            }
+            const int ng = (int) g_slot.size();
+            if (ng > 0) {
+                HIP_CHECK(hipMemcpyAsync(dc.d_grp_slot, g_slot.data(), (size_t) ng * 4, hipMemcpyHostToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(dc.d_grp_cnt, g_cnt.data(), (size_t) ng * 4, hipMemcpyHostToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(dc.d_grp_toks, g_toks.data(), (size_t) ng * 32, hipMemcpyHostToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(dc.d_grp_pairs, g_pairs.data(), (size_t) ng * 32, hipMemcpyHostToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(dc.d_grp_w, g_w.data(), (size_t) ng * 32, hipMemcpyHostToDevice, s));
+            }
+            const auto tp1 = Clock::now();
+            launch_mxfp4_moe_vram_soa_grouped(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
+                                              dc.d_grp_slot, dc.d_grp_toks, dc.d_grp_pairs, dc.d_grp_w, dc.d_grp_cnt,
+                                              ng, dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+            psync();
+            const auto tp2 = Clock::now();
+            if (prof) t_moe_mxfp4 += ms_since(tp1);
+            launch_linear(s, dc.blas, dc.sc, lg.ffn_up_shexp, normed_ffn, T, dc.shared_hid);
+            launch_clamped_relu2_inplace(s, dc.shared_hid, T * F, hp.clamp_scale);
+            launch_linear(s, dc.blas, dc.sc, lg.ffn_down_shexp, dc.shared_hid, T, dc.shared_out);
+            psync();
+            if (prof) t_moe_shexp += ms_since(tp2);
+        } else {
+            // Decode / verify: enqueue GPU MXFP4 + shared expert BEFORE waiting on D2H event -> ZERO GPU bubble!
+            const auto tp1 = Clock::now();
+            launch_mxfp4_moe_vram_soa(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
+                                      lg.d_exp_vram_idx, dc.latent_in, dc.topk_ids, dc.topk_w, T, K, L, F,
+                                      hp.clamp_scale, dc.latent_sum);
+            launch_linear(s, dc.blas, dc.sc, lg.ffn_up_shexp, normed_ffn, T, dc.shared_hid);
+            launch_clamped_relu2_inplace(s, dc.shared_hid, T * F, hp.clamp_scale);
+            launch_linear(s, dc.blas, dc.sc, lg.ffn_down_shexp, dc.shared_hid, T, dc.shared_out);
+            if (need_cpu) {
+                HIP_CHECK(hipEventSynchronize(dc.ev_d2h));
+                cpu_pool->launch(cjob);
+            }
+            psync();
+            if (prof) t_moe_mxfp4 += ms_since(tp1);
+        }
+
+        // 3. Merge CPU expert partial sums if any
+        if (need_cpu) {
+            const auto tcw = Clock::now();
+            cpu_pool->wait();
+            if (prof) t_moe_cpu += ms_since(tcw);
+            stat_cpu_exps += cjob.cpu_hits;
+            stat_vram_exps += (int64_t) T * K - cjob.cpu_hits;
+            if (cjob.cpu_hits > 0) {
+                HIP_CHECK(hipMemcpyAsync(dc.latent_cpu, dc.h_pin_cpu_out, (size_t) T * L * sizeof(float),
+                                         hipMemcpyHostToDevice, s));
+                launch_add_inplace(s, dc.latent_sum, dc.latent_cpu, T * L);
+            }
+        } else {
+            stat_vram_exps += (int64_t) T * K;
+        }
+        const auto tp4 = Clock::now();
+
+        // 4. Latent norm + up projection + shared expert sum
+        launch_rms_norm(s, dc.latent_sum, lg.ffn_routed_norm, T, L, hp.rms_eps, dc.latent_norm);
+        launch_linear(s, dc.blas, dc.sc, lg.ffn_latent_up, dc.latent_norm, T, dc.routed_out);
+        launch_add_inplace(s, dc.routed_out, dc.shared_out, T * E);
+        HIP_CHECK(hipMemcpyAsync(out_ffn, dc.routed_out, (size_t) T * E * sizeof(float), hipMemcpyDeviceToDevice, s));
+        psync();
+        if (prof) {
+            t_moe_post += ms_since(tp4);
+            t_moe_gpu += ms_since(tp0);
+        }
+    }
+
+    // Run one Sparse MQA attention layer (used by both trunk sparse layers and MTP blk.40)
+    void run_sparse_mqa(DevCtx& dc, LayerGpu& lg, const float* normed, int T, int64_t pos0, float* out_attn) {
+        const HParams& hp = host.hp;
+        hipStream_t s = dc.stream;
+
+        launch_linear(s, dc.blas, dc.sc, lg.wq, normed, T, dc.sp_q);
+        launch_linear(s, dc.blas, dc.sc, lg.wk, normed, T, dc.sp_k);
+        launch_linear(s, dc.blas, dc.sc, lg.wv, normed, T, dc.sp_v);
+
+        // Indexer projections (q_in = LayerNorm(normed), k = LayerNorm(idx_k @ normed), w = idx_proj @ normed)
+        launch_layer_norm(s, normed, lg.idx_q_norm_w, lg.idx_q_norm_b, T, hp.n_embd, hp.ln_eps, dc.idx_qin);
+        launch_linear(s, dc.blas, dc.sc, lg.idx_q_b, dc.idx_qin, T, dc.idx_q);
+        launch_linear(s, dc.blas, dc.sc, lg.idx_k, normed, T, dc.idx_k);
+        launch_layer_norm(s, dc.idx_k, lg.idx_k_norm_w, lg.idx_k_norm_b, T, hp.idx_dim, hp.ln_eps, dc.idx_k);
+        launch_linear(s, dc.blas, dc.sc, lg.idx_proj, normed, T, dc.idx_w);
+
+        launch_kv_append_q8_0(s, dc.sp_k, dc.sp_v, dc.idx_k, T, pos0, lg.k_cache, lg.v_cache, lg.k_idx_cache,
+                              hp.head_dim, hp.idx_dim);
+
+        // Slice indexer top-K into <= IDX_CHUNK tokens so idx_scores stays <= 16 MiB
+        for (int off = 0; off < T; off += IDX_CHUNK) {
+            const int ct = std::min(IDX_CHUNK, T - off);
+            GpuScratch sub = dc.sc;
+            sub.idx_topk = dc.sc.idx_topk + (size_t) off * hp.idx_topk;
+            launch_indexer_topk(s, sub,
+                                dc.idx_q + (size_t) off * hp.idx_heads * hp.idx_dim,
+                                dc.idx_w + (size_t) off * hp.idx_heads,
+                                lg.k_idx_cache, ct, pos0 + off, hp.idx_heads, hp.idx_dim, hp.idx_topk);
+        }
+
+        launch_sparse_mqa_attn(s, dc.sc, dc.sp_q, lg.k_cache, lg.v_cache, dc.sc.idx_topk, T, pos0, hp.n_head,
+                               hp.head_dim, hp.idx_topk, dc.sp_attn);
+        launch_linear(s, dc.blas, dc.sc, lg.wo, dc.sp_attn, T, out_attn);
+    }
+
+    // Forward pass of trunk over T tokens at pos0..pos0+T-1.
+    // record_snap: if true (speculative verify with T <= MAX_SPEC), save per-token GDP states for lossless rollback.
+    // out_rows: 0 (none, prefill intermediate), 1 (last token), or T (all tokens).
+    void trunk_forward(const int32_t* tok, int T, int out_rows, bool record_snap, std::vector<int32_t>* am_out,
+                       std::vector<float>* lg_out) {
+        const HParams& hp = host.hp;
+        const int E = hp.n_embd;
+        const int64_t pos0 = (int64_t) cache.size();
+        if (pos0 + T > o.max_ctx - 1) die("context is full (" + std::to_string(o.max_ctx) + ")");
+
+        // 1. Host BF16 embedding lookup + image row injection -> upload to gpu[0] streams
+        std::vector<float> emb_host;
+        embed_tokens_host(tok, T, rq_img, emb_host);
+
+        int cur_dev = 0;
+        DevCtx* dc = devs[0].get();
+        HIP_CHECK(hipSetDevice(dc->hip_id));
+        HIP_CHECK(hipMemcpyAsync(dc->x_norm, emb_host.data(), (size_t) T * E * sizeof(float), hipMemcpyHostToDevice,
+                                 dc->stream));
+        launch_embed_to_streams(dc->stream, dc->x_norm, T, E, dc->streams);
+
+        const size_t ch_bytes = (size_t) 3 * hp.gdp_channels() * sizeof(float);
+        const size_t st_bytes = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim * sizeof(float);
+
+        // 2. Run 40 trunk layers
+        for (int il = 0; il < hp.n_layer; ++il) {
+            LayerGpu& lg = lgpu[il];
+            if (lg.dev_idx != cur_dev) {
+                // Transfer streams [T, 3, E] across GPUs via pinned host staging (tiny: 36 KB/tok)
+                const size_t sb = (size_t) T * 3 * E * sizeof(float);
+                HIP_CHECK(hipMemcpyAsync(dc->h_pin_streams, dc->streams, sb, hipMemcpyDeviceToHost, dc->stream));
+                HIP_CHECK(hipStreamSynchronize(dc->stream));
+                cur_dev = lg.dev_idx;
+                dc = devs[cur_dev].get();
+                HIP_CHECK(hipSetDevice(dc->hip_id));
+                HIP_CHECK(hipMemcpyAsync(dc->streams, devs[0]->h_pin_streams, sb, hipMemcpyHostToDevice, dc->stream));
+            }
+            hipStream_t s = dc->stream;
+
+            // Pre-attention wide read + norm
+            launch_hc_wide_read_norm(s, dc->streams, lg.hc_attn_read, lg.attn_norm, T, E, hp.rms_eps, dc->x_norm);
+            // MoE shortcut reads PRE-attention streams
+            if (lg.ffn == FfnKind::MoE) {
+                launch_hc_wide_read_norm(s, dc->streams, lg.hc_moe_read, lg.ffn_pre_exp_norm, T, E, hp.rms_eps,
+                                         dc->shortcut);
+            }
+
+            if (lg.mixer == MixerKind::GDP) {
+                const auto tg0 = Clock::now();
+                launch_linear(s, dc->blas, dc->sc, lg.wqkv, dc->x_norm, T, dc->qkv);
+                launch_linear(s, dc->blas, dc->sc, lg.wgate, dc->x_norm, T, dc->gate);
+                launch_linear(s, dc->blas, dc->sc, lg.ssm_alpha, dc->x_norm, T, dc->decay);
+                launch_linear(s, dc->blas, dc->sc, lg.ssm_beta, dc->x_norm, T, dc->beta);
+                if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_lin += ms_since(tg0); }
+                const auto tg1 = Clock::now();
+
+                float* conv_snap = (record_snap && T > 1 && T <= MAX_SPEC) ? lg.gdp_conv_snap : nullptr;
+                float* state_snap = (record_snap && T > 1 && T <= MAX_SPEC) ? lg.gdp_state_snap : nullptr;
+                launch_gdp_conv1d_silu(s, lg.gdp_conv_hist, dc->qkv, lg.ssm_conv1d, T, hp.gdp_channels(), dc->conv_out,
+                                       conv_snap);
+                launch_gdp_recurrence(s, dc->conv_out, dc->decay, dc->beta, lg.ssm_a, lg.ssm_dt, lg.gdp_state, T,
+                                      dc->gdp_o, state_snap);
+                if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_rec += ms_since(tg1); }
+                const auto tg2 = Clock::now();
+                launch_rms_norm_gated_g64(s, dc->gdp_o, dc->gate, lg.ssm_norm, T, hp.gdp_heads, hp.rms_eps,
+                                          dc->gdp_onorm);
+                launch_linear(s, dc->blas, dc->sc, lg.wo, dc->gdp_onorm, T, dc->mixer_out);
+                if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_lin += ms_since(tg2); }
+            } else {
+                const auto ts0 = Clock::now();
+                run_sparse_mqa(*dc, lg, dc->x_norm, T, pos0, dc->mixer_out);
+                if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_sparse += ms_since(ts0); }
+            }
+
+            launch_hc_wide_write(s, dc->streams, lg.hc_attn_ret, lg.hc_attn_write, dc->mixer_out, T, E);
+
+            if (lg.ffn != FfnKind::None) {
+                launch_hc_wide_read_norm(s, dc->streams, lg.hc_ffn_read, lg.ffn_norm, T, E, hp.rms_eps, dc->x_norm);
+                if (lg.ffn == FfnKind::Dense) {
+                    const auto td0 = Clock::now();
+                    const int ff = hp.dense_ff[il];
+                    launch_linear(s, dc->blas, dc->sc, lg.ffn_up, dc->x_norm, T, dc->ffn_mid);
+                    launch_clamped_relu2_inplace(s, dc->ffn_mid, T * ff, hp.clamp_scale);
+                    launch_linear(s, dc->blas, dc->sc, lg.ffn_down, dc->ffn_mid, T, dc->ffn_out);
+                    if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_dense += ms_since(td0); }
+                } else {
+                    run_moe(*dc, lg, dc->shortcut, dc->x_norm, T, dc->ffn_out);
+                }
+                launch_hc_wide_write(s, dc->streams, lg.hc_ffn_ret, lg.hc_ffn_write, dc->ffn_out, T, E);
+            }
+        }
+
+        // 3. Final readout + norm (on last GPU)
+        hipStream_t s = dc->stream;
+        launch_hc_wide_read_norm(s, dc->streams, d_hc_head_read, d_output_norm, T, E, hp.rms_eps, dc->final_h);
+
+        // Save trunk hidden state(s) for MTP
+        if (host.has_mtp) {
+            prev_h_buf.resize((size_t) T * E);
+            HIP_CHECK(hipMemcpyAsync(prev_h_buf.data(), dc->final_h, (size_t) T * E * sizeof(float),
+                                     hipMemcpyDeviceToHost, s));
+            HIP_CHECK(hipMemcpyAsync(last_h_host.data(), dc->final_h + (size_t) (T - 1) * E, (size_t) E * sizeof(float),
+                                     hipMemcpyDeviceToHost, s));
+        }
+
+        // 4. LM head on requested rows (chunked into <= dc->logits_cap_rows so VRAM stays bounded)
+        if (out_rows > 0) {
+            const auto th0 = Clock::now();
+            const int n_out = (out_rows == 1) ? 1 : T;
+            const float* h_base = (out_rows == 1) ? (dc->final_h + (size_t) (T - 1) * E) : dc->final_h;
+            if (am_out) am_out->resize(n_out);
+            if (lg_out) lg_out->resize((size_t) n_out * hp.n_vocab);
+            const int chunk = std::max(1, dc->logits_cap_rows);
+            for (int off = 0; off < n_out; off += chunk) {
+                const int cn = std::min(chunk, n_out - off);
+                launch_linear(s, dc->blas, dc->sc, d_output, h_base + (size_t) off * E, cn, dc->logits);
+                if (am_out) {
+                    launch_argmax_rows(s, dc->logits, cn, hp.n_vocab, dc->argmax);
+                    HIP_CHECK(hipMemcpyAsync(am_out->data() + off, dc->argmax, (size_t) cn * sizeof(int32_t),
+                                             hipMemcpyDeviceToHost, s));
+                }
+                if (lg_out) {
+                    HIP_CHECK(hipMemcpyAsync(lg_out->data() + (size_t) off * hp.n_vocab, dc->logits,
+                                             (size_t) cn * hp.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
+                }
+                HIP_CHECK(hipStreamSynchronize(s));
+            }
+            if (prof) t_head += ms_since(th0);
+        } else {
+            HIP_CHECK(hipStreamSynchronize(s));
+        }
+
+        cache.insert(cache.end(), tok, tok + T);
+        if (rq_key) ckey.insert(ckey.end(), rq_key, rq_key + T);
+        else ckey.insert(ckey.end(), tok, tok + T);
+    }
+
+    // Roll back GDP states to snapshot index (keep - 1) after a speculative verify of n tokens
+    void rollback_verify(int n, int keep) {
+        if (keep < n) {
+            const HParams& hp = host.hp;
+            const size_t ch_bytes = (size_t) 3 * hp.gdp_channels() * sizeof(float);
+            const size_t st_bytes = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim * sizeof(float);
+            const int slot = keep - 1;
+            for (int il = 0; il < hp.n_layer; ++il) {
+                LayerGpu& lg = lgpu[il];
+                if (lg.mixer != MixerKind::GDP) continue;
+                DevCtx& dc = *devs[lg.dev_idx];
+                HIP_CHECK(hipSetDevice(dc.hip_id));
+                HIP_CHECK(hipMemcpyAsync(lg.gdp_conv_hist, lg.gdp_conv_snap + (size_t) slot * 3 * hp.gdp_channels(),
+                                         ch_bytes, hipMemcpyDeviceToDevice, dc.stream));
+                HIP_CHECK(hipMemcpyAsync(lg.gdp_state,
+                                         lg.gdp_state_snap + (size_t) slot * hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim,
+                                         st_bytes, hipMemcpyDeviceToDevice, dc.stream));
+            }
+            for (auto& dc : devs) {
+                HIP_CHECK(hipSetDevice(dc->hip_id));
+                HIP_CHECK(hipStreamSynchronize(dc->stream));
+            }
+            if (host.has_mtp) {
+                std::memcpy(last_h_host.data(), prev_h_buf.data() + (size_t) slot * hp.n_embd,
+                            (size_t) hp.n_embd * sizeof(float));
+            }
+            const size_t new_len = cache.size() - (size_t) (n - keep);
+            cache.resize(new_len);
+            ckey.resize(new_len);
+        }
+    }
+
+    // Run MTP block (blk.40) on R pairs (h_in[r], tok_in[r]) at MTP positions pos0..pos0+R-1.
+    // Returns argmax after the last row (when need_pred=true) and stores last row's post-head-norm hidden in dc.mtp_draft_h.
+    int32_t run_mtp(const float* h_host, const int32_t* tok, int R, int64_t pos0, bool use_draft_h_dev,
+                    bool need_pred = true) {
+        const auto tm0 = Clock::now();
+        const HParams& hp = host.hp;
+        const int E = hp.n_embd;
+        LayerGpu& lg = lgpu[hp.n_layer];
+        DevCtx& dc = *devs[lg.dev_idx];
+        HIP_CHECK(hipSetDevice(dc.hip_id));
+        hipStream_t s = dc.stream;
+
+        std::vector<float> emb_host;
+        embed_tokens_host(tok, R, nullptr, emb_host);
+        HIP_CHECK(hipMemcpyAsync(dc.mtp_e, emb_host.data(), (size_t) R * E * sizeof(float), hipMemcpyHostToDevice, s));
+        if (use_draft_h_dev) {
+            HIP_CHECK(hipMemcpyAsync(dc.mtp_h, dc.mtp_draft_h, (size_t) E * sizeof(float), hipMemcpyDeviceToDevice, s));
+        } else {
+            HIP_CHECK(hipMemcpyAsync(dc.mtp_h, h_host, (size_t) R * E * sizeof(float), hipMemcpyHostToDevice, s));
+        }
+
+        launch_rms_norm(s, dc.mtp_e, lg.nextn_enorm, R, E, hp.rms_eps, dc.mtp_e);
+        launch_rms_norm(s, dc.mtp_h, lg.nextn_hnorm, R, E, hp.rms_eps, dc.mtp_h);
+        launch_concat_2e(s, dc.mtp_e, dc.mtp_h, R, E, dc.mtp_eh);
+        launch_linear(s, dc.blas, dc.sc, lg.nextn_eh_proj, dc.mtp_eh, R, dc.mtp_x);
+
+        // Sparse MQA
+        launch_rms_norm(s, dc.mtp_x, lg.attn_norm, R, E, hp.rms_eps, dc.x_norm);
+        // Shortcut reads pre-attention residual (dc.mtp_x)
+        launch_rms_norm(s, dc.mtp_x, lg.ffn_pre_exp_norm, R, E, hp.rms_eps, dc.shortcut);
+        run_sparse_mqa(dc, lg, dc.x_norm, R, pos0, dc.mixer_out);
+        HIP_CHECK(hipMemcpyAsync(dc.mtp_res, dc.mtp_x, (size_t) R * E * sizeof(float), hipMemcpyDeviceToDevice, s));
+        launch_add_inplace(s, dc.mtp_res, dc.mixer_out, R * E);
+
+        // MoE
+        launch_rms_norm(s, dc.mtp_res, lg.ffn_norm, R, E, hp.rms_eps, dc.x_norm);
+        run_moe(dc, lg, dc.shortcut, dc.x_norm, R, dc.ffn_out);
+        launch_add_inplace(s, dc.mtp_res, dc.ffn_out, R * E);
+
+        int32_t pred = 0;
+        if (need_pred) {
+            // Head norm + LM head on last row
+            launch_rms_norm(s, dc.mtp_res + (size_t) (R - 1) * E, lg.nextn_head_norm, 1, E, hp.rms_eps, dc.mtp_draft_h);
+            ensure_logits_rows(1);
+            launch_linear(s, dc.blas, dc.sc, d_output, dc.mtp_draft_h, 1, dc.logits);
+            launch_argmax_rows(s, dc.logits, 1, hp.n_vocab, dc.argmax);
+            HIP_CHECK(hipMemcpyAsync(&pred, dc.argmax, sizeof(int32_t), hipMemcpyDeviceToHost, s));
+        }
+        HIP_CHECK(hipStreamSynchronize(s));
+        if (prof) t_mtp += ms_since(tm0);
+        return pred;
+    }
+
+    int32_t grammar_fix(int32_t y, const float* clean, int V, bool greedy, const Sampling& s,
+                        const std::vector<int32_t>& hist) {
+        gcut = false;
+        if (gm.wait >= 0) {
+            if (y == gm.wait) { gm.wait = -1; gcut = true; }
+            return y;
+        }
+        if (!gm.allows(y)) {
+            gbuf.assign(clean, clean + V);
+            gm.mask(gbuf.data(), V);
+            y = greedy ? (int32_t) (std::max_element(gbuf.begin(), gbuf.end()) - gbuf.begin())
+                       : smp.sample(gbuf.data(), V, s, hist);
+        }
+        gm.accept(y);
+        return y;
+    }
+
+    struct Req {
+        std::vector<int32_t> ids, img_row;
+        std::vector<int64_t> key;
+        void text(const std::vector<int32_t>& t) {
+            ids = t;
+            key.assign(t.begin(), t.end());
+            img_row.assign(t.size(), -1);
+        }
+    };
+
+    struct PromptOut {
+        int64_t reused = 0;
+        double ms = 0;
+    };
+
+    PromptOut prompt(const std::vector<int32_t>& ids_in, bool greedy, std::vector<float>& last_logits, int32_t& last_am,
+                     bool report, const Req* rq = nullptr) {
+        Req text_rq;
+        if (!rq) { text_rq.text(ids_in); rq = &text_rq; }
+        const std::vector<int32_t>& ids = rq->ids;
+        const std::vector<int64_t>& keys = rq->key;
+        PromptOut po;
+        const auto t0 = Clock::now();
+
+        // Prefix reuse: valid only when entire cache is a strict prefix of new prompt (GDP recurrent state)
+        size_t common = 0;
+        if (!cache.empty() && cache.size() < ids.size() && std::equal(ckey.begin(), ckey.end(), keys.begin())) {
+            common = cache.size();
+        } else if (!cache.empty()) {
+            clear();
+        }
+        po.reused = (int64_t) common;
+
+        size_t at = cache.size();
+        const int64_t total = (int64_t) ids.size();
+        const int win = std::clamp(o.ubatch, 16, MAX_UBATCH);
+        const bool do_mtp = host.has_mtp && o.spec_steps > 0;
+        const int E = host.hp.n_embd;
+        std::vector<float> mtp_pending_h;
+        if (do_mtp && at > 0 && mtp_ready) mtp_pending_h = last_h_host;
+        if (at == 0) mtp_len = 0;
+
+        while (at < ids.size()) {
+            const int n = (int) std::min<size_t>(win, ids.size() - at);
+            const bool lastw = (at + n == ids.size());
+            std::vector<int32_t> am;
+            rq_key = keys.data() + at;
+            rq_img = rq->img_row.data() + at;
+            trunk_forward(ids.data() + at, n, lastw ? 1 : 0, false, lastw ? &am : nullptr,
+                          lastw && !greedy ? &last_logits : nullptr);
+            rq_key = nullptr;
+            rq_img = nullptr;
+            if (lastw) last_am = am[0];
+            // Full prompt MTP KV catch-up: pairs (h_{p-1}, tok_p) at MTP positions mtp_len..
+            if (do_mtp) {
+                if (at == 0) {
+                    if (n > 1) {
+                        run_mtp(prev_h_buf.data(), ids.data() + 1, n - 1, mtp_len, false, false);
+                        mtp_len += n - 1;
+                    }
+                } else if (!mtp_pending_h.empty()) {
+                    std::vector<float> hpairs((size_t) n * E);
+                    std::memcpy(hpairs.data(), mtp_pending_h.data(), (size_t) E * sizeof(float));
+                    if (n > 1)
+                        std::memcpy(hpairs.data() + E, prev_h_buf.data(), (size_t) (n - 1) * E * sizeof(float));
+                    run_mtp(hpairs.data(), ids.data() + at, n, mtp_len, false, false);
+                    mtp_len += n;
+                }
+                mtp_pending_h = last_h_host;
+            }
+            at += n;
+            if (report) {
+                const double ms = ms_since(t0);
+                std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
+                            (at - common) / std::max(1e-3, ms / 1000));
+                std::fflush(stdout);
+            }
+            if (stop && stop->load()) break;
+        }
+        mtp_ready = do_mtp;
+        po.ms = ms_since(t0);
+        return po;
+    }
+};
+
+struct GenOut {
+    int64_t produced = 0;
+    double ms = 0;
+    std::string finish = "length";
+};
+
+template <class Emit>
+GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new, Emit&& emit) {
+    const HParams& hp = E.host.hp;
+    const int V = hp.n_vocab;
+    const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
+    auto lg_now = [&] { return !greedy || E.gm.active(); };
+
+    GenOut gr;
+    std::vector<int32_t> hist = E.cache;
+    auto is_eos = [&](int32_t y) { return std::find(E.o.eos.begin(), E.o.eos.end(), y) != E.o.eos.end(); };
+    auto out = [&](int32_t y) -> bool {
+        emit(y);
+        hist.push_back(y);
+        ++gr.produced;
+        if (is_eos(y)) { gr.finish = "stop"; return false; }
+        if (gr.produced >= max_new) { gr.finish = "length"; return false; }
+        if (E.stop && E.stop->load()) { gr.finish = "cancel"; return false; }
+        if ((int64_t) E.cache.size() + 16 >= E.o.max_ctx) { gr.finish = "length"; return false; }
+        return true;
+    };
+
+    const auto t0 = Clock::now();
+    if (!out(first)) { gr.ms = ms_since(t0); return gr; }
+
+    int32_t t = first;
+    std::vector<int32_t> am;
+    std::vector<float> lg;
+    auto pick = [&](int row) -> int32_t {
+        const float* clean = lg_now() ? lg.data() + (size_t) row * V : nullptr;
+        int32_t y;
+        if (greedy) {
+            y = am[row];
+        } else {
+            std::vector<float> tmp(clean, clean + V);
+            y = E.smp.sample(tmp.data(), V, s, hist);
+        }
+        if (E.gm) y = E.grammar_fix(y, clean, V, greedy, s, hist);
+        return y;
+    };
+
+    // Fast zero-cost n-gram lookup helper over prompt+generated history
+    auto lookup_draft = [&](std::vector<int32_t>& out_draft, int max_d) -> bool {
+        out_draft.clear();
+        const size_t H = hist.size();
+        if (H < 8) return false;
+        const size_t scan_lo = H > 32768 ? (H - 32768) : 0;
+        for (int n = 4; n >= 3; --n) {
+            if (H <= (size_t) n + 1) continue;
+            const int32_t last = hist[H - 1];
+            for (size_t pos = H - 2; pos >= scan_lo + (size_t) n; --pos) {
+                if (hist[pos] != last) continue;
+                bool ok = true;
+                for (int j = 1; j < n; ++j) {
+                    if (hist[pos - j] != hist[H - 1 - j]) { ok = false; break; }
+                }
+                if (ok && pos + 1 < H) {
+                    for (int k = 0; k < max_d && pos + 1 + (size_t) k < H; ++k)
+                        out_draft.push_back(hist[pos + 1 + (size_t) k]);
+                    return !out_draft.empty();
+                }
+            }
+        }
+        return false;
+    };
+
+    const int n_spec = (E.mtp_ready && E.o.spec_steps > 0) ? std::min(E.o.spec_steps, MAX_SPEC - 1) : 0;
+    if (n_spec > 0) {
+        const int Em = hp.n_embd;
+        std::vector<int32_t> win, acc, mtp_toks, lkp;
+        std::vector<float> mtp_hs;
+        int pend_keep = 1;  // number of pending MTP pairs (accepted drafts + current token t)
+        for (;;) {
+            win.assign(1, t);
+            if (lookup_draft(lkp, MAX_SPEC - 1)) {
+                // Zero-GPU-cost n-gram lookup match! Skip MTP drafting on this step; catch up MTP KV lazily if needed.
+                if (pend_keep > 1) {
+                    mtp_toks.resize(pend_keep);
+                    mtp_hs.resize((size_t) pend_keep * Em);
+                    for (int i = 0; i < pend_keep - 1; ++i) mtp_toks[i] = acc[i];
+                    mtp_toks[pend_keep - 1] = t;
+                    std::memcpy(mtp_hs.data(), E.prev_h_buf.data(), (size_t) (pend_keep - 1) * Em * sizeof(float));
+                    std::memcpy(mtp_hs.data() + (size_t) (pend_keep - 1) * Em, E.last_h_host.data(), (size_t) Em * sizeof(float));
+                    E.run_mtp(mtp_hs.data(), mtp_toks.data(), pend_keep, E.mtp_len, false, false);
+                    E.mtp_len += pend_keep;
+                } else {
+                    E.run_mtp(E.last_h_host.data(), &t, 1, E.mtp_len, false, false);
+                    ++E.mtp_len;
+                }
+                for (int32_t ld : lkp) win.push_back(ld);
+            } else {
+                // Fused MTP catch-up + first draft in ONE call (avoids extra LM-head read & extra MTP pass!)
+                int32_t d;
+                if (pend_keep > 1) {
+                    mtp_toks.resize(pend_keep);
+                    mtp_hs.resize((size_t) pend_keep * Em);
+                    for (int i = 0; i < pend_keep - 1; ++i) mtp_toks[i] = acc[i];
+                    mtp_toks[pend_keep - 1] = t;
+                    std::memcpy(mtp_hs.data(), E.prev_h_buf.data(), (size_t) (pend_keep - 1) * Em * sizeof(float));
+                    std::memcpy(mtp_hs.data() + (size_t) (pend_keep - 1) * Em, E.last_h_host.data(), (size_t) Em * sizeof(float));
+                    d = E.run_mtp(mtp_hs.data(), mtp_toks.data(), pend_keep, E.mtp_len, false, true);
+                    E.mtp_len += pend_keep;
+                } else {
+                    d = E.run_mtp(E.last_h_host.data(), &t, 1, E.mtp_len, false, true);
+                    ++E.mtp_len;
+                }
+                win.push_back(d);
+                for (int k = 1; k < n_spec; ++k) {
+                    d = E.run_mtp(nullptr, &d, 1, E.mtp_len + k - 1, true, true);
+                    win.push_back(d);
+                }
+            }
+            const int n = (int) win.size();
+            E.trunk_forward(win.data(), n, n, true, &am, lg_now() ? &lg : nullptr);
+
+            acc.clear();
+            for (int i = 0; i < n; ++i) {
+                const int32_t y = pick(i);
+                acc.push_back(y);
+                if (E.gcut || !(i + 1 < n && y == win[i + 1])) break;
+                hist.push_back(y);
+            }
+            hist.resize(hist.size() - (acc.size() - 1));
+            const int keep = (int) acc.size();
+            E.drafts_offered += n - 1;
+            E.drafts_accepted += keep - 1;
+            E.rollback_verify(n, keep);
+            bool go = true;
+            for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
+            if (!go) {
+                // Keep MTP KV caught up for next turn's prefix reuse
+                if (keep > 1) {
+                    E.run_mtp(E.prev_h_buf.data(), win.data() + 1, keep - 1, E.mtp_len, false, false);
+                    E.mtp_len += keep - 1;
+                }
+                break;
+            }
+            pend_keep = keep;
+            t = acc.back();
+        }
+    } else {
+        for (;;) {
+            E.trunk_forward(&t, 1, 1, false, &am, lg_now() ? &lg : nullptr);
+            t = pick(0);
+            if (!out(t)) break;
+        }
+    }
+    gr.ms = ms_since(t0);
+    return gr;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- serve
+struct LineQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> q;
+    bool closed = false;
+    std::atomic<bool> stop{false};
+    void run() {
+        char* line = nullptr;
+        size_t cap = 0;
+        ssize_t n;
+        while ((n = getline(&line, &cap, stdin)) >= 0) {
+            std::string s(line, n);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (s == "STOP") { stop = true; continue; }
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(s);
+            cv.notify_one();
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        closed = true;
+        cv.notify_one();
+    }
+    bool pop(std::string& s) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return closed || !q.empty(); });
+        if (q.empty()) return false;
+        s = q.front();
+        q.pop_front();
+        return true;
+    }
+};
+
+bool parse_ids(const std::string& s, std::vector<int32_t>& out) {
+    out.clear();
+    const char* p = s.c_str();
+    while (*p) {
+        char* e = nullptr;
+        const long v = std::strtol(p, &e, 10);
+        if (e == p) return false;
+        out.push_back((int32_t) v);
+        p = e;
+        if (*p == ',') ++p;
+        else if (*p) return false;
+    }
+    return !out.empty();
+}
+
+bool image_request(MistralEngine& E, const std::string& file, const std::vector<std::string>& f,
+                   MistralEngine::Req& rq, std::string& why) {
+    if (!E.vision.loaded()) { why = "no --mmproj loaded"; return false; }
+    std::vector<std::string> keys;
+    for (const std::string& x : f)
+        if (x.rfind("img_keys=", 0) == 0)
+            for (size_t p = 9; p <= x.size();) {
+                size_t q = x.find(',', p);
+                if (q == std::string::npos) q = x.size();
+                keys.push_back(x.substr(p, q - p));
+                p = q + 1;
+            }
+    std::vector<Mmi1Picture> pics;
+    if (!VisionEncoder::parse_mmi1(file, pics, why)) return false;
+
+    const int E_ = E.host.hp.n_embd;
+    E.img_buf.clear();
+    for (size_t pi = 0; pi < pics.size(); ++pi) {
+        VisionEncoded enc;
+        if (!E.vision.encode(pics[pi], enc, why)) return false;
+        const size_t row0 = E.img_buf.size() / E_;
+        E.img_buf.insert(E.img_buf.end(), enc.embd.begin(), enc.embd.end());
+
+        uint64_t hsh = 1469598103934665603ull;
+        if (pi < keys.size()) {
+            for (char ch : keys[pi]) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
+        } else {
+            for (size_t i = 0; i < pics[pi].rgb.size(); i += 61) hsh = (hsh ^ pics[pi].rgb[i]) * 1099511628211ull;
+        }
+
+        // Map encoded rows onto [IMG] (10) tokens starting at pics[pi].start
+        const int total_patches = enc.nx * enc.ny;
+        int placed = 0;
+        for (size_t i = (size_t) pics[pi].start; i < rq.ids.size() && placed < total_patches; ++i) {
+            if (rq.ids[i] == kImgToken) {
+                rq.img_row[i] = (int32_t) (row0 + placed);
+                rq.key[i] = (int64_t) (((hsh ^ ((uint64_t) placed * 0x9E3779B97F4A7C15ull)) | (1ull << 62)) & ~(1ull << 63));
+                ++placed;
+            }
+        }
+        if (placed != total_patches) {
+            why = "image " + std::to_string(pi) + " patch count mismatch (" + std::to_string(placed) + " vs " +
+                  std::to_string(total_patches) + ")";
+            return false;
+        }
+    }
+    return true;
+}
+
+int serve(MistralEngine& E) {
+    LineQueue lq;
+    E.stop = &lq.stop;
+    std::thread rd([&] { lq.run(); });
+    rd.detach();
+    std::printf("INFO engine=%s model=mistral context=%lld kv=q8_0 mtp=%d vision=%d\n", ALMOND_VERSION,
+                (long long) E.o.max_ctx, (E.host.has_mtp && E.o.spec_steps > 0) ? E.o.spec_steps : 0,
+                E.vision.loaded() ? 1 : 0);
+    std::printf("READY %lld stop grammar\n", (long long) E.o.max_ctx);
+    std::fflush(stdout);
+
+    std::string line;
+    while (lq.pop(line)) {
+        if (line.empty()) continue;
+        if (line == "QUIT") break;
+        if (line == "CONVCLEAR") { E.clear(); std::printf("CLEARED\n"); std::fflush(stdout); continue; }
+        if (line == "VLEND") { std::printf("VLENT 0\n"); std::fflush(stdout); continue; }
+        if (line == "VRECLAIM") { std::printf("VRECLAIMED\n"); std::fflush(stdout); continue; }
+
+        const bool geni = (line.rfind("GENI ", 0) == 0);
+        if (geni) line = "GEN " + line.substr(5);
+        if (line.rfind("GEN ", 0) != 0) { std::printf("ERR unknown command\n"); std::fflush(stdout); continue; }
+
+        std::vector<std::string> f;
+        for (size_t i = 4; i < line.size();) {
+            size_t j = line.find(' ', i);
+            if (j == std::string::npos) j = line.size();
+            if (j > i) f.push_back(line.substr(i, j - i));
+            i = j + 1;
+        }
+        std::vector<int32_t> ids;
+        if (f.size() < (geni ? 3u : 2u) || !parse_ids(f.back(), ids)) {
+            std::printf("ERR bad GEN line\n");
+            std::fflush(stdout);
+            continue;
+        }
+        MistralEngine::Req rq;
+        rq.text(ids);
+        if (geni) {
+            std::string why;
+            if (!image_request(E, f[f.size() - 2], f, rq, why)) {
+                std::printf("ERR %s\n", why.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            f.erase(f.end() - 2);
+        }
+        const int max_new = std::max(1, std::atoi(f[0].c_str()));
+        Sampling s;
+        for (size_t i = 1; i + 1 < f.size(); ++i) {
+            const size_t eq = f[i].find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
+            const double x = std::atof(v.c_str());
+            if (k == "temperature") s.temp = (float) x;
+            else if (k == "top_p") s.top_p = (float) x;
+            else if (k == "top_k") s.top_k = (int) x;
+            else if (k == "min_p") s.min_p = (float) x;
+            else if (k == "penalty_repeat") s.rep = (float) x;
+            else if (k == "penalty_freq") s.freq = (float) x;
+            else if (k == "penalty_present") s.pres = (float) x;
+            else if (k == "penalty_last_n") s.last_n = (int) x;
+            else if (k == "seed") s.seed = (uint64_t) x;
+            else if (k == "grammar") s.grammar = v;
+            else if (k == "grammar_after") s.grammar_after = (int) x;
+            else if (k == "grammar_feed") s.grammar_feed = (int) x;
+        }
+        E.gm.reset();
+        E.gcut = false;
+        if (!s.grammar.empty()) {
+            std::string why;
+            FILE* gf = std::fopen(s.grammar.c_str(), "rb");
+            std::string text;
+            if (gf) {
+                char buf[65536];
+                size_t r;
+                while ((r = std::fread(buf, 1, sizeof buf, gf)) > 0) text.append(buf, r);
+                std::fclose(gf);
+            } else {
+                why = "cannot read grammar file " + s.grammar;
+            }
+            if (why.empty()) {
+                if (!E.gvoc.ok) E.gvoc.load(E.host.shards[0]->gguf);
+                if (!E.gvoc.ok) why = "GGUF has no token list for grammar";
+                else if (!E.gm.init(text, E.gvoc, E.o.eos)) why = "cannot parse GBNF grammar";
+                else {
+                    E.gm.wait = s.grammar_after;
+                    if (s.grammar_feed >= 0 && E.gm.wait < 0)
+                        for (size_t j = (size_t) s.grammar_feed; j < ids.size(); ++j) {
+                            if (!E.gm.allows(ids[j])) break;
+                            E.gm.accept(ids[j]);
+                        }
+                }
+            }
+            if (!why.empty()) { std::printf("ERR %s\n", why.c_str()); std::fflush(stdout); continue; }
+        }
+        if (s.seed) E.smp.rng.seed(s.seed);
+        if ((int64_t) ids.size() + 16 > E.o.max_ctx) {
+            std::printf("ERR prompt (%zu) exceeds context (%lld)\n", ids.size(), (long long) E.o.max_ctx);
+            std::fflush(stdout);
+            continue;
+        }
+        lq.stop = false;
+        E.drafts_offered = E.drafts_accepted = 0;
+        const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
+        if (E.cache.size() >= ids.size() && std::equal(ids.begin(), ids.end(), E.cache.begin())) E.clear();
+
+        std::vector<float> lg;
+        int32_t am = 0;
+        auto po = E.prompt(ids, greedy && !E.gm.active(), lg, am, true, &rq);
+        if (po.reused > 0) std::printf("RESUME %lld\n", (long long) po.reused);
+        if (lq.stop) {
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %lld\n", ids.size(), po.ms, (long long) po.reused);
+            std::fflush(stdout);
+            continue;
+        }
+        std::vector<int32_t> hist = E.cache;
+        std::vector<float> raw0;
+        if (E.gm.active()) raw0 = lg;
+        int32_t first = greedy ? am : E.smp.sample(lg.data(), E.host.hp.n_vocab, s, hist);
+        if (E.gm) first = E.grammar_fix(first, raw0.data(), E.host.hp.n_vocab, greedy, s, hist);
+
+        const int64_t ctx_left = E.o.max_ctx - (int64_t) E.cache.size() - 16;
+        auto gr = generate(E, first, s, (int) std::min<int64_t>(max_new, std::max<int64_t>(1, ctx_left)),
+                           [&](int32_t y) {
+                               std::printf("T %d\n", y);
+                               std::fflush(stdout);
+                           });
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %lld\n", (long long) gr.produced, ids.size(), po.ms, gr.ms,
+                    gr.finish.c_str(), (long long) E.drafts_accepted, (long long) E.drafts_offered,
+                    (long long) po.reused);
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- ppl
+int ppl(MistralEngine& E) {
+    FILE* f = std::fopen(E.o.ppl_file.c_str(), "rb");
+    if (!f) die("cannot open " + E.o.ppl_file);
+    std::vector<int32_t> ids;
+    int32_t v;
+    while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v);
+    std::fclose(f);
+    const int n_ctx = E.o.ppl_ctx, V = E.host.hp.n_vocab;
+    const int n_chunks = (int) (ids.size() / n_ctx);
+    if (n_chunks < 1) die("file has fewer tokens than --ppl-ctx");
+
+    FILE* dump = E.o.dump_logits.empty() ? nullptr : std::fopen(E.o.dump_logits.c_str(), "wb");
+    const int ub = std::min(E.o.ubatch, 64);
+    double nll = 0;
+    int64_t count = 0;
+    std::vector<float> lg;
+    const auto t0 = Clock::now();
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        E.clear();
+        const int32_t* tok = ids.data() + (size_t) ch * n_ctx;
+        for (int at = 0; at < n_ctx; at += ub) {
+            const int n = std::min(ub, n_ctx - at);
+            E.trunk_forward(tok + at, n, n, false, nullptr, &lg);
+            if (dump) std::fwrite(lg.data(), 4, lg.size(), dump);
+            for (int i = 0; i < n; ++i) {
+                const int p = at + i;
+                if (p < n_ctx / 2 || p + 1 >= n_ctx) continue;
+                const float* row = lg.data() + (size_t) i * V;
+                float mx = row[0];
+                for (int j = 1; j < V; ++j) if (row[j] > mx) mx = row[j];
+                double sum = 0.0;
+                for (int j = 0; j < V; ++j) sum += std::exp((double) (row[j] - mx));
+                const double logp = (double) (row[tok[p + 1]] - mx) - std::log(sum);
+                nll -= logp;
+                ++count;
+            }
+        }
+        std::fprintf(stderr, "[%d] %.4f\n", ch + 1, std::exp(nll / count));
+    }
+    if (dump) std::fclose(dump);
+    std::printf("PPL %.4f over %lld tokens (%d chunks of %d) in %.1f s\n", std::exp(nll / count), (long long) count,
+                n_chunks, n_ctx, ms_since(t0) / 1000);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- bench
+int bench(MistralEngine& E) {
+    std::vector<int32_t> ids;
+    if (!E.o.prompt_ids.empty() && E.o.prompt_ids[0] == '@') {
+        std::string fn = E.o.prompt_ids.substr(1);
+        size_t want = SIZE_MAX, c = fn.rfind(':');
+        if (c != std::string::npos) { want = std::stoull(fn.substr(c + 1)); fn = fn.substr(0, c); }
+        FILE* f = std::fopen(fn.c_str(), "rb");
+        if (!f) die("cannot open " + fn);
+        std::vector<int32_t> all;
+        int32_t v;
+        while (std::fread(&v, 4, 1, f) == 1) all.push_back(v);
+        std::fclose(f);
+        if (want == SIZE_MAX) want = all.size();
+        while (ids.size() < want && !all.empty())
+            for (int32_t x : all) { if (ids.size() >= want) break; ids.push_back(x); }
+    } else if (!E.o.prompt_ids.empty()) {
+        if (!parse_ids(E.o.prompt_ids, ids)) die("bad --prompt-ids");
+    } else {
+        for (int i = 0; i < 512; ++i) ids.push_back(1000 + (i * 7919) % 50000);
+    }
+    const int reps = ids.size() > 8192 ? 1 : 2;
+    for (int rep = 0; rep < reps; ++rep) {
+        E.clear();
+        E.drafts_offered = E.drafts_accepted = 0;
+        E.stat_vram_exps = E.stat_cpu_exps = 0;
+        std::vector<float> lg;
+        int32_t am = 0;
+        E.prof_reset();
+        auto po = E.prompt(ids, true, lg, am, false);
+        E.prof_dump("prompt");
+        E.prof_reset();
+        Sampling s;
+        std::vector<int32_t> outv;
+        auto gr = generate(E, am, s, E.o.bench, [&](int32_t y) { outv.push_back(y); });
+        E.prof_dump("decode");
+        std::printf("bench: prompt %zu tok in %.1f ms (%.1f tok/s), decode %lld tok in %.1f ms (%.2f tok/s), "
+                    "drafts %lld/%lld, exps vram=%lld cpu=%lld\n",
+                    ids.size(), po.ms, ids.size() / (po.ms / 1000), (long long) gr.produced, gr.ms,
+                    std::max<int64_t>(1, gr.produced - 1) / std::max(1e-3, gr.ms / 1000),
+                    (long long) E.drafts_accepted, (long long) E.drafts_offered,
+                    (long long) E.stat_vram_exps, (long long) E.stat_cpu_exps);
+        if (rep == 0) {
+            std::printf("ids:");
+            for (size_t i = 0; i < std::min<size_t>(outv.size(), 32); ++i) std::printf(" %d", outv[i]);
+            std::printf("\n");
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+}  // namespace
+
+int mistral_main(int argc, char** argv) {
+    MistralEngine E;
+    Opts& o = E.o;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) die(a + " needs a value");
+            return argv[++i];
+        };
+        if (a == "-m" || a == "--model") o.model = next();
+        else if (a == "--mtp") o.mtp = next();
+        else if (a == "--mmproj") o.mmproj = next();
+        else if (a == "--gpus" || a == "--gpu") {
+            o.gpus.clear();
+            std::string s = next();
+            for (size_t p = 0; p <= s.size();) {
+                size_t q = s.find(',', p);
+                if (q == std::string::npos) q = s.size();
+                o.gpus.push_back(std::atoi(s.substr(p, q - p).c_str()));
+                p = q + 1;
+            }
+        } else if (a == "--layer-split") {
+            std::string s = next();
+            const size_t c = s.find(',');
+            o.split_l0 = std::atoi((c == std::string::npos ? s : s.substr(0, c)).c_str());
+        } else if (a == "--reserve-gb") o.reserve_gb = std::atof(next().c_str());
+        else if (a == "--ctx" || a == "--max-context") o.max_ctx = std::atoll(next().c_str());
+        else if (a == "--ubatch") o.ubatch = std::atoi(next().c_str());
+        else if (a == "--threads") o.cpu_threads = std::atoi(next().c_str());
+        else if (a == "--spec-steps") o.spec_steps = std::atoi(next().c_str());
+        else if (a == "--vision-cpu") { /* native Pixtral ViT runs on CPU by default */ }
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--bench") o.bench = std::atoi(next().c_str());
+        else if (a == "--prompt-ids") o.prompt_ids = next();
+        else if (a == "--ppl") o.ppl_file = next();
+        else if (a == "--ppl-ctx") o.ppl_ctx = std::atoi(next().c_str());
+        else if (a == "--dump-logits") o.dump_logits = next();
+        else if (a == "--eos-ids") {
+            std::vector<int32_t> e;
+            if (!parse_ids(next(), e)) die("bad --eos-ids");
+            o.eos = e;
+        } else {
+            std::fprintf(stderr, "mistral: ignoring argument %s\n", a.c_str());
+        }
+    }
+    if (o.model.empty()) die("-m <mistral GGUF> is required");
+    o.max_ctx = (o.max_ctx + 255) / 256 * 256;
+    if (!o.ppl_file.empty()) o.max_ctx = std::max<int64_t>(o.max_ctx, (o.ppl_ctx + 255) / 256 * 256);
+
+    E.load_and_init();
+    if (!o.ppl_file.empty()) return ppl(E);
+    if (o.bench > 0) return bench(E);
+    if (o.serve) return serve(E);
+    die("nothing to do: --serve, --bench N or --ppl FILE");
+}

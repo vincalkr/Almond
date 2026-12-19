@@ -1,26 +1,23 @@
 {
-  "exe": "build-llama-rdna/almond-llama",
+  "exe": "build-hip-fused/almond-engine",
   "args": [
     "--glimmer",
     "-m",
     "models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
-    "--gpu",
+    "--gpus",
     "0",
     "--ctx",
     "262144",
-    "--kv-q8",
+    "--kv",
+    "q8_0",
     "--ubatch",
     "1024",
-    "--batch",
-    "4096",
-    "--spec-type",
-    "draft-dflash2",
-    "--draft",
+    "--dflash",
     "models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
-    "--draft-max",
+    "--dflash-n",
     "15",
-    "--image-token",
-    "200092"
+    "--mmproj",
+    "models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
   ],
   "cwd": ".",
   "tokenizer": "models/muse-glimmer-1.5/tokenizer",
@@ -37,14 +34,11 @@
   "loop_guard": true,
   "fit_max_tokens": true,
   "vision": {
-    "exe": "build-llama-latest/almond-vision",
-    "mmproj": "models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
-    "model": "models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
-    "gpu": true,
-    "cuda_device": 0,
-    "max_tokens": 4096
+    "mode": "mmi1",
+    "max_tokens": 1024
   },
   "env": {
-    "HIP_VISIBLE_DEVICES": "0"
+    "HIP_VISIBLE_DEVICES": "0",
+    "ALMOND_H2D_COUNTER": "local/h2d-glimmer.bin"
   }
 }

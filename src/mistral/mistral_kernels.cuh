@@ -1,0 +1,120 @@
+#pragma once
+
+#include "mistral_model.hpp"
+
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
+#include <cstdint>
+
+namespace almond::mistral {
+
+// Scratch workspace per GPU to avoid per-step allocations and support HIP graph capture.
+struct GpuScratch {
+    void* bf16_a = nullptr;    // up to [max_T, 16896] bf16
+    void* bf16_b = nullptr;    // up to [max_T, 16896] bf16
+    void* q8_deq = nullptr;    // temporary bf16 dequant buffer for Q8_0 prefill
+    size_t bf16_a_bytes = 0;
+    size_t bf16_b_bytes = 0;
+    size_t q8_deq_bytes = 0;
+
+    float* idx_scores = nullptr;     // [max_idx_T, max_ctx] f32
+    int32_t* idx_topk = nullptr;     // [max_idx_T, 2048] i32
+    uint32_t* idx_hist = nullptr;    // [max_idx_T, 256] u32
+    uint32_t* idx_meta = nullptr;    // [max_idx_T, 8] u32
+
+    float* attn_partial = nullptr;   // [max_T * 16 * 8, 258] f32 (split-K partial out + m + l)
+    float* moe_hid = nullptr;        // [max_pairs, 4096] f32
+    int32_t* moe_pairs = nullptr;    // [max_pairs * 2] i32 (tok, exp)
+    float* moe_pair_w = nullptr;     // [max_pairs] f32
+};
+
+// Linear projection: Y [T, W.n_out] (f32) = X [T, W.n_in] (f32) @ W^T
+// Uses fast wave32 GEMV for T <= 8 and hipblasGemmEx (BF16 in/out, FP32 compute -> RDNA3 WMMA) for T > 8.
+void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W, const float* X, int T,
+                   float* Y);
+
+// HyperConnections:
+// wide_read_norm: out[t, i] = RMSNorm_i(sum_{s=0..2} factors[s] * streams[t, s, i]) * norm_w[i]
+void launch_hc_wide_read_norm(hipStream_t s, const float* streams, const float* factors, const float* norm_w, int T,
+                              int E, float eps, float* out);
+
+// wide_write: streams[t, st, i] = streams[t, st, i] * ret[st] + update[t, i] * wfac[st]
+void launch_hc_wide_write(hipStream_t s, float* streams, const float* ret, const float* wfac, const float* update,
+                          int T, int E);
+
+// Broadcast embedding [T, E] -> streams [T, 3, E]
+void launch_embed_to_streams(hipStream_t s, const float* emb, int T, int E, float* streams);
+
+// Vector add: dst[i] += src[i]
+void launch_add_inplace(hipStream_t s, float* dst, const float* src, int n);
+
+// RMSNorm: out[t, i] = x[t, i] / sqrt(mean(x^2) + eps) * w[i]
+void launch_rms_norm(hipStream_t s, const float* x, const float* w, int T, int D, float eps, float* out);
+
+// LayerNorm: out[t, i] = (x[t, i] - mean) / sqrt(var + eps) * w[i] + b[i]
+void launch_layer_norm(hipStream_t s, const float* x, const float* w, const float* b, int T, int D, float eps,
+                       float* out);
+
+// Clamped ReLU^2 in-place: x = max(scale * tanh(x / scale), 0)^2
+void launch_clamped_relu2_inplace(hipStream_t s, float* x, int n, float scale);
+
+// GDP causal depthwise conv1d (kernel 4) + SiLU + history update (+ optional per-token snapshot when hist_snap != null).
+// hist: [3, C] (oldest..newest), qkv: [T, C], w: [C, 4], out: [T, C].
+void launch_gdp_conv1d_silu(hipStream_t s, float* hist, const float* qkv, const float* w, int T, int C, float* out,
+                            float* hist_snap = nullptr);
+
+// GDP P=3 Householder recurrence (exact for both T=1 decode and T>1 prefill; optional per-token snapshot).
+// conv_out: [T, 16896], decay_log: [T, 24], beta_log: [T, 72], ssm_a: [24], ssm_dt: [24],
+// state: [24, 64, 128] (updated in-place), out: [T, 1536].
+void launch_gdp_recurrence(hipStream_t s, const float* conv_out, const float* decay_log, const float* beta_log,
+                           const float* ssm_a, const float* ssm_dt, float* state, int T, float* out,
+                           float* state_snap = nullptr);
+
+// GDP gated group RMSNorm (group_size = 64, norm_before_gate = false):
+// o_norm = group_rms(o * silu(gate)) * ssm_norm
+void launch_rms_norm_gated_g64(hipStream_t s, const float* o, const float* gate, const float* w, int T, int n_heads,
+                               float eps, float* out);
+
+// Append K [T, 256], V [T, 256], K_idx [T, 128] as Q8_0 rows into resident KV cache at pos0..pos0+T-1.
+// Q8_0 row size: (dim / 32) * 34 bytes (2-byte f16 scale + 32 int8 quants per block).
+void launch_kv_append_q8_0(hipStream_t s, const float* k, const float* v, const float* k_idx, int T, int64_t pos0,
+                           uint8_t* k_cache, uint8_t* v_cache, uint8_t* k_idx_cache, int D, int Id);
+
+// Lightning indexer + exact top-2048 selection for T queries at positions pos0..pos0+T-1.
+// Writes topk indices [T, 2048] (padded with -1 when pos+1 < 2048) into sc.idx_topk.
+void launch_indexer_topk(hipStream_t s, GpuScratch& sc, const float* q_idx, const float* w_idx,
+                         const uint8_t* k_idx_cache, int T, int64_t pos0, int idx_heads, int idx_dim, int top_k);
+
+// Sparse MQA attention (16 Q heads, 1 KV head, D=256) over Q8_0 KV cache using sc.idx_topk [T, top_k].
+void launch_sparse_mqa_attn(hipStream_t s, GpuScratch& sc, const float* q, const uint8_t* k_cache,
+                            const uint8_t* v_cache, const int32_t* topk, int T, int64_t pos0, int n_head, int D,
+                            int top_k, float* out);
+
+// MoE router: sigmoid(logits) + score bias -> top-K (lower-id tie-break) -> normalize * routed_scale.
+void launch_moe_router_topk(hipStream_t s, const float* logits, const float* bias, int T, int n_experts, int top_k,
+                            float routed_scale, bool bias_score_space, int32_t* topk_ids, float* topk_w);
+
+// Aligned SoA MXFP4 VRAM experts (qs: 16-byte aligned uint4 per block, e: 1-byte E8M0 per block).
+void launch_mxfp4_moe_vram_soa(hipStream_t s, GpuScratch& sc,
+                               const uint4* gpu_up_qs, const uint8_t* gpu_up_e,
+                               const uint4* gpu_down_qs, const uint8_t* gpu_down_e,
+                               const int32_t* exp_vram_idx, const float* x_latent, const int32_t* topk_ids,
+                               const float* topk_w, int T, int top_k, int latent, int exp_ff, float clamp_scale,
+                               float* out_sum);
+
+void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
+                                       const uint4* gpu_up_qs, const uint8_t* gpu_up_e,
+                                       const uint4* gpu_down_qs, const uint8_t* gpu_down_e,
+                                       const int32_t* d_grp_slot, const int32_t* d_grp_toks, const int32_t* d_grp_pairs,
+                                       const float* d_grp_w, const int32_t* d_grp_cnt, int n_groups,
+                                       const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
+                                       float* out_sum);
+
+// Concatenate two [T, E] tensors -> [T, 2*E] (for MTP eh_proj input).
+void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int E, float* out);
+
+// Argmax per row over [T, V] f32 logits -> [T] i32.
+void launch_argmax_rows(hipStream_t s, const float* logits, int T, int V, int32_t* out);
+
+}  // namespace almond::mistral
