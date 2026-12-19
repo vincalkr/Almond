@@ -655,29 +655,33 @@ struct Glm5Model::PrefillState {
     struct CalcBufs {
         float *x = nullptr, *part = nullptr, *rw = nullptr, *win = nullptr;
         int *ids = nullptr, *rank = nullptr, *pos = nullptr, *row_tok = nullptr, *counts = nullptr, *base = nullptr,
-            *bounds = nullptr;
-        uint8_t* ring = nullptr;
+            *bounds = nullptr, *iota = nullptr;
+        uint8_t *ring = nullptr, *xq = nullptr, *hq = nullptr;
         size_t stride = 0;           // the ring's slot (the working part's largest expert stride)
         int W = 0, ng = 0;           // window rows; ring groups of GE slots
         int T = 0;                   // the chunk it is carved for (0: none) ...
         size_t space = 0;            // ... in an arena of this size
+        bool need_mmq = false;       // MMQ buffers (xq, hq, iota) carved for GGUF/IQ layers
     } cb;
     bool cb_used = false;            // this part computed a share since its own half: its iota is to be set up again
+    bool cb_iota_ok = false;         // cb.iota holds 0..T*K-1 (reset on re-carve or when this part's own half runs)
     int* cplan_h = nullptr;          // 4096 base + 4096 bounds
     cudaEvent_t cev_plan = nullptr, cev_t0 = nullptr, cev_ready[NG] = {}, cev_free[NG] = {}, cev_done[kCalcPieces] = {};
     cudaEvent_t ev_turn = nullptr;   // (prefill_run) a half's start: this part's other streams wait for its compute stream
     // the calculating part's buffers for chunks of T tokens and ring slots of `stride`, in this part's carve: the
     // arena (rows + layer scratch) and, when the ring fits there, gbuf - what is idle until this part's own half.
     // false (why says it) when they do not fit
-    bool calc_carve(int Tn, size_t stride, int E, int K, int NE, std::string& why) {
+    bool calc_carve(int Tn, size_t stride, int E, int K, int NE, int nff, bool need_mmq, std::string& why) {
         if (arena == nullptr || w16 == nullptr) {
             cb = CalcBufs{};
+            cb_iota_ok = false;
             why = "no prompt carve";
             return false;
         }
         const size_t space = (size_t) ((uint8_t*) w16 - arena);
-        if (cb.T == Tn && cb.stride == stride && cb.space == space) return true;
+        if (cb.T == Tn && cb.stride == stride && cb.space == space && cb.need_mmq == need_mmq) return true;
         cb = CalcBufs{};
+        cb_iota_ok = false;
         const size_t ring_one = (size_t) GE * stride;
         const bool ring_in_gbuf = gbuf != nullptr && gbuf_bytes >= (size_t) NG * ring_one;
         const auto lay = [&](uint8_t* base, int W, int ng) {
@@ -690,10 +694,15 @@ struct Glm5Model::PrefillState {
             b.rank = c.take<int>((size_t) Tn * K);
             b.pos = c.take<int>((size_t) Tn * K);
             b.row_tok = c.take<int>((size_t) Tn * K);
+            if (need_mmq) b.iota = c.take<int>((size_t) Tn * K);
             b.counts = c.take<int>((size_t) NE);
             b.base = c.take<int>((size_t) NE);
             b.bounds = c.take<int>(4096);
             b.win = c.take<float>((size_t) W * E);
+            if (need_mmq) {
+                b.xq = c.take<uint8_t>(mmq::q8_bytes((int64_t) W, E));
+                b.hq = c.take<uint8_t>(mmq::q8_bytes((int64_t) W, nff));
+            }
             if (!ring_in_gbuf) b.ring = c.take<uint8_t>((size_t) ng * ring_one);
             b.W = W;
             b.ng = ng;
@@ -702,16 +711,19 @@ struct Glm5Model::PrefillState {
         // the window: every row the share could have (T x K), at least the chunk's T (one expert's most), as space allows;
         // the ring: NG groups, else 2
         for (int ng = NG; ng >= 2; --ng) {
-            const auto fixed = lay(nullptr, 0, ng).second;
-            if (fixed + (size_t) Tn * E * sizeof(float) > space) continue;
-            const size_t rows = (space - fixed) / ((size_t) E * sizeof(float));
-            const int W = (int) std::min<size_t>((size_t) Tn * K, rows);
+            if (lay(nullptr, Tn, ng).second > space) continue;
+            const size_t fixed = lay(nullptr, 0, ng).second;
+            const size_t per_row = std::max<size_t>(1, lay(nullptr, 1, ng).second - fixed);
+            int W = (int) std::min<size_t>((size_t) Tn * K, (space - fixed) / per_row);
+            while (W > Tn && lay(nullptr, W, ng).second > space) --W;
+            if (lay(nullptr, W, ng).second > space) continue;
             auto b = lay(arena, W, ng);
             cb = b.first;
             if (ring_in_gbuf) cb.ring = gbuf;
             cb.stride = stride;
             cb.T = Tn;
             cb.space = space;
+            cb.need_mmq = need_mmq;
             return true;
         }
         why = "its prompt carve (" + std::to_string(space >> 20) + " MB) cannot hold the buffers for " +
@@ -851,16 +863,20 @@ struct Glm5Model::PrefillState {
 struct Glm5Model::CalcJob {
     Glm5Model* owner = nullptr;      // the working part (its pinned routes, x and sum buffers)
     int T = 0;
-    const almond::glm::kernels::exl3::ExpertLayout* lay = nullptr;   // the layer's experts' layout ...
-    size_t blob = 0;                 // ... and bytes
+    bool exl3 = true;
+    const almond::glm::kernels::exl3::ExpertLayout* lay = nullptr;   // EXL3: the layer's experts' layout
+    int gu_type = 0, d_type = 0;     // GGUF/IQ: gate/up and down quant types ...
+    size_t down_off = 0;             // ... and the down matrix's byte offset in each expert blob
+    size_t blob = 0;                 // expert blob bytes ...
+    size_t stride = 0;               // ... and its aligned slot stride (<= cb.stride; divisible by ggml_type_size)
     std::vector<const uint8_t*> ram;   // the share's experts in the working part's pinned RAM tier
     std::vector<int> e, cnt;           // ... their ids and rows
 };
 
 // The waiting part's share of a working part's MoE layer, enqueued on THIS GPU (from the working part's thread for
 // it, this device current): the routes and the plan up, the share's weights from the working part's RAM tier over
-// this GPU's link into a ring of groups while the groups before compute (x3_run_set, as the working part would), the
-// rows' weighted sum (route order) into a zeroed T x n_embd sum, down to the working part's pinned memory in
+// this GPU's link into a ring of groups while the groups before compute (x3_run_set or MMQ, as the working part would),
+// the rows' weighted sum (route order) into a zeroed T x n_embd sum, down to the working part's pinned memory in
 // kCalcPieces pieces - cev_done[k] each.  x came up already (the working part queued it on this copy stream).
 bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
     PrefillState* S = pf_;
@@ -870,7 +886,9 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
     const int T = J.T, E = g_.n_embd, K = g_.n_exp_used, NE = g_.n_expert, nff = g_.n_ff_exp;
     const int n = (int) J.e.size();
     constexpr int GE = PrefillState::GE;
-    if (cb.T != T || cb.ring == nullptr || J.blob > cb.stride || NE > 4096) {
+    const size_t estride = J.stride > 0 ? J.stride : cb.stride;
+    if (cb.T != T || cb.ring == nullptr || J.blob > estride || estride > cb.stride || NE > 4096 ||
+        (!J.exl3 && (S->mq == nullptr || cb.xq == nullptr || cb.hq == nullptr || cb.iota == nullptr))) {
         err = "glm prefill: CUDA" + std::to_string(dev_) + " has no buffers for the other GPU's share";
         return false;
     }
@@ -904,6 +922,10 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
     }
     S->cb_used = true;
     cudaEventRecord(S->cev_t0, s);   // the lane's start (this compute stream is idle: the last layer's sum was added)
+    if (!J.exl3 && !S->cb_iota_ok) {
+        mmq::iota(cb.iota, (int64_t) T * K, s);
+        S->cb_iota_ok = true;
+    }
     cudaMemcpyAsync(cb.ids, O->cid_h, (size_t) T * K * sizeof(int), cudaMemcpyHostToDevice, cp);
     cudaMemcpyAsync(cb.rw, O->crw_h, (size_t) T * K * sizeof(float), cudaMemcpyHostToDevice, cp);
     cudaMemcpyAsync(cb.base, hbase, (size_t) NE * sizeof(int), cudaMemcpyHostToDevice, cp);
@@ -919,6 +941,15 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
         if (w_hi > w_lo) gb::moe_combine_add(cb.win, wb, w_lo, w_hi, cb.pos, cb.rw, T, K, E, cb.part, s);
         w_lo = w_hi = 0;
     };
+    const auto place = [&](int a, int nr) {
+        if (!(w_hi > w_lo && a == w_hi && a + nr <= wb + cb.W)) {
+            flush();
+            wb = a;
+            w_lo = a;
+        }
+        w_hi = a + nr;
+        return a - wb;
+    };
     X3Lane L;
     L.s = s;
     L.blas = S->blas;
@@ -929,30 +960,81 @@ bool Glm5Model::prefill_calc(const CalcJob& J, std::string& err) {
     L.OUTP = cb.win;
     L.W = cb.W;
     L.T = T;
-    L.place = [&](int a, int nr) {
-        if (!(w_hi > w_lo && a == w_hi && a + nr <= wb + cb.W)) {
-            flush();
-            wb = a;
-            w_lo = a;
-        }
-        w_hi = a + nr;
-        return a - wb;
-    };
+    L.place = place;
     L.lay = J.lay;
     L.E = E;
     L.nff = nff;
     L.limit = g_.swiglu_exp;
+    static const bool glu_on = [] {
+        const char* v = getenv("ALMOND_GLM_MMQ_GLU");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool glu = !J.exl3 && glu_on && mmq::glu_supported(J.gu_type, nff);
+    const size_t qblk = mmq::q8_block_bytes();
+    const auto mmq_run_set = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hbg,
+                                 int r0) {
+        for (int i0 = 0; i0 < n_exp;) {
+            int i1 = i0 + 1;
+            while (i1 < n_exp && hbg[i1 + 1] - hbg[i0] <= cb.W) ++i1;
+            const int a = hbg[i0], nrows = hbg[i1] - a;
+            int max_rows = 0;
+            for (int i = i0; i < i1; ++i) max_rows = std::max(max_rows, hbg[i + 1] - hbg[i]);
+            if (nrows > 0) {
+                const int o = place(r0 + a, nrows);
+                float* GU = cb.win + (size_t) o * E;
+                mmq::quantize(cb.x, cb.row_tok + r0 + a, cb.xq, J.gu_type, E, E, nrows, s);
+                mmq::Product gu;
+                gu.w = wbase + (size_t) i0 * stride;
+                gu.type = J.gu_type;
+                gu.w_rows = 2 * nff;
+                gu.w_cols = E;
+                gu.expert_bytes = stride;
+                gu.n = i1 - i0;
+                gu.xq = (const uint8_t*) cb.xq - (size_t) a * qblk;
+                gu.bounds = d_bounds + i0;
+                gu.ids = cb.iota;
+                gu.total_rows = nrows;
+                gu.max_rows = max_rows;
+                gu.dst = GU - (size_t) a * (2 * nff);
+                gu.ld_dst = 2 * nff;
+                if (glu) {
+                    S->mq->run_glu(gu, g_.swiglu_exp, s);
+                } else {
+                    S->mq->run(gu, s);
+                    gb::swiglu_rows(GU, GU, nrows, nff, g_.swiglu_exp, s, 2 * nff);
+                }
+                mmq::quantize(GU, nullptr, cb.hq, J.d_type, nff, 2 * nff, nrows, s);
+                mmq::Product dn;
+                dn.w = wbase + (size_t) i0 * stride + J.down_off;
+                dn.type = J.d_type;
+                dn.w_rows = E;
+                dn.w_cols = nff;
+                dn.expert_bytes = stride;
+                dn.n = i1 - i0;
+                dn.xq = (const uint8_t*) cb.hq - (size_t) a * qblk;
+                dn.bounds = d_bounds + i0;
+                dn.ids = cb.iota;
+                dn.total_rows = nrows;
+                dn.max_rows = max_rows;
+                dn.dst = cb.win + (size_t) (o - a) * E;
+                dn.ld_dst = E;
+                S->mq->run(dn, s);
+            }
+            i0 = i1;
+        }
+    };
     for (size_t gi = 0; gi < grp.size(); ++gi) {
         const Grp& gr = grp[gi];
         const int b = (int) (gi % (size_t) cb.ng);
         uint8_t* slot = cb.ring + (size_t) b * GE * cb.stride;
         cudaStreamWaitEvent(cp, S->cev_free[b], 0);
         for (int j = 0; j < gr.n; ++j)
-            cudaMemcpyAsync(slot + (size_t) j * cb.stride, J.ram[(size_t) (gr.first + j)], J.blob, cudaMemcpyHostToDevice,
+            cudaMemcpyAsync(slot + (size_t) j * estride, J.ram[(size_t) (gr.first + j)], J.blob, cudaMemcpyHostToDevice,
                             cp);
         cudaEventRecord(S->cev_ready[b], cp);
         cudaStreamWaitEvent(s, S->cev_ready[b], 0);
-        x3_run_set(L, slot, gr.n, cb.stride, cb.bounds + gr.b_off, hb + gr.b_off, gr.r0);
+        if (J.exl3) x3_run_set(L, slot, gr.n, estride, cb.bounds + gr.b_off, hb + gr.b_off, gr.r0);
+        else mmq_run_set(slot, gr.n, estride, cb.bounds + gr.b_off, hb + gr.b_off, gr.r0);
         cudaEventRecord(S->cev_free[b], s);
     }
     flush();
@@ -2410,23 +2492,32 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         S->kv_next = il;
         return true;
     };
-    // ALMOND_GLM_PREFILL_CALC: the other part computes a share of this half's EXL3 MoE layers - its buffers in its
-    // own prompt carve, laid out for this chunk (idle until its half: prefill_run's turn() keeps the streams apart)
+    // ALMOND_GLM_PREFILL_CALC: the other part computes a share of this half's MoE layers (EXL3 or GGUF/IQ via MMQ) -
+    // its buffers in its own prompt carve, laid out for this chunk (idle until its half: prefill_run's turn() keeps
+    // the streams apart)
     Glm5Model* const C = S->calc;
     bool calc_half = false;
-    if (C != nullptr) {
+    if (C != nullptr && S->calc_share > 0.0) {
         std::string why;
+        bool need_mmq = false;
+        for (int il = l0_; il < l1_; ++il)
+            if (F->L[(size_t) il].moe && !F->L[(size_t) il].exl3) {
+                need_mmq = true;
+                break;
+            }
         if ((size_t) T > S->c_n)
             why = "the pinned buffers hold " + std::to_string(S->c_n) + " tokens";
-        else if (C->pf_->calc_carve(T, S->gstride, E, K, g.n_expert, why))
+        else if (need_mmq && C->pf_->mq == nullptr)
+            why = "the waiting GPU has no MMQ context";
+        else if (C->pf_->calc_carve(T, S->gstride, E, K, g.n_expert, g.n_ff_exp, need_mmq, why))
             calc_half = true;
         if (!calc_half)
             std::fprintf(stderr, "glm prefill: ROCm%d computes no share of ROCm%d's experts in this chunk (%s)\n",
                          C->dev_, dev_, why.c_str());
     }
     // ... and its balance, from a helped layer's two lanes (both from its plan): this GPU's staged copies against the
-    // other GPU's sum on the host plus its way up here (at this link's measured rate) - the share is nudged until they
-    // end together (ALMOND_GLM_PREFILL_CALC_SHARE: fixed)
+    // other GPU's sum landing on the host (its upload here runs after this GPU's staged copies on the same copy stream,
+    // so both lanes end together at ta == tb; ALMOND_GLM_PREFILL_CALC_SHARE: fixed)
     const auto calc_balance = [&]() {
         S->calc_measure = false;
         if (C == nullptr) return;
@@ -2447,9 +2538,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             S->tr[(size_t) S->calc_il].calc_a = ta;
             S->tr[(size_t) S->calc_il].calc_b = tb + up;
         }
-        if (S->calc_fixed || tb <= 0.5f) return;
-        const double want = std::max(1.0, (double) ta - up);
-        S->calc_share = std::min(0.9, std::max(0.05, S->calc_share * std::min(1.25, std::max(0.8, std::sqrt(want / tb)))));
+        if (S->calc_fixed || tb <= 0.5f || ta <= 0.5f) return;
+        // closed-form balance for ta(s) == tb(s) where ta ~ (1 - s) and tb ~ s:
+        // s* = c_a / (c_a + c_b) with c_a = ta / (1 - s), c_b = tb / s (fixed point at ta == tb, no ping-pong near s -> 1)
+        const double s_cur = std::min(0.95, std::max(0.05, S->calc_share));
+        const double ca = (double) ta / std::max(0.02, 1.0 - s_cur);
+        const double cb = (double) tb / std::max(0.02, s_cur);
+        const double s_star = ca / (ca + cb);
+        S->calc_share = std::min(0.95, std::max(0.05, 0.5 * s_cur + 0.5 * s_star));
     };
     S->mark("start", s);
     const bool hop_on = S->sev_hop;   // (this chunk's hand-over, if it came over one: read once, here)
@@ -2722,7 +2818,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         bool x_down = false;
         // (and the other part's, when it computes a share of this layer: there x goes on up, over its link, while this
         // GPU runs the shared expert and the router)
-        const bool calc_on = calc_half && Ly.moe && Ly.exl3;
+        const bool calc_on = calc_half && Ly.moe && S->calc_share > 0.0 && (Ly.exl3 || C->pf_->mq != nullptr);
         if (Ly.moe && (cpu_lane(il) || calc_on)) {
             if (!cpu_bufs(0)) {
                 err = "glm prefill: the CPU experts' host buffers did not allocate";
@@ -3215,8 +3311,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (calc_run) {
             calc_job.owner = this;
             calc_job.T = T;
+            calc_job.exl3 = Ly.exl3;
             calc_job.lay = &Ly.xl;
+            calc_job.gu_type = Ly.gu_type;
+            calc_job.d_type = Ly.d_type;
+            calc_job.down_off = Ly.down_off;
             calc_job.blob = Ly.blob;
+            calc_job.stride = P.stride;
             for (const auto& cx : calc_set) {
                 calc_job.ram.push_back(cx.ram);
                 calc_job.e.push_back(cx.e);
@@ -3228,6 +3329,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 cudaSetDevice(C->dev_);
                 calc_ok = C->prefill_calc(calc_job, calc_err);
             });
+        } else if (calc_on) {
+            // (cb.x was queued on C->fast_->copy above, before the plan knew calc_set was empty: drain it before next layer)
+            cudaSetDevice(C->dev_);
+            cudaStreamSynchronize(C->fast_->copy);
+            cudaSetDevice(dev_);
         }
 
         // ---- the OUTPUT WINDOW: OUTP row 0 is sorted row wb; rows [w_lo, w_hi) are computed and not yet added into ffn.
@@ -3676,7 +3782,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // the next MoE layer's prestage: its copies run once this layer's are done - during the next mixer.  With
         // CPU experts it is queued after their outputs' upload, on the same stream: an upload on a stream of its own
         // waited out the whole prestage (one copy engine a direction), and the combine with it
-        if (cpu_nrows == 0) prestage(next_moe(il + 1));
+        if (cpu_nrows == 0 && !calc_run) prestage(next_moe(il + 1));
         if (cpu_nrows > 0) {
             namespace kc = almond::glm::kernels::cpu;
             auto tc = std::chrono::steady_clock::now();
@@ -3833,7 +3939,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             }
             cudaEventRecord(S->ev_out, F->copy);
             cudaStreamWaitEvent(s, S->ev_out, 0);   // (the combine reads them; the next layer's x overwrites x after)
-            prestage(next_moe(il + 1));
+            if (!calc_run) prestage(next_moe(il + 1));
             const auto tend = Ly.exl3 ? x3_t1 : std::chrono::steady_clock::now();   // the host's experts' end
             const double dt = std::chrono::duration<double, std::milli>(tend - tc).count();
             S->cpu_experts += (uint64_t) ncx;
@@ -3900,6 +4006,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                     (size_t) (t1 - t0) * E * sizeof(float), cudaMemcpyHostToDevice, F->copy);
             }
             cudaEventRecord(S->ev_cpart, F->copy);
+            prestage(next_moe(il + 1));
         }
         S->mark("moe_staged", s);
         dump_row("pf_shexp-" + std::to_string(il), S->ffn, E);
@@ -3923,7 +4030,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     if (cw_hi > cw_lo) gb::moe_combine_add(M.OUTP, cwb, cw_lo, cw_hi, M.pos, M.rw, T, K, E, chk, s);
                     cw_lo = cw_hi = 0;
                 };
-                xc.place = [&](int a, int nr) {
+                const auto chk_place = [&](int a, int nr) {
                     if (!(cw_hi > cw_lo && a == cw_hi && a + nr <= cwb + xc.W)) {
                         cflush();
                         cwb = a;
@@ -3931,6 +4038,59 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     }
                     cw_hi = a + nr;
                     return a - cwb;
+                };
+                xc.place = chk_place;
+                const auto chk_mmq_set = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds,
+                                             const int* hbg, int r0) {
+                    for (int i0 = 0; i0 < n_exp;) {
+                        int i1 = i0 + 1;
+                        while (i1 < n_exp && hbg[i1 + 1] - hbg[i0] <= xc.W) ++i1;
+                        const int a = hbg[i0], nrows = hbg[i1] - a;
+                        int max_rows = 0;
+                        for (int i = i0; i < i1; ++i) max_rows = std::max(max_rows, hbg[i + 1] - hbg[i]);
+                        if (nrows > 0) {
+                            const int o = chk_place(r0 + a, nrows);
+                            float* GU = M.OUTP + (size_t) o * E;
+                            mmq::quantize(S->x, M.row_tok + r0 + a, M.Xq, Ly.gu_type, E, E, nrows, s);
+                            mmq::Product gu;
+                            gu.w = wbase + (size_t) i0 * stride;
+                            gu.type = Ly.gu_type;
+                            gu.w_rows = 2 * nff;
+                            gu.w_cols = E;
+                            gu.expert_bytes = stride;
+                            gu.n = i1 - i0;
+                            gu.xq = (const uint8_t*) M.Xq - (size_t) a * qblk;
+                            gu.bounds = d_bounds + i0;
+                            gu.ids = S->iota;
+                            gu.total_rows = nrows;
+                            gu.max_rows = max_rows;
+                            gu.dst = GU - (size_t) a * (2 * nff);
+                            gu.ld_dst = 2 * nff;
+                            if (glu) {
+                                S->mq->run_glu(gu, g.swiglu_exp, s);
+                            } else {
+                                S->mq->run(gu, s);
+                                gb::swiglu_rows(GU, GU, nrows, nff, g.swiglu_exp, s, 2 * nff);
+                            }
+                            mmq::quantize(GU, nullptr, M.Hq, Ly.d_type, nff, 2 * nff, nrows, s);
+                            mmq::Product dn;
+                            dn.w = wbase + (size_t) i0 * stride + Ly.down_off;
+                            dn.type = Ly.d_type;
+                            dn.w_rows = E;
+                            dn.w_cols = nff;
+                            dn.expert_bytes = stride;
+                            dn.n = i1 - i0;
+                            dn.xq = (const uint8_t*) M.Hq - (size_t) a * qblk;
+                            dn.bounds = d_bounds + i0;
+                            dn.ids = S->iota;
+                            dn.total_rows = nrows;
+                            dn.max_rows = max_rows;
+                            dn.dst = M.OUTP + (size_t) (o - a) * E;
+                            dn.ld_dst = E;
+                            S->mq->run(dn, s);
+                        }
+                        i0 = i1;
+                    }
                 };
                 constexpr int GE = PrefillState::GE;
                 for (size_t i = 0, k = 0; i < calc_set.size(); i += GE, ++k) {
@@ -3944,7 +4104,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     for (int j = 0; j < gn; ++j)
                         cudaMemcpyAsync(S->gbuf + (size_t) j * P.stride, calc_set[i + (size_t) j].ram, Ly.blob,
                                         cudaMemcpyHostToDevice, s);
-                    x3_run_set(xc, S->gbuf, gn, P.stride, M.bounds + off, hb, S->h_base[calc_set[i].e]);
+                    if (Ly.exl3) x3_run_set(xc, S->gbuf, gn, P.stride, M.bounds + off, hb, S->h_base[calc_set[i].e]);
+                    else chk_mmq_set(S->gbuf, gn, P.stride, M.bounds + off, hb, S->h_base[calc_set[i].e]);
                     cudaStreamSynchronize(s);   // (gbuf and the host bounds again for the next group)
                 }
                 cflush();
@@ -4448,8 +4609,17 @@ bool Glm5Model::calc_prefill_ready() {
             S->x_h_n = 0;
         }
         if (share_env != nullptr) {
-            S->calc_share = std::min(0.9, std::max(0.0, std::atof(share_env)));
+            S->calc_share = std::min(0.95, std::max(0.0, std::atof(share_env)));
             S->calc_fixed = true;
+        } else {
+            // asymmetric PCIe links (e.g. x16 + chipset x2): initialize share from calibrated copy times;
+            // when the helper's link is >5.7x slower than the owner's, skip helping the fast GPU (0.0)
+            Glm5Model* const peer = m == this ? B : this;
+            const double pa = m->fast_->cpu_p_ms, pb = peer->fast_->cpu_p_ms;
+            if (pa > 0.0 && pb > 0.0) {
+                const double r = pa / (pa + pb);
+                S->calc_share = r < 0.15 ? 0.0 : std::min(0.90, r);
+            }
         }
     }
     cudaSetDevice(dev_);
@@ -4460,10 +4630,14 @@ bool Glm5Model::calc_prefill_ready() {
         return false;
     }
     calc_pf_state_ = 1;
+    char sh_buf[96];
+    if (share_env != nullptr) std::snprintf(sh_buf, sizeof sh_buf, "%s", share_env);
+    else std::snprintf(sh_buf, sizeof sh_buf, "learned, from ROCm%d=%.2f ROCm%d=%.2f",
+                       dev_, pf_->calc_share, B->dev_, B->pf_->calc_share);
     std::fprintf(stderr, "glm prefill: the waiting GPU computes a share of the working one's staged experts - their weights "
                          "over its own PCIe link, x and the routes there and the weighted sum back over the host (share %s; "
                          "%.0f MB more pinned a part)\n",
-                 share_env != nullptr ? share_env : "learned, from 0.5",
+                 sh_buf,
                  ((double) pf_->T * (double) g_.n_embd * 4.0 + (double) pf_->T * g_.n_exp_used * 8.0) / 1048576.0);
     return true;
 }
@@ -4559,9 +4733,12 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
         for (Glm5Model* m : parts) {
             PrefillState* S = m->pf_;
             cudaSetDevice(m->dev_);
-            if (m == owner && S->cb_used) {
-                mmq::iota(S->iota, (int64_t) S->T_bound * g.n_exp_used, m->fast_->cs);
-                S->cb_used = false;
+            if (m == owner) {
+                S->cb_iota_ok = false;   // this part's own half overwrites its arena
+                if (S->cb_used) {
+                    mmq::iota(S->iota, (int64_t) S->T_bound * g.n_exp_used, m->fast_->cs);
+                    S->cb_used = false;
+                }
             }
             cudaEventRecord(S->ev_turn, m->fast_->cs);
             cudaStreamWaitEvent(m->fast_->copy, S->ev_turn, 0);

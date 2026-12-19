@@ -132,6 +132,29 @@ Target hardware: 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each; card 1 behind chips
     experts from `144` to `180` per layer (`9,584 -> 10,700` total, `45.7% -> 51.0%`, keeping `0.77 GiB` free on card 0
     and `1.54 GiB` free on card 1).
 
+### Step 8: Offload asymmetric-PCIe prompt prefill to the waiting GPU (`ALMOND_GLM_PREFILL_CALC=1`, GLM-5.3-Flash)
+
+- **Root cause:** On a 2-GPU split with asymmetric PCIe links (`ROCm0` PCIe 4.0 x16 ~25 GB/s vs `ROCm1` behind chipset
+  PCIe 4.0 x2 ~3.0 GB/s), GLM-5.3-Flash prompt prefill was heavily unbalanced: on a 16K prompt (2 chunks of 8K), `ROCm0`
+  finished in `10.8 s` and sat idle while `ROCm1` took `23.8 s` (`7.5 s/chunk` PCIe copies + `7.5-8.6 s/chunk` CPU).
+  `src/glm/core/glm_prefill.cu` already implemented `ALMOND_GLM_PREFILL_CALC=1` (the waiting GPU computes a share of the
+  working GPU's RAM-tier experts over its own PCIe link) for EXL3 packs only, not GGUF/IQ packs (`!Ly.exl3`).
+- **Fix (`src/glm/core/glm_prefill.cu`):**
+  - Extended `CalcBufs`, `calc_carve()`, `CalcJob`, `prefill_calc()`, and the built-in `ALMOND_GLM_PREFILL_CALC_CHECK=1`
+    verifier to GGUF/IQ layers using `mmq::Context` (`cb.xq`, `cb.hq`, `cb.iota`, passing each layer's aligned
+    `P.stride` instead of the global max `gstride` so mixed-quant packs stay divisible by `ggml_type_size`).
+  - Initialized asymmetric `calc_share` from calibrated PCIe copy times (`pa / (pa + pb)`): fast `ROCm0` starts at
+    `0.00` (skips offloading to the 7x slower `ROCm1`), while slow `ROCm1` starts at `0.88` (offloading directly to
+    `ROCm0` from layer 1).
+  - Replaced multiplicative `sqrt(ta / tb)` updates (which oscillated `0.90 <-> 0.72` between odd and even layers,
+    tripling `ROCm1`'s copies every second layer) with the damped closed-form fixed point
+    `s* = c_a / (c_a + c_b)` (`c_a = ta / (1 - s)`, `c_b = tb / s`, EMA 0.5), locking `ROCm1` PCIe x2, Ryzen 9 9900X
+    CPU, and `ROCm0` PCIe x16 within ~3 ms of each other on every layer.
+  - Queued `prestage(next_moe(il + 1))` after the current layer's `cpart_h` upload when `calc_run` is active.
+- **Decode kernels on `gfx1100`:** Enabled the existing exact RDNA3 decode kernels (`ALMOND_GLM_MV_RDNA=1`,
+  `ALMOND_GLM_DSA_SCORE2=rl2b4`, `ALMOND_GLM_MLA_ATTN2=h64lvc`) plus `ALMOND_GLM_CPU_PIN=1` (pinning each GPU's
+  6-thread CPU pool to its own 6-core CCD on the Ryzen 9 9900X).
+
 ---
 
 ## 3. What did NOT win (and why we kept it off)
@@ -187,7 +210,14 @@ Measuring every idea end-to-end saved us from several regressions and non-winner
     prefill `505.1 -> 514.8 tok/s` +1.9%, `64K` prefill `413.4 -> 418.7 tok/s` +1.3%, `64K` decode `21.75 -> 22.50 tok/s`
     +3.4%).
   - Parity: 64-token greedy 1-shot run (`--temp 0`, without drafters) byte-identical (`0` diff).
-- **GLM-5.3-Flash (`GSQ-RCO 3.5bit`, `local/glm-local.json`, RDNA3 DPP via `src/glm/include/almond/glm/hip_compat/intrinsics.hpp`):**
-  - Verified clean on server (`short,18k`, factory clocks/voltage): `18K` prefill `485.7 tok/s`, decode **`33.0 tok/s`**
-    over 5,594 tokens (`77.4%` cache hit, zero errors). All 5 DPP XOR masks (`16, 8, 4, 2, 1`) independently
+- **GLM-5.3-Flash (`GSQ-RCO 3.5bit`, `local/glm-local.json` & `local/glm-local-vision.json`):**
+  - RDNA3 DPP (`src/glm/include/almond/glm/hip_compat/intrinsics.hpp`): all 5 XOR masks (`16, 8, 4, 2, 1`) independently
     hardware-verified (`0/32` errors) on `gfx1100`.
+  - Pass 2 (`ALMOND_GLM_PREFILL_CALC=1`, `ALMOND_GLM_PREFILL_SERIAL=1`, `ALMOND_GLM_MV_RDNA=1`,
+    `ALMOND_GLM_DSA_SCORE2=rl2b4`, `ALMOND_GLM_MLA_ATTN2=h64lvc`, `ALMOND_GLM_CPU_PIN=1`; 2-round ABBA server A/B on
+    `short,18k,64k`, 300 tokens out, `temp=0`, factory clocks/voltage, 2026-12-19):
+    - `short` (~128 tok) prefill: `62.0 / 61.4` (`61.7`) -> **`74.8 / 75.8` (`75.3 tok/s`, +22.0%)**; decode `30.5 / 28.6` (`29.6`) -> `30.1 / 28.7` (`29.4 tok/s`, tie)
+    - `18K` (16,703 tok) prefill: `506.6 / 503.2` (`504.9`) -> **`606.7 / 614.6` (`610.7 tok/s`, +20.9%)**; decode `26.7 / 29.6` (`28.2`) -> **`30.7 / 29.9` (`30.3 tok/s`, +7.6%)**
+    - `64K` (61,436 tok) prefill: `578.3 / 564.8` (`571.6`) -> **`679.4 / 672.1` (`675.8 tok/s`, +18.2%, ~20 s saved)**; decode `30.4 / 30.6` (`30.5`) -> **`32.3 / 31.2` (`31.8 tok/s`, +4.1%)**
+    - Pure 16K chunk engine wall (`2 x 8,192` tok): `ROCm1` cut from `23.82 s` to `11.77 s` (**2.02x faster**); 317-tok tail `ROCm1` cut from `2,323 ms` to `1,008 ms` (**2.30x faster**).
+    - Parity: `ALMOND_GLM_PREFILL_CALC_CHECK=1` verified **100.0000% bit-identical** (`rel L2 0.000e+00`, `worst |diff| 0.000e+00`) across all 21 `ROCm1` MoE layers (`24..44`).
