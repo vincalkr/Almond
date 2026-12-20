@@ -7,6 +7,8 @@
 #   ./local/fetch.sh qwen27-q8   the dense Qwen3.8-27B at Q8_0 (the quantization is chosen here: qwen27 or qwen27-q8)
 #   ./local/fetch.sh hy4        Hy4-flash: the EXL3 3.0 bpw pack, Tencent's MTP block, the DFly2 drafter, the tokenizer
 #   ./local/fetch.sh hy4-vision Hy4-flash's image encoder (mmproj BF16)
+#   ./local/fetch.sh glimmer    Muse Glimmer 1.5 UD-Q4_K_XL + DFlash2 drafter + tokenizer (one card)
+#   ./local/fetch.sh mistral    Mistral 5 Nano UD-Q4_K_XL + tokenizer (two cards; add mistral-mtp mistral-vision)
 #   ./local/fetch.sh --list     the list only
 #   ./local/fetch.sh --tsv      item, state, description and files, tab-separated (./almond models reads it)
 #
@@ -40,9 +42,16 @@ HY4_REPO=AngelSlim/Hy4-flash-GGUF
 HY4M_REPO=peasantsmith/Hy4-Flash-Maya-GGUF
 HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
 HY4E=$M/hy4-exl3-3.0
+GLIMMER_REPO=unsloth/Muse-Glimmer-1.5-30B-GGUF
+GLIMMER_D=$M/muse-glimmer-1.5
+MISTRAL_REPO=unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF
+MISTRAL_D=$M/mistral-5-nano
+MISTRAL_Q4_D=$M/mistral-5-nano-q4/UD-Q4_K_XL
+MISTRAL_Q4_SHARDS=$(for i in 1 2; do echo "$MISTRAL_Q4_D/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-0000$i-of-00002.gguf"; done)
 
 ITEMS=(deepseek deepseek-vision glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen4-q8 qwen4-mtp qwen4-vision qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
+       glimmer glimmer-q8 glimmer-vision mistral mistral-mtp mistral-vision
        whisper tts voxtral embedding)
 desc() {
     case $1 in
@@ -62,6 +71,12 @@ desc() {
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
         hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
         hy4)                 echo "Hy4-flash EXL3 3.0 bpw, the whole model (0xBakeer) + MTP + DFly2 drafter         ~105 GB";;
+        glimmer)             echo "Muse Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K_M (Unsloth), one card            17.6 GB";;
+        glimmer-q8)          echo "Muse Glimmer 1.5 30B Q8_0 + DFlash2 Q8_0 (Unsloth), two cards                   32.6 GB";;
+        glimmer-vision)      echo "Muse Glimmer 1.5 image encoder (mmproj Q8_0, Unsloth)                            2.1 GB";;
+        mistral)             echo "Mistral 5 Nano 95B-A7B UD-Q4_K_XL (Unsloth), two cards + RAM                    53.4 GB";;
+        mistral-mtp)         echo "Mistral 5 Nano MTP draft block (Q8_0, Unsloth)                                   3.5 GB";;
+        mistral-vision)      echo "Mistral 5 Nano image encoder (mmproj BF16, Unsloth; runs on CPU)                 3.4 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
         embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 + its picture/sound encoder, on the CPU  0.9 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
@@ -86,6 +101,12 @@ files() {   # the files that make the item present
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
         hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
         hy4)                 echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
+        glimmer)             echo "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"; echo "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"; echo "$GLIMMER_D/tokenizer";;
+        glimmer-q8)          echo "$GLIMMER_D/Muse-Glimmer-1.5-30B-Q8_0.gguf"; echo "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"; echo "$GLIMMER_D/tokenizer";;
+        glimmer-vision)      echo "$GLIMMER_D/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";;
+        mistral)             echo "$MISTRAL_Q4_SHARDS"; echo "$MISTRAL_D/tokenizer";;
+        mistral-mtp)         echo "$MISTRAL_D/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";;
+        mistral-vision)      echo "$MISTRAL_D/mmproj-BF16.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
         embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf"; echo "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
@@ -196,6 +217,17 @@ with open(sys.argv[1], "wb") as f:
                              tok27 "$Q27/Qwen3.8-27B-Q8_0.gguf";;
         qwen27-vision)       get $Q27_REPO mmproj-Qwen3.8-27B-BF16.gguf "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
         hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
+        glimmer)             get $GLIMMER_REPO Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+                             get $GLIMMER_REPO dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+                             tok_extract "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" "$GLIMMER_D";;
+        glimmer-q8)          get $GLIMMER_REPO Muse-Glimmer-1.5-30B-Q8_0.gguf "$GLIMMER_D/Muse-Glimmer-1.5-30B-Q8_0.gguf"
+                             get $GLIMMER_REPO dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+                             tok_extract "$GLIMMER_D/Muse-Glimmer-1.5-30B-Q8_0.gguf" "$GLIMMER_D";;
+        glimmer-vision)      get $GLIMMER_REPO mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf "$GLIMMER_D/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";;
+        mistral)             for f in $MISTRAL_Q4_SHARDS; do get $MISTRAL_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
+                             tok_extract "$MISTRAL_Q4_D/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf" "$MISTRAL_D";;
+        mistral-mtp)         get $MISTRAL_REPO mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf "$MISTRAL_D/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";;
+        mistral-vision)      get $MISTRAL_REPO mmproj-BF16.gguf "$MISTRAL_D/mmproj-BF16.gguf";;
         hy4)                 # the whole model from the EXL3 pack (Almond builds the trunk from it, linears made Q8_0 at load,
                              # Engram from its rings), the tokenizer from the pack's own files (tools/hy4/pack_tokenizer.py),
                              # Tencent's MTP block (as peasantsmith publishes it); the DFly2 drafter from Tencent's last shard, converted
@@ -264,8 +296,13 @@ tok27() {   # the 27B's tokenizer, exported from the GGUF; the chat template is 
     PYTHONPATH="$R/tools/qwen" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$1" --out "$Q27"
     cp "$R/tools/qwen/data/qwen27_chat_template.jinja" "$Q27/tokenizer/chat_template.jinja"
 }
+tok_extract() {   # export tokenizer/ + chat_template.jinja from a GGUF into OUT_DIR/tokenizer/
+    [ "$DRY_RUN" = 1 ] && return
+    [ -s "$2/tokenizer/vocab.json" ] && return
+    PYTHONPATH="$R/tools/qwen:$R/tools/v41:$R/tools/hy4:$R/tools" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$1" --out "$2"
+}
 # this machine: the cards with 16 GiB or more (an integrated GPU does not count), the RAM, the free disk
-CARDS=$(rocm-smi --showmeminfo vram --json 2>/dev/null | python3 -c "import json,sys
+CARDS=$( { rocm-smi --showmeminfo vram --json 2>/dev/null || true; } | python3 -c "import json,sys
 try: d=json.load(sys.stdin)
 except Exception: d={}
 print(sum(1 for v in d.values() if int(v.get('VRAM Total Memory (B)',0)) >= 16*2**30))" 2>/dev/null || echo 0)
@@ -279,6 +316,8 @@ fit() {   # why an item does not fit this machine, or nothing
         qwen)                cards=2; ram=100;;   # 63.5 GiB of experts, up to 56 GiB of them in RAM
         hy4-vision)          cards=2; ram=120;;
         hy4)                 cards=2; ram=120;;   # the 52.3 GiB pinned expert arena
+        glimmer-q8)          cards=2;;            # 27.6 GiB weights + DFlash2 + ViT
+        mistral)             cards=2; ram=100;;   # 49.7 GiB GGUF, ~13% of experts on CPU + GDP checkpoints
         qwen4-q8)            ram=100;;            # 60 GB of weights: what card 0 does not hold stays in RAM
     esac
     [ "$CARDS" -lt $cards ] && { echo "needs $cards cards of 24 GB"; return; }

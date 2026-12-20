@@ -4,10 +4,10 @@
 #   1. the tools the build and the downloads need (ROCm, cmake, a C++ compiler, python3, aria2c, curl)
 #   2. .venv from requirements.txt
 #   3. the models: local/fetch.sh shows what is in models/ and asks what to download (and builds what derives from
-#      the downloads: DeepSeek's tokenizer and geometry overlay, GLM's and Qwen's packs and MTP
-#      blocks); a model's quantizations are separate items there (GLM 3.5 / 3.0 bit, Qwen3.8-27B IQ3_S / Q8_0), with
-#      a suggestion from this machine's cards and RAM
-#   4. ./build.sh: the engine (DeepSeek's, GLM's and Qwen's paths) and the image encoder GLM and Qwen use
+#      the downloads: DeepSeek's tokenizer and geometry overlay, GLM's and Qwen's packs and MTP blocks, Glimmer's
+#      and Mistral's tokenizers); a model's quantizations are separate items there (GLM 3.5 bit, Qwen3.8-27B
+#      IQ3_S / Q8_0, Muse Glimmer 1.5 Q4 / Q8), with a suggestion from this machine's cards and RAM
+#   4. ./build.sh: the engine (all native model paths in build-hip-fused/almond-engine) and the image encoders
 #   5. power-tune (optional, sudo once): NVMe and CPU idle states off while a server runs (local/install-power-tune.sh)
 #   6. each model's context, written into its configurations
 #
@@ -78,10 +78,16 @@ P
     done
 }
 ram=$(awk '/MemTotal/ {printf "%d", $2 / 1048576}' /proc/meminfo)
-echo "  this machine: ${ram} GB of RAM; $(rocm-smi --showmeminfo vram 2>/dev/null | grep -c 'Total Memory (B)' || echo '?') GPU(s)"
+gpus=$( { rocm-smi --showmeminfo vram 2>/dev/null || true; } | grep -c 'Total Memory (B)' || true)
+echo "  this machine: ${ram} GB of RAM; ${gpus:-?} GPU(s)"
 DS=(local/ds41-local.json local/ds41-local-1gpu.json local/ds41-local-vision.json local/ds41-local-1gpu-vision.json)
 GL=(local/glm-local.json local/glm-local-vision.json)
 QW=(local/qwen-local.json)
+QW27=(local/qwen27-local.json local/qwen27-local-vision.json local/qwen27-q8-local.json)
+QW4=(local/qwen4-q8-local.json)
+HY4=(local/hy4-local.json local/hy4-local-vision.json)
+GM=(local/glimmer-local.json local/glimmer-q8-local.json)
+MS=(local/mistral-nano-local.json)
 cur=$(ctx_of local/ds41-local.json --ctx)
 echo "  DeepSeek-V4.1-Flash: $cur tokens now (trained for 1,048,576; KV in q8: ~the context costs little VRAM)"
 if [ "$CHECK" = 0 ]; then
@@ -100,7 +106,47 @@ if [ "$CHECK" = 0 ]; then
     read -r -p "  new context for Qwen (empty = keep $cur): " v
     [ -n "$v" ] && set_ctx --max-context "$v" "${QW[@]}"
 fi
+if [ -f local/qwen27-local.json ]; then
+    cur=$(ctx_of local/qwen27-local.json --max-context)
+    echo "  Qwen3.8-27B: $cur tokens now (q8_0 KV in VRAM)"
+    if [ "$CHECK" = 0 ]; then
+        read -r -p "  new context for Qwen3.8-27B (empty = keep $cur): " v
+        [ -n "$v" ] && set_ctx --max-context "$v" "${QW27[@]}"
+    fi
+fi
+if [ -f local/qwen4-q8-local.json ]; then
+    cur=$(ctx_of local/qwen4-q8-local.json --max-context)
+    echo "  Qwen4-35B-A3B: $cur tokens now (use qwen4-q8-1m-local.json for 1M)"
+    if [ "$CHECK" = 0 ]; then
+        read -r -p "  new context for Qwen4-35B-A3B (empty = keep $cur): " v
+        [ -n "$v" ] && set_ctx --max-context "$v" "${QW4[@]}"
+    fi
+fi
+if [ -f local/hy4-local.json ]; then
+    cur=$(ctx_of local/hy4-local.json -c)
+    echo "  Hy4-flash: $cur tokens now (use hy4-256k-local.json for 256K)"
+    if [ "$CHECK" = 0 ]; then
+        read -r -p "  new context for Hy4-flash (empty = keep $cur): " v
+        [ -n "$v" ] && set_ctx -c "$v" "${HY4[@]}"
+    fi
+fi
+if [ -f local/glimmer-local.json ]; then
+    cur=$(ctx_of local/glimmer-local.json --ctx)
+    echo "  Muse Glimmer 1.5: $cur tokens now (q8_0 KV: 1.89 GiB at 256K)"
+    if [ "$CHECK" = 0 ]; then
+        read -r -p "  new context for Muse Glimmer 1.5 (empty = keep $cur): " v
+        [ -n "$v" ] && set_ctx --ctx "$v" "${GM[@]}"
+    fi
+fi
+if [ -f local/mistral-nano-local.json ]; then
+    cur=$(ctx_of local/mistral-nano-local.json --ctx)
+    echo "  Mistral 5 Nano: $cur tokens now (q8_0 KV: 1.49 GiB at 256K)"
+    if [ "$CHECK" = 0 ]; then
+        read -r -p "  new context for Mistral 5 Nano (empty = keep $cur): " v
+        [ -n "$v" ] && set_ctx --ctx "$v" "${MS[@]}"
+    fi
+fi
 
 echo
-echo "done. ./almond serve starts DeepSeek, --model glm GLM, --model qwen Qwen, --router all of them on"
-echo "demand; ./almond is the CLI."
+echo "done. ./almond serve starts DeepSeek, --model {glm,qwen,qwen27,qwen27-q8,qwen4,hy4,glimmer,glimmer-q8,mistral}"
+echo "starts that model, --router all of them on demand; ./almond is the CLI."
