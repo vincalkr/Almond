@@ -38,12 +38,12 @@ factory clocks.
 | Qwen3.8-27B IQ3_S | 73.3 tok/s with MTP | | one-shot greedy, 2026-11-07 ([MODELS](docs/MODELS.md)) |
 | Hy4-flash (128K) | code 32.2, prose 21.8 tok/s | 505-564 tok/s at 8.5K | server, 2026-12-05 ([EXL3](docs/hy4/EXL3.md)) |
 | Muse Glimmer 1.5 Q4 / Q8 | 50.1-66.2 / 47.6-50.3 tok/s | 824-983 / 799-963 tok/s at 18K-64K | server + DFlash2, 2026-12-19 ([glimmer](docs/glimmer/NOTES.md)) |
-| Mistral 5 Nano (UD-Q8_K_XL) | 29.8-46.7 tok/s with MTP | 330.5 tok/s at 45K, 428.0 on 1K bench | server + MTP, 2026-12-19 ([mistral](docs/mistral/NOTES.md)) |
+| Mistral 5 Nano (UD-Q8_K_XL) | 37.2-48.2 tok/s with MTP | 495.9 tok/s at 9K, 544.5 on 1K bench | server + MTP, 2026-12-20 ([mistral](docs/mistral/NOTES.md)) |
 
 Quality: DeepSeek-1214 on Lucebox's held-out set ppl 9.54, KL 0.158 and top-1 83.0% against the 1214 checkpoint
 (ppl 8.73); GLM PPL 13.51 over 4,080 tokens; Qwen3.8-27B PPL 6.1552 against llama.cpp's 6.1542 on the same text;
 Hy4's EXL3 pack KL 0.328 from a Q8_0 reference; Muse Glimmer 1.5 PPL 9.2544 (Q4) / 8.9010 (Q8_0); Mistral 5 Nano
-PPL 9.6381 (`q8_0` KV) over 511 tokens.
+PPL 9.6042 (`q8_0` KV) over 511 tokens (7.0207 over 4,088 tokens).
 
 ## Requirements
 

@@ -106,6 +106,29 @@ def _render_mistral(self, messages, tools=None, add_generation_prompt=True, **kw
         if level not in LEVELS:
             level = "high"
     kwargs["reasoning_effort"] = level
+    if tools:
+        norm_tools = []
+        for t in tools:
+            if isinstance(t, dict) and isinstance(t.get("function"), dict):
+                fn = t["function"]
+                norm_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": fn.get("name", ""),
+                        "description": fn.get("description", ""),
+                        "parameters": fn.get("parameters") or fn.get("input_schema") or {},
+                    },
+                })
+            elif isinstance(t, dict):
+                norm_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name", ""),
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters") or t.get("input_schema") or {},
+                    },
+                })
+        tools = norm_tools
     msgs = []
     for m in messages:
         m = dict(m)
@@ -115,6 +138,15 @@ def _render_mistral(self, messages, tools=None, add_generation_prompt=True, **kw
             think, _, after = rest.partition("</think>")
             m["reasoning_content"] = think.strip()
             m["content"] = (a + after).strip()
+        if m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                tc = dict(tc)
+                tc.setdefault("id", "")
+                calls.append(tc)
+            m["tool_calls"] = calls
+        if m.get("role") == "tool":
+            m.setdefault("tool_call_id", "")
         msgs.append(m)
     return _render(self, msgs, tools, add_generation_prompt, **kwargs)
 

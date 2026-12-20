@@ -295,6 +295,43 @@ struct Sampler {
         }
         return cand[keep - 1].second;
     }
+
+    int sample_cands(const float* vals, const int32_t* ids, int cnt, const Sampling& s) {
+        if (cnt <= 0) return 0;
+        const int k = std::clamp(s.top_k, 1, 64);
+        cand.clear();
+        cand.reserve(cnt);
+        for (int i = 0; i < cnt; ++i) cand.emplace_back(vals[i], ids[i]);
+        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) {
+            return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+        });
+        if (s.temp <= 0.0f) return cand[0].second;
+        if ((int) cand.size() > k) cand.resize(k);
+        const float mx = cand[0].first;
+        double sum = 0;
+        std::vector<double> p(cand.size());
+        for (size_t i = 0; i < cand.size(); ++i) sum += p[i] = std::exp((cand[i].first - mx) / s.temp);
+        for (auto& x : p) x /= sum;
+        size_t keep = cand.size();
+        if (s.top_p < 1.0f) {
+            double acc = 0;
+            for (size_t i = 0; i < cand.size(); ++i) {
+                acc += p[i];
+                if (acc >= s.top_p) { keep = i + 1; break; }
+            }
+        }
+        if (s.min_p > 0.0f)
+            for (size_t i = 1; i < keep; ++i)
+                if (p[i] < s.min_p * p[0]) { keep = i; break; }
+        double tot = 0;
+        for (size_t i = 0; i < keep; ++i) tot += p[i];
+        double u = std::uniform_real_distribution<double>(0.0, tot)(rng);
+        for (size_t i = 0; i < keep; ++i) {
+            u -= p[i];
+            if (u <= 0) return cand[i].second;
+        }
+        return cand[keep - 1].second;
+    }
 };
 
 // Host BF16 -> F32 embedding lookup
@@ -332,6 +369,26 @@ public:
     bool mtp_ready = false;
     std::vector<float> last_h_host;    // [E] trunk h at cache.size()-1
     std::vector<float> prev_h_buf;     // [MAX_SPEC, E] trunk h of last verify window
+
+    // Periodic & prompt-end GDP recurrent state checkpoints in host RAM (~31.65 MB each, up to 32 = ~1.0 GiB)
+    // Allows lossless prefix reuse even when an agent turn edits/strips assistant <think> or tool call tokens!
+    struct GdpSnapshot {
+        size_t pos = 0;
+        int64_t mtp_len = 0;
+        bool is_prompt_end = false;
+        std::vector<float> last_h;
+        std::vector<float> conv_all;   // 32 GDP layers * 3 * C floats
+        std::vector<float> state_all;  // 32 GDP layers * H * V * K floats
+    };
+    static constexpr size_t MAX_GDP_SNAPS = 32;
+    static constexpr size_t GDP_SNAP_STRIDE = 2048;
+    std::vector<GdpSnapshot> snaps;
+
+    // Fast exact GPU top-k sampling candidate buffers (populated when use_fast_topk=true)
+    bool use_fast_topk = false;
+    std::vector<float> h_topk_vals;    // [n_out * 256]
+    std::vector<int32_t> h_topk_ids;   // [n_out * 256]
+    std::vector<int32_t> h_topk_cnt;   // [n_out], -1 on overflow -> full fallback
 
     // Request image overrides
     std::vector<float> img_buf;
@@ -456,6 +513,9 @@ public:
         if (is_last) {
             dc.final_h = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
             dc.argmax = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * sizeof(int32_t));
+            dc.sc.topk_vals = (float*) dc.dalloc((size_t) MAX_SPEC * 256 * sizeof(float));
+            dc.sc.topk_ids_out = (int32_t*) dc.dalloc((size_t) MAX_SPEC * 256 * sizeof(int32_t));
+            dc.sc.topk_cnt = (int32_t*) dc.dalloc((size_t) MAX_SPEC * sizeof(int32_t));
             dc.logits_cap_rows = MAX_SPEC;
             dc.logits = (float*) dc.dalloc((size_t) dc.logits_cap_rows * hp.n_vocab * sizeof(float));
             if (host.has_mtp) {
@@ -750,6 +810,7 @@ public:
     void clear() {
         cache.clear();
         ckey.clear();
+        snaps.clear();
         mtp_len = 0;
         mtp_ready = false;
         const HParams& hp = host.hp;
@@ -767,6 +828,86 @@ public:
             HIP_CHECK(hipSetDevice(dc->hip_id));
             HIP_CHECK(hipStreamSynchronize(dc->stream));
         }
+    }
+
+    void save_snapshot(bool is_prompt_end) {
+        if (cache.empty()) return;
+        const HParams& hp = host.hp;
+        const size_t ch_floats = (size_t) 3 * hp.gdp_channels();
+        const size_t st_floats = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim;
+        int n_gdp = 0;
+        for (int il = 0; il < hp.n_layer; ++il)
+            if (lgpu[il].mixer == MixerKind::GDP) ++n_gdp;
+
+        // Avoid duplicate pos
+        if (!snaps.empty() && snaps.back().pos == cache.size()) {
+            snaps.back().is_prompt_end = snaps.back().is_prompt_end || is_prompt_end;
+            return;
+        }
+        // Evict oldest periodic snapshot first if at capacity (preserving latest ones)
+        if (snaps.size() >= MAX_GDP_SNAPS) {
+            size_t victim = 0;
+            for (size_t i = 0; i + 2 < snaps.size(); ++i) {
+                if (!snaps[i].is_prompt_end) { victim = i; break; }
+            }
+            snaps.erase(snaps.begin() + (ptrdiff_t) victim);
+        }
+
+        GdpSnapshot sn;
+        sn.pos = cache.size();
+        sn.mtp_len = mtp_len;
+        sn.is_prompt_end = is_prompt_end;
+        sn.last_h = last_h_host;
+        sn.conv_all.resize((size_t) n_gdp * ch_floats);
+        sn.state_all.resize((size_t) n_gdp * st_floats);
+
+        int gi = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            LayerGpu& lg = lgpu[il];
+            if (lg.mixer != MixerKind::GDP) continue;
+            DevCtx& dc = *devs[lg.dev_idx];
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+            HIP_CHECK(hipMemcpyAsync(sn.conv_all.data() + (size_t) gi * ch_floats, lg.gdp_conv_hist,
+                                     ch_floats * sizeof(float), hipMemcpyDeviceToHost, dc.stream));
+            HIP_CHECK(hipMemcpyAsync(sn.state_all.data() + (size_t) gi * st_floats, lg.gdp_state,
+                                     st_floats * sizeof(float), hipMemcpyDeviceToHost, dc.stream));
+            ++gi;
+        }
+        for (auto& dc : devs) {
+            HIP_CHECK(hipSetDevice(dc->hip_id));
+            HIP_CHECK(hipStreamSynchronize(dc->stream));
+        }
+        snaps.push_back(std::move(sn));
+    }
+
+    void restore_snapshot(size_t idx, bool do_mtp) {
+        const GdpSnapshot& sn = snaps[idx];
+        const HParams& hp = host.hp;
+        const size_t ch_floats = (size_t) 3 * hp.gdp_channels();
+        const size_t st_floats = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim;
+        int gi = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            LayerGpu& lg = lgpu[il];
+            if (lg.mixer != MixerKind::GDP) continue;
+            DevCtx& dc = *devs[lg.dev_idx];
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+            HIP_CHECK(hipMemcpyAsync(lg.gdp_conv_hist, sn.conv_all.data() + (size_t) gi * ch_floats,
+                                     ch_floats * sizeof(float), hipMemcpyHostToDevice, dc.stream));
+            HIP_CHECK(hipMemcpyAsync(lg.gdp_state, sn.state_all.data() + (size_t) gi * st_floats,
+                                     st_floats * sizeof(float), hipMemcpyHostToDevice, dc.stream));
+            ++gi;
+        }
+        for (auto& dc : devs) {
+            HIP_CHECK(hipSetDevice(dc->hip_id));
+            HIP_CHECK(hipStreamSynchronize(dc->stream));
+        }
+        cache.resize(sn.pos);
+        ckey.resize(sn.pos);
+        mtp_len = (int64_t) (sn.pos - 1);
+        last_h_host = sn.last_h;
+        mtp_ready = do_mtp;
+        // Drop any snapshots strictly past the restored position
+        while (!snaps.empty() && snaps.back().pos > sn.pos) snaps.pop_back();
     }
 
     // Run one MoE block (GPU VRAM experts overlapped with CPU AVX-512 VNNI experts + shared expert)
@@ -1060,6 +1201,12 @@ public:
             const int n_out = (out_rows == 1) ? 1 : T;
             const float* h_base = (out_rows == 1) ? (dc->final_h + (size_t) (T - 1) * E) : dc->final_h;
             if (am_out) am_out->resize(n_out);
+            const bool want_fast = use_fast_topk && !lg_out && n_out <= MAX_SPEC;
+            if (want_fast) {
+                h_topk_vals.resize((size_t) n_out * 256);
+                h_topk_ids.resize((size_t) n_out * 256);
+                h_topk_cnt.assign(n_out, 0);
+            }
             if (lg_out) lg_out->resize((size_t) n_out * hp.n_vocab);
             const int chunk = std::max(1, dc->logits_cap_rows);
             for (int off = 0; off < n_out; off += chunk) {
@@ -1070,11 +1217,35 @@ public:
                     HIP_CHECK(hipMemcpyAsync(am_out->data() + off, dc->argmax, (size_t) cn * sizeof(int32_t),
                                              hipMemcpyDeviceToHost, s));
                 }
-                if (lg_out) {
-                    HIP_CHECK(hipMemcpyAsync(lg_out->data() + (size_t) off * hp.n_vocab, dc->logits,
-                                             (size_t) cn * hp.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
+                if (want_fast) {
+                    launch_topk_cand_rows(s, dc->logits, cn, hp.n_vocab, 64,
+                                          dc->sc.topk_vals, dc->sc.topk_ids_out, dc->sc.topk_cnt);
+                    HIP_CHECK(hipMemcpyAsync(h_topk_cnt.data() + off, dc->sc.topk_cnt,
+                                             (size_t) cn * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                    HIP_CHECK(hipMemcpyAsync(h_topk_vals.data() + (size_t) off * 256, dc->sc.topk_vals,
+                                             (size_t) cn * 256 * sizeof(float), hipMemcpyDeviceToHost, s));
+                    HIP_CHECK(hipMemcpyAsync(h_topk_ids.data() + (size_t) off * 256, dc->sc.topk_ids_out,
+                                             (size_t) cn * 256 * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                    HIP_CHECK(hipStreamSynchronize(s));
+                    // Lossless fallback if any row overflowed CAP=256
+                    for (int r = 0; r < cn; ++r) {
+                        if (h_topk_cnt[off + r] < 0) {
+                            if (!lg_out) {
+                                // Only allocate fallback on demand via caller's vector? Store in gbuf!
+                                gbuf.resize((size_t) n_out * hp.n_vocab);
+                                HIP_CHECK(hipMemcpy(gbuf.data() + (size_t) (off + r) * hp.n_vocab,
+                                                    dc->logits + (size_t) r * hp.n_vocab,
+                                                    (size_t) hp.n_vocab * sizeof(float), hipMemcpyDeviceToHost));
+                            }
+                        }
+                    }
+                } else {
+                    if (lg_out) {
+                        HIP_CHECK(hipMemcpyAsync(lg_out->data() + (size_t) off * hp.n_vocab, dc->logits,
+                                                 (size_t) cn * hp.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
+                    }
+                    HIP_CHECK(hipStreamSynchronize(s));
                 }
-                HIP_CHECK(hipStreamSynchronize(s));
             }
             if (prof) t_head += ms_since(th0);
         } else {
@@ -1212,10 +1383,33 @@ public:
         PromptOut po;
         const auto t0 = Clock::now();
 
-        // Prefix reuse: valid only when entire cache is a strict prefix of new prompt (GDP recurrent state)
+        // Prefix reuse with lossless GDP checkpoint rollback:
+        // 1) Find longest common prefix `lcp` between cached keys and new prompt keys (capped at ids.size()-1).
+        // 2) If entire cache matches, reuse directly with zero copy.
+        // 3) Otherwise restore the latest GDP snapshot with pos <= lcp instead of clearing to 0!
+        const bool do_mtp = host.has_mtp && o.spec_steps > 0;
+        size_t lcp = 0;
+        const size_t max_lcp = ids.size() > 1 ? std::min(cache.size(), ids.size() - 1) : 0;
+        while (lcp < max_lcp && ckey[lcp] == keys[lcp]) ++lcp;
+
         size_t common = 0;
-        if (!cache.empty() && cache.size() < ids.size() && std::equal(ckey.begin(), ckey.end(), keys.begin())) {
+        if (!cache.empty() && lcp == cache.size() && cache.size() < ids.size()) {
             common = cache.size();
+        } else if (lcp > 0 && !snaps.empty()) {
+            size_t best_idx = SIZE_MAX;
+            size_t best_pos = 0;
+            for (size_t i = 0; i < snaps.size(); ++i) {
+                if (snaps[i].pos > 0 && snaps[i].pos <= lcp && snaps[i].pos > best_pos) {
+                    best_pos = snaps[i].pos;
+                    best_idx = i;
+                }
+            }
+            if (best_idx != SIZE_MAX) {
+                restore_snapshot(best_idx, do_mtp);
+                common = cache.size();
+            } else {
+                clear();
+            }
         } else if (!cache.empty()) {
             clear();
         }
@@ -1224,11 +1418,11 @@ public:
         size_t at = cache.size();
         const int64_t total = (int64_t) ids.size();
         const int win = std::clamp(o.ubatch, 16, MAX_UBATCH);
-        const bool do_mtp = host.has_mtp && o.spec_steps > 0;
         const int E = host.hp.n_embd;
         std::vector<float> mtp_pending_h;
         if (do_mtp && at > 0 && mtp_ready) mtp_pending_h = last_h_host;
         if (at == 0) mtp_len = 0;
+        size_t next_snap = ((at / GDP_SNAP_STRIDE) + 1) * GDP_SNAP_STRIDE;
 
         while (at < ids.size()) {
             const int n = (int) std::min<size_t>(win, ids.size() - at);
@@ -1237,7 +1431,7 @@ public:
             rq_key = keys.data() + at;
             rq_img = rq->img_row.data() + at;
             trunk_forward(ids.data() + at, n, lastw ? 1 : 0, false, lastw ? &am : nullptr,
-                          lastw && !greedy ? &last_logits : nullptr);
+                          (lastw && !greedy && !use_fast_topk) ? &last_logits : nullptr);
             rq_key = nullptr;
             rq_img = nullptr;
             if (lastw) last_am = am[0];
@@ -1259,6 +1453,13 @@ public:
                 mtp_pending_h = last_h_host;
             }
             at += n;
+            // Save periodic checkpoint every 2048 tokens and always at prompt end
+            if (lastw && at >= 32) {
+                save_snapshot(true);
+            } else if (!lastw && at >= next_snap) {
+                save_snapshot(false);
+                next_snap = ((at / GDP_SNAP_STRIDE) + 1) * GDP_SNAP_STRIDE;
+            }
             if (report) {
                 const double ms = ms_since(t0);
                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
@@ -1284,6 +1485,9 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
     const HParams& hp = E.host.hp;
     const int V = hp.n_vocab;
     const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
+    const bool fast_topk = !greedy && !E.gm.active() && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f &&
+                           s.top_k <= 64;
+    E.use_fast_topk = fast_topk;
     auto lg_now = [&] { return !greedy || E.gm.active(); };
 
     GenOut gr;
@@ -1301,12 +1505,22 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
     };
 
     const auto t0 = Clock::now();
-    if (!out(first)) { gr.ms = ms_since(t0); return gr; }
+    if (!out(first)) { E.use_fast_topk = false; gr.ms = ms_since(t0); return gr; }
 
     int32_t t = first;
     std::vector<int32_t> am;
     std::vector<float> lg;
     auto pick = [&](int row) -> int32_t {
+        if (fast_topk) {
+            const int cnt = E.h_topk_cnt[row];
+            if (cnt > 0) {
+                return E.smp.sample_cands(E.h_topk_vals.data() + (size_t) row * 256,
+                                          E.h_topk_ids.data() + (size_t) row * 256, cnt, s);
+            }
+            // Lossless overflow fallback
+            std::vector<float> tmp(E.gbuf.data() + (size_t) row * V, E.gbuf.data() + (size_t) (row + 1) * V);
+            return E.smp.sample(tmp.data(), V, s, hist);
+        }
         const float* clean = lg_now() ? lg.data() + (size_t) row * V : nullptr;
         int32_t y;
         if (greedy) {
@@ -1391,7 +1605,7 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
                 }
             }
             const int n = (int) win.size();
-            E.trunk_forward(win.data(), n, n, true, &am, lg_now() ? &lg : nullptr);
+            E.trunk_forward(win.data(), n, n, true, &am, (lg_now() && !fast_topk) ? &lg : nullptr);
 
             acc.clear();
             for (int i = 0; i < n; ++i) {
@@ -1420,11 +1634,12 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
         }
     } else {
         for (;;) {
-            E.trunk_forward(&t, 1, 1, false, &am, lg_now() ? &lg : nullptr);
+            E.trunk_forward(&t, 1, 1, false, &am, (lg_now() && !fast_topk) ? &lg : nullptr);
             t = pick(0);
             if (!out(t)) break;
         }
     }
+    E.use_fast_topk = false;
     gr.ms = ms_since(t0);
     return gr;
 }
@@ -1631,11 +1846,14 @@ int serve(MistralEngine& E) {
         lq.stop = false;
         E.drafts_offered = E.drafts_accepted = 0;
         const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
-        if (E.cache.size() >= ids.size() && std::equal(ids.begin(), ids.end(), E.cache.begin())) E.clear();
+        const bool fast_topk = !greedy && !E.gm.active() && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f &&
+                               s.top_k <= 64;
+        E.use_fast_topk = fast_topk;
 
         std::vector<float> lg;
         int32_t am = 0;
         auto po = E.prompt(ids, greedy && !E.gm.active(), lg, am, true, &rq);
+        E.use_fast_topk = false;
         if (po.reused > 0) std::printf("RESUME %lld\n", (long long) po.reused);
         if (lq.stop) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %lld\n", ids.size(), po.ms, (long long) po.reused);
@@ -1645,7 +1863,17 @@ int serve(MistralEngine& E) {
         std::vector<int32_t> hist = E.cache;
         std::vector<float> raw0;
         if (E.gm.active()) raw0 = lg;
-        int32_t first = greedy ? am : E.smp.sample(lg.data(), E.host.hp.n_vocab, s, hist);
+        int32_t first;
+        if (greedy) {
+            first = am;
+        } else if (fast_topk && E.h_topk_cnt[0] > 0) {
+            first = E.smp.sample_cands(E.h_topk_vals.data(), E.h_topk_ids.data(), E.h_topk_cnt[0], s);
+        } else if (fast_topk) {
+            std::vector<float> tmp(E.gbuf.data(), E.gbuf.data() + E.host.hp.n_vocab);
+            first = E.smp.sample(tmp.data(), E.host.hp.n_vocab, s, hist);
+        } else {
+            first = E.smp.sample(lg.data(), E.host.hp.n_vocab, s, hist);
+        }
         if (E.gm) first = E.grammar_fix(first, raw0.data(), E.host.hp.n_vocab, greedy, s, hist);
 
         const int64_t ctx_left = E.o.max_ctx - (int64_t) E.cache.size() - 16;

@@ -730,16 +730,24 @@ __global__ void k_radix_collect_gt(const float* __restrict__ scores, int T, int6
 __global__ void k_radix_collect_eq(const float* __restrict__ scores, int T, int64_t pos0, int max_n, int top_k,
                                    uint32_t* __restrict__ meta, int32_t* __restrict__ topk) {
     const int t = blockIdx.x;
-    if (t >= T || threadIdx.x != 0) return;
+    if (t >= T) return;
+    if (meta[t * 8 + 2] >= (uint32_t) top_k) return;
     const int lim = (int) (pos0 + t + 1);
     const uint32_t thr = meta[t * 8 + 0];
-    uint32_t cur = meta[t * 8 + 2];
     const float* row = scores + (size_t) t * max_n;
     int32_t* dst = topk + (size_t) t * top_k;
-    for (int n = 0; n < lim && (int) cur < top_k; ++n) {
-        if (float_to_ordered_u32(row[n]) == thr) dst[cur++] = n;
+    for (int n = threadIdx.x; n < lim; n += blockDim.x) {
+        if (meta[t * 8 + 2] >= (uint32_t) top_k) break;
+        if (float_to_ordered_u32(row[n]) == thr) {
+            const uint32_t idx = atomicAdd(&meta[t * 8 + 2], 1u);
+            if ((int) idx < top_k) dst[idx] = n;
+        }
     }
-    while ((int) cur < top_k) dst[cur++] = -1;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t cur = meta[t * 8 + 2];
+        while ((int) cur < top_k) dst[cur++] = -1;
+    }
 }
 
 // Split-K Sparse MQA FlashAttention: 16 Q heads, 1 KV head, D = 256 (8 floats/lane in wave32!)
@@ -925,43 +933,59 @@ __global__ void k_moe_router_topk(const float* __restrict__ logits, const float*
 }
 
 // =========================================================================
-// Coalesced 4-Lanes-Per-Block SoA MXFP4 Kernels (Zero LDS, Zero Bank Conflicts,
-// 1-instruction __shfl(lut, nib) decode, multi-row x/hid VGPR reuse!)
+// Coalesced 4-Lanes-Per-Block SoA MXFP4 Kernels (Zero LDS, Zero ds_bpermute,
+// Zero Bank Conflicts, Pure-VALU IEEE-754 bit decode, multi-row VGPR reuse!)
 // =========================================================================
 
-__device__ __forceinline__ float init_mxfp4_shfl_lut(int lane) {
-    // Lane i & 15 holds the exact E2M1 integer value for nibble i & 15
-    constexpr float kV[16] = {
-        0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
-    };
-    return kV[lane & 15];
+// Zero-CVT, zero-ds_bpermute IEEE-754 direct E2M1 -> float (returns 2*E2M1 * 2^-127).
+// Fold 2^127 into the block's E8M0 scale with e8m0_scale_x127() — exact for ALL e in [0..254]!
+__device__ __forceinline__ float mxfp4_nib_raw(uint32_t n) {
+    return __uint_as_float(((n & 7u) << 22) | ((n & 8u) << 28));
 }
 
-__device__ __forceinline__ float shfl_nib(float lut, uint32_t nib) {
-    return __shfl(lut, (int) nib, 32);
+__device__ __forceinline__ float scale_e8m0_x127(float dot, uint8_t e) {
+    if (__builtin_expect(e <= 128u, 1)) {
+        return dot * __uint_as_float(((uint32_t) e + 126u) << 23);
+    }
+    const float s = dot * __uint_as_float((128u + 126u) << 23);
+    return s * __uint_as_float(((uint32_t) (e - 128u) + 127u) << 23);
 }
 
-// Decode one uint32_t (4 bytes = 8 MXFP4 nibbles) scaled by d via 1-instruction __shfl
-__device__ __forceinline__ void decode_mxfp4_shfl(uint32_t u, float d, float lut,
+// Decode one uint32_t (4 bytes = 8 MXFP4 nibbles) scaled by e8m0 (0 ds_bpermute, 0 v_cvt_f32!)
+__device__ __forceinline__ void decode_mxfp4_valu(uint32_t u, uint8_t e,
                                                   float& l0, float& l1, float& l2, float& l3,
                                                   float& h0, float& h1, float& h2, float& h3) {
     const uint32_t b0 = u & 0xFFu;
     const uint32_t b1 = (u >> 8) & 0xFFu;
     const uint32_t b2 = (u >> 16) & 0xFFu;
     const uint32_t b3 = u >> 24;
-    l0 = shfl_nib(lut, b0 & 0x0Fu) * d;
-    h0 = shfl_nib(lut, b0 >> 4) * d;
-    l1 = shfl_nib(lut, b1 & 0x0Fu) * d;
-    h1 = shfl_nib(lut, b1 >> 4) * d;
-    l2 = shfl_nib(lut, b2 & 0x0Fu) * d;
-    h2 = shfl_nib(lut, b2 >> 4) * d;
-    l3 = shfl_nib(lut, b3 & 0x0Fu) * d;
-    h3 = shfl_nib(lut, b3 >> 4) * d;
+    if (__builtin_expect(e <= 128u, 1)) {
+        const float d = __uint_as_float(((uint32_t) e + 126u) << 23);
+        l0 = mxfp4_nib_raw(b0 & 0x0Fu) * d; h0 = mxfp4_nib_raw(b0 >> 4) * d;
+        l1 = mxfp4_nib_raw(b1 & 0x0Fu) * d; h1 = mxfp4_nib_raw(b1 >> 4) * d;
+        l2 = mxfp4_nib_raw(b2 & 0x0Fu) * d; h2 = mxfp4_nib_raw(b2 >> 4) * d;
+        l3 = mxfp4_nib_raw(b3 & 0x0Fu) * d; h3 = mxfp4_nib_raw(b3 >> 4) * d;
+    } else {
+        const float d1 = __uint_as_float((128u + 126u) << 23);
+        const float d2 = __uint_as_float(((uint32_t) (e - 128u) + 127u) << 23);
+        l0 = mxfp4_nib_raw(b0 & 0x0Fu) * d1 * d2; h0 = mxfp4_nib_raw(b0 >> 4) * d1 * d2;
+        l1 = mxfp4_nib_raw(b1 & 0x0Fu) * d1 * d2; h1 = mxfp4_nib_raw(b1 >> 4) * d1 * d2;
+        l2 = mxfp4_nib_raw(b2 & 0x0Fu) * d1 * d2; h2 = mxfp4_nib_raw(b2 >> 4) * d1 * d2;
+        l3 = mxfp4_nib_raw(b3 & 0x0Fu) * d1 * d2; h3 = mxfp4_nib_raw(b3 >> 4) * d1 * d2;
+    }
+}
+
+// Fast 4-byte dot product of 8 MXFP4 nibbles against (xlo, xhi) with 0 ds_bpermute AND 0 v_cvt_f32!
+__device__ __forceinline__ float dot_mxfp4_u32_valu(uint32_t u, const float4 xlo, const float4 xhi) {
+    const uint32_t b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
+    return mxfp4_nib_raw(b0 & 0x0Fu) * xlo.x + mxfp4_nib_raw(b0 >> 4) * xhi.x +
+           mxfp4_nib_raw(b1 & 0x0Fu) * xlo.y + mxfp4_nib_raw(b1 >> 4) * xhi.y +
+           mxfp4_nib_raw(b2 & 0x0Fu) * xlo.z + mxfp4_nib_raw(b2 >> 4) * xhi.z +
+           mxfp4_nib_raw(b3 & 0x0Fu) * xlo.w + mxfp4_nib_raw(b3 >> 4) * xhi.w;
 }
 
 // Coalesced 4-lanes/block SoA MXFP4 up projection + clamped_relu2 (decode / small T)
-// Each warp holds x_latent[24 blocks] in 24 VGPRs ONCE and computes 4 consecutive output rows!
+// Each warp holds x_latent[24 blocks] in VGPRs ONCE and computes 4 consecutive output rows!
 // Grid: ((exp_ff + 15) / 16, T * top_k), Block: 128 (4 warps * 4 rows = 16 rows/block)
 __global__ void k_mxfp4_up_soa(const uint4* __restrict__ gpu_up_qs, const uint8_t* __restrict__ gpu_up_e,
                                const int32_t* __restrict__ exp_vram_idx, const float* __restrict__ x_latent,
@@ -979,7 +1003,6 @@ __global__ void k_mxfp4_up_soa(const uint4* __restrict__ gpu_up_qs, const uint8_
     const int row0 = (blockIdx.x * 4 + warp_id) * 4;
     if (row0 >= exp_ff) return;
 
-    const float lut = init_mxfp4_shfl_lut(lane);
     const int sub = lane & 3;
     const int blk0 = lane >> 2;
     const int nb = latent >> 5;  // 24 -> exactly 3 iterations of 8 blocks!
@@ -999,41 +1022,17 @@ __global__ void k_mxfp4_up_soa(const uint4* __restrict__ gpu_up_qs, const uint8_
         const uint8_t* we = gpu_up_e + row_off;
 
         float acc = 0.0f;
-        {
-            const uint32_t u = w32[(blk0 + 0) * 4 + sub];
-            const float d = e8m0_half_f32(we[blk0 + 0]);
-            const uint32_t b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
-            acc += (shfl_nib(lut, b0 & 0x0Fu) * xlo0.x + shfl_nib(lut, b0 >> 4) * xhi0.x +
-                    shfl_nib(lut, b1 & 0x0Fu) * xlo0.y + shfl_nib(lut, b1 >> 4) * xhi0.y +
-                    shfl_nib(lut, b2 & 0x0Fu) * xlo0.z + shfl_nib(lut, b2 >> 4) * xhi0.z +
-                    shfl_nib(lut, b3 & 0x0Fu) * xlo0.w + shfl_nib(lut, b3 >> 4) * xhi0.w) * d;
-        }
-        {
-            const uint32_t u = w32[(blk0 + 8) * 4 + sub];
-            const float d = e8m0_half_f32(we[blk0 + 8]);
-            const uint32_t b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
-            acc += (shfl_nib(lut, b0 & 0x0Fu) * xlo1.x + shfl_nib(lut, b0 >> 4) * xhi1.x +
-                    shfl_nib(lut, b1 & 0x0Fu) * xlo1.y + shfl_nib(lut, b1 >> 4) * xhi1.y +
-                    shfl_nib(lut, b2 & 0x0Fu) * xlo1.z + shfl_nib(lut, b2 >> 4) * xhi1.z +
-                    shfl_nib(lut, b3 & 0x0Fu) * xlo1.w + shfl_nib(lut, b3 >> 4) * xhi1.w) * d;
-        }
-        {
-            const uint32_t u = w32[(blk0 + 16) * 4 + sub];
-            const float d = e8m0_half_f32(we[blk0 + 16]);
-            const uint32_t b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
-            acc += (shfl_nib(lut, b0 & 0x0Fu) * xlo2.x + shfl_nib(lut, b0 >> 4) * xhi2.x +
-                    shfl_nib(lut, b1 & 0x0Fu) * xlo2.y + shfl_nib(lut, b1 >> 4) * xhi2.y +
-                    shfl_nib(lut, b2 & 0x0Fu) * xlo2.z + shfl_nib(lut, b2 >> 4) * xhi2.z +
-                    shfl_nib(lut, b3 & 0x0Fu) * xlo2.w + shfl_nib(lut, b3 >> 4) * xhi2.w) * d;
-        }
+        acc += scale_e8m0_x127(dot_mxfp4_u32_valu(w32[(blk0 + 0) * 4 + sub], xlo0, xhi0), we[blk0 + 0]);
+        acc += scale_e8m0_x127(dot_mxfp4_u32_valu(w32[(blk0 + 8) * 4 + sub], xlo1, xhi1), we[blk0 + 8]);
+        acc += scale_e8m0_x127(dot_mxfp4_u32_valu(w32[(blk0 + 16) * 4 + sub], xlo2, xhi2), we[blk0 + 16]);
         acc = warp_sum(acc);
         if (lane == 0) hid[(size_t) pair * exp_ff + row] = clamped_relu2_f(acc, clamp_scale);
     }
 }
 
 // Coalesced 4-lanes/block SoA MXFP4 down projection + weighted atomicAdd (decode / small T)
-// Each warp computes 2 consecutive output rows per pass, cutting hid L0 reads in half!
-// Grid: ((latent + 7) / 8, T * top_k), Block: 128 (4 warps * 2 rows = 8 rows/block)
+// Each warp computes 4 consecutive output rows per pass, cutting hid L0 reads by 4x!
+// Grid: ((latent + 15) / 16, T * top_k), Block: 128 (4 warps * 4 rows = 16 rows/block)
 __global__ void k_mxfp4_down_soa(const uint4* __restrict__ gpu_down_qs, const uint8_t* __restrict__ gpu_down_e,
                                  const int32_t* __restrict__ exp_vram_idx, const float* __restrict__ hid,
                                  const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_w,
@@ -1047,50 +1046,39 @@ __global__ void k_mxfp4_down_soa(const uint4* __restrict__ gpu_down_qs, const ui
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 4 + warp_id) * 2;
+    const int row0 = (blockIdx.x * 4 + warp_id) * 4;
     if (row0 >= latent) return;
 
-    const float lut = init_mxfp4_shfl_lut(lane);
     const int sub = lane & 3;
     const int blk0 = lane >> 2;
     const int nb = exp_ff >> 5;  // 128
-    const size_t off0 = ((size_t) slot * latent + row0) * nb;
-    const size_t off1 = off0 + nb;
-    const uint32_t* w0_32 = reinterpret_cast<const uint32_t*>(gpu_down_qs + off0);
-    const uint8_t* w0_e = gpu_down_e + off0;
-    const uint32_t* w1_32 = reinterpret_cast<const uint32_t*>(gpu_down_qs + off1);
-    const uint8_t* w1_e = gpu_down_e + off1;
+    const uint32_t* w32[4];
+    const uint8_t* we[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int rr = min(row0 + r, latent - 1);
+        const size_t off = ((size_t) slot * latent + rr) * nb;
+        w32[r] = reinterpret_cast<const uint32_t*>(gpu_down_qs + off);
+        we[r] = gpu_down_e + off;
+    }
     const float4* hf = reinterpret_cast<const float4*>(hid + (size_t) pair * exp_ff);
 
-    float acc0 = 0.0f, acc1 = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int b = blk0; b < nb; b += 8) {
         const float4 hlo = hf[b * 8 + sub];
         const float4 hhi = hf[b * 8 + 4 + sub];
-        {
-            const uint32_t u = w0_32[b * 4 + sub];
-            const float d = e8m0_half_f32(w0_e[b]);
-            const uint32_t b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
-            acc0 += (shfl_nib(lut, b0 & 0x0Fu) * hlo.x + shfl_nib(lut, b0 >> 4) * hhi.x +
-                     shfl_nib(lut, b1 & 0x0Fu) * hlo.y + shfl_nib(lut, b1 >> 4) * hhi.y +
-                     shfl_nib(lut, b2 & 0x0Fu) * hlo.z + shfl_nib(lut, b2 >> 4) * hhi.z +
-                     shfl_nib(lut, b3 & 0x0Fu) * hlo.w + shfl_nib(lut, b3 >> 4) * hhi.w) * d;
-        }
-        if (row0 + 1 < latent) {
-            const uint32_t u = w1_32[b * 4 + sub];
-            const float d = e8m0_half_f32(w1_e[b]);
-            const uint32_t b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
-            acc1 += (shfl_nib(lut, b0 & 0x0Fu) * hlo.x + shfl_nib(lut, b0 >> 4) * hhi.x +
-                     shfl_nib(lut, b1 & 0x0Fu) * hlo.y + shfl_nib(lut, b1 >> 4) * hhi.y +
-                     shfl_nib(lut, b2 & 0x0Fu) * hlo.z + shfl_nib(lut, b2 >> 4) * hhi.z +
-                     shfl_nib(lut, b3 & 0x0Fu) * hlo.w + shfl_nib(lut, b3 >> 4) * hhi.w) * d;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            acc[r] += scale_e8m0_x127(dot_mxfp4_u32_valu(w32[r][b * 4 + sub], hlo, hhi), we[r][b]);
         }
     }
     const float w_pair = topk_w[pair];
-    acc0 = warp_sum(acc0);
-    if (lane == 0) atomicAdd(&out_sum[(size_t) tok * latent + row0], w_pair * acc0);
-    if (row0 + 1 < latent) {
-        acc1 = warp_sum(acc1);
-        if (lane == 0) atomicAdd(&out_sum[(size_t) tok * latent + row0 + 1], w_pair * acc1);
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (row0 + r < latent) {
+            const float v = warp_sum(acc[r]);
+            if (lane == 0) atomicAdd(&out_sum[(size_t) tok * latent + row0 + r], w_pair * v);
+        }
     }
 }
 
@@ -1110,7 +1098,6 @@ __global__ void k_mxfp4_up_soa_grouped8(const uint4* __restrict__ gpu_up_qs, con
     const int row = blockIdx.x * 4 + warp_id;
     if (row >= exp_ff) return;
 
-    const float lut = init_mxfp4_shfl_lut(lane);
     const int sub = lane & 3;
     const int blk0 = lane >> 2;
     const int nb = latent >> 5;  // 24
@@ -1128,7 +1115,7 @@ __global__ void k_mxfp4_up_soa_grouped8(const uint4* __restrict__ gpu_up_qs, con
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int b = blk0; b < nb; b += 8) {
         float l0, l1, l2, l3, h0, h1, h2, h3;
-        decode_mxfp4_shfl(w32[b * 4 + sub], e8m0_half_f32(we[b]), lut, l0, l1, l2, l3, h0, h1, h2, h3);
+        decode_mxfp4_valu(w32[b * 4 + sub], we[b], l0, l1, l2, l3, h0, h1, h2, h3);
         const int idx_lo = b * 8 + sub;
         const int idx_hi = idx_lo + 4;
         #pragma unroll
@@ -1164,7 +1151,6 @@ __global__ void k_mxfp4_down_soa_grouped8(const uint4* __restrict__ gpu_down_qs,
     const int row = blockIdx.x * 4 + warp_id;
     if (row >= latent) return;
 
-    const float lut = init_mxfp4_shfl_lut(lane);
     const int sub = lane & 3;
     const int blk0 = lane >> 2;
     const int nb = exp_ff >> 5;  // 128
@@ -1182,7 +1168,7 @@ __global__ void k_mxfp4_down_soa_grouped8(const uint4* __restrict__ gpu_down_qs,
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int b = blk0; b < nb; b += 8) {
         float l0, l1, l2, l3, w0, w1, w2, w3;
-        decode_mxfp4_shfl(w32[b * 4 + sub], e8m0_half_f32(we[b]), lut, l0, l1, l2, l3, w0, w1, w2, w3);
+        decode_mxfp4_valu(w32[b * 4 + sub], we[b], l0, l1, l2, l3, w0, w1, w2, w3);
         const int idx_lo = b * 8 + sub;
         const int idx_hi = idx_lo + 4;
         #pragma unroll
@@ -1429,14 +1415,14 @@ void launch_indexer_topk(hipStream_t s, GpuScratch& sc, const float* q_idx, cons
     }
     hipLaunchKernelGGL(k_radix_collect_gt, dim3(nblk, T), dim3(256), 0, s,
                        sc.idx_scores, T, pos0, max_n, top_k, sc.idx_meta, sc.idx_topk);
-    hipLaunchKernelGGL(k_radix_collect_eq, dim3(T), dim3(1), 0, s,
+    hipLaunchKernelGGL(k_radix_collect_eq, dim3(T), dim3(256), 0, s,
                        sc.idx_scores, T, pos0, max_n, top_k, sc.idx_meta, sc.idx_topk);
 }
 
 void launch_sparse_mqa_attn(hipStream_t s, GpuScratch& sc, const float* q, const uint8_t* k_cache,
                             const uint8_t* v_cache, const int32_t* topk, int T, int64_t pos0, int n_head, int,
                             int top_k, float* out) {
-    const int n_splits = (T <= 4 && pos0 >= 256) ? 8 : (T <= 16 && pos0 >= 512 ? 4 : 1);
+    const int n_splits = (T <= 4 && pos0 >= 512) ? 32 : (T <= 8 && pos0 >= 256 ? 16 : (T <= 16 && pos0 >= 512 ? 4 : 1));
     hipLaunchKernelGGL(k_sparse_mqa_splitk, dim3(n_splits, n_head, T), dim3(32), 0, s,
                        q, k_cache, v_cache, topk, T, pos0, n_head, top_k, n_splits, sc.attn_partial);
     hipLaunchKernelGGL(k_sparse_mqa_reduce, dim3(n_head, T), dim3(32), 0, s,
@@ -1461,7 +1447,7 @@ void launch_mxfp4_moe_vram_soa(hipStream_t s, GpuScratch& sc,
     hipLaunchKernelGGL(k_mxfp4_up_soa, dim3((exp_ff + 15) / 16, n_pairs), dim3(128), 0, s,
                        gpu_up_qs, gpu_up_e, exp_vram_idx, x_latent, topk_ids, T, top_k, latent, exp_ff, clamp_scale,
                        sc.moe_hid);
-    hipLaunchKernelGGL(k_mxfp4_down_soa, dim3((latent + 7) / 8, n_pairs), dim3(128), 0, s,
+    hipLaunchKernelGGL(k_mxfp4_down_soa, dim3((latent + 15) / 16, n_pairs), dim3(128), 0, s,
                        gpu_down_qs, gpu_down_e, exp_vram_idx, sc.moe_hid, topk_ids, topk_w, T, top_k, latent, exp_ff,
                        out_sum);
 }
@@ -1488,8 +1474,93 @@ void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int 
     hipLaunchKernelGGL(k_concat_2e, dim3((n + 255) / 256), dim3(256), 0, s, a, b, T, E, out);
 }
 
+__global__ void k_topk_cand_rows(const float* __restrict__ logits, int T, int V, int want_k,
+                                 float* __restrict__ out_vals, int32_t* __restrict__ out_ids,
+                                 int32_t* __restrict__ out_cnt) {
+    constexpr int CAP = 256;
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float* row = logits + (size_t) t * V;
+    const int tid = threadIdx.x;
+
+    // Pass 1: find exact row maximum
+    float lmax = -INFINITY;
+    for (int i = tid; i < V; i += blockDim.x) {
+        const float v = row[i];
+        if (v > lmax) lmax = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+    __shared__ float smax[8];
+    __shared__ float s_thr;
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_cnt;
+    if ((tid & 31) == 0) smax[tid >> 5] = lmax;
+    s_hist[tid] = 0;
+    __syncthreads();
+    if (tid == 0) {
+        float m = smax[0];
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, smax[w]);
+        smax[0] = m;
+    }
+    __syncthreads();
+    const float gmax = smax[0];
+
+    // Pass 2: 256-bin histogram in [0, 31.875] below gmax (step 0.125)
+    for (int i = tid; i < V; i += blockDim.x) {
+        const float d = gmax - row[i];
+        if (d < 31.875f) {
+            const int bin = max(0, min(254, (int) (d * 8.0f)));
+            atomicAdd(&s_hist[bin], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0;
+        int bcut = 255;
+        for (int b = 0; b < 255; ++b) {
+            acc += s_hist[b];
+            if (acc >= (uint32_t) want_k) {
+                bcut = b;
+                break;
+            }
+        }
+        s_thr = (bcut < 255) ? (gmax - (float) (bcut + 1) * 0.125f - 1e-4f) : -INFINITY;
+        s_cnt = (acc > (uint32_t) CAP) ? (uint32_t) (CAP + 1) : 0u;
+    }
+    __syncthreads();
+    const float thr = s_thr;
+    if (s_cnt > (uint32_t) CAP) {
+        if (tid == 0) out_cnt[t] = -1;
+        return;
+    }
+
+    // Pass 3: collect all exact candidates >= thr
+    float* dv = out_vals + (size_t) t * CAP;
+    int32_t* di = out_ids + (size_t) t * CAP;
+    for (int i = tid; i < V; i += blockDim.x) {
+        const float v = row[i];
+        if (v >= thr) {
+            const uint32_t idx = atomicAdd(&s_cnt, 1u);
+            if (idx < (uint32_t) CAP) {
+                dv[idx] = v;
+                di[idx] = i;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        out_cnt[t] = (s_cnt <= (uint32_t) CAP) ? (int32_t) s_cnt : -1;
+    }
+}
+
 void launch_argmax_rows(hipStream_t s, const float* logits, int T, int V, int32_t* out) {
     hipLaunchKernelGGL(k_argmax_rows, dim3(T), dim3(256), 0, s, logits, T, V, out);
+}
+
+void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k,
+                           float* out_vals, int32_t* out_ids, int32_t* out_cnt) {
+    hipLaunchKernelGGL(k_topk_cand_rows, dim3(T), dim3(256), 0, s,
+                       logits, T, V, want_k, out_vals, out_ids, out_cnt);
 }
 
 }  // namespace almond::mistral

@@ -61,9 +61,11 @@ private:
     std::mutex mu_;
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
-    bool stop_ = false;
-    uint64_t gen_ = 0;
-    int pending_ = 0;
+    std::atomic<bool> stop_{false};
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<int> pending_{0};
+    std::atomic<int> sleepers_{0};
+    std::atomic<bool> done_waiting_{false};
 
     // Active job state
     Job* cur_job_ = nullptr;

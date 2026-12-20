@@ -55,10 +55,12 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `./almond serve --model mistral`): Unsloth's `UD-Q8_K_XL` (native MXFP4 routed experts + BF16 dense, 54.04 GiB) +
   `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native Pixtral ViT `MMI1` vision on CPU, zero
   VRAM cost) inside `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV fully resident in
-  VRAM (`1.49 GiB` total), asymmetric `--layer-split 25,15 --reserve-gb 0.5` (keeps card 1 behind PCIe x2 100% static
-  in VRAM, zero x2 expert traffic; 11,410 experts in VRAM in 16-byte aligned SoA `uint4` layout + 3,438 on 12-thread
-  AVX-512 VNNI CPU overlapped with GPU), MTP + n-gram lookup speculative decoding with lossless GDP state rollback.
-  PPL 9.6381 over 511 tokens. docs/mistral/NOTES.md.
+  VRAM (`1.49 GiB` total), balanced `--layer-split 21,19 --reserve-gb 0.25` (6,113 VRAM + 1,567 CPU experts on card 0,
+  5,646 VRAM + 1,522 CPU on card 1; 16-byte aligned SoA `uint4` MXFP4 with zero-`ds_bpermute`/zero-`v_cvt_f32`
+  IEEE-754 decode + 12-thread spin-wait AVX-512 VNNI `dot8` overlap on every layer), host-RAM GDP checkpoints (up to
+  32 snapshots for lossless agent-turn prefix reuse), fast exact GPU top-64 sampling, MTP + n-gram lookup speculative
+  decoding with lossless GDP state rollback. PPL 9.6042 over 511 tokens (7.0207 over 4,088 tokens); 544.5 pp / 43.91 tg
+  on 1K bench, 495.9 pp / 37.2-48.2 tg live at 9K. docs/mistral/NOTES.md.
 - Qwen4-35B-A3B: `local/qwen4-q8-local.json` (one card, 256K); `local/qwen4-q8-1m-local.json` (`./almond -m qwen4-1m`) two cards
   (card 1 as peer device), 1M, the GGUF's own context length (no YaRN), int8 KV with 32K resident, `--peer-prefill-rows 0` (the peer's
   prompt path made prefill 2.8x slower): 3,893 tok/s prefill at 17.6K, 3,154 at 211K (docs/MODELS.md).

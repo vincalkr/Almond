@@ -450,12 +450,12 @@ CATALOG: List[OptPack] = [
     ),
     # ---- Mistral 5 Nano (native --mistral) ----
     OptPack(
-        id="mistral-layer-split-25-15",
+        id="mistral-layer-split-21-19",
         engine="mistral",
-        title="Keep Card 1 100% static VRAM (--layer-split 25,15)",
-        arg_values={"--layer-split": "25,15"},
+        title="Balance CPU experts 50/50 across GPUs (--layer-split 21,19 --reserve-gb 0.25)",
+        arg_values={"--layer-split": "21,19", "--reserve-gb": "0.25"},
         when=_mistral_native,
-        zero_loss="same BF16 + MXFP4 weights and resident 256K q8_0 KV; avoids PCIe x2 spill on Card 1",
+        zero_loss="same BF16 + MXFP4 weights and resident 256K q8_0 KV; overlaps CPU/GPU experts on every layer",
     ),
     # ---- Qwen3.8-27B dense (qwen35) ----
     OptPack(

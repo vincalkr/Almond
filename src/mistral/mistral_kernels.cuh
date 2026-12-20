@@ -27,6 +27,9 @@ struct GpuScratch {
     float* moe_hid = nullptr;        // [max_pairs, 4096] f32
     int32_t* moe_pairs = nullptr;    // [max_pairs * 2] i32 (tok, exp)
     float* moe_pair_w = nullptr;     // [max_pairs] f32
+    float* topk_vals = nullptr;      // [max_spec, 256] f32 (fast exact top-k sampling)
+    int32_t* topk_ids_out = nullptr; // [max_spec, 256] i32
+    int32_t* topk_cnt = nullptr;     // [max_spec] i32 (<= 256, or -1 on overflow)
 };
 
 // Linear projection: Y [T, W.n_out] (f32) = X [T, W.n_in] (f32) @ W^T
@@ -116,5 +119,10 @@ void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int 
 
 // Argmax per row over [T, V] f32 logits -> [T] i32.
 void launch_argmax_rows(hipStream_t s, const float* logits, int T, int V, int32_t* out);
+
+// Fast exact top-K candidate collector per row (cap 256).
+// Guarantees all exact top-`want_k` logits are included; writes count in `out_cnt[t]` or -1 on overflow.
+void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k,
+                           float* out_vals, int32_t* out_ids, int32_t* out_cnt);
 
 }  // namespace almond::mistral

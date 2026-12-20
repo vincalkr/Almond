@@ -4,6 +4,11 @@
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#define ALMOND_CPU_PAUSE() _mm_pause()
+#else
+#define ALMOND_CPU_PAUSE() ((void)0)
+#endif
 
 namespace almond::mistral {
 
@@ -197,8 +202,8 @@ CpuMoePool::~CpuMoePool() {
     wait();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
-        ++gen_;
+        stop_.store(true, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_release);
     }
     cv_work_.notify_all();
     for (auto& w : workers_)
@@ -208,16 +213,26 @@ CpuMoePool::~CpuMoePool() {
 void CpuMoePool::worker_loop(int tid) {
     uint64_t seen = 0;
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_work_.wait(lk, [&] { return stop_ || gen_ != seen; });
-            if (stop_) return;
-            seen = gen_;
+        // Hybrid spin-wait (~250 us) to avoid OS futex wake latency between decode layers
+        for (int sp = 0; sp < 40000; ++sp) {
+            if (gen_.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_acquire)) break;
+            ALMOND_CPU_PAUSE();
         }
+        if (gen_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(mu_);
+            sleepers_.fetch_add(1, std::memory_order_relaxed);
+            cv_work_.wait(lk, [&] { return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != seen; });
+            sleepers_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (stop_.load(std::memory_order_acquire)) return;
+        seen = gen_.load(std::memory_order_acquire);
+
         run_range(tid);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (--pending_ == 0) cv_done_.notify_one();
+        if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (done_waiting_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_done_.notify_one();
+            }
         }
     }
 }
@@ -381,33 +396,39 @@ void CpuMoePool::launch(Job& job) {
     }
 
     partial_out_.resize((size_t) n_threads_ * T * L);
-    if ((int) tasks_.size() >= n_threads_ * 2) {
-        // Coarse task-parallel (prefill)
-        phase_ = 2;
+    auto dispatch_phase = [&](int ph) {
+        phase_ = ph;
         next_item_.store(0, std::memory_order_relaxed);
-        {
+        done_waiting_.store(false, std::memory_order_relaxed);
+        pending_.store(n_threads_, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_release);
+        if (sleepers_.load(std::memory_order_acquire) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            pending_ = n_threads_;
-            ++gen_;
+            cv_work_.notify_all();
         }
+    };
+    auto sync_phase = [&]() {
+        for (int sp = 0; sp < 80000; ++sp) {
+            if (pending_.load(std::memory_order_acquire) == 0) return;
+            ALMOND_CPU_PAUSE();
+        }
+        if (pending_.load(std::memory_order_acquire) == 0) return;
+        std::unique_lock<std::mutex> lk(mu_);
+        done_waiting_.store(true, std::memory_order_release);
+        cv_done_.wait(lk, [&] { return pending_.load(std::memory_order_acquire) == 0; });
+        done_waiting_.store(false, std::memory_order_relaxed);
+    };
+
+    // Single-phase expert-grouped (up+relu2+q8+down with dot8) whenever tasks >= 8:
+    // eliminates the inter-phase barrier and reuses expert weights across duplicate verify tokens!
+    if ((int) tasks_.size() >= 8) {
+        dispatch_phase(2);
         async_active_ = true;
-        cv_work_.notify_all();
     } else {
-        // Two-phase fine-grained row-parallel (decode: low latency across all 12 cores)
+        // Two-phase fine-grained row-parallel (very small T=1 decode: spread rows across all 12 cores)
         hidden_buf_.resize(tasks_.size() * F);
-        phase_ = 0;
-        next_item_.store(0, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            pending_ = n_threads_;
-            ++gen_;
-        }
-        cv_work_.notify_all();
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_done_.wait(lk, [&] { return pending_ == 0; });
-        }
-        // Quantize hidden_buf_ -> x_q8_/x_d_/x_sum_
+        dispatch_phase(0);
+        sync_phase();
         x_q8_.resize(tasks_.size() * F);
         x_d_.resize(tasks_.size() * nb_F);
         x_sum_.resize(tasks_.size() * nb_F);
@@ -415,23 +436,22 @@ void CpuMoePool::launch(Job& job) {
             quantize_f32_to_q8(hidden_buf_.data() + ti * F, F, x_q8_.data() + ti * F,
                                x_d_.data() + ti * nb_F, x_sum_.data() + ti * nb_F);
         }
-        phase_ = 1;
-        next_item_.store(0, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            pending_ = n_threads_;
-            ++gen_;
-        }
+        dispatch_phase(1);
         async_active_ = true;
-        cv_work_.notify_all();
     }
 }
 
 void CpuMoePool::wait() {
     if (!async_active_) return;
-    {
+    for (int sp = 0; sp < 80000; ++sp) {
+        if (pending_.load(std::memory_order_acquire) == 0) break;
+        ALMOND_CPU_PAUSE();
+    }
+    if (pending_.load(std::memory_order_acquire) != 0) {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [&] { return pending_ == 0; });
+        done_waiting_.store(true, std::memory_order_release);
+        cv_done_.wait(lk, [&] { return pending_.load(std::memory_order_acquire) == 0; });
+        done_waiting_.store(false, std::memory_order_relaxed);
     }
     async_active_ = false;
     const Job& J = *cur_job_;
@@ -446,60 +466,5 @@ void CpuMoePool::run(Job& job) {
     launch(job);
     wait();
 }
-
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
-                                 const int8_t* const xq[8], const float* const xd[8],
-                                 const int32_t* const xsum[8], int nb, float out[8]) {
-    const __m512i lut = _mm512_load_si512(kLutShift12);
-    const __m512i mask0f = _mm512_set1_epi8(0x0F);
-    for (int c = 0; c < cnt; ++c) out[c] = 0.0f;
-    int b = 0;
-    for (; b + 2 <= nb; b += 2) {
-        const uint8_t* b0 = row + (size_t) b * MXFP4_BLOCK_BYTES;
-        const uint8_t* b1 = b0 + MXFP4_BLOCK_BYTES;
-        const float e0 = e8m0_to_fp32_half(b0[0]);
-        const float e1 = e8m0_to_fp32_half(b1[0]);
-        const __m128i q0 = _mm_loadu_si128((const __m128i*) (b0 + 1));
-        const __m128i q1 = _mm_loadu_si128((const __m128i*) (b1 + 1));
-        const __m256i p0 = _mm256_inserti128_si256(_mm256_castsi128_si256(q0), _mm_srli_epi16(q0, 4), 1);
-        const __m256i p1 = _mm256_inserti128_si256(_mm256_castsi128_si256(q1), _mm_srli_epi16(q1, 4), 1);
-        const __m512i nibs = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(p0), p1, 1), mask0f);
-        const __m512i w_u8 = _mm512_shuffle_epi8(lut, nibs);
-        for (int c = 0; c < cnt; ++c) {
-            const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq[c] + b * QK));
-            const __m512i prod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
-            const __m256i lo256 = _mm512_castsi512_si256(prod);
-            const __m256i hi256 = _mm512_extracti64x4_epi64(prod, 1);
-            const __m128i lo128 = _mm_add_epi32(_mm256_castsi256_si128(lo256), _mm256_extracti128_si256(lo256, 1));
-            const __m128i hi128 = _mm_add_epi32(_mm256_castsi256_si128(hi256), _mm256_extracti128_si256(hi256, 1));
-            const __m128i hsum = _mm_hadd_epi32(lo128, hi128);
-            const __m128i hsum2 = _mm_hadd_epi32(hsum, hsum);
-            const int32_t d0 = _mm_cvtsi128_si32(hsum2) - 12 * xsum[c][b];
-            const int32_t d1 = _mm_extract_epi32(hsum2, 1) - 12 * xsum[c][b + 1];
-            out[c] += (e0 * xd[c][b]) * (float) d0 + (e1 * xd[c][b + 1]) * (float) d1;
-        }
-    }
-    for (; b < nb; ++b) {
-        const uint8_t* blk = row + (size_t) b * MXFP4_BLOCK_BYTES;
-        const float e = e8m0_to_fp32_half(blk[0]);
-        for (int c = 0; c < cnt; ++c) {
-            int32_t sum = 0;
-            const int8_t* xb = xq[c] + b * QK;
-            for (int j = 0; j < 16; ++j) {
-                sum += ((int) kLutShift12[blk[1 + j] & 0x0F] - 12) * xb[j] +
-                       ((int) kLutShift12[blk[1 + j] >> 4] - 12) * xb[j + 16];
-            }
-            out[c] += (e * xd[c][b]) * (float) sum;
-        }
-    }
-}
-#else
-inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
-                                 const int8_t* const xq[8], const float* const xd[8],
-                                 const int32_t* const xsum[8], int nb, float out[8]) {
-    for (int c = 0; c < cnt; ++c) out[c] = dot_mxfp4_q8_avx512(row, xq[c], xd[c], xsum[c], nb);
-}
-#endif
 
 }  // namespace almond::mistral
