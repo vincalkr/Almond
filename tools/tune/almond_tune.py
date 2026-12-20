@@ -450,12 +450,12 @@ CATALOG: List[OptPack] = [
     ),
     # ---- Mistral 5 Nano (native --mistral) ----
     OptPack(
-        id="mistral-layer-split-21-19",
+        id="mistral-layer-split-22-18",
         engine="mistral",
-        title="Balance CPU experts 50/50 across GPUs (--layer-split 21,19 --reserve-gb 0.25)",
-        arg_values={"--layer-split": "21,19", "--reserve-gb": "0.25"},
+        title="Balance CPU experts across GPUs (--layer-split 22,18 --reserve-gb 0.25)",
+        arg_values={"--layer-split": "22,18", "--reserve-gb": "0.25"},
         when=_mistral_native,
-        zero_loss="same BF16 + MXFP4 weights and resident 256K q8_0 KV; overlaps CPU/GPU experts on every layer",
+        zero_loss="same Q8_0/MXFP4 weights and resident 256K q8_0 KV; overlaps CPU/GPU experts on every layer",
     ),
     # ---- Qwen3.8-27B dense (qwen35) ----
     OptPack(

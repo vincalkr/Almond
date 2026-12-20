@@ -133,6 +133,9 @@ def _render_glimmer(self, messages, tools=None, add_generation_prompt=True, **kw
             level = "high"
     kwargs["reasoning_effort"] = level
     msgs = []
+    pending_calls = []  # queue of (call_id, fn_name) for tool messages missing name / tool_call_id
+    id_to_name = {}
+    call_seq = 0
     for m in messages:
         m = dict(m)
         c = m.get("content")
@@ -154,8 +157,31 @@ def _render_glimmer(self, messages, tools=None, add_generation_prompt=True, **kw
                         fn["arguments"] = {}
                 elif not isinstance(fn.get("arguments"), dict):
                     fn["arguments"] = {}
+                fn_name = str(fn.get("name") or "")
+                cid = tc.get("id")
+                if not cid:
+                    call_seq += 1
+                    cid = f"call_{call_seq}"
+                    tc["id"] = cid
+                if fn_name:
+                    id_to_name[cid] = fn_name
+                    pending_calls.append((cid, fn_name))
                 calls.append(tc)
             m["tool_calls"] = calls
+        elif m.get("role") == "tool":
+            tname = m.get("name")
+            tcid = m.get("tool_call_id")
+            if not tname:
+                if tcid and tcid in id_to_name:
+                    m["name"] = id_to_name[tcid]
+                    pending_calls = [p for p in pending_calls if p[0] != tcid]
+                elif pending_calls:
+                    pcid, pname = pending_calls.pop(0)
+                    m["name"] = pname
+                    if not tcid:
+                        m["tool_call_id"] = pcid
+                else:
+                    m["name"] = "tool"
         msgs.append(m)
     return _render(self, msgs, tools, add_generation_prompt, **kwargs)
 

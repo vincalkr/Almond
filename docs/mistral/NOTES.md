@@ -6,47 +6,45 @@ Measured on 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each, factory clocks/voltage; 
 
 ## Configuration (`local/mistral-nano-local.json`)
 
-- **Model**: Unsloth `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL` (2 shards, 54.04 GiB: native MXFP4 routed experts `44.62 GiB` + BF16 dense `9.22 GiB` + F32 norms `0.17 GiB`) in `models/mistral-5-nano/`.
-- **MTP drafter**: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.29 GiB), `--spec-steps 2` combined with fast n-gram lookup speculative decoding and lossless in-kernel GDP state rollback.
-- **Vision**: `mmproj-BF16.gguf` (3.14 GiB) run in-process on CPU (native Pixtral ViT on Almond's vendored `ggml-cpu`, 12 AVX-512 threads, zero VRAM cost) via `MMI1` protocol (`tools/mistral/serve/serve_mistral.py`).
+- **Model**: Unsloth `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL` (2 shards, `49.72 GiB`: native MXFP4 routed experts `44.62 GiB` + **Q8_0** dense linears, `output.weight` and `token_embd.weight` + F32 norms) in `models/mistral-5-nano-q4/UD-Q4_K_XL/`.
+  - All `Q8_0` matrices are repacked at load into 16-byte aligned SoA (`int8_t qs` + `__half d`, zero extra bytes) for coalesced 128-bit `int4` GEMV (`k_gemv_q8_0_soa_exact<1..4>`, `k_gemv_q8_0_soa_batched<8>`) and fast SoA-to-BF16 dequant for `hipblasGemmEx` WMMA prefill.
+- **MTP drafter**: `models/mistral-5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`3.29 GiB`), `--spec-steps 2` combined with fast n-gram lookup speculative decoding and lossless in-kernel GDP state rollback.
+- **Vision**: `models/mistral-5-nano/mmproj-BF16.gguf` (`3.14 GiB`) run in-process on CPU (native Pixtral ViT on Almond's vendored `ggml-cpu`, 12 AVX-512 threads, zero VRAM cost) via `MMI1` protocol (`tools/mistral/serve/serve_mistral.py`).
 - **Engine**: `build-hip-fused/almond-engine --mistral`.
 - **Context & KV**: `--ctx 262144` with full 256K `q8_0` KV cache resident in VRAM (`1.49 GiB` total across the 8 Sparse MQA + 1 MTP layers).
-- **Balanced GPU/CPU placement**: `--layer-split 21,19 --reserve-gb 0.25 --ubatch 256 --threads 12`
-  - Card 0 (PCIe 4.0 x16): 21 layers (15 MoE) -> **6,113 VRAM experts + 1,567 CPU experts** (`avail 19.03 GiB`).
-  - Card 1 (PCIe 4.0 x2): 19 layers + MTP (14 MoE) -> **5,646 VRAM experts + 1,522 CPU experts** (`avail 17.58 GiB`).
-  - Keeping CPU experts balanced ~50/50 across both cards lets 12-thread AVX-512 VNNI (`dot8`, hybrid spin-wait) overlap with GPU VRAM experts on every MoE layer (CPU experts reside in RAM, not behind PCIe x2).
-  - All VRAM experts are repacked at load into 16-byte aligned `uint4` SoA layout (`qs` + `e`) for coalesced 4-lanes-per-block wave32 kernels with zero-`ds_bpermute`, zero-`v_cvt_f32` IEEE-754 E2M1 decode (`864.7 GB/s`, 85.4% of the `1,012.1 GB/s` VRAM read roof in micro-benchmark) and 8-token expert-grouped prefill.
+- **Balanced GPU/CPU placement**: `--layer-split 22,18 --reserve-gb 0.25 --ubatch 256 --threads 12`
+  - Card 0 (PCIe 4.0 x16): 22 layers (15 MoE) -> **6,542 VRAM experts + 1,138 CPU experts** (`avail 20.37 GiB`).
+  - Card 1 (PCIe 4.0 x2): 18 layers + MTP (14 MoE) -> **6,314 VRAM experts + 854 CPU experts** (`avail 19.66 GiB`).
+  - Total: **12,856 VRAM experts (86.6%) + 1,992 CPU experts (13.4%)** — `+1,097` more VRAM experts and `-35.5%` CPU traffic vs `UD-Q8_K_XL`.
+  - All VRAM MXFP4 experts are repacked at load into 16-byte aligned `uint4` SoA layout (`qs` + `e`) for coalesced 4-lanes-per-block wave32 kernels with zero-`ds_bpermute`, zero-`v_cvt_f32` IEEE-754 E2M1 decode (`864.7 GB/s`, 85.4% of the `1,012.1 GB/s` VRAM read roof in micro-benchmark) and 8-token expert-grouped prefill.
   - Host-RAM GDP checkpoints (`32` snapshots, `~31.65 MB` each = `~1.0 GiB` RAM, saved every `2,048` tokens and at every `prompt_end`) give lossless prefix reuse even when an agent turn edits or strips assistant `<think>` / tool-call tokens.
   - Fast exact GPU top-64 candidate sampling (`k_topk_cand_rows`, `~2 KB` D2H instead of `3.15 MB` full logits) with automatic full-logits overflow fallback.
-  - Ready in `~10.5 s`.
+  - Ready in `~11.5 s`.
 
-## Zero-Loss Quality Verification
+## Quality Verification (`docs/OPTIMIZATION_PLAYBOOK.md`, `q8_0` KV)
 
-Evaluated on `docs/OPTIMIZATION_PLAYBOOK.md` (`q8_0` KV):
-
-| Engine | Tokens | PPL | Notes |
+| Pack | Tokens | PPL | Notes |
 |---|---|---:|---|
-| **`build-hip-fused/almond-engine --mistral`** | 511 (1x1024) | **9.6042** | Zero loss (reference F16 KV: 9.7202, Q8_0 KV: 9.7311); bit-exact greedy parity |
-| **`build-hip-fused/almond-engine --mistral`** | 4,088 (8x1024) | **7.0207** | Evaluated in 35.6 s |
+| `UD-Q8_K_XL` (BF16 dense, removed) | 511 (1x1024) / 4,088 (8x1024) | 9.6042 / 7.0207 | 35.6 s (8 chunks); reference F16 KV: 9.7202 |
+| **`UD-Q4_K_XL` (Q8_0 dense, active)** | 511 (1x1024) / 4,088 (8x1024) | **9.6294 / 7.0325** | 31.2 s (8 chunks); **+0.012 (+0.17%)** vs BF16 dense |
 
-## Measured Throughput (256K ctx, MTP + lookup + GDP checkpoints)
+## Measured Throughput Comparison (256K ctx, MTP + lookup + GDP checkpoints)
 
-- **Direct `--bench 128` (`1,024`-token prompt, `--layer-split 21,19 --reserve-gb 0.25 --spec-steps 2`)**: **`544.5 tok/s` prefill**, **`43.91 tok/s` decode** (`68/154` drafts accepted; up from `425.5 / 40.72` on `25,15 --reserve-gb 0.5`).
-- **Live HTTP server (`serve_mistral.py`, 256K ctx, agent tools active)**:
-  - **Turn 1 (`9,071` tok, `temp=1.0`, fresh)**: **`495.9 tok/s` pp / `37.2 tok/s` tg** (up from `381.7 / 33.1` on `25,15`).
-  - **Turn 2 (`9,097` tok, edited assistant tail -> GDP snapshot restore, `temp=1.0`)**: **`9,071` tokens reused (`0.17 s` for 26 new tok)**, **`48.2 tok/s` tg**.
-  - **Turn 3 (`9,121` tok, edited assistant tail -> GDP snapshot restore, `temp=0.0`)**: **`9,097` tokens reused (`0.16 s` for 24 new tok)**, **`45.7 tok/s` tg** (up from `37.4` on `25,15`).
+| Benchmark | `UD-Q8_K_XL` (`21,19`, `r0.25`) | **`UD-Q4_K_XL` (`22,18`, `r0.25`)** | Gain |
+|---|---:|---:|---:|
+| **`--bench 128` (`1,024`-tok prompt)** | `544.5 pp / 43.91 tg` | **`632.2 pp / 53.82 tg`** | **+16.1% pp, +22.6% tg** |
+| **Server Turn 1 (`9K`, `temp=1.0`, fresh)** | `495.9 pp / 37.2 tg` | **`568.4 pp / 46.5 tg`** | **+14.6% pp, +25.0% tg** |
+| **Server Turn 2 (`9K`, GDP reuse, `temp=1.0`)** | `9,071 cached / 48.2 tg` | **`9,069 cached / 56.5 tg`** | **+17.2% tg** |
+| **Server Turn 3 (`9K`, GDP reuse, `temp=0.0`)** | `9,097 cached / 45.7 tg` | **`9,095 cached / 57.2 tg`** | **+25.2% tg** |
 
-### Split & Reserve Sweep (`--bench 128`, `1,024`-token prompt, `--spec-steps 2`, balanced)
+### `UD-Q4_K_XL` Split & Spec Sweep (`--bench 128`, `1,024`-tok prompt, `--reserve-gb 0.25`)
 
-| Split / Reserve | Card 0 (VRAM / CPU) | Card 1 (VRAM / CPU) | `pp` (tok/s) | `tg` (tok/s) |
+| Split / Spec | Card 0 (VRAM / CPU) | Card 1 (VRAM / CPU) | `pp` (tok/s) | `tg` (tok/s) |
 |---|---|---|---:|---:|
-| `25,15` / `0.50` | 5,778 / 3,438 | 5,632 / 0 | 425.5 | 41.47 |
-| `24,16` / `0.25` | 5,920 / 2,784 | 5,839 / 305 | 478.4 | 42.22 |
-| `23,17` / `0.25` | 5,981 / 2,211 | 5,778 / 878 | 522.3 | 41.79 |
-| `22,18` / `0.25` | 6,073 / 1,607 | 5,687 / 1,481 | 538.6 | 42.58 |
-| **`21,19` / `0.25`** | **6,113 / 1,567** | **5,646 / 1,522** | **544.5** | **43.91** |
-| `20,20` / `0.25` | 6,174 / 994 | 5,585 / 2,095 | 522.7 | 43.04 |
+| `21,19` / `spec=2` | 6,565 / 1,115 | 6,290 / 878 | 629.8 | 53.49 |
+| `21,19` / `spec=3` | 6,565 / 1,115 | 6,290 / 878 | 624.3 | 50.30 |
+| `20,20` / `spec=2` | 6,602 / 566 | 6,255 / 1,425 | 586.1 | 52.75 |
+| **`22,18` / `spec=2`** | **6,542 / 1,138** | **6,314 / 854** | **632.2** | **53.82** |
 
 ## Architecture Notes
 

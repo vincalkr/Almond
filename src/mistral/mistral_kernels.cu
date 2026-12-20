@@ -209,7 +209,107 @@ __global__ void k_gemv_f32_batched(const float* __restrict__ W, const float* __r
     }
 }
 
-// Multi-token Q8_0 GEMV: reads each W row ONCE for all T tokens!
+// Multi-token exact-T 16B-aligned SoA Q8_0 GEMV: 1 lane = 16 int8 (int4 = 128-bit coalesced!) per iter!
+// 4 warps/block (4 output rows/block), reads each W row ONCE for all T tokens!
+template <int T_EXACT>
+__global__ void k_gemv_q8_0_soa_exact(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                      const float* __restrict__ X, float* __restrict__ Y, int K, int N) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    const int nb = K >> 5;          // K / 32
+    const int nh = K >> 4;          // K / 16 (2 lanes per 32-element Q8_0 block)
+    const int4* wrow = reinterpret_cast<const int4*>(qs + (size_t) row * K);
+    const __half* drow = d_arr + (size_t) row * nb;
+
+    float acc[T_EXACT];
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) acc[t] = 0.0f;
+
+    for (int h = lane; h < nh; h += WARP) {
+        const int4 wv = wrow[h];
+        const float d = __half2float(drow[h >> 1]);
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+        float wf[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) wf[j] = d * (float) wb[j];
+        const int col = h << 4;
+        #pragma unroll
+        for (int t = 0; t < T_EXACT; ++t) {
+            const float4* xf = reinterpret_cast<const float4*>(X + (size_t) t * K + col);
+            const float4 x0 = xf[0], x1 = xf[1], x2 = xf[2], x3 = xf[3];
+            acc[t] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w +
+                      wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w +
+                      wf[8] * x2.x + wf[9] * x2.y + wf[10] * x2.z + wf[11] * x2.w +
+                      wf[12] * x3.x + wf[13] * x3.y + wf[14] * x3.z + wf[15] * x3.w;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) Y[(size_t) t * N + row] = v;
+    }
+}
+
+template <int MAX_T>
+__global__ void k_gemv_q8_0_soa_batched(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                        const float* __restrict__ X, float* __restrict__ Y, int K, int N, int T) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    const int nb = K >> 5;
+    const int nh = K >> 4;
+    const int4* wrow = reinterpret_cast<const int4*>(qs + (size_t) row * K);
+    const __half* drow = d_arr + (size_t) row * nb;
+
+    float acc[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    for (int h = lane; h < nh; h += WARP) {
+        const int4 wv = wrow[h];
+        const float d = __half2float(drow[h >> 1]);
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+        float wf[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) wf[j] = d * (float) wb[j];
+        const int col = h << 4;
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < T) {
+                const float4* xf = reinterpret_cast<const float4*>(X + (size_t) t * K + col);
+                const float4 x0 = xf[0], x1 = xf[1], x2 = xf[2], x3 = xf[3];
+                acc[t] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w +
+                          wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w +
+                          wf[8] * x2.x + wf[9] * x2.y + wf[10] * x2.z + wf[11] * x2.w +
+                          wf[12] * x3.x + wf[13] * x3.y + wf[14] * x3.z + wf[15] * x3.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < T) {
+            float v = warp_sum(acc[t]);
+            if (lane == 0) Y[(size_t) t * N + row] = v;
+        }
+    }
+}
+
+__global__ void k_dequant_q8_0_soa_to_bf16(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                           uint16_t* __restrict__ dst, int n_blocks) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= n_blocks) return;
+    const float d = __half2float(d_arr[b]);
+    const int8_t q = qs[(size_t) b * 32 + lane];
+    dst[(size_t) b * 32 + lane] = f32_bf16(d * (float) q);
+}
+
+// Multi-token Q8_0 GEMV (AoS fallback): reads each W row ONCE for all T tokens!
 template <int MAX_T>
 __global__ void k_gemv_q8_0_batched(const uint8_t* __restrict__ W, const float* __restrict__ X,
                                     float* __restrict__ Y, int K, int N, int T) {
@@ -1290,7 +1390,26 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
     } else if (W.type == GGML_TYPE_Q8_0) {
         if (T <= 8 || (size_t) N * K * 2 > sc.q8_deq_bytes) {
             dim3 grid((N + 3) / 4);
-            if (T == 1) {
+            if (W.q8_d && (K & 31) == 0) {
+                const int8_t* qs = reinterpret_cast<const int8_t*>(W.ptr);
+                const __half* da = reinterpret_cast<const __half*>(W.q8_d);
+                if (T == 1) {
+                    hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<1>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                } else if (T == 2) {
+                    hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<2>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                } else if (T == 3) {
+                    hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<3>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                } else if (T == 4) {
+                    hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                } else {
+                    // Chunk any T > 8 (e.g. large lm_head) in steps of <= 8 rows cleanly
+                    for (int off = 0; off < T; off += 8) {
+                        const int ct = std::min(8, T - off);
+                        hipLaunchKernelGGL((k_gemv_q8_0_soa_batched<8>), grid, dim3(128), 0, s,
+                                           qs, da, X + (size_t) off * K, Y + (size_t) off * N, K, N, ct);
+                    }
+                }
+            } else if (T == 1) {
                 hipLaunchKernelGGL((k_gemv_q8_0_batched<1>), grid, dim3(128), 0, s,
                                    reinterpret_cast<const uint8_t*>(W.ptr), X, Y, K, N, 1);
             } else if (T <= 4) {
@@ -1303,10 +1422,17 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
         } else {
             const int n_blocks = (N * K) / 32;
             uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(sc.q8_deq);
-            hipLaunchKernelGGL(k_dequant_q8_0_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
-                               reinterpret_cast<const uint8_t*>(W.ptr), w_bf16, n_blocks);
+            if (W.q8_d) {
+                hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
+                                   reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
+                                   w_bf16, n_blocks);
+            } else {
+                hipLaunchKernelGGL(k_dequant_q8_0_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
+                                   reinterpret_cast<const uint8_t*>(W.ptr), w_bf16, n_blocks);
+            }
             DevMat tmp = W;
             tmp.ptr = w_bf16;
+            tmp.q8_d = nullptr;
             tmp.type = GGML_TYPE_BF16;
             launch_linear(s, blas, sc, tmp, X, T, Y);
         }

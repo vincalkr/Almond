@@ -3,7 +3,7 @@
   "args": [
     "--mistral",
     "-m",
-    "models/mistral-5-nano/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+    "models/mistral-5-nano-q4/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
     "--mtp",
     "models/mistral-5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
     "--mmproj",
@@ -11,7 +11,7 @@
     "--gpus",
     "0,1",
     "--layer-split",
-    "21,19",
+    "22,18",
     "--reserve-gb",
     "0.25",
     "--ctx",

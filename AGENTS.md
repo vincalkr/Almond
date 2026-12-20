@@ -52,15 +52,16 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   mtmd), its text side the tensor-less `models/hy4-exl3-3.0/hy4-vocab.gguf` (`tools/hy4/vocab_gguf.py`);
   docs/hy4/EXL3_NATIVE_PLAN.md, docs/hy4/GGUF_NOTES.md.
 - Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): `local/mistral-nano-local.json` (`./almond -m mistral`,
-  `./almond serve --model mistral`): Unsloth's `UD-Q8_K_XL` (native MXFP4 routed experts + BF16 dense, 54.04 GiB) +
-  `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native Pixtral ViT `MMI1` vision on CPU, zero
-  VRAM cost) inside `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV fully resident in
-  VRAM (`1.49 GiB` total), balanced `--layer-split 21,19 --reserve-gb 0.25` (6,113 VRAM + 1,567 CPU experts on card 0,
-  5,646 VRAM + 1,522 CPU on card 1; 16-byte aligned SoA `uint4` MXFP4 with zero-`ds_bpermute`/zero-`v_cvt_f32`
-  IEEE-754 decode + 12-thread spin-wait AVX-512 VNNI `dot8` overlap on every layer), host-RAM GDP checkpoints (up to
-  32 snapshots for lossless agent-turn prefix reuse), fast exact GPU top-64 sampling, MTP + n-gram lookup speculative
-  decoding with lossless GDP state rollback. PPL 9.6042 over 511 tokens (7.0207 over 4,088 tokens); 544.5 pp / 43.91 tg
-  on 1K bench, 495.9 pp / 37.2-48.2 tg live at 9K. docs/mistral/NOTES.md.
+  `./almond serve --model mistral`): Unsloth's `UD-Q4_K_XL` (native MXFP4 routed experts + 16-byte aligned SoA `Q8_0`
+  dense / `output.weight` / `token_embd.weight`, 49.72 GiB) in `models/mistral-5-nano-q4/UD-Q4_K_XL/` +
+  `models/mistral-5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native Pixtral ViT `MMI1`
+  vision on CPU, zero VRAM cost) inside `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV
+  fully resident in VRAM (`1.49 GiB` total), balanced `--layer-split 22,18 --reserve-gb 0.25` (6,542 VRAM + 1,138 CPU
+  experts on card 0, 6,314 VRAM + 854 CPU on card 1; 86.6% VRAM), zero-`ds_bpermute`/zero-`v_cvt_f32` IEEE-754 MXFP4
+  decode + 12-thread spin-wait AVX-512 VNNI `dot8` overlap on every layer, host-RAM GDP checkpoints (up to 32 snapshots
+  for lossless agent-turn prefix reuse), fast exact GPU top-64 sampling, MTP + n-gram lookup speculative decoding with
+  lossless GDP state rollback. PPL 9.6294 over 511 tokens (7.0325 over 4,088 tokens, +0.17% vs BF16 dense); 632.2 pp /
+  53.82 tg on 1K bench, 568.4 pp / 46.5-57.2 tg live at 9K. docs/mistral/NOTES.md.
 - Qwen4-35B-A3B: `local/qwen4-q8-local.json` (one card, 256K); `local/qwen4-q8-1m-local.json` (`./almond -m qwen4-1m`) two cards
   (card 1 as peer device), 1M, the GGUF's own context length (no YaRN), int8 KV with 32K resident, `--peer-prefill-rows 0` (the peer's
   prompt path made prefill 2.8x slower): 3,893 tok/s prefill at 17.6K, 3,154 at 211K (docs/MODELS.md).

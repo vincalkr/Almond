@@ -416,16 +416,44 @@ public:
     void embed_tokens_host(const int32_t* tok, int T, const int32_t* img_rows, std::vector<float>& out) const {
         const int E = host.hp.n_embd;
         out.resize((size_t) T * E);
-        const uint16_t* emb_bf16 = reinterpret_cast<const uint16_t*>(host.tok_embd.data);
         for (int t = 0; t < T; ++t) {
             float* dst = out.data() + (size_t) t * E;
             if (img_rows && img_rows[t] >= 0) {
                 std::memcpy(dst, img_buf.data() + (size_t) img_rows[t] * E, (size_t) E * sizeof(float));
             } else {
                 const int32_t id = std::clamp(tok[t], 0, host.hp.n_vocab - 1);
-                const uint16_t* src = emb_bf16 + (size_t) id * E;
-                for (int i = 0; i < E; ++i) dst[i] = host_bf16_to_f32(src[i]);
+                if (host.tok_embd.type == GGML_TYPE_BF16) {
+                    const uint16_t* src = reinterpret_cast<const uint16_t*>(host.tok_embd.data) + (size_t) id * E;
+                    for (int i = 0; i < E; ++i) dst[i] = host_bf16_to_f32(src[i]);
+                } else if (host.tok_embd.type == GGML_TYPE_Q8_0) {
+                    const int nb = E / 32;
+                    const uint8_t* row = host.tok_embd.data + (size_t) id * nb * 34;
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t* blk = row + b * 34;
+                        uint16_t dh;
+                        std::memcpy(&dh, blk, 2);
+                        const float d = ggml_fp16_to_fp32(dh);
+                        const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
+                        for (int j = 0; j < 32; ++j) dst[b * 32 + j] = d * (float) q[j];
+                    }
+                } else if (host.tok_embd.type == GGML_TYPE_F16) {
+                    const uint16_t* src = reinterpret_cast<const uint16_t*>(host.tok_embd.data) + (size_t) id * E;
+                    for (int i = 0; i < E; ++i) dst[i] = ggml_fp16_to_fp32(src[i]);
+                } else {
+                    const float* src = reinterpret_cast<const float*>(host.tok_embd.data) + (size_t) id * E;
+                    std::memcpy(dst, src, (size_t) E * sizeof(float));
+                }
             }
+        }
+    }
+
+    static void repack_q8_0_soa(const uint8_t* src, size_t n_blocks, std::vector<int8_t>& qs, std::vector<uint16_t>& d) {
+        qs.resize(n_blocks * 32);
+        d.resize(n_blocks);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            const uint8_t* blk = src + b * 34;
+            std::memcpy(&d[b], blk, 2);
+            std::memcpy(qs.data() + b * 32, blk + 2, 32);
         }
     }
 
@@ -436,6 +464,17 @@ public:
         m.n_out = (int) ht.ne[1];
         m.nbytes = ht.nbytes;
         m.row_bytes = m.n_out > 0 ? m.nbytes / m.n_out : 0;
+        if (ht.type == GGML_TYPE_Q8_0 && (m.n_in & 31) == 0) {
+            const size_t n_blocks = (size_t) m.n_out * (size_t) (m.n_in / 32);
+            std::vector<int8_t> hqs;
+            std::vector<uint16_t> hd;
+            repack_q8_0_soa(ht.data, n_blocks, hqs, hd);
+            m.ptr = dc.dalloc(hqs.size());
+            m.q8_d = dc.dalloc(hd.size() * sizeof(uint16_t));
+            HIP_CHECK(hipMemcpy(m.ptr, hqs.data(), hqs.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(m.q8_d, hd.data(), hd.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+            return m;
+        }
         m.ptr = dc.dalloc(m.nbytes);
         HIP_CHECK(hipMemcpy(m.ptr, ht.data, m.nbytes, hipMemcpyHostToDevice));
         return m;
@@ -461,13 +500,16 @@ public:
         const HParams& hp = host.hp;
         const int E = hp.n_embd;
 
-        // Scratch for hipblas BF16 prefill & Q8 dequant
+        // Scratch for hipblas BF16 prefill & Q8_0 dequant (size to largest Q8_0 layer when trunk uses Q8_0)
+        bool has_q8_trunk = false;
+        for (int il = 0; il < hp.n_layer; ++il)
+            if (host.layers[il].wo.type == GGML_TYPE_Q8_0) { has_q8_trunk = true; break; }
         dc.sc.bf16_a_bytes = (size_t) MAX_UBATCH * 16896 * 2;
         dc.sc.bf16_b_bytes = (size_t) MAX_UBATCH * 16896 * 2;
-        dc.sc.q8_deq_bytes = (size_t) 6144 * 4096 * 2;
+        dc.sc.q8_deq_bytes = has_q8_trunk ? ((size_t) 16896 * 3072 * 2) : ((size_t) 6144 * 4096 * 2);
         dc.sc.bf16_a = dc.dalloc(dc.sc.bf16_a_bytes);
         dc.sc.bf16_b = dc.dalloc(dc.sc.bf16_b_bytes);
-        if (is_last && host.has_mtp) dc.sc.q8_deq = dc.dalloc(dc.sc.q8_deq_bytes);
+        if (has_q8_trunk || (is_last && host.has_mtp)) dc.sc.q8_deq = dc.dalloc(dc.sc.q8_deq_bytes);
 
         dc.sc.idx_scores = (float*) dc.dalloc((size_t) IDX_CHUNK * o.max_ctx * sizeof(float));
         dc.sc.idx_topk = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_topk * sizeof(int32_t));
@@ -602,17 +644,38 @@ public:
 
             lg.wo = upload_mat(dc, lh.wo);
             if (lh.mixer == MixerKind::GDP) {
-                // Fuse wq [3072, E] + wk [9216, E] + wv [4608, E] -> wqkv [16896, E] BF16
+                // Fuse wq [3072, E] + wk [9216, E] + wv [4608, E] -> wqkv [16896, E] (BF16 or 16B-aligned Q8_0 SoA)
                 lg.wqkv.type = lh.wq.type;
                 lg.wqkv.n_in = hp.n_embd;
                 lg.wqkv.n_out = hp.gdp_channels();
                 lg.wqkv.nbytes = lh.wq.nbytes + lh.wk.nbytes + lh.wv.nbytes;
                 lg.wqkv.row_bytes = lg.wqkv.nbytes / lg.wqkv.n_out;
-                lg.wqkv.ptr = dc.dalloc(lg.wqkv.nbytes);
-                uint8_t* dst = (uint8_t*) lg.wqkv.ptr;
-                HIP_CHECK(hipMemcpy(dst, lh.wq.data, lh.wq.nbytes, hipMemcpyHostToDevice));
-                HIP_CHECK(hipMemcpy(dst + lh.wq.nbytes, lh.wk.data, lh.wk.nbytes, hipMemcpyHostToDevice));
-                HIP_CHECK(hipMemcpy(dst + lh.wq.nbytes + lh.wk.nbytes, lh.wv.data, lh.wv.nbytes, hipMemcpyHostToDevice));
+                if (lh.wq.type == GGML_TYPE_Q8_0 && lh.wk.type == GGML_TYPE_Q8_0 && lh.wv.type == GGML_TYPE_Q8_0) {
+                    const size_t n_q = (size_t) lh.wq.ne[1] * (size_t) (hp.n_embd / 32);
+                    const size_t n_k = (size_t) lh.wk.ne[1] * (size_t) (hp.n_embd / 32);
+                    const size_t n_v = (size_t) lh.wv.ne[1] * (size_t) (hp.n_embd / 32);
+                    std::vector<int8_t> hq, hk, hv;
+                    std::vector<uint16_t> dq, dk, dv;
+                    repack_q8_0_soa(lh.wq.data, n_q, hq, dq);
+                    repack_q8_0_soa(lh.wk.data, n_k, hk, dk);
+                    repack_q8_0_soa(lh.wv.data, n_v, hv, dv);
+                    lg.wqkv.ptr = dc.dalloc(hq.size() + hk.size() + hv.size());
+                    lg.wqkv.q8_d = dc.dalloc((dq.size() + dk.size() + dv.size()) * sizeof(uint16_t));
+                    uint8_t* qp = (uint8_t*) lg.wqkv.ptr;
+                    uint16_t* dp = (uint16_t*) lg.wqkv.q8_d;
+                    HIP_CHECK(hipMemcpy(qp, hq.data(), hq.size(), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(qp + hq.size(), hk.data(), hk.size(), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(qp + hq.size() + hk.size(), hv.data(), hv.size(), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dp, dq.data(), dq.size() * 2, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dp + dq.size(), dk.data(), dk.size() * 2, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dp + dq.size() + dk.size(), dv.data(), dv.size() * 2, hipMemcpyHostToDevice));
+                } else {
+                    lg.wqkv.ptr = dc.dalloc(lg.wqkv.nbytes);
+                    uint8_t* dst = (uint8_t*) lg.wqkv.ptr;
+                    HIP_CHECK(hipMemcpy(dst, lh.wq.data, lh.wq.nbytes, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dst + lh.wq.nbytes, lh.wk.data, lh.wk.nbytes, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dst + lh.wq.nbytes + lh.wk.nbytes, lh.wv.data, lh.wv.nbytes, hipMemcpyHostToDevice));
+                }
 
                 lg.wgate = upload_mat(dc, lh.wgate);
                 lg.ssm_alpha = upload_mat(dc, lh.ssm_alpha);
