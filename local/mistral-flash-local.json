@@ -19,7 +19,7 @@
     "--threads",
     "12",
     "--spec-steps",
-    "3",
+    "2",
     "--expert-profile",
     "local/mistral-flash-profile.bin"
   ],

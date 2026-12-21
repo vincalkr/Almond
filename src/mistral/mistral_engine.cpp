@@ -1315,11 +1315,10 @@ public:
         }
         const auto tp4 = Clock::now();
 
-        // 4. Latent norm + up projection + shared expert sum
+        // 4. Latent norm + up projection + shared expert sum (directly into out_ffn, zero D2D copy)
         launch_rms_norm(s, dc.latent_sum, lg.ffn_routed_norm, T, L, hp.rms_eps, dc.latent_norm);
-        launch_linear(s, dc.blas, dc.sc, lg.ffn_latent_up, dc.latent_norm, T, dc.routed_out);
-        launch_add_inplace(s, dc.routed_out, dc.shared_out, T * E);
-        HIP_CHECK(hipMemcpyAsync(out_ffn, dc.routed_out, (size_t) T * E * sizeof(float), hipMemcpyDeviceToDevice, s));
+        launch_linear(s, dc.blas, dc.sc, lg.ffn_latent_up, dc.latent_norm, T, out_ffn);
+        launch_add_inplace(s, out_ffn, dc.shared_out, T * E);
         psync();
         if (prof) {
             t_moe_post += ms_since(tp4);

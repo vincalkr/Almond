@@ -462,60 +462,57 @@ __global__ void k_dequant_iq4_nl_to_bf16(const uint8_t* __restrict__ src, uint16
     dst[(size_t) b * 32 + lane] = f32_bf16(d * (float) v);
 }
 
+__device__ __forceinline__ uint32_t ld_u32_a2(const uint8_t* p) {
+    const uint16_t* u = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) u[0] | ((uint32_t) u[1] << 16);
+}
+
 // Fast Q6_K GEMV using hardware v_dot4_i32_iu8 (sudot4) against quantized q8 activations!
-// Each warp (32 lanes) processes 1 output row; 32 lanes cover 128 values (4x int8 packed into int32 per half = 8 values/lane).
-// Zero v_cvt_f32 in inner loop, reads each Q6_K row ONCE for up to T_MAX tokens!
+// 32 lanes per row processing 2 blocks in parallel (16 lanes/block, 8 warps/block);
+// each lane uses 2-byte-aligned u16 loads (block_q6_K is 210 B) and reuses ql & qh across
+// low nibble (q_half = hs) and high nibble (q_half = hs + 2).
+// Cold-VRAM RX 7900 XTX (20x 33.1 MB, K=5632, N=7168, T=4): 0.131 -> 0.079 ms/mat (252.6 -> 419.5 GB/s, 1.66x).
 template <int T_MAX>
 __global__ void k_gemv_q6_K_sudot4(const uint8_t* __restrict__ W, const int* __restrict__ Xq,
                                    const float* __restrict__ Xd, float* __restrict__ Y, int K, int N, int T) {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp_id;
+    const int row = blockIdx.x * 8 + warp_id;
     if (row >= N) return;
 
-    const int nb = K >> 8;     // K / 256
-    const int nb32 = K >> 5;   // K / 32
+    const int l = lane & 15;
+    const int j = l & 7;      // 0..7 -> byte offset j*4 within 32-byte chunk
+    const int hs = l >> 3;    // 0..1 -> q_half = hs (low nibble) and hs + 2 (high nibble)
+    const int b0 = lane >> 4; // 0..1 -> 2 blocks in parallel per warp
+    const int nb = K >> 8;    // K / 256
+    const int nb32 = K >> 5;  // K / 32
     const block_q6_K* wr = reinterpret_cast<const block_q6_K*>(W) + (size_t) row * nb;
     float acc[T_MAX];
     #pragma unroll
     for (int t = 0; t < T_MAX; ++t) acc[t] = 0.0f;
 
-    // 32 lanes -> lane in [0..31], group 4 contiguous bytes (4-byte aligned int32) per lane:
-    // Each 128-value half has 32 uint32_t words of 4 values (8 words/32-val q8 block).
-    // Map lane l -> l8 = (l & 7) (4-byte word within ql[0..31]), hsub = (l >> 3) (0..3 -> 4 q8_0 blocks of 32)!
-    const int j = lane & 7;         // 0..7 -> byte offset j*4 within 32-byte chunk
-    const int q_half = (lane >> 3); // 0..3 -> which 32-val chunk inside 128-val half
-    const int sc_off = q_half * 2 + (j >> 2);  // 16-val scale index (0..7)
-    const int vh_shift = q_half * 2;
-    const int ql_off = (q_half & 1) * 32 + j * 4;
-    const int hi_nibble = (q_half >= 2);
-    const int x_q_base_in_half = q_half * 8 + j;  // int32 offset within 128-val half
-    const int x_d_base_in_half = q_half;          // q8 block index within 128-val half
-
-    for (int b = 0; b < nb; ++b) {
+    for (int b = b0; b < nb; b += 2) {
         const block_q6_K& blk = wr[b];
         const float d = __half2float(*reinterpret_cast<const __half*>(&blk.d));
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const uint8_t* ql = blk.ql + h * 64 + ql_off;
-            const uint8_t* qh = blk.qh + h * 32 + (q_half & 1 ? 0 : 0) + j * 4;
-            // Read 4 bytes of ql & 4 bytes of qh (exact aligned 32-bit loads!)
-            uint32_t vl, vh;
-            memcpy(&vl, ql, 4);
-            memcpy(&vh, qh, 4);
-            const uint32_t vil = (hi_nibble ? (vl >> 4) : vl) & 0x0F0F0F0Fu;
-            const uint32_t vih = ((vh >> vh_shift) << 4) & 0x30303030u;
-            const int vi = (int) ((((vil | vih) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);  // exact bytewise q6 - 32
-            const float dsc = d * (float) blk.scales[h * 8 + sc_off];
-
-            const int xi = b * 64 + h * 32 + x_q_base_in_half;
-            const int di = b * 8 + h * 4 + x_d_base_in_half;
+            const uint32_t vl = ld_u32_a2(blk.ql + h * 64 + hs * 32 + j * 4);
+            const uint32_t vh = ld_u32_a2(blk.qh + h * 32 + j * 4);
             #pragma unroll
-            for (int t = 0; t < T_MAX; ++t) {
-                if (t < T) {
-                    const int xw = Xq[(size_t) t * (nb32 * 8) + xi];
-                    const int sumi = fast_sdot4(vi, xw, 0);
-                    acc[t] += (dsc * Xd[(size_t) t * nb32 + di]) * (float) sumi;
+            for (int hi = 0; hi < 2; ++hi) {
+                const int q_half = hs + hi * 2;
+                const uint32_t vil = (hi ? (vl >> 4) : vl) & 0x0F0F0F0Fu;
+                const uint32_t vih = ((vh >> (q_half * 2)) << 4) & 0x30303030u;
+                const int vi = (int) ((((vil | vih) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);  // exact q6 - 32
+                const float dsc = d * (float) blk.scales[h * 8 + q_half * 2 + (j >> 2)];
+                const int xi = b * 64 + h * 32 + q_half * 8 + j;
+                const int di = b * 8 + h * 4 + q_half;
+                #pragma unroll
+                for (int t = 0; t < T_MAX; ++t) {
+                    if (t < T) {
+                        const int xw = Xq[(size_t) t * (nb32 * 8) + xi];
+                        acc[t] += (dsc * Xd[(size_t) t * nb32 + di]) * (float) fast_sdot4(vi, xw, 0);
+                    }
                 }
             }
         }
@@ -1997,7 +1994,7 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
         }
     } else if (W.type == GGML_TYPE_Q6_K) {
         if (T <= 8 || (size_t) N * K * 2 > sc.q8_deq_bytes) {
-            dim3 grid((N + 3) / 4);
+            dim3 grid((N + 7) / 8);
             int8_t* x_q = reinterpret_cast<int8_t*>(sc.bf16_a);
             float* x_d = reinterpret_cast<float*>(sc.bf16_b);
             for (int off = 0; off < T; off += 8) {
@@ -2006,15 +2003,15 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
                 hipLaunchKernelGGL(k_quant_f32_to_q8_soa, dim3((n_xblk + 7) / 8), dim3(256), 0, s,
                                    X + (size_t) off * K, x_q, x_d, n_xblk);
                 if (ct == 1) {
-                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<1>), grid, dim3(128), 0, s,
+                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<1>), grid, dim3(256), 0, s,
                                        reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
                                        x_d, Y + (size_t) off * N, K, N, 1);
                 } else if (ct <= 4) {
-                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<4>), grid, dim3(128), 0, s,
+                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<4>), grid, dim3(256), 0, s,
                                        reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
                                        x_d, Y + (size_t) off * N, K, N, ct);
                 } else {
-                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<8>), grid, dim3(128), 0, s,
+                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<8>), grid, dim3(256), 0, s,
                                        reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
                                        x_d, Y + (size_t) off * N, K, N, ct);
                 }
