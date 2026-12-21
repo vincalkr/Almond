@@ -164,10 +164,14 @@ std::string VisionEncoder::load(const std::string& path, int n_threads) {
     n_embd_ = (int) g_u32(gguf_, "clip.vision.embedding_length", "nemochonk.vision_encoder.hidden_size", 1024);
     n_ff_ = (int) g_u32(gguf_, "clip.vision.feed_forward_length", "nemochonk.vision_encoder.intermediate_size", 4096);
     n_head_ = (int) g_u32(gguf_, "clip.vision.attention.head_count", "nemochonk.vision_encoder.num_attention_heads", 16);
+    if (n_layer_ <= 0 || n_embd_ <= 0 || n_head_ <= 0 || (n_embd_ % n_head_) != 0)
+        return "invalid mmproj layer/embedding/head metadata";
     head_dim_ = n_embd_ / n_head_;
     patch_size_ = (int) g_u32(gguf_, "clip.vision.patch_size", "nemochonk.vision_encoder.patch_size", 14);
     merge_size_ = (int) g_u32(gguf_, "clip.vision.spatial_merge_size", "nemochonk.vision_encoder.spatial_merge_size", 2);
     max_image_size_ = (int) g_u32(gguf_, "nemochonk.vision_encoder.max_image_size", "clip.vision.image_size", 1540);
+    if (patch_size_ <= 0 || merge_size_ <= 0 || max_image_size_ <= 0)
+        return "invalid mmproj patch/merge/image_size metadata";
     n_out_ = (int) g_u32(gguf_, "clip.vision.projection_dim", nullptr, 3072);
     eps_ = g_f32(gguf_, "clip.vision.attention.layer_norm_epsilon", nullptr, 1e-5f);
     rope_theta_ = g_f32(gguf_, "clip.vision.rope.freq_base", "nemochonk.vision_encoder.rope_theta", 10000.0f);
@@ -189,9 +193,10 @@ std::string VisionEncoder::load(const std::string& path, int n_threads) {
     ggml_init_params ip = {ggml_tensor_overhead() * (size_t) (n_layer_ * 12 + 32), nullptr, true};
     wctx_ = ggml_init(ip);
     auto P2 = [&](const std::string& a, const std::string& b, bool req = true) -> ggml_tensor* {
+        (void) req;
         ggml_tensor* t = ggml_get_tensor(meta_, a.c_str());
         if (!t && !b.empty()) t = ggml_get_tensor(meta_, b.c_str());
-        if (!t) return req ? nullptr : nullptr;
+        if (!t) return nullptr;
         ggml_tensor* d = (ggml_n_dims(t) == 1 && (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16))
                              ? ggml_new_tensor_1d(wctx_, GGML_TYPE_F32, t->ne[0])
                              : ggml_dup_tensor(wctx_, t);
@@ -298,8 +303,8 @@ bool VisionEncoder::parse_mmi1(const std::string& path, std::vector<Mmi1Picture>
         pic.width = read_le<int32_t>(buf.data() + off + 8);
         pic.height = read_le<int32_t>(buf.data() + off + 12);
         off += 16;
-        if (pic.width <= 0 || pic.height <= 0 || pic.width > 16384 || pic.height > 16384) {
-            err = "invalid MMI1 dimensions";
+        if (pic.start < 0 || pic.width <= 0 || pic.height <= 0 || pic.width > 16384 || pic.height > 16384) {
+            err = "invalid MMI1 start/dimensions";
             return false;
         }
         const size_t px = (size_t) pic.width * pic.height * 3u;

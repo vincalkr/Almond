@@ -40,7 +40,7 @@ public:
     bool loaded() const { return loaded_; }
     int proj_dim() const { return n_out_; }
 
-    // Parse MMI1 file (supports both "MMI1" + count + [start,w,h,rgb]... AND single-record "MMI1"+w+h+rgb).
+    // Parse MMI1 file ("MMI1" + int32 count + [int64 start, int32 w, int32 h, rgb]...).
     static bool parse_mmi1(const std::string& path, std::vector<Mmi1Picture>& out, std::string& err);
 
     // Resize (INTER_AREA float32) and encode RGB image -> [ny * nx, n_out_] float embeddings.

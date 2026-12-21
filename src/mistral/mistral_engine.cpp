@@ -228,6 +228,7 @@ struct DevCtx {
 
     ~DevCtx() {
         (void) hipSetDevice(hip_id);
+        if (stream) (void) hipStreamSynchronize(stream);
         for (void* p : allocs) (void) hipFree(p);
         if (h_pin_latent) (void) hipHostFree(h_pin_latent);
         if (h_pin_ids) (void) hipHostFree(h_pin_ids);
@@ -665,10 +666,13 @@ public:
             track_deq(lh.ffn_latent_down); track_deq(lh.ffn_latent_up);
             track_deq(lh.ffn_up_shexp); track_deq(lh.ffn_down_shexp);
         }
-        // For fused wqkv on GDP layers, account for full [C, E] when quantized
-        if (host.layers[0].wq.type == GGML_TYPE_Q8_0 || host.layers[0].wq.type == GGML_TYPE_IQ4_NL) {
-            const size_t el = (size_t) C * (size_t) E;
-            if (el > max_deq_elems) max_deq_elems = el;
+        // For fused wqkv on GDP layers, account for full [C, E] when any layer is quantized
+        for (const LayerHost& lh : host.layers) {
+            if (lh.wq.valid() && (lh.wq.type == GGML_TYPE_Q8_0 || lh.wq.type == GGML_TYPE_IQ4_NL)) {
+                const size_t el = (size_t) C * (size_t) E;
+                if (el > max_deq_elems) max_deq_elems = el;
+                break;
+            }
         }
         // Note: output.weight [V, E] is NOT dequanted into bf16 (only called for <= MAX_SPEC rows via GEMV)
         dc.sc.bf16_a_bytes = (size_t) MAX_UBATCH * max_proj * 2;
@@ -1515,12 +1519,14 @@ public:
             if (lg.dev_idx != cur_dev) {
                 // Transfer streams [T, 3, E] across GPUs via pinned host staging (tiny: 36 KB/tok)
                 const size_t sb = (size_t) T * 3 * E * sizeof(float);
-                HIP_CHECK(hipMemcpyAsync(dc->h_pin_streams, dc->streams, sb, hipMemcpyDeviceToHost, dc->stream));
-                HIP_CHECK(hipStreamSynchronize(dc->stream));
+                DevCtx* prev_dc = dc;
+                HIP_CHECK(hipMemcpyAsync(prev_dc->h_pin_streams, prev_dc->streams, sb, hipMemcpyDeviceToHost,
+                                         prev_dc->stream));
+                HIP_CHECK(hipStreamSynchronize(prev_dc->stream));
                 cur_dev = lg.dev_idx;
                 dc = devs[cur_dev].get();
                 HIP_CHECK(hipSetDevice(dc->hip_id));
-                HIP_CHECK(hipMemcpyAsync(dc->streams, devs[0]->h_pin_streams, sb, hipMemcpyHostToDevice, dc->stream));
+                HIP_CHECK(hipMemcpyAsync(dc->streams, prev_dc->h_pin_streams, sb, hipMemcpyHostToDevice, dc->stream));
             }
             hipStream_t s = dc->stream;
 
@@ -2206,8 +2212,17 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
     if (!VisionEncoder::parse_mmi1(file, pics, why)) return false;
 
     const int E_ = E.host.hp.n_embd;
+    if (E.vision.proj_dim() != E_) {
+        why = "mmproj projection dim mismatch (" + std::to_string(E.vision.proj_dim()) + " vs " +
+              std::to_string(E_) + ")";
+        return false;
+    }
     E.img_buf.clear();
     for (size_t pi = 0; pi < pics.size(); ++pi) {
+        if (pics[pi].start < 0 || (size_t) pics[pi].start >= rq.ids.size()) {
+            why = "image " + std::to_string(pi) + " start offset out of bounds";
+            return false;
+        }
         VisionEncoded enc;
         if (!E.vision.encode(pics[pi], enc, why)) return false;
         const size_t row0 = E.img_buf.size() / E_;
