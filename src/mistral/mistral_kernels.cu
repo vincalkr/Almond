@@ -1541,11 +1541,11 @@ __global__ void k_quant_f32_to_q8_soa(const float* __restrict__ src, int8_t* __r
     if (lane == 0) dst_d[b] = d;
 }
 
-__device__ __forceinline__ float dot_iq2xxs_sub32_sdot4(uint2 aux, float d, const int* __restrict__ xq_i32,
-                                                        const float* __restrict__ xd, int xblk32) {
+__device__ __forceinline__ float dot_iq2xxs_sub32_sdot4_tab(uint2 aux, float d, const int* __restrict__ xq_i32,
+                                                            const float* __restrict__ xd, int xblk32,
+                                                            const uint2* __restrict__ gtab) {
     const uint32_t a0 = aux.x;
     const uint32_t a1 = aux.y;
-    const uint2* gtab = reinterpret_cast<const uint2*>(iq2xxs_grid);
     const int* xb = xq_i32 + xblk32 * 8;
     int sumi = 0;
     #pragma unroll
@@ -1559,7 +1559,8 @@ __device__ __forceinline__ float dot_iq2xxs_sub32_sdot4(uint2 aux, float d, cons
     return (d * 0.125f * xd[xblk32]) * (float) (sumi * ls);
 }
 
-// Grid: ((exp_ff + 15) / 16, T * top_k), Block: 128 (4 warps * 4 rows/warp = 16 rows/block)
+// Grid: ((exp_ff + 7) / 8, T * top_k), Block: 128 (4 warps * 2 rows/warp = 8 rows/block)
+// 16 lanes per row (sub = lane & 7, half = (lane >> 3) & 1): 100% lane utilization for nb=6 (latent=1536)!
 __global__ void k_iq2xxs_up_soa(const uint2* __restrict__ gpu_up_qs, const uint16_t* __restrict__ gpu_up_d,
                                 const int32_t* __restrict__ exp_vram_idx, const int* __restrict__ xq_i32,
                                 const float* __restrict__ xd, const int32_t* __restrict__ topk_ids,
@@ -1574,50 +1575,46 @@ __global__ void k_iq2xxs_up_soa(const uint2* __restrict__ gpu_up_qs, const uint1
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 4 + warp_id) * 4;
-    if (row0 >= exp_ff) return;
+    const int r_in_w = lane >> 4;
+    const int row = (blockIdx.x * 4 + warp_id) * 2 + r_in_w;
+    if (row >= exp_ff) return;
 
-    const int sub = lane & 7;      // ib32 in 0..7
-    const int blk0 = lane >> 3;    // 0..3
-    const int nb = latent >> 8;    // 6 for Flash
+    const int sub = lane & 7;            // ib32 in 0..7
+    const int half = (lane >> 3) & 1;    // 0..1
+    const int nb = latent >> 8;          // 6 for Flash
     const int nb32 = latent >> 5;
     const int* xqt = xq_i32 + (size_t) tok * (nb32 * 8);
     const float* xdt = xd + (size_t) tok * nb32;
+    const uint2* gtab = reinterpret_cast<const uint2*>(iq2xxs_grid);
 
-    const uint2* wq[4];
-    const uint16_t* wd[4];
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int rr = min(row0 + r, exp_ff - 1);
-        const size_t off = ((size_t) slot * exp_ff + rr) * nb;
-        wq[r] = gpu_up_qs + off * 8;
-        wd[r] = gpu_up_d + off;
-    }
+    const size_t off = ((size_t) slot * exp_ff + row) * nb;
+    const uint2* wq = gpu_up_qs + off * 8;
+    const uint16_t* wd = gpu_up_d + off;
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int b = blk0; b < nb; b += 4) {
-        const int xblk32 = b * 8 + sub;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const float d = __half2float(*reinterpret_cast<const __half*>(&wd[r][b]));
-            acc[r] += dot_iq2xxs_sub32_sdot4(wq[r][b * 8 + sub], d, xqt, xdt, xblk32);
-        }
+    float acc = 0.0f;
+    for (int b = half; b < nb; b += 2) {
+        const float d = __half2float(*reinterpret_cast<const __half*>(&wd[b]));
+        acc += dot_iq2xxs_sub32_sdot4_tab(wq[b * 8 + sub], d, xqt, xdt, b * 8 + sub, gtab);
     }
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        if (row0 + r < exp_ff) {
-            const float v = warp_sum(acc[r]);
-            if (lane == 0) hid[(size_t) pair * exp_ff + row0 + r] = clamped_relu2_f(v, clamp_scale);
-        }
-    }
+    acc += __shfl_xor(acc, 8);
+    acc += __shfl_xor(acc, 4);
+    acc += __shfl_xor(acc, 2);
+    acc += __shfl_xor(acc, 1);
+    if ((lane & 15) == 0) hid[(size_t) pair * exp_ff + row] = clamped_relu2_f(acc, clamp_scale);
 }
 
 // Grid: ((latent + 15) / 16, T * top_k), Block: 128 (4 warps * 4 rows/warp = 16 rows/block)
+// Uses 2 KB __shared__ s_grid[256] for 32-bank parallel lookups on nb=28 (exp_ff=7168).
 __global__ void k_iq2xxs_down_soa(const uint2* __restrict__ gpu_down_qs, const uint16_t* __restrict__ gpu_down_d,
                                   const int32_t* __restrict__ exp_vram_idx, const int* __restrict__ hq_i32,
                                   const float* __restrict__ hd, const int32_t* __restrict__ topk_ids,
                                   const float* __restrict__ topk_w, int T, int top_k, int latent, int exp_ff,
                                   float* __restrict__ out_sum) {
+    __shared__ uint2 s_grid[256];
+    const uint2* g_src = reinterpret_cast<const uint2*>(iq2xxs_grid);
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_grid[i] = g_src[i];
+    __syncthreads();
+
     const int pair = blockIdx.y;
     const int tok = pair / top_k;
     if (tok >= T) return;
@@ -1653,7 +1650,7 @@ __global__ void k_iq2xxs_down_soa(const uint2* __restrict__ gpu_down_qs, const u
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const float d = __half2float(*reinterpret_cast<const __half*>(&wd[r][b]));
-            acc[r] += dot_iq2xxs_sub32_sdot4(wq[r][b * 8 + sub], d, hqp, hdp, xblk32);
+            acc[r] += dot_iq2xxs_sub32_sdot4_tab(wq[r][b * 8 + sub], d, hqp, hdp, xblk32, s_grid);
         }
     }
     const float w_pair = topk_w[pair];
@@ -1666,7 +1663,8 @@ __global__ void k_iq2xxs_down_soa(const uint2* __restrict__ gpu_down_qs, const u
     }
 }
 
-// Grouped 8-token sdot4 IQ2_XXS up projection: decodes each IQ2_XXS sub-block ONCE across up to 8 tokens!
+// Grouped 8-token sdot4 IQ2_XXS up projection:
+// 16 lanes per row (2 rows/warp, 8 rows/block) -> 100% lane utilization for nb=6 (latent=1536)!
 __global__ void k_iq2xxs_up_soa_grouped8(const uint2* __restrict__ gpu_up_qs, const uint16_t* __restrict__ gpu_up_d,
                                          const int32_t* __restrict__ grp_slot, const int32_t* __restrict__ grp_toks,
                                          const int32_t* __restrict__ grp_pairs, const int32_t* __restrict__ grp_cnt,
@@ -1680,11 +1678,12 @@ __global__ void k_iq2xxs_up_soa_grouped8(const uint2* __restrict__ gpu_up_qs, co
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp_id;
+    const int r_in_w = lane >> 4;
+    const int row = (blockIdx.x * 4 + warp_id) * 2 + r_in_w;
     if (row >= exp_ff) return;
 
     const int sub = lane & 7;
-    const int blk0 = lane >> 3;
+    const int half = (lane >> 3) & 1;
     const int nb = latent >> 8;
     const int nb32 = latent >> 5;
     const size_t off = ((size_t) slot * exp_ff + row) * nb;
@@ -1702,7 +1701,7 @@ __global__ void k_iq2xxs_up_soa_grouped8(const uint2* __restrict__ gpu_up_qs, co
     }
 
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int b = blk0; b < nb; b += 4) {
+    for (int b = half; b < nb; b += 2) {
         const uint2 aux = wq[b * 8 + sub];
         const uint32_t a0 = aux.x, a1 = aux.y;
         const float dls = __half2float(*reinterpret_cast<const __half*>(&wd[b])) * 0.125f * (float) ((a1 >> 27) | 1u);
@@ -1729,13 +1728,17 @@ __global__ void k_iq2xxs_up_soa_grouped8(const uint2* __restrict__ gpu_up_qs, co
     #pragma unroll
     for (int c = 0; c < 8; ++c) {
         if (c < cnt) {
-            const float v = warp_sum(acc[c]);
-            if (lane == 0) hid[(size_t) grp_pairs[g * 8 + c] * exp_ff + row] = clamped_relu2_f(v, clamp_scale);
+            float v = acc[c];
+            v += __shfl_xor(v, 8);
+            v += __shfl_xor(v, 4);
+            v += __shfl_xor(v, 2);
+            v += __shfl_xor(v, 1);
+            if ((lane & 15) == 0) hid[(size_t) grp_pairs[g * 8 + c] * exp_ff + row] = clamped_relu2_f(v, clamp_scale);
         }
     }
 }
 
-// Grouped 8-token sdot4 IQ2_XXS down projection
+// Grouped 8-token sdot4 IQ2_XXS down projection (8 warps/block + 2 KB __shared__ s_grid[256])
 __global__ void k_iq2xxs_down_soa_grouped8(const uint2* __restrict__ gpu_down_qs,
                                            const uint16_t* __restrict__ gpu_down_d,
                                            const int32_t* __restrict__ grp_slot, const int32_t* __restrict__ grp_toks,
@@ -1743,6 +1746,11 @@ __global__ void k_iq2xxs_down_soa_grouped8(const uint2* __restrict__ gpu_down_qs
                                            const int32_t* __restrict__ grp_cnt, const int* __restrict__ hq_i32,
                                            const float* __restrict__ hd, int n_groups, int latent, int exp_ff,
                                            float* __restrict__ out_sum) {
+    __shared__ uint2 s_grid[256];
+    const uint2* g_src = reinterpret_cast<const uint2*>(iq2xxs_grid);
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_grid[i] = g_src[i];
+    __syncthreads();
+
     const int g = blockIdx.y;
     if (g >= n_groups) return;
     const int slot = grp_slot[g];
@@ -1750,7 +1758,7 @@ __global__ void k_iq2xxs_down_soa_grouped8(const uint2* __restrict__ gpu_down_qs
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 4 + warp_id;
+    const int row = blockIdx.x * 8 + warp_id;
     if (row >= latent) return;
 
     const int sub = lane & 7;
@@ -1760,7 +1768,6 @@ __global__ void k_iq2xxs_down_soa_grouped8(const uint2* __restrict__ gpu_down_qs
     const size_t off = ((size_t) slot * latent + row) * nb;
     const uint2* wq = gpu_down_qs + off * 8;
     const uint16_t* wd = gpu_down_d + off;
-    const uint2* gtab = reinterpret_cast<const uint2*>(iq2xxs_grid);
 
     const int* hqp[8];
     const float* hdp[8];
@@ -1779,7 +1786,7 @@ __global__ void k_iq2xxs_down_soa_grouped8(const uint2* __restrict__ gpu_down_qs
         int gvec[8];
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint2 gp = gtab[(a0 >> (8 * l)) & 0xFFu];
+            const uint2 gp = s_grid[(a0 >> (8 * l)) & 0xFFu];
             const uint2 sg = iq2xxs_signed_pair(gp.x, gp.y, a1 >> (7 * l));
             gvec[l * 2 + 0] = (int) sg.x;
             gvec[l * 2 + 1] = (int) sg.y;
@@ -2207,7 +2214,7 @@ void launch_iq2xxs_moe_vram_soa(hipStream_t s, GpuScratch& sc,
     float* x_d = reinterpret_cast<float*>(sc.bf16_b);
     hipLaunchKernelGGL(k_quant_f32_to_q8_soa, dim3((n_xblk + 7) / 8), dim3(256), 0, s,
                        x_latent, x_q, x_d, n_xblk);
-    hipLaunchKernelGGL(k_iq2xxs_up_soa, dim3((exp_ff + 15) / 16, n_pairs), dim3(128), 0, s,
+    hipLaunchKernelGGL(k_iq2xxs_up_soa, dim3((exp_ff + 7) / 8, n_pairs), dim3(128), 0, s,
                        gpu_up_qs, gpu_up_d, exp_vram_idx, reinterpret_cast<const int*>(x_q), x_d,
                        topk_ids, T, top_k, latent, exp_ff, clamp_scale, sc.moe_hid);
     const int n_hblk = (n_pairs * exp_ff) >> 5;
@@ -2232,13 +2239,13 @@ void launch_iq2xxs_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
     float* x_d = reinterpret_cast<float*>(sc.bf16_b);
     hipLaunchKernelGGL(k_quant_f32_to_q8_soa, dim3((n_xblk + 7) / 8), dim3(256), 0, s,
                        x_latent, x_q, x_d, n_xblk);
-    hipLaunchKernelGGL(k_iq2xxs_up_soa_grouped8, dim3((exp_ff + 3) / 4, n_groups), dim3(128), 0, s,
+    hipLaunchKernelGGL(k_iq2xxs_up_soa_grouped8, dim3((exp_ff + 7) / 8, n_groups), dim3(128), 0, s,
                        gpu_up_qs, gpu_up_d, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_cnt,
                        reinterpret_cast<const int*>(x_q), x_d, n_groups, latent, exp_ff, clamp_scale, sc.moe_hid);
     const int n_hblk = (T * 10 * exp_ff) >> 5;
     hipLaunchKernelGGL(k_quant_f32_to_q8_soa, dim3((n_hblk + 7) / 8), dim3(256), 0, s,
                        sc.moe_hid, sc.moe_q8, sc.moe_d8, n_hblk);
-    hipLaunchKernelGGL(k_iq2xxs_down_soa_grouped8, dim3((latent + 3) / 4, n_groups), dim3(128), 0, s,
+    hipLaunchKernelGGL(k_iq2xxs_down_soa_grouped8, dim3((latent + 7) / 8, n_groups), dim3(256), 0, s,
                        gpu_down_qs, gpu_down_d, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_w, d_grp_cnt,
                        reinterpret_cast<const int*>(sc.moe_q8), sc.moe_d8, n_groups, latent, exp_ff, out_sum);
 }

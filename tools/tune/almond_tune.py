@@ -309,6 +309,23 @@ def _mistral_native(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
     return ok, "" if ok else "applies to native --mistral configs"
 
 
+def _mistral_flash(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
+    args = [str(a) for a in cfg.get("args", [])]
+    if "--mistral" not in args:
+        return False, "applies to native --mistral configs"
+    blob = " ".join(args).lower() + " " + str(cfg.get("model_name", "")).lower()
+    ok = "flash" in blob or "422b" in blob
+    return ok, "" if ok else "applies to 52-layer Mistral 5 Flash"
+
+
+def _mistral_nano(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
+    args = [str(a) for a in cfg.get("args", [])]
+    if "--mistral" not in args:
+        return False, "applies to native --mistral configs"
+    is_flash = _mistral_flash(cfg, _hw)[0]
+    return (not is_flash), "" if not is_flash else "tuned for 40-layer Mistral 5 Nano (Flash uses 27,25)"
+
+
 def _not_mtp_verify(cfg: Dict[str, Any], _hw: HostHardware) -> Tuple[bool, str]:
     if has_flag(cfg.get("args", []), "--mtp"):
         return False, "4-token MTP verify batch is slower with ALMOND_MMVQ_ROWS=1"
@@ -448,14 +465,22 @@ CATALOG: List[OptPack] = [
         ),
         zero_loss="bitwise exact packed Q8_0 decode layout from arch_defaults.cpp",
     ),
-    # ---- Mistral 5 Nano (native --mistral) ----
+    # ---- Mistral 5 Nano / Flash (native --mistral) ----
     OptPack(
         id="mistral-layer-split-22-18",
         engine="mistral",
         title="Balance CPU experts across GPUs (--layer-split 22,18 --reserve-gb 0.25)",
         arg_values={"--layer-split": "22,18", "--reserve-gb": "0.25"},
-        when=_mistral_native,
+        when=_mistral_nano,
         zero_loss="same Q8_0/MXFP4 weights and resident 256K q8_0 KV; overlaps CPU/GPU experts on every layer",
+    ),
+    OptPack(
+        id="mistral-flash-layer-split-27-25",
+        engine="mistral",
+        title="Balance 52-layer Flash experts across GPUs (--layer-split 27,25 --reserve-gb 0.25)",
+        arg_values={"--layer-split": "27,25", "--reserve-gb": "0.25"},
+        when=_mistral_flash,
+        zero_loss="same IQ2_XXS weights and resident 256K q8_0 KV; won Flash layer-split sweep",
     ),
     # ---- Qwen3.8-27B dense (qwen35) ----
     OptPack(

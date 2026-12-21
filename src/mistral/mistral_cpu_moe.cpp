@@ -7,8 +7,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <immintrin.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #define ALMOND_CPU_PAUSE() _mm_pause()
 #else
@@ -210,17 +215,45 @@ inline uint32_t load_u32_le(const uint8_t* p) {
     return v;
 }
 
-inline float dot_iq2xxs_q8_avx512(const uint8_t* row, const int8_t* xq, const float* xd, int nb_k) {
+inline uint64_t iq2xxs_sign_mask_u64(uint32_t a1, uint32_t b1) {
+    // Exact packed 7-bit -> 8-bit sign bytes with even parity (zero table loads, bitwise identical to ksigns_iq2xs).
+    uint64_t sb =
+        (uint64_t) (a1 & 127u) | ((uint64_t) ((a1 >> 7) & 127u) << 8) |
+        ((uint64_t) ((a1 >> 14) & 127u) << 16) | ((uint64_t) ((a1 >> 21) & 127u) << 24) |
+        ((uint64_t) (b1 & 127u) << 32) | ((uint64_t) ((b1 >> 7) & 127u) << 40) |
+        ((uint64_t) ((b1 >> 14) & 127u) << 48) | ((uint64_t) ((b1 >> 21) & 127u) << 56);
+    uint64_t p = sb ^ (sb >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    return sb | ((p & 0x0101010101010101ull) << 7);
+}
+
+inline void prefetch_row(const uint8_t* ptr, size_t bytes) {
+    // One prefetch per 256 B (4 cache lines) avoids saturating Zen 5 fill buffers on 1,848 B down rows
+    // while still covering 396 B up rows with 2 lines.
+    for (size_t off = 0; off < bytes; off += 256) {
+        _mm_prefetch((const char*) (ptr + off), _MM_HINT_T0);
+    }
+}
+
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+template <int CNT>
+inline void dot_iq2xxs_q8_avx512_c(const uint8_t* row,
+                                   const int8_t* const xq[8], const float* const xd[8],
+                                   int nb_k, float out[8]) {
     const __m512i zero = _mm512_setzero_si512();
-    __m512 facc = _mm512_setzero_ps();
+    __m512 facc[CNT];
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) facc[c] = _mm512_setzero_ps();
     for (int ib = 0; ib < nb_k; ++ib) {
         const uint8_t* b = row + (size_t) ib * IQ2XXS_BLOCK_BYTES;
         uint16_t dh;
         std::memcpy(&dh, b, 2);
         const float d = fp16_to_f32_cpu(dh) * 0.125f;
         const int xbase = ib * 256;
-        const float* xdb = xd + ib * 8;
+        const int dbase = ib * 8;
+        // Keep identical FP accumulation order across all CNT so greedy outputs stay bitwise stable.
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint8_t* q = b + 2 + 16 * j;
             const uint32_t a0 = load_u32_le(q + 0), a1 = load_u32_le(q + 4);
@@ -230,22 +263,35 @@ inline float dot_iq2xxs_q8_avx512(const uint8_t* row, const int8_t* xq, const fl
                 (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
                 (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
                 (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
-            const uint64_t s =
-                (uint64_t) ksigns_iq2xs[a1 & 127] | ((uint64_t) ksigns_iq2xs[(a1 >> 7) & 127] << 8) |
-                ((uint64_t) ksigns_iq2xs[(a1 >> 14) & 127] << 16) | ((uint64_t) ksigns_iq2xs[(a1 >> 21) & 127] << 24) |
-                ((uint64_t) ksigns_iq2xs[b1 & 127] << 32) | ((uint64_t) ksigns_iq2xs[(b1 >> 7) & 127] << 40) |
-                ((uint64_t) ksigns_iq2xs[(b1 >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(b1 >> 21) & 127] << 56);
-            const __mmask64 m = _cvtu64_mask64(s);
-            const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq + xbase + j * 64));
-            const __m512i x_s = _mm512_mask_sub_epi8(x_i8, m, zero, x_i8);
-            const __m512i prod = _mm512_dpbusd_epi32(zero, g, x_s);
-            const float s0 = d * (float) (2 * (int) (a1 >> 28) + 1) * xdb[2 * j];
-            const float s1 = d * (float) (2 * (int) (b1 >> 28) + 1) * xdb[2 * j + 1];
-            const __m512 sv = _mm512_mask_mov_ps(_mm512_set1_ps(s0), 0xFF00u, _mm512_set1_ps(s1));
-            facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), sv, facc);
+            const __mmask64 m = _cvtu64_mask64(iq2xxs_sign_mask_u64(a1, b1));
+            const int xoff = xbase + j * 64;
+            const int d0 = dbase + 2 * j;
+            const int d1 = d0 + 1;
+            const float sa = d * (float) (2 * (int) (a1 >> 28) + 1);
+            const float sb = d * (float) (2 * (int) (b1 >> 28) + 1);
+            #pragma unroll
+            for (int c = 0; c < CNT; ++c) {
+                const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq[c] + xoff));
+                const __m512i x_s = _mm512_mask_sub_epi8(x_i8, m, zero, x_i8);
+                const __m512i prod = _mm512_dpbusd_epi32(zero, g, x_s);
+                const __m512 sv = _mm512_mask_mov_ps(_mm512_set1_ps(sa * xd[c][d0]), 0xFF00u,
+                                                     _mm512_set1_ps(sb * xd[c][d1]));
+                facc[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), sv, facc[c]);
+            }
         }
     }
-    return _mm512_reduce_add_ps(facc);
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) out[c] = _mm512_reduce_add_ps(facc[c]);
+}
+#endif
+
+inline float dot_iq2xxs_q8_avx512(const uint8_t* row, const int8_t* xq, const float* xd, int nb_k) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    const int8_t* xqp[8] = {xq};
+    const float* xdp[8] = {xd};
+    float out[8] = {};
+    dot_iq2xxs_q8_avx512_c<1>(row, xqp, xdp, nb_k, out);
+    return out[0];
 #else
     float acc = 0.0f;
     for (int ib = 0; ib < nb_k; ++ib) {
@@ -278,49 +324,53 @@ inline void dot8_iq2xxs_q8_avx512(const uint8_t* row, int cnt,
                                   const int8_t* const xq[8], const float* const xd[8],
                                   int nb_k, float out[8]) {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-    const __m512i zero = _mm512_setzero_si512();
-    __m512 facc[8];
-    for (int c = 0; c < cnt; ++c) facc[c] = _mm512_setzero_ps();
-    for (int ib = 0; ib < nb_k; ++ib) {
-        const uint8_t* b = row + (size_t) ib * IQ2XXS_BLOCK_BYTES;
-        uint16_t dh;
-        std::memcpy(&dh, b, 2);
-        const float d = fp16_to_f32_cpu(dh) * 0.125f;
-        const int xbase = ib * 256;
-        const int dbase = ib * 8;
-        for (int j = 0; j < 4; ++j) {
-            const uint8_t* q = b + 2 + 16 * j;
-            const uint32_t a0 = load_u32_le(q + 0), a1 = load_u32_le(q + 4);
-            const uint32_t b0 = load_u32_le(q + 8), b1 = load_u32_le(q + 12);
-            const __m512i g = _mm512_set_epi64(
-                (long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
-                (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
-                (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
-                (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
-            const uint64_t s =
-                (uint64_t) ksigns_iq2xs[a1 & 127] | ((uint64_t) ksigns_iq2xs[(a1 >> 7) & 127] << 8) |
-                ((uint64_t) ksigns_iq2xs[(a1 >> 14) & 127] << 16) | ((uint64_t) ksigns_iq2xs[(a1 >> 21) & 127] << 24) |
-                ((uint64_t) ksigns_iq2xs[b1 & 127] << 32) | ((uint64_t) ksigns_iq2xs[(b1 >> 7) & 127] << 40) |
-                ((uint64_t) ksigns_iq2xs[(b1 >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(b1 >> 21) & 127] << 56);
-            const __mmask64 m = _cvtu64_mask64(s);
-            const float sa = d * (float) (2 * (int) (a1 >> 28) + 1);
-            const float sb = d * (float) (2 * (int) (b1 >> 28) + 1);
-            const int xoff = xbase + j * 64;
-            const int d0 = dbase + 2 * j;
-            const int d1 = d0 + 1;
-            for (int c = 0; c < cnt; ++c) {
-                const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq[c] + xoff));
-                const __m512i x_s = _mm512_mask_sub_epi8(x_i8, m, zero, x_i8);
-                const __m512i prod = _mm512_dpbusd_epi32(zero, g, x_s);
-                const __m512 sv = _mm512_mask_mov_ps(_mm512_set1_ps(sa * xd[c][d0]), 0xFF00u,
-                                                     _mm512_set1_ps(sb * xd[c][d1]));
-                facc[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), sv, facc[c]);
-            }
-        }
+    switch (cnt) {
+        case 1: dot_iq2xxs_q8_avx512_c<1>(row, xq, xd, nb_k, out); return;
+        case 2: dot_iq2xxs_q8_avx512_c<2>(row, xq, xd, nb_k, out); return;
+        case 3: dot_iq2xxs_q8_avx512_c<3>(row, xq, xd, nb_k, out); return;
+        case 4: dot_iq2xxs_q8_avx512_c<4>(row, xq, xd, nb_k, out); return;
+        case 5: dot_iq2xxs_q8_avx512_c<5>(row, xq, xd, nb_k, out); return;
+        case 6: dot_iq2xxs_q8_avx512_c<6>(row, xq, xd, nb_k, out); return;
+        case 7: dot_iq2xxs_q8_avx512_c<7>(row, xq, xd, nb_k, out); return;
+        default: dot_iq2xxs_q8_avx512_c<8>(row, xq, xd, nb_k, out); return;
     }
-    for (int c = 0; c < cnt; ++c) out[c] = _mm512_reduce_add_ps(facc[c]);
 #else
     for (int c = 0; c < cnt; ++c) out[c] = dot_iq2xxs_q8_avx512(row, xq[c], xd[c], nb_k);
+#endif
+}
+
+std::vector<int> physical_core_cpus() {
+    std::vector<int> cpus;
+#if defined(__linux__)
+    std::vector<bool> seen(256, false);
+    for (int c = 0; c < 256; ++c) {
+        char path[128];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+        FILE* f = std::fopen(path, "r");
+        if (!f) break;
+        int first = -1;
+        if (std::fscanf(f, "%d", &first) == 1 && first >= 0 && first < 256 && !seen[first]) {
+            seen[first] = true;
+            cpus.push_back(first);
+        }
+        std::fclose(f);
+    }
+#endif
+    return cpus;
+}
+
+void pin_worker_to_physical_core(int tid, int n_threads) {
+#if defined(__linux__)
+    static const std::vector<int> phys = physical_core_cpus();
+    if (!phys.empty() && n_threads <= (int) phys.size()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(phys[tid], &set);
+        (void) pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+#else
+    (void) tid;
+    (void) n_threads;
 #endif
 }
 
@@ -346,6 +396,7 @@ CpuMoePool::~CpuMoePool() {
 }
 
 void CpuMoePool::worker_loop(int tid) {
+    pin_worker_to_physical_core(tid, n_threads_);
     uint64_t seen = 0;
     for (;;) {
         // Hybrid spin-wait (~250 us) to avoid OS futex wake latency between decode layers
@@ -406,7 +457,7 @@ void CpuMoePool::run_range(int tid) {
             const int32_t* xsum = x_sum_.data() + (size_t) pt.tok * nb_L;
             float* h_dst = hidden_buf_.data() + (size_t) ti * F;
             for (int r = r0; r < r1; ++r) {
-                if (r + 2 < r1) _mm_prefetch((const char*) (w_up + (size_t) (r + 2) * up_row_bytes), _MM_HINT_T0);
+                if (r + 2 < r1) prefetch_row(w_up + (size_t) (r + 2) * up_row_bytes, up_row_bytes);
                 const float v = J.is_iq2xxs
                                     ? dot_iq2xxs_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, nbk_L)
                                     : dot_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, xsum, nb_L);
@@ -435,7 +486,7 @@ void CpuMoePool::run_range(int tid) {
             const int32_t* hsum = x_sum_.data() + (size_t) ti * nb_F;
             float* dst = pout + (size_t) pt.tok * L;
             for (int r = r0; r < r1; ++r) {
-                if (r + 2 < r1) _mm_prefetch((const char*) (w_down + (size_t) (r + 2) * down_row_bytes), _MM_HINT_T0);
+                if (r + 2 < r1) prefetch_row(w_down + (size_t) (r + 2) * down_row_bytes, down_row_bytes);
                 const float v = J.is_iq2xxs
                                     ? dot_iq2xxs_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, nbk_F)
                                     : dot_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, hsum, nb_F);
@@ -480,7 +531,7 @@ void CpuMoePool::run_range(int tid) {
                 xsum[c] = x_sum_.data() + (size_t) tk * nb_L;
             }
             for (int r = 0; r < F; ++r) {
-                if (r + 2 < F) _mm_prefetch((const char*) (w_up + (size_t) (r + 2) * up_row_bytes), _MM_HINT_T0);
+                if (r + 2 < F) prefetch_row(w_up + (size_t) (r + 2) * up_row_bytes, up_row_bytes);
                 float v[8];
                 if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, nbk_L, v);
                 else dot8_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, xsum, nb_L, v);
@@ -497,7 +548,7 @@ void CpuMoePool::run_range(int tid) {
                 hsum[c] = h_sum.data() + (size_t) c * nb_F;
             }
             for (int r = 0; r < L; ++r) {
-                if (r + 2 < L) _mm_prefetch((const char*) (w_down + (size_t) (r + 2) * down_row_bytes), _MM_HINT_T0);
+                if (r + 2 < L) prefetch_row(w_down + (size_t) (r + 2) * down_row_bytes, down_row_bytes);
                 float v[8];
                 if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, nbk_F, v);
                 else dot8_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, hsum, nb_F, v);

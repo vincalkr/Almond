@@ -72,9 +72,12 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 
 ## Kernel Optimizations (Zero Quality Loss)
 
-- **GPU `IQ2_XXS`**: aligned SoA (`8x uint2` `qs` + `uint16_t` `d`), zero `__shared__` table copies, zero `__syncthreads()`, branchless `iq2xxs_signed_pair()` + RDNA3 hardware **`__builtin_amdgcn_sudot4`** (`v_dot4_i32_iu8`) on quantized `q8` activations; 8-token expert-grouped prefill.
+- **GPU `IQ2_XXS`**: aligned SoA (`8x uint2` `qs` + `uint16_t` `d`), branchless `iq2xxs_signed_pair()` + RDNA3 hardware **`__builtin_amdgcn_sudot4`** (`v_dot4_i32_iu8`) on quantized `q8` activations.
+  - `up` (`latent=1536`, `nb=6`): **16 lanes/row, 2 rows/warp** (`k_iq2xxs_up_soa`, `k_iq2xxs_up_soa_grouped8`) eliminates the 50% idle half-warp on iteration 2 (`0.242 -> 0.163 ms`, `470 -> 698 GB/s`, `-32.6%` decode; grouped `cnt=1/4/8`: `-30.3% / -28.9% / -31.1%`).
+  - `down` (`exp_ff=7168`, `nb=28`): 2 KB `__shared__ uint2 s_grid[256]` (+ 8 warps/block for `grouped8`): `0.143 -> 0.136 ms` (`793 -> 838 GB/s`, `-4.9%` decode; grouped `-2.5%..-3.9%`).
 - **GPU `IQ4_NL` & `Q6_K`**: `v_perm_b32` codebook decode (`IQ4_NL`) + exact bytewise `q6 - 32` (`Q6_K`) using **`sudot4`** for `T <= 8`, GPU dequant-to-`BF16` + `hipblasGemmEx` WMMA for `T > 8`.
-- **CPU AVX-512 VNNI `IQ2_XXS`**: `-mf16c` hardware `vcvtph2ps`, `thread_local` buffers, software prefetch (`_MM_HINT_T0`), single `_mm512_reduce_add_ps` per row via `_mm512_fmadd_ps` (**`22.7 -> 47.4 GB/s`**, `77.7%` of the `61.0 GB/s` 12-core DDR5 read roof), fine-grained row-parallel below `24` tasks for balanced decode verify across all 12 cores.
+- **CPU AVX-512 VNNI `IQ2_XXS`**: `-mf16c` hardware `vcvtph2ps`, physical-core pinning (1 thread per physical core via `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`), zero-table branchless even-parity sign bitmask (`iq2xxs_sign_mask_u64`, `max_err = 0.0`), compile-time `template <CNT>` (`1..8`), 256 B-stride full-row prefetch (`_MM_HINT_T0`), fine-grained row-parallel below `24` tasks. Microbench on Ryzen 9 9900X 12T (vs `59-61 GB/s` DDR5 roof): `c=1` `56.1 -> 60.5 GB/s`, `c=2` `34.3 -> 59.5 GB/s` (`+73.5%`), `c=4` `33.1 -> 55.2 GB/s` (`+66.8%`).
+- **Adaptive VRAM expert promotion (`ALMOND_MISTRAL_ADAPT=1`)**: enabled in `local/mistral-flash-local.json`; promotes hottest CPU `IQ2_XXS` experts into coldest VRAM slots between prompt and decode with decayed hit counts and asymmetric caps (`12`/layer on Card 0 x16, `4`/layer on Card 1 x2; synchronous H2D copy, zero quality loss).
 
 ## Quality Verification (`docs/OPTIMIZATION_PLAYBOOK.md`, `q8_0` KV)
 
@@ -82,7 +85,8 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 |---|---:|---:|---:|---|
 | Initial F32 `IQ2_XXS`/`IQ4_NL`/`Q6_K` | 511 / 4,088 | 9.2414 / **6.5854** | 255.0 s | vs Nano `UD-Q4_K_XL` `7.0325` (`-0.447`, `-6.4%`) |
 | `sudot4` `IQ2_XXS`/`IQ4_NL` + `F16C` CPU | 511 / 4,088 | 9.2046 / **6.5826** | 120.8 s | `-0.0028` vs F32, `2.11x` faster |
-| + `Q6_K` `sudot4` + `dot1_opt2`/`dot8_opt2` | 511 / 4,088 | 9.2431 / **6.5917** | **90.7 s** | `+0.006` (`+0.09%`), `2.81x` faster |
+| + `Q6_K` `sudot4` + `dot1_opt2`/`dot8_opt2` | 511 / 4,088 | 9.2431 / **6.5917** | 90.7 s | `+0.006` (`+0.09%`), `2.81x` faster |
+| + CPU pin/parity/template + GPU 16L `up` / LDS `down` | 511 / 4,088 | 9.2606 / **6.5777** | **87.7 s** | `-0.014` vs prev, **`2.91x`** faster than F32 |
 
 ## Measured Throughput (`--bench 128`, `1,024`-tok prompt, 256K ctx)
 
@@ -93,9 +97,12 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | + `sudot4` `IQ2_XXS`/`IQ4_NL` + `-mf16c` | `127.5` | `14.67` | `82.2%` | `gdp_lin` decode `1566 -> 985 ms` |
 | + AVX-512 `opt2` (`47.4 GB/s`) | `189.5` | `~15.5` | `82.4%` | `cpu_w` prompt `4216 -> 2093 ms` |
 | + `Q6_K` `sudot4` + row-parallel `< 24` | `194.0` | `19.82` | `82.1%` | 32/32 greedy parity |
-| + `MTP_CPU=1` (`27,25`, `spec=3`, oracle) | **`195.4`** | **`21.39`** | **`84.4%`** | `75/188` drafts accepted (`39.9%`) |
+| + `MTP_CPU=1` (`27,25`, `spec=3`, oracle) | `195.4` | `21.39` | `84.4%` | `75/188` drafts accepted (`39.9%`) |
 | Diverse profile, **unseen** text, equal-per-layer | `143.4` | `15.11–16.56` | `72.0%` | held-out `OPTIMIZATION_PLAYBOOK.md` |
-| Diverse profile, **unseen** text, **`GLOBAL_PROF=1`** | **`146.4`** | **`17.50`** | **`73.3%`** | **`+6,259` VRAM hits, active default** |
+| Diverse profile, **unseen** text, **`GLOBAL_PROF=1`** | `146.4` | `17.50` | `73.3%` | `+6,259` VRAM hits |
+| + CPU/GPU `IQ2_XXS` opts (**`ADAPT=0`**, unseen prose) | `159.0` | `17.01` | `73.1%` | `ALMOND_MISTRAL_PROF=1`: `10.97 -> 13.04` (`+18.9%`) |
+| + **`ALMOND_MISTRAL_ADAPT=1`** (unseen prose rep 1/2) | `146.6 / `**`168.7`** | `18.90 / `**`21.77`** | `73.8% / `**`78.3%`** | **`+18.6%` rep 1 / `+28.0%` rep 2 decode** |
+| + **`ALMOND_MISTRAL_ADAPT=1`** (code rep 1/2) | `177.6 / `**`211.9`** | `21.94 / `**`22.83`** | `81.6% / `**`85.6%`** | **beats old `84.4%` oracle; 32/32 parity vs `ADAPT=0`** |
 
 ### Live Server Smoke Test (`serve_mistral.py`, `local/mistral-flash-local.json`)
 

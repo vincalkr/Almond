@@ -128,6 +128,7 @@ struct LayerGpu {
     std::vector<int32_t> h_vram_idx;   // [n_experts] -> slot in gpu_* arrays, or -1 if CPU
     std::vector<uint8_t> h_on_gpu;     // [n_experts] 1=VRAM, 0=CPU
     std::vector<uint64_t> exp_hits;    // [n_experts] usage count for --expert-profile-save
+    std::vector<uint32_t> ema_hits;    // [n_experts] decayed hit score for ALMOND_MISTRAL_ADAPT=1
     const uint8_t* host_up_exps = nullptr;
     const uint8_t* host_down_exps = nullptr;
 
@@ -407,6 +408,12 @@ public:
     int64_t drafts_offered = 0, drafts_accepted = 0;
     int64_t stat_vram_exps = 0, stat_cpu_exps = 0;
     bool prof = std::getenv("ALMOND_MISTRAL_PROF") != nullptr;
+    bool adapt_vram = (std::getenv("ALMOND_MISTRAL_ADAPT") && std::getenv("ALMOND_MISTRAL_ADAPT")[0] == '1');
+    int adapt_max = [] {
+        const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_MAX");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    int64_t stat_adapt_swaps = 0;
     double t_gdp_lin = 0, t_gdp_rec = 0, t_sparse = 0, t_dense = 0, t_moe_gpu = 0, t_moe_cpu = 0, t_head = 0, t_mtp = 0;
     double t_moe_pre = 0, t_moe_mxfp4 = 0, t_moe_shexp = 0, t_moe_post = 0;
     void prof_reset() {
@@ -784,6 +791,7 @@ public:
                     lg.host_up_exps = lh.ffn_up_exps.data;
                     lg.host_down_exps = lh.ffn_down_exps.data;
                     lg.exp_hits.assign(hp.n_experts, 0);
+                    lg.ema_hits.assign(hp.n_experts, 0);
                 }
             }
         }
@@ -1181,10 +1189,13 @@ public:
         if (use_grouped) {
             HIP_CHECK(hipEventSynchronize(dc.ev_d2h));
             if (prof) t_moe_pre += ms_since(tp0);
-            if (!o.expert_profile_save.empty()) {
+            if (!o.expert_profile_save.empty() || adapt_vram) {
                 for (int p = 0; p < T * K; ++p) {
                     const int e = dc.h_pin_ids[p];
-                    if (e >= 0 && e < hp.n_experts) lg.exp_hits[e]++;
+                    if (e >= 0 && e < hp.n_experts) {
+                        if (!o.expert_profile_save.empty()) lg.exp_hits[e]++;
+                        if (adapt_vram) lg.ema_hits[e]++;
+                    }
                 }
             }
             if (need_cpu) cpu_pool->launch(cjob);
@@ -1274,10 +1285,13 @@ public:
             if (prof) t_moe_shexp += ms_since(tp2);
             if (need_cpu) {
                 HIP_CHECK(hipEventSynchronize(dc.ev_d2h));
-                if (!o.expert_profile_save.empty()) {
+                if (!o.expert_profile_save.empty() || adapt_vram) {
                     for (int p = 0; p < T * K; ++p) {
                         const int e = dc.h_pin_ids[p];
-                        if (e >= 0 && e < hp.n_experts) lg.exp_hits[e]++;
+                        if (e >= 0 && e < hp.n_experts) {
+                            if (!o.expert_profile_save.empty()) lg.exp_hits[e]++;
+                            if (adapt_vram) lg.ema_hits[e]++;
+                        }
                     }
                 }
                 cpu_pool->launch(cjob);
@@ -1727,8 +1741,102 @@ public:
             if (stop && stop->load()) break;
         }
         mtp_ready = do_mtp;
+        if (adapt_vram && ids.size() >= 64) adapt_vram_cache();
         po.ms = ms_since(t0);
         return po;
+    }
+
+    // Opt-in (ALMOND_MISTRAL_ADAPT=1): promote hottest CPU IQ2_XXS experts into coldest VRAM slots
+    // between prompt and decode (zero quality loss, identical weights, asymmetric cap for Card 0 x16 vs Card 1 x2).
+    void adapt_vram_cache() {
+        const HParams& hp = host.hp;
+        const auto ta0 = Clock::now();
+        const size_t up_blks = (size_t) hp.exp_ff * (hp.moe_latent / 256);
+        const size_t dn_blks = (size_t) hp.moe_latent * (hp.exp_ff / 256);
+        static thread_local std::vector<uint2> uqs, dqs;
+        static thread_local std::vector<uint16_t> ud, dd;
+        if (uqs.size() < up_blks * 8) uqs.resize(up_blks * 8);
+        if (ud.size() < up_blks) ud.resize(up_blks);
+        if (dqs.size() < dn_blks * 8) dqs.resize(dn_blks * 8);
+        if (dd.size() < dn_blks) dd.resize(dn_blks);
+
+        std::vector<std::pair<uint32_t, int>> cpu_cands, vram_cands;
+        int swaps = 0;
+        for (size_t d = 0; d < devs.size(); ++d) {
+            HIP_CHECK(hipSetDevice(devs[d]->hip_id));
+            HIP_CHECK(hipStreamSynchronize(devs[d]->stream));
+        }
+        for (size_t il = 0; il < lgpu.size(); ++il) {
+            LayerGpu& lg = lgpu[il];
+            if (lg.ffn != FfnKind::MoE || lg.is_mtp) continue;
+            if (lg.exp_type != GGML_TYPE_IQ2_XXS) continue;
+            if (lg.n_vram_exps <= 0 || lg.n_vram_exps >= hp.n_experts) continue;
+            const int cap = adapt_max > 0 ? adapt_max : (lg.dev_idx == 0 ? 12 : 4);
+            cpu_cands.clear();
+            vram_cands.clear();
+            for (int e = 0; e < hp.n_experts; ++e) {
+                const uint32_t h = lg.ema_hits[e];
+                if (lg.h_on_gpu[e]) vram_cands.push_back({h, e});
+                else if (h >= 2) cpu_cands.push_back({h, e});
+            }
+            if (cpu_cands.empty() || vram_cands.empty()) {
+                for (auto& h : lg.ema_hits) h >>= 1;
+                continue;
+            }
+            std::sort(cpu_cands.begin(), cpu_cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::sort(vram_cands.begin(), vram_cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            const int lim = std::min({cap, (int) cpu_cands.size(), (int) vram_cands.size()});
+            DevCtx& dc = *devs[lg.dev_idx];
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+            bool changed = false;
+            for (int k = 0; k < lim; ++k) {
+                const auto [ch, ce] = cpu_cands[k];
+                const auto [vh, ve] = vram_cands[k];
+                if (ch <= vh + 1) break;
+                const int slot = lg.h_vram_idx[ve];
+                const uint8_t* src_u = lg.host_up_exps + (size_t) ce * up_blks * 66;
+                const uint8_t* src_d = lg.host_down_exps + (size_t) ce * dn_blks * 66;
+                for (size_t b = 0; b < up_blks; ++b) {
+                    std::memcpy(&ud[b], src_u + b * 66, 2);
+                    std::memcpy(&uqs[b * 8], src_u + b * 66 + 2, 64);
+                }
+                for (size_t b = 0; b < dn_blks; ++b) {
+                    std::memcpy(&dd[b], src_d + b * 66, 2);
+                    std::memcpy(&dqs[b * 8], src_d + b * 66 + 2, 64);
+                }
+                // Synchronous H2D copy ensures the reused staging vectors stay safe before the next swap.
+                HIP_CHECK(hipMemcpy(lg.gpu_up_iq_qs + (size_t) slot * up_blks * 8, uqs.data(),
+                                    up_blks * 8 * sizeof(uint2), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(lg.gpu_up_iq_d + (size_t) slot * up_blks, ud.data(),
+                                    up_blks * sizeof(uint16_t), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(lg.gpu_down_iq_qs + (size_t) slot * dn_blks * 8, dqs.data(),
+                                    dn_blks * 8 * sizeof(uint2), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(lg.gpu_down_iq_d + (size_t) slot * dn_blks, dd.data(),
+                                    dn_blks * sizeof(uint16_t), hipMemcpyHostToDevice));
+                lg.h_on_gpu[ve] = 0;
+                lg.h_vram_idx[ve] = -1;
+                lg.h_on_gpu[ce] = 1;
+                lg.h_vram_idx[ce] = slot;
+                changed = true;
+                ++swaps;
+            }
+            if (changed) {
+                HIP_CHECK(hipMemcpyAsync(lg.d_exp_vram_idx, lg.h_vram_idx.data(),
+                                         (size_t) hp.n_experts * sizeof(int32_t), hipMemcpyHostToDevice, dc.stream));
+            }
+            for (auto& h : lg.ema_hits) h >>= 1;
+        }
+        if (swaps > 0) {
+            for (size_t d = 0; d < devs.size(); ++d) {
+                HIP_CHECK(hipSetDevice(devs[d]->hip_id));
+                HIP_CHECK(hipStreamSynchronize(devs[d]->stream));
+            }
+            stat_adapt_swaps += swaps;
+            if (prof) {
+                std::fprintf(stderr, "adapt: swapped %d experts in %.1f ms (total %lld)\n",
+                             swaps, ms_since(ta0), (long long) stat_adapt_swaps);
+            }
+        }
     }
 };
 
