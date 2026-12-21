@@ -526,6 +526,105 @@ __global__ void k_gemv_q6_K_sudot4(const uint8_t* __restrict__ W, const int* __r
     }
 }
 
+// 16B-aligned SoA Q6_K GEMV (zero extra VRAM, exact 210 B/block split into ql/qh/sc/d):
+// 32 lanes/row processing 4 blocks in parallel with coalesced uint4 loads on weights and int4 on q8 X.
+// Cold-VRAM RX 7900 XTX (20x 33.1 MB, K=5632, N=7168, T=4): 0.089 -> 0.043 ms/mat (371 -> 764 GB/s, 2.07x vs AoS 2b, 3.05x vs original).
+template <int T_MAX>
+__global__ void k_gemv_q6_K_soa_u4(const uint4* __restrict__ w_ql4, const uint4* __restrict__ w_qh4,
+                                   const uint4* __restrict__ w_sc4, const uint16_t* __restrict__ w_d,
+                                   const int4* __restrict__ Xq4, const float* __restrict__ Xd,
+                                   float* __restrict__ Y, int K, int N, int T) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    const int j8 = lane & 7;      // 0..7
+    const int b0 = lane >> 3;     // 0..3 -> 4 blocks in parallel per warp
+    const int h = j8 >> 2;        // 0..1 (128-val half)
+    const int hs = (j8 >> 1) & 1; // 0..1 (32-byte chunk)
+    const int jp = j8 & 1;        // 0..1 (4-word pair)
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t base = (size_t) row * nb;
+
+    float acc[T_MAX];
+    #pragma unroll
+    for (int t = 0; t < T_MAX; ++t) acc[t] = 0.0f;
+
+    for (int b = b0; b < nb; b += 4) {
+        const size_t bi = base + b;
+        const float d = __half2float(*reinterpret_cast<const __half*>(&w_d[bi]));
+        const uint4 vl4 = w_ql4[bi * 8 + j8];
+        const uint4 vh4 = w_qh4[bi * 4 + h * 2 + jp];
+        const uint32_t vl[4] = {vl4.x, vl4.y, vl4.z, vl4.w};
+        const uint32_t vh[4] = {vh4.x, vh4.y, vh4.z, vh4.w};
+        const uint4 sc4_v = w_sc4[bi];
+        const int8_t* sc_b = reinterpret_cast<const int8_t*>(&sc4_v);
+        #pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+            const int q_half = hs + hi * 2;
+            const float dsc = d * (float) sc_b[h * 8 + q_half * 2 + jp];
+            const int xi4 = b * 16 + h * 8 + q_half * 2 + jp;
+            const int di = b * 8 + h * 4 + q_half;
+            int vi[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t vil = (hi ? (vl[k] >> 4) : vl[k]) & 0x0F0F0F0Fu;
+                const uint32_t vih = ((vh[k] >> (q_half * 2)) << 4) & 0x30303030u;
+                vi[k] = (int) ((((vil | vih) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            }
+            #pragma unroll
+            for (int t = 0; t < T_MAX; ++t) {
+                if (t < T) {
+                    const int4 xv = Xq4[(size_t) t * (nb32 * 2) + xi4];
+                    int sumi = fast_sdot4(vi[0], xv.x, 0);
+                    sumi = fast_sdot4(vi[1], xv.y, sumi);
+                    sumi = fast_sdot4(vi[2], xv.z, sumi);
+                    sumi = fast_sdot4(vi[3], xv.w, sumi);
+                    acc[t] += (dsc * Xd[(size_t) t * nb32 + di]) * (float) sumi;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_MAX; ++t) {
+        if (t < T) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) Y[(size_t) t * N + row] = s;
+        }
+    }
+}
+
+__global__ void k_dequant_q6_K_soa_to_bf16(const uint8_t* __restrict__ w_ql, const uint8_t* __restrict__ w_qh,
+                                           const int8_t* __restrict__ w_sc, const uint16_t* __restrict__ w_d,
+                                           uint16_t* __restrict__ dst, int n_blocks) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= n_blocks) return;
+    const float d = __half2float(*reinterpret_cast<const __half*>(&w_d[b]));
+    const int is = lane >> 4;
+    uint16_t* out = dst + (size_t) b * 256;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t* ql = w_ql + (size_t) b * 128 + h * 64;
+        const uint8_t* qh = w_qh + (size_t) b * 64 + h * 32;
+        const int8_t* sc = w_sc + (size_t) b * 16 + h * 8;
+        const uint8_t ql0 = ql[lane];
+        const uint8_t ql1 = ql[lane + 32];
+        const uint8_t qh0 = qh[lane];
+        const int q1 = (int) ((ql0 & 0x0F) | (((qh0 >> 0) & 3) << 4)) - 32;
+        const int q2 = (int) ((ql1 & 0x0F) | (((qh0 >> 2) & 3) << 4)) - 32;
+        const int q3 = (int) ((ql0 >> 4) | (((qh0 >> 4) & 3) << 4)) - 32;
+        const int q4 = (int) ((ql1 >> 4) | (((qh0 >> 6) & 3) << 4)) - 32;
+        uint16_t* o = out + h * 128 + lane;
+        o[0]  = f32_bf16(d * (float) sc[is + 0] * (float) q1);
+        o[32] = f32_bf16(d * (float) sc[is + 2] * (float) q2);
+        o[64] = f32_bf16(d * (float) sc[is + 4] * (float) q3);
+        o[96] = f32_bf16(d * (float) sc[is + 6] * (float) q4);
+    }
+}
+
 __global__ void k_dequant_q6_K_to_bf16(const uint8_t* __restrict__ src, uint16_t* __restrict__ dst, int n_blocks) {
     const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -1994,7 +2093,6 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
         }
     } else if (W.type == GGML_TYPE_Q6_K) {
         if (T <= 8 || (size_t) N * K * 2 > sc.q8_deq_bytes) {
-            dim3 grid((N + 7) / 8);
             int8_t* x_q = reinterpret_cast<int8_t*>(sc.bf16_a);
             float* x_d = reinterpret_cast<float*>(sc.bf16_b);
             for (int off = 0; off < T; off += 8) {
@@ -2002,28 +2100,57 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
                 const int n_xblk = (ct * K) >> 5;
                 hipLaunchKernelGGL(k_quant_f32_to_q8_soa, dim3((n_xblk + 7) / 8), dim3(256), 0, s,
                                    X + (size_t) off * K, x_q, x_d, n_xblk);
-                if (ct == 1) {
-                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<1>), grid, dim3(256), 0, s,
-                                       reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
-                                       x_d, Y + (size_t) off * N, K, N, 1);
-                } else if (ct <= 4) {
-                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<4>), grid, dim3(256), 0, s,
-                                       reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
-                                       x_d, Y + (size_t) off * N, K, N, ct);
+                if (W.q6_qh != nullptr) {
+                    dim3 grid((N + 3) / 4);
+                    const uint4* w_ql4 = reinterpret_cast<const uint4*>(W.ptr);
+                    const uint4* w_qh4 = reinterpret_cast<const uint4*>(W.q6_qh);
+                    const uint4* w_sc4 = reinterpret_cast<const uint4*>(W.q6_sc);
+                    const uint16_t* w_d = reinterpret_cast<const uint16_t*>(W.q6_d);
+                    const int4* xq4 = reinterpret_cast<const int4*>(x_q);
+                    if (ct == 1) {
+                        hipLaunchKernelGGL((k_gemv_q6_K_soa_u4<1>), grid, dim3(128), 0, s,
+                                           w_ql4, w_qh4, w_sc4, w_d, xq4, x_d, Y + (size_t) off * N, K, N, 1);
+                    } else if (ct <= 4) {
+                        hipLaunchKernelGGL((k_gemv_q6_K_soa_u4<4>), grid, dim3(128), 0, s,
+                                           w_ql4, w_qh4, w_sc4, w_d, xq4, x_d, Y + (size_t) off * N, K, N, ct);
+                    } else {
+                        hipLaunchKernelGGL((k_gemv_q6_K_soa_u4<8>), grid, dim3(128), 0, s,
+                                           w_ql4, w_qh4, w_sc4, w_d, xq4, x_d, Y + (size_t) off * N, K, N, ct);
+                    }
                 } else {
-                    hipLaunchKernelGGL((k_gemv_q6_K_sudot4<8>), grid, dim3(256), 0, s,
-                                       reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
-                                       x_d, Y + (size_t) off * N, K, N, ct);
+                    dim3 grid((N + 7) / 8);
+                    if (ct == 1) {
+                        hipLaunchKernelGGL((k_gemv_q6_K_sudot4<1>), grid, dim3(256), 0, s,
+                                           reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
+                                           x_d, Y + (size_t) off * N, K, N, 1);
+                    } else if (ct <= 4) {
+                        hipLaunchKernelGGL((k_gemv_q6_K_sudot4<4>), grid, dim3(256), 0, s,
+                                           reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
+                                           x_d, Y + (size_t) off * N, K, N, ct);
+                    } else {
+                        hipLaunchKernelGGL((k_gemv_q6_K_sudot4<8>), grid, dim3(256), 0, s,
+                                           reinterpret_cast<const uint8_t*>(W.ptr), reinterpret_cast<const int*>(x_q),
+                                           x_d, Y + (size_t) off * N, K, N, ct);
+                    }
                 }
             }
         } else {
             const int n_blocks = (int) (((size_t) N * K) / 256);
             uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(sc.q8_deq);
-            hipLaunchKernelGGL(k_dequant_q6_K_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
-                               reinterpret_cast<const uint8_t*>(W.ptr), w_bf16, n_blocks);
+            if (W.q6_qh != nullptr) {
+                hipLaunchKernelGGL(k_dequant_q6_K_soa_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
+                                   reinterpret_cast<const uint8_t*>(W.ptr),
+                                   reinterpret_cast<const uint8_t*>(W.q6_qh),
+                                   reinterpret_cast<const int8_t*>(W.q6_sc),
+                                   reinterpret_cast<const uint16_t*>(W.q6_d), w_bf16, n_blocks);
+            } else {
+                hipLaunchKernelGGL(k_dequant_q6_K_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
+                                   reinterpret_cast<const uint8_t*>(W.ptr), w_bf16, n_blocks);
+            }
             DevMat tmp = W;
             tmp.ptr = w_bf16;
             tmp.q8_d = nullptr;
+            tmp.q6_qh = tmp.q6_sc = tmp.q6_d = nullptr;
             tmp.type = GGML_TYPE_BF16;
             launch_linear(s, blas, sc, tmp, X, T, Y);
         }

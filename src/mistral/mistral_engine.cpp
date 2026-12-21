@@ -474,6 +474,35 @@ public:
         }
     }
 
+    static void repack_q6_K_soa(const uint8_t* src, size_t n_blocks, int n_threads,
+                                std::vector<uint8_t>& ql, std::vector<uint8_t>& qh,
+                                std::vector<uint8_t>& sc, std::vector<uint16_t>& d) {
+        ql.resize(n_blocks * 128);
+        qh.resize(n_blocks * 64);
+        sc.resize(n_blocks * 16);
+        d.resize(n_blocks);
+        const int nt = (n_blocks >= 4096) ? std::max(1, std::min(n_threads, 12)) : 1;
+        auto work = [&](int tid) {
+            const size_t b0 = (n_blocks * (size_t) tid) / (size_t) nt;
+            const size_t b1 = (n_blocks * (size_t) (tid + 1)) / (size_t) nt;
+            for (size_t b = b0; b < b1; ++b) {
+                const uint8_t* blk = src + b * 210;
+                std::memcpy(ql.data() + b * 128, blk, 128);
+                std::memcpy(qh.data() + b * 64, blk + 128, 64);
+                std::memcpy(sc.data() + b * 16, blk + 192, 16);
+                std::memcpy(&d[b], blk + 208, 2);
+            }
+        };
+        if (nt == 1) {
+            work(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(nt);
+            for (int t = 0; t < nt; ++t) ths.emplace_back(work, t);
+            for (auto& th : ths) th.join();
+        }
+    }
+
     DevMat upload_mat(DevCtx& dc, const HostTensor& ht) {
         DevMat m;
         m.type = ht.type;
@@ -490,6 +519,28 @@ public:
             m.q8_d = dc.dalloc(hd.size() * sizeof(uint16_t));
             HIP_CHECK(hipMemcpy(m.ptr, hqs.data(), hqs.size(), hipMemcpyHostToDevice));
             HIP_CHECK(hipMemcpy(m.q8_d, hd.data(), hd.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+            return m;
+        }
+        if (ht.type == GGML_TYPE_Q6_K && (m.n_in & 255) == 0) {
+            const size_t n_blocks = (size_t) m.n_out * (size_t) (m.n_in / 256);
+            std::vector<uint8_t> hql, hqh, hsc;
+            std::vector<uint16_t> hd;
+            repack_q6_K_soa(ht.data, n_blocks, o.cpu_threads, hql, hqh, hsc, hd);
+            // Single allocation with 16-byte aligned sub-offsets avoids hipMalloc page-granule waste (~70 experts saved).
+            auto a16 = [](size_t v) { return (v + 15u) & ~size_t(15u); };
+            const size_t off_qh = a16(hql.size());
+            const size_t off_sc = off_qh + a16(hqh.size());
+            const size_t off_d  = off_sc + a16(hsc.size());
+            const size_t tot = off_d + hd.size() * sizeof(uint16_t);
+            uint8_t* base = (uint8_t*) dc.dalloc(tot);
+            m.ptr = base;
+            m.q6_qh = base + off_qh;
+            m.q6_sc = base + off_sc;
+            m.q6_d  = base + off_d;
+            HIP_CHECK(hipMemcpy(m.ptr, hql.data(), hql.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(m.q6_qh, hqh.data(), hqh.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(m.q6_sc, hsc.data(), hsc.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(m.q6_d, hd.data(), hd.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
             return m;
         }
         m.ptr = dc.dalloc(m.nbytes);

@@ -80,7 +80,10 @@ struct HostTensor {
 // Device matrix descriptor (weight stored on a GPU in native GGUF row-major format [n_out, n_in]).
 struct DevMat {
     void* ptr = nullptr;
-    void* q8_d = nullptr;  // optional SoA __half scales [n_out, n_in/32] when Q8_0 is repacked to 16B-aligned SoA
+    void* q8_d = nullptr;   // optional SoA __half scales [n_out, n_in/32] when Q8_0 is repacked to 16B-aligned SoA
+    void* q6_qh = nullptr;  // optional SoA [n_blocks, 64] high 2-bit planes when Q6_K is repacked to 16B-aligned SoA
+    void* q6_sc = nullptr;  // optional SoA [n_blocks, 16] int8 scales when Q6_K is repacked
+    void* q6_d = nullptr;   // optional SoA [n_blocks] __half scales when Q6_K is repacked
     ggml_type type = GGML_TYPE_BF16;
     int n_in = 0;
     int n_out = 0;

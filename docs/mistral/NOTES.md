@@ -76,7 +76,9 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
   - `up` (`latent=1536`, `nb=6`): **16 lanes/row, 2 rows/warp** (`k_iq2xxs_up_soa`, `k_iq2xxs_up_soa_grouped8`) eliminates the 50% idle half-warp on iteration 2 (`0.242 -> 0.163 ms`, `470 -> 698 GB/s`, `-32.6%` decode; grouped `cnt=1/4/8`: `-30.3% / -28.9% / -31.1%`).
   - `down` (`exp_ff=7168`, `nb=28`): 2 KB `__shared__ uint2 s_grid[256]` (+ 8 warps/block for `grouped8`): `0.143 -> 0.136 ms` (`793 -> 838 GB/s`, `-4.9%` decode; grouped `-2.5%..-3.9%`).
 - **GPU `IQ4_NL` & `Q6_K`**: `v_perm_b32` codebook decode (`IQ4_NL`, already `1,068 GB/s` L2-hit) + exact bytewise `q6 - 32` (`Q6_K`) using **`sudot4`** for `T <= 8`, GPU dequant-to-`BF16` + `hipblasGemmEx` WMMA for `T > 8`.
-  - **`Q6_K` 32-lane 2-block** (`block_q6_K` is 210 B, not 4-byte aligned): 2-byte-aligned `u16` loads (`ld_u32_a2`), 2 blocks/warp, 8 warps/block, reusing `ql` & `qh` across low/high nibbles. Cold-VRAM RX 7900 XTX (`20x 33.1 MB`, `K=5632, N=7168, T=4`): `0.131 -> 0.079 ms/mat` (`252.6 -> 419.5 GB/s`, **`1.66x`**).
+  - **`Q6_K` 16B-aligned SoA (`uint4` coalesced, single allocation, 0 extra VRAM)**: splits each 210 B block at load into `128 B ql / 64 B qh / 16 B sc / 2 B d` inside one `hipMalloc` (keeps all `6,119` VRAM experts on Flash and `12,849` on Nano); `k_gemv_q6_K_soa_u4` processes 4 blocks/warp with coalesced `uint4`/`int4` loads (`k_dequant_q6_K_soa_to_bf16` for prefill). Cold-VRAM RX 7900 XTX (`20x 33.1 MB`, `K=5632, N=7168, T=4`): `0.131 -> 0.089 ->` **`0.043 ms/mat`** (`252.6 -> 371.1 ->` **`763.6 GB/s`**, **`2.07x`** vs AoS 2-block, **`3.05x`** vs original).
+  - Profiled `m_prose.i32` (`ALMOND_MISTRAL_PROF=1`, 32/32 greedy parity vs initial baseline): `shexp` `1,093.8 -> 577.1 ms` (`-47.2%`), `dense` `316.3 -> 156.0 ms` (`-50.7%`), `head` `385.1 -> 215.7 ms` (`-44.0%`), `sparse` `714.2 -> 498.0 ms` (`-30.3%`), decode `10.97 ->` **`14.78 tok/s`** (**`+34.7%`**).
+  - Mistral 5 Nano (`--bench 128`, 512 tok): `76.99 -> 82.18 ->` **`85.75 tok/s`** (**`+11.4%`**, 32/32 `ids:` bit-exact).
 - **Zero-copy `run_moe` post**: `ffn_latent_up` writes directly into `out_ffn` (removes 37 D2D `hipMemcpyAsync` copies/step).
 - **CPU AVX-512 VNNI `IQ2_XXS`**: `-mf16c` hardware `vcvtph2ps`, physical-core pinning (1 thread per physical core via `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`), zero-table branchless even-parity sign bitmask (`iq2xxs_sign_mask_u64`, `max_err = 0.0`), compile-time `template <CNT>` (`1..8`), 256 B-stride full-row prefetch (`_MM_HINT_T0`), fine-grained row-parallel below `24` tasks. Microbench on Ryzen 9 9900X 12T (vs `59-61 GB/s` DDR5 roof): `c=1` `56.1 -> 60.5 GB/s`, `c=2` `34.3 -> 59.5 GB/s` (`+73.5%`), `c=4` `33.1 -> 55.2 GB/s` (`+66.8%`).
 - **Adaptive VRAM expert promotion (`ALMOND_MISTRAL_ADAPT=1`)**: enabled in `local/mistral-flash-local.json`; promotes hottest CPU `IQ2_XXS` experts into coldest VRAM slots between prompt and decode with decayed hit counts and asymmetric caps (`12`/layer on Card 0 x16, `4`/layer on Card 1 x2; synchronous H2D copy, zero quality loss).
@@ -89,7 +91,8 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | `sudot4` `IQ2_XXS`/`IQ4_NL` + `F16C` CPU | 511 / 4,088 | 9.2046 / **6.5826** | 120.8 s | `-0.0028` vs F32, `2.11x` faster |
 | + `Q6_K` `sudot4` + `dot1_opt2`/`dot8_opt2` | 511 / 4,088 | 9.2431 / **6.5917** | 90.7 s | `+0.006` (`+0.09%`), `2.81x` faster |
 | + CPU pin/parity/template + GPU 16L `up` / LDS `down` | 511 / 4,088 | 9.2606 / **6.5777** | **87.7 s** | `-0.014` vs prev, `2.91x` faster than F32 |
-| + `Q6_K` 32L 2-block + zero-copy `post` | 511 / 4,088 | 9.1879 / **6.5712** | **87.7 s** | **lowest PPL measured**; 32/32 greedy parity |
+| + `Q6_K` 32L 2-block + zero-copy `post` | 511 / 4,088 | 9.1879 / **6.5712** | 87.7 s | 32/32 greedy parity |
+| + **`Q6_K` 16B SoA (single-alloc)** | 511 / 4,088 | 9.1918 / **`6.5693`** | **`83.6 s`** | **lowest PPL measured**, **`3.05x`** faster than F32 |
 
 ## Measured Throughput (`--bench 128`, `1,024`-tok prompt, 256K ctx)
 
@@ -124,5 +127,6 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 |---|---:|---:|---:|
 | `spec=2` (end-only adapt, prev default) | `200.3 / 20.19` (`26.63 s`) | `213.2 / 21.37` (`25.08 s`) | `116/367` / `123/330` |
 | `spec=1` + intra-prompt adapt (`MTP_TAIL=0`) | `198.9 / 21.81` (`25.78 s`) | `217.9 / `**`22.42`** (`24.24 s`) | `111/305` / `104/315` |
-| **`spec=1` + intra-prompt adapt + `MTP_TAIL=1`** (active) | **`222.7 / 22.08`** (`24.14 s`) | **`254.2`** `/ 20.63` (`23.39 s`) | `110/289` / `94/281` |
-| `spec=0` + intra-prompt adapt (no MTP) | **`227.4`** `/ 21.34` (`24.27 s`) | **`257.6`** `/ 21.68` (`22.64 s`) | — |
+| `spec=1` + intra-prompt adapt + `MTP_TAIL=1` | `222.7 / 22.08` (`24.14 s`) | `254.2 / 20.63` (`23.39 s`) | `110/289` / `94/281` |
+| **`+ Q6_K 16B SoA` (single-alloc, active)** | **`228.5 / 22.25` (`23.73 s`)** | **`255.5 / 23.13` (`22.00 s`)** | `86/293` / `98/347` |
+| `spec=0` + intra-prompt adapt (no MTP, pre-SoA) | `227.4 / 21.34` (`24.27 s`) | `257.6 / 21.68` (`22.64 s`) | — |
