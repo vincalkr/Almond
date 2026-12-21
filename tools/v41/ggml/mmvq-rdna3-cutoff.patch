@@ -1,0 +1,36 @@
+diff --git a/third_party/llama.cpp/ggml/src/ggml-cuda/mmvq.cu b/third_party/llama.cpp/ggml/src/ggml-cuda/mmvq.cu
+index 9534552..048eab1 100644
+--- a/third_party/llama.cpp/ggml/src/ggml-cuda/mmvq.cu
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/mmvq.cu
+@@ -320,6 +320,11 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+     if (!ggml_is_quantized(type)) {
+         return false;
+     }
++    // Almond: opt-in probe / override for the dense MMVQ -> MMQ batch cutoff (default 0 = upstream table).
++    static const int almond_mmvq_max_n = [] { const char * e = getenv("ALMOND_MMVQ_MAX_N"); return e ? atoi(e) : 0; }();
++    if (almond_mmvq_max_n > 0) {
++        return ne11 <= almond_mmvq_max_n;
++    }
+     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
+     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
+@@ -425,6 +430,19 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
+         }
+     }
++    if (GGML_CUDA_CC_IS_RDNA3(cc)) {
++        // Almond (tools/v41/ggml/mmvq-rdna3-cutoff.patch), measured on RX 7900 XTX (gfx1100):
++        //   Q4_K: MMVQ 52.19 vs MMQ 53.13 ms/round at B=5; MMQ wins at B=6 (-6.20), B=7 (-12.87), B=8 (-20.30 ms).
++        //   Q8_0: MMVQ 65.81 vs MMQ 69.30 ms/round at B=7; MMQ wins at B=8 (-0.68 ms).
++        switch (type) {
++            case GGML_TYPE_Q4_K:
++                return ne11 <= 5;
++            case GGML_TYPE_Q8_0:
++                return ne11 <= 7;
++            default:
++                return ne11 <= MMVQ_MAX_BATCH_SIZE;
++        }
++    }
+     return ne11 <= MMVQ_MAX_BATCH_SIZE;
+ }
+ 
