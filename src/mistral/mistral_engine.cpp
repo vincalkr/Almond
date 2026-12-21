@@ -242,7 +242,7 @@ struct DevCtx {
 
 struct Sampling {
     float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
-    int top_k = 64;
+    int top_k = 0;  // <= 0 disables top_k cap (matches official Mistral sampling)
     float rep = 1.0f, freq = 0.0f, pres = 0.0f;
     int last_n = 64;
     uint64_t seed = 0;
@@ -266,21 +266,34 @@ struct Sampler {
             }
         }
         if (s.temp <= 0.0f) return (int) (std::max_element(lg, lg + V) - lg);
-        const int k = std::clamp(s.top_k, 1, 64);
         cand.clear();
-        float thr = -INFINITY;
-        for (int i = 0; i < V; ++i) {
-            if (lg[i] <= thr) continue;
-            cand.emplace_back(lg[i], i);
-            if ((int) cand.size() >= 4 * k) {
-                std::nth_element(cand.begin(), cand.begin() + (k - 1), cand.end(),
-                                 [](auto& a, auto& b) { return a.first > b.first; });
-                cand.resize(k);
-                thr = std::min_element(cand.begin(), cand.end())->first;
+        if (s.top_k > 0 && s.top_k < V) {
+            const int k = s.top_k;
+            const size_t prune_at = (size_t) 4 * (size_t) k;
+            float thr = -INFINITY;
+            for (int i = 0; i < V; ++i) {
+                if (lg[i] <= thr) continue;
+                cand.emplace_back(lg[i], i);
+                if (cand.size() >= prune_at) {
+                    std::nth_element(cand.begin(), cand.begin() + (k - 1), cand.end(),
+                                     [](auto& a, auto& b) { return a.first > b.first; });
+                    cand.resize(k);
+                    thr = std::min_element(cand.begin(), cand.end())->first;
+                }
             }
+            std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            if ((int) cand.size() > k) cand.resize(k);
+        } else if (s.min_p > 0.0f && s.top_p >= 1.0f) {
+            const float mx0 = *std::max_element(lg, lg + V);
+            const float thr = mx0 + (float) ((double) s.temp * std::log((double) s.min_p) - 1e-2);
+            for (int i = 0; i < V; ++i)
+                if (lg[i] >= thr) cand.emplace_back(lg[i], i);
+            std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        } else {
+            cand.reserve((size_t) V);
+            for (int i = 0; i < V; ++i) cand.emplace_back(lg[i], i);
+            std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
         }
-        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        if ((int) cand.size() > k) cand.resize(k);
         const float mx = cand[0].first;
         double sum = 0;
         std::vector<double> p(cand.size());
@@ -309,7 +322,6 @@ struct Sampler {
 
     int sample_cands(const float* vals, const int32_t* ids, int cnt, const Sampling& s) {
         if (cnt <= 0) return 0;
-        const int k = std::clamp(s.top_k, 1, 64);
         cand.clear();
         cand.reserve(cnt);
         for (int i = 0; i < cnt; ++i) cand.emplace_back(vals[i], ids[i]);
@@ -317,7 +329,7 @@ struct Sampler {
             return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
         });
         if (s.temp <= 0.0f) return cand[0].second;
-        if ((int) cand.size() > k) cand.resize(k);
+        if (s.top_k > 0 && (int) cand.size() > s.top_k) cand.resize(s.top_k);
         const float mx = cand[0].first;
         double sum = 0;
         std::vector<double> p(cand.size());
@@ -395,11 +407,37 @@ public:
     static constexpr size_t GDP_SNAP_STRIDE = 2048;
     std::vector<GdpSnapshot> snaps;
 
-    // Fast exact GPU top-k sampling candidate buffers (populated when use_fast_topk=true)
+    // Fast exact GPU top-k / min_p sampling candidate buffers (populated when use_fast_topk=true)
     bool use_fast_topk = false;
+    int fast_topk_k = 64;
+    float fast_topk_delta = 0.0f;
     std::vector<float> h_topk_vals;    // [n_out * 256]
     std::vector<int32_t> h_topk_ids;   // [n_out * 256]
     std::vector<int32_t> h_topk_cnt;   // [n_out], -1 on overflow -> full fallback
+
+    bool configure_fast_topk(const Sampling& s, bool greedy) {
+        if (greedy || gm.active() || s.rep != 1.0f || s.freq != 0.0f || s.pres != 0.0f) {
+            use_fast_topk = false;
+            return false;
+        }
+        if (s.top_k > 0 && s.top_k <= 64) {
+            use_fast_topk = true;
+            fast_topk_k = s.top_k;
+            fast_topk_delta = 0.0f;
+            return true;
+        }
+        if (s.top_k <= 0 && s.min_p > 0.0f && s.top_p >= 1.0f && s.temp > 0.0f) {
+            const double d = -(double) s.temp * std::log((double) s.min_p) + 1e-2;
+            if (std::isfinite(d) && d > 0.0 && d < 64.0) {
+                use_fast_topk = true;
+                fast_topk_k = 0;
+                fast_topk_delta = (float) d;
+                return true;
+            }
+        }
+        use_fast_topk = false;
+        return false;
+    }
 
     // Request image overrides
     std::vector<float> img_buf;
@@ -1160,6 +1198,8 @@ public:
 
         // Avoid duplicate pos
         if (!snaps.empty() && snaps.back().pos == cache.size()) {
+            snaps.back().mtp_len = mtp_len;
+            snaps.back().last_h = last_h_host;
             snaps.back().is_prompt_end = snaps.back().is_prompt_end || is_prompt_end;
             return;
         }
@@ -1222,7 +1262,7 @@ public:
         }
         cache.resize(sn.pos);
         ckey.resize(sn.pos);
-        mtp_len = (int64_t) (sn.pos - 1);
+        mtp_len = sn.mtp_len;
         last_h_host = sn.last_h;
         mtp_ready = do_mtp;
         // Drop any snapshots strictly past the restored position
@@ -1573,7 +1613,7 @@ public:
                                              hipMemcpyDeviceToHost, s));
                 }
                 if (want_fast) {
-                    launch_topk_cand_rows(s, dc->logits, cn, hp.n_vocab, 64,
+                    launch_topk_cand_rows(s, dc->logits, cn, hp.n_vocab, fast_topk_k, fast_topk_delta,
                                           dc->sc.topk_vals, dc->sc.topk_ids_out, dc->sc.topk_cnt);
                     HIP_CHECK(hipMemcpyAsync(h_topk_cnt.data() + off, dc->sc.topk_cnt,
                                              (size_t) cn * sizeof(int32_t), hipMemcpyDeviceToHost, s));
@@ -1796,12 +1836,12 @@ public:
             if (do_mtp) {
                 const bool run_here = !mtp_tail || lastw;
                 if (run_here) {
-                    if (mtp_tail || at == 0) {
+                    if (at == 0 || mtp_pending_h.empty()) {
                         if (n > 1) {
                             run_mtp(prev_h_buf.data(), ids.data() + at + 1, n - 1, mtp_len, false, false);
                             mtp_len += n - 1;
                         }
-                    } else if (!mtp_pending_h.empty()) {
+                    } else {
                         std::vector<float> hpairs((size_t) n * E);
                         std::memcpy(hpairs.data(), mtp_pending_h.data(), (size_t) E * sizeof(float));
                         if (n > 1)
@@ -1834,7 +1874,7 @@ public:
             if (stop && stop->load()) break;
         }
         mtp_ready = do_mtp;
-        if (adapt_vram && ids.size() >= 64) adapt_vram_cache();
+        if (adapt_vram && ids.size() >= 64 && !(stop && stop->load())) adapt_vram_cache();
         po.ms = ms_since(t0);
         return po;
     }
@@ -1944,9 +1984,7 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
     const HParams& hp = E.host.hp;
     const int V = hp.n_vocab;
     const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
-    const bool fast_topk = !greedy && !E.gm.active() && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f &&
-                           s.top_k <= 64;
-    E.use_fast_topk = fast_topk;
+    const bool fast_topk = E.configure_fast_topk(s, greedy);
     auto lg_now = [&] { return !greedy || E.gm.active(); };
 
     GenOut gr;
@@ -2125,6 +2163,7 @@ struct LineQueue {
         std::lock_guard<std::mutex> lk(mu);
         closed = true;
         cv.notify_one();
+        std::free(line);
     }
     bool pop(std::string& s) {
         std::unique_lock<std::mutex> lk(mu);
@@ -2201,9 +2240,9 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
 }
 
 int serve(MistralEngine& E) {
-    LineQueue lq;
-    E.stop = &lq.stop;
-    std::thread rd([&] { lq.run(); });
+    auto lq = std::make_shared<LineQueue>();
+    E.stop = &lq->stop;
+    std::thread rd([lq] { lq->run(); });
     rd.detach();
     std::printf("INFO engine=%s model=mistral context=%lld kv=q8_0 mtp=%d vision=%d\n", ALMOND_VERSION,
                 (long long) E.o.max_ctx, (E.host.has_mtp && E.o.spec_steps > 0) ? E.o.spec_steps : 0,
@@ -2212,7 +2251,7 @@ int serve(MistralEngine& E) {
     std::fflush(stdout);
 
     std::string line;
-    while (lq.pop(line)) {
+    while (lq->pop(line)) {
         if (line.empty()) continue;
         if (line == "QUIT") break;
         if (line == "CONVCLEAR") { E.clear(); std::printf("CLEARED\n"); std::fflush(stdout); continue; }
@@ -2302,19 +2341,17 @@ int serve(MistralEngine& E) {
             std::fflush(stdout);
             continue;
         }
-        lq.stop = false;
+        lq->stop = false;
         E.drafts_offered = E.drafts_accepted = 0;
         const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
-        const bool fast_topk = !greedy && !E.gm.active() && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f &&
-                               s.top_k <= 64;
-        E.use_fast_topk = fast_topk;
+        const bool fast_topk = E.configure_fast_topk(s, greedy);
 
         std::vector<float> lg;
         int32_t am = 0;
         auto po = E.prompt(ids, greedy && !E.gm.active(), lg, am, true, &rq);
         E.use_fast_topk = false;
         if (po.reused > 0) std::printf("RESUME %lld\n", (long long) po.reused);
-        if (lq.stop) {
+        if (lq->stop) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %lld\n", ids.size(), po.ms, (long long) po.reused);
             std::fflush(stdout);
             continue;
@@ -2350,6 +2387,7 @@ int serve(MistralEngine& E) {
             E.save_expert_profile();
         }
     }
+    E.stop = nullptr;
     return 0;
 }
 

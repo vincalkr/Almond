@@ -1457,6 +1457,7 @@ struct LineQueue {
         std::lock_guard<std::mutex> lk(mu);
         closed = true;
         cv.notify_one();
+        std::free(line);
     }
     bool pop(std::string& s) {
         std::unique_lock<std::mutex> lk(mu);
@@ -1588,9 +1589,9 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
 }
 
 int serve(Engine& E) {
-    LineQueue lq;
-    E.stop = &lq.stop;
-    std::thread rd([&] { lq.run(); });
+    auto lq = std::make_shared<LineQueue>();
+    E.stop = &lq->stop;
+    std::thread rd([lq] { lq->run(); });
     rd.detach();
     const Model& m = E.m;
     std::printf("INFO engine=%s model=glimmer context=%lld kv=%s dflash=%d vision=%d\n", ALMOND_VERSION,
@@ -1600,7 +1601,7 @@ int serve(Engine& E) {
     std::fflush(stdout);
 
     std::string line;
-    while (lq.pop(line)) {
+    while (lq->pop(line)) {
         if (line.empty()) continue;
         if (line == "QUIT") break;
         if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
@@ -1701,7 +1702,7 @@ int serve(Engine& E) {
             std::fflush(stdout);
             continue;
         }
-        lq.stop = false;
+        lq->stop = false;
         E.drafts_offered = E.drafts_accepted = 0;
         const bool greedy = s.temp <= 0.0f && s.rep == 1.0f && s.freq == 0.0f && s.pres == 0.0f;
         if (E.cache.size() >= ids.size() && std::equal(ids.begin(), ids.end(), E.cache.begin())) E.clear();
@@ -1710,7 +1711,7 @@ int serve(Engine& E) {
         int32_t am = 0;
         auto po = E.prompt(ids, greedy && !E.gm.active(), lg, am, true, &rq);
         if (po.reused > 0) std::printf("RESUME %lld\n", (long long) po.reused);
-        if (lq.stop) {
+        if (lq->stop) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %lld\n", ids.size(), po.ms, (long long) po.reused);
             std::fflush(stdout);
             continue;
@@ -1732,6 +1733,7 @@ int serve(Engine& E) {
                     (long long) po.reused);
         std::fflush(stdout);
     }
+    E.stop = nullptr;
     return 0;
 }
 

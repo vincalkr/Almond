@@ -137,9 +137,11 @@ void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int 
 // Argmax per row over [T, V] f32 logits -> [T] i32.
 void launch_argmax_rows(hipStream_t s, const float* logits, int T, int V, int32_t* out);
 
-// Fast exact top-K candidate collector per row (cap 256).
-// Guarantees all exact top-`want_k` logits are included; writes count in `out_cnt[t]` or -1 on overflow.
-void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k,
+// Fast exact top-K or min_p candidate collector per row (cap 256).
+// When want_k > 0, guarantees all exact top-`want_k` logits are included.
+// When want_k <= 0, collects every logit >= row_max - max_delta (exact min_p support).
+// Writes candidate count in `out_cnt[t]` or -1 on overflow (caller falls back to full vocab).
+void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k, float max_delta,
                            float* out_vals, int32_t* out_ids, int32_t* out_cnt);
 
 }  // namespace almond::mistral

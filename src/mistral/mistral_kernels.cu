@@ -2379,7 +2379,7 @@ void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int 
     hipLaunchKernelGGL(k_concat_2e, dim3((n + 255) / 256), dim3(256), 0, s, a, b, T, E, out);
 }
 
-__global__ void k_topk_cand_rows(const float* __restrict__ logits, int T, int V, int want_k,
+__global__ void k_topk_cand_rows(const float* __restrict__ logits, int T, int V, int want_k, float max_delta,
                                  float* __restrict__ out_vals, int32_t* __restrict__ out_ids,
                                  int32_t* __restrict__ out_cnt) {
     constexpr int CAP = 256;
@@ -2400,7 +2400,7 @@ __global__ void k_topk_cand_rows(const float* __restrict__ logits, int T, int V,
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_cnt;
     if ((tid & 31) == 0) smax[tid >> 5] = lmax;
-    s_hist[tid] = 0;
+    if (want_k > 0) s_hist[tid] = 0;
     __syncthreads();
     if (tid == 0) {
         float m = smax[0];
@@ -2410,27 +2410,32 @@ __global__ void k_topk_cand_rows(const float* __restrict__ logits, int T, int V,
     __syncthreads();
     const float gmax = smax[0];
 
-    // Pass 2: 256-bin histogram in [0, 31.875] below gmax (step 0.125)
-    for (int i = tid; i < V; i += blockDim.x) {
-        const float d = gmax - row[i];
-        if (d < 31.875f) {
-            const int bin = max(0, min(254, (int) (d * 8.0f)));
-            atomicAdd(&s_hist[bin], 1u);
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t acc = 0;
-        int bcut = 255;
-        for (int b = 0; b < 255; ++b) {
-            acc += s_hist[b];
-            if (acc >= (uint32_t) want_k) {
-                bcut = b;
-                break;
+    if (want_k > 0) {
+        // Pass 2: 256-bin histogram in [0, 31.875] below gmax (step 0.125)
+        for (int i = tid; i < V; i += blockDim.x) {
+            const float d = gmax - row[i];
+            if (d < 31.875f) {
+                const int bin = max(0, min(254, (int) (d * 8.0f)));
+                atomicAdd(&s_hist[bin], 1u);
             }
         }
-        s_thr = (bcut < 255) ? (gmax - (float) (bcut + 1) * 0.125f - 1e-4f) : -INFINITY;
-        s_cnt = (acc > (uint32_t) CAP) ? (uint32_t) (CAP + 1) : 0u;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0;
+            int bcut = 255;
+            for (int b = 0; b < 255; ++b) {
+                acc += s_hist[b];
+                if (acc >= (uint32_t) want_k) {
+                    bcut = b;
+                    break;
+                }
+            }
+            s_thr = (bcut < 255) ? (gmax - (float) (bcut + 1) * 0.125f - 1e-4f) : -INFINITY;
+            s_cnt = (acc > (uint32_t) CAP) ? (uint32_t) (CAP + 1) : 0u;
+        }
+    } else if (tid == 0) {
+        s_thr = gmax - max_delta;
+        s_cnt = 0u;
     }
     __syncthreads();
     const float thr = s_thr;
@@ -2462,10 +2467,10 @@ void launch_argmax_rows(hipStream_t s, const float* logits, int T, int V, int32_
     hipLaunchKernelGGL(k_argmax_rows, dim3(T), dim3(256), 0, s, logits, T, V, out);
 }
 
-void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k,
+void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k, float max_delta,
                            float* out_vals, int32_t* out_ids, int32_t* out_cnt) {
     hipLaunchKernelGGL(k_topk_cand_rows, dim3(T), dim3(256), 0, s,
-                       logits, T, V, want_k, out_vals, out_ids, out_cnt);
+                       logits, T, V, want_k, max_delta, out_vals, out_ids, out_cnt);
 }
 
 }  // namespace almond::mistral
