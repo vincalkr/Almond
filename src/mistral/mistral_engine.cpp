@@ -408,6 +408,7 @@ public:
     int64_t drafts_offered = 0, drafts_accepted = 0;
     int64_t stat_vram_exps = 0, stat_cpu_exps = 0;
     bool prof = std::getenv("ALMOND_MISTRAL_PROF") != nullptr;
+    bool mtp_tail = (std::getenv("ALMOND_MISTRAL_MTP_TAIL") && std::getenv("ALMOND_MISTRAL_MTP_TAIL")[0] == '1');
     bool adapt_vram = (std::getenv("ALMOND_MISTRAL_ADAPT") && std::getenv("ALMOND_MISTRAL_ADAPT")[0] == '1');
     int adapt_max = [] {
         const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_MAX");
@@ -1694,6 +1695,7 @@ public:
         if (do_mtp && at > 0 && mtp_ready) mtp_pending_h = last_h_host;
         if (at == 0) mtp_len = 0;
         size_t next_snap = ((at / GDP_SNAP_STRIDE) + 1) * GDP_SNAP_STRIDE;
+        size_t last_adapt_at = at;
 
         while (at < ids.size()) {
             const int n = (int) std::min<size_t>(win, ids.size() - at);
@@ -1706,24 +1708,33 @@ public:
             rq_key = nullptr;
             rq_img = nullptr;
             if (lastw) last_am = am[0];
-            // Full prompt MTP KV catch-up: pairs (h_{p-1}, tok_p) at MTP positions mtp_len..
+            // Prompt MTP KV catch-up: pairs (h_{p-1}, tok_p) at MTP positions mtp_len..
+            // With ALMOND_MISTRAL_MTP_TAIL=1, skip bulk chunks and warm only the last ubatch (saves ~2 s/2.8K prompt).
             if (do_mtp) {
-                if (at == 0) {
-                    if (n > 1) {
-                        run_mtp(prev_h_buf.data(), ids.data() + 1, n - 1, mtp_len, false, false);
-                        mtp_len += n - 1;
+                const bool run_here = !mtp_tail || lastw;
+                if (run_here) {
+                    if (mtp_tail || at == 0) {
+                        if (n > 1) {
+                            run_mtp(prev_h_buf.data(), ids.data() + at + 1, n - 1, mtp_len, false, false);
+                            mtp_len += n - 1;
+                        }
+                    } else if (!mtp_pending_h.empty()) {
+                        std::vector<float> hpairs((size_t) n * E);
+                        std::memcpy(hpairs.data(), mtp_pending_h.data(), (size_t) E * sizeof(float));
+                        if (n > 1)
+                            std::memcpy(hpairs.data() + E, prev_h_buf.data(), (size_t) (n - 1) * E * sizeof(float));
+                        run_mtp(hpairs.data(), ids.data() + at, n, mtp_len, false, false);
+                        mtp_len += n;
                     }
-                } else if (!mtp_pending_h.empty()) {
-                    std::vector<float> hpairs((size_t) n * E);
-                    std::memcpy(hpairs.data(), mtp_pending_h.data(), (size_t) E * sizeof(float));
-                    if (n > 1)
-                        std::memcpy(hpairs.data() + E, prev_h_buf.data(), (size_t) (n - 1) * E * sizeof(float));
-                    run_mtp(hpairs.data(), ids.data() + at, n, mtp_len, false, false);
-                    mtp_len += n;
                 }
                 mtp_pending_h = last_h_host;
             }
             at += n;
+            // Intra-prompt adaptation: promote hot unseen experts every 1,024 tokens during long prompts
+            if (adapt_vram && !lastw && at - last_adapt_at >= 1024) {
+                adapt_vram_cache();
+                last_adapt_at = at;
+            }
             // Save periodic checkpoint every 2048 tokens and always at prompt end
             if (lastw && at >= 32) {
                 save_snapshot(true);

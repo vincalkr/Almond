@@ -115,3 +115,14 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 - Text (`temp=0`, `low`): `"La capitale d’Italia è Roma."` (`2.82 s`).
 - Vision (`224x224` yellow square on blue background): `"A yellow square centered on a blue background."` (`18.07 s`).
 - Multi-turn (`temp=0`, `low`): `"Parigi"` (`6.69 s`).
+
+### Live `--serve` Tuning (`2,803`-tok prompt, `--mmproj`, `temp=1.0`, `top_p=1.0`, `min_p=0.005`, `seed=42`, `ADAPT=1`)
+
+- Intra-prompt `ADAPT` promotes hot experts every `1,024` tokens during long prompts (not only at prompt end); `ALMOND_MISTRAL_MTP_TAIL=1` skips bulk intermediate prompt MTP catch-up and warms only the final `ubatch` (strictly zero quality loss; draft tokens are still verified by the full 52-layer trunk).
+
+| Config | Turn 1 `pp / tg` (`tot`) | Turn 2 `pp / tg` (`tot`) | Drafts T1 / T2 |
+|---|---:|---:|---:|
+| `spec=2` (end-only adapt, prev default) | `200.3 / 20.19` (`26.63 s`) | `213.2 / 21.37` (`25.08 s`) | `116/367` / `123/330` |
+| `spec=1` + intra-prompt adapt (`MTP_TAIL=0`) | `198.9 / 21.81` (`25.78 s`) | `217.9 / `**`22.42`** (`24.24 s`) | `111/305` / `104/315` |
+| **`spec=1` + intra-prompt adapt + `MTP_TAIL=1`** (active) | **`222.7 / 22.08`** (`24.14 s`) | **`254.2`** `/ 20.63` (`23.39 s`) | `110/289` / `94/281` |
+| `spec=0` + intra-prompt adapt (no MTP) | **`227.4`** `/ 21.34` (`24.27 s`) | **`257.6`** `/ 21.68` (`22.64 s`) | — |
