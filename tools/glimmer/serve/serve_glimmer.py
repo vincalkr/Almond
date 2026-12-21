@@ -3,7 +3,7 @@
 
 Translates Muse Glimmer 1.5's message format to Almond's OutputParser conventions:
 - Stop tokens: <|eot|> (200008) and <|end_of_text|> (200001).
-- Reasoning effort: low (8), medium (32), high (256, default), xhigh (512).
+- Reasoning effort: low (8), medium (32), high (256), xhigh (512, default).
 - Generation prompt ends with `<|start|>assistant`; the model emits one or more messages:
     ` to=self<|message|>...<|eom|>`             -> reasoning (<think>...</think>)
     ` to=commentary<|message|>...<|eom|>`       -> visible assistant text
@@ -60,7 +60,7 @@ S.Service.__init__ = _svc_init_glimmer
 LEVELS = ("low", "medium", "high", "xhigh")
 ALIASES = {
     "none": "low", "off": "low", "disabled": "low", "false": "low", "no_think": "low",
-    "minimal": "low", "auto": "high", "default": "high", "max": "xhigh", "maximum": "xhigh",
+    "minimal": "low", "auto": "xhigh", "default": "xhigh", "max": "xhigh", "maximum": "xhigh",
 }
 
 
@@ -92,10 +92,10 @@ for mod in (F, S):
 S.REASONING_LEVELS = [
     ["low", "Low", "light reasoning (strength 8)"],
     ["medium", "Medium", "moderate reasoning (strength 32)"],
-    ["high", "High", "thorough reasoning (strength 256, default)"],
-    ["xhigh", "XHigh", "maximum reasoning (strength 512)"],
+    ["high", "High", "thorough reasoning (strength 256)"],
+    ["xhigh", "XHigh", "maximum reasoning (strength 512, default)"],
 ]
-S.REASONING_DEFAULT = "high"
+S.REASONING_DEFAULT = "xhigh"
 
 # Strip {% generation %} / {% endgeneration %} blocks if present (plain Jinja2 doesn't know them)
 _tpl_init = F.ChatTemplate.__init__
@@ -126,11 +126,11 @@ def _render_glimmer(self, messages, tools=None, add_generation_prompt=True, **kw
     if off:
         level = "low"
     elif level is None:
-        level = "high"
+        level = "xhigh"
     else:
         level = ALIASES.get(str(level).strip().lower(), str(level).strip().lower())
         if level not in LEVELS:
-            level = "high"
+            level = "xhigh"
     kwargs["reasoning_effort"] = level
     msgs = []
     pending_calls = []  # queue of (call_id, fn_name) for tool messages missing name / tool_call_id
