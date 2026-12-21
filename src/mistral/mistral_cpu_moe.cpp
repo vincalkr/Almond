@@ -1,5 +1,10 @@
 #include "mistral_cpu_moe.hpp"
 
+#include "ggml.h"
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -189,6 +194,136 @@ inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
 }
 #endif
 
+constexpr size_t IQ2XXS_BLOCK_BYTES = 66;  // 2 byte fp16 d + 64 bytes qs
+
+inline float fp16_to_f32_cpu(uint16_t h) {
+#if defined(__F16C__)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+#else
+    return ggml_fp16_to_fp32(h);
+#endif
+}
+
+inline uint32_t load_u32_le(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+inline float dot_iq2xxs_q8_avx512(const uint8_t* row, const int8_t* xq, const float* xd, int nb_k) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 facc = _mm512_setzero_ps();
+    for (int ib = 0; ib < nb_k; ++ib) {
+        const uint8_t* b = row + (size_t) ib * IQ2XXS_BLOCK_BYTES;
+        uint16_t dh;
+        std::memcpy(&dh, b, 2);
+        const float d = fp16_to_f32_cpu(dh) * 0.125f;
+        const int xbase = ib * 256;
+        const float* xdb = xd + ib * 8;
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t* q = b + 2 + 16 * j;
+            const uint32_t a0 = load_u32_le(q + 0), a1 = load_u32_le(q + 4);
+            const uint32_t b0 = load_u32_le(q + 8), b1 = load_u32_le(q + 12);
+            const __m512i g = _mm512_set_epi64(
+                (long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
+                (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
+                (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
+                (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
+            const uint64_t s =
+                (uint64_t) ksigns_iq2xs[a1 & 127] | ((uint64_t) ksigns_iq2xs[(a1 >> 7) & 127] << 8) |
+                ((uint64_t) ksigns_iq2xs[(a1 >> 14) & 127] << 16) | ((uint64_t) ksigns_iq2xs[(a1 >> 21) & 127] << 24) |
+                ((uint64_t) ksigns_iq2xs[b1 & 127] << 32) | ((uint64_t) ksigns_iq2xs[(b1 >> 7) & 127] << 40) |
+                ((uint64_t) ksigns_iq2xs[(b1 >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(b1 >> 21) & 127] << 56);
+            const __mmask64 m = _cvtu64_mask64(s);
+            const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq + xbase + j * 64));
+            const __m512i x_s = _mm512_mask_sub_epi8(x_i8, m, zero, x_i8);
+            const __m512i prod = _mm512_dpbusd_epi32(zero, g, x_s);
+            const float s0 = d * (float) (2 * (int) (a1 >> 28) + 1) * xdb[2 * j];
+            const float s1 = d * (float) (2 * (int) (b1 >> 28) + 1) * xdb[2 * j + 1];
+            const __m512 sv = _mm512_mask_mov_ps(_mm512_set1_ps(s0), 0xFF00u, _mm512_set1_ps(s1));
+            facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), sv, facc);
+        }
+    }
+    return _mm512_reduce_add_ps(facc);
+#else
+    float acc = 0.0f;
+    for (int ib = 0; ib < nb_k; ++ib) {
+        const uint8_t* b = row + (size_t) ib * IQ2XXS_BLOCK_BYTES;
+        uint16_t dh;
+        std::memcpy(&dh, b, 2);
+        const float d = fp16_to_f32_cpu(dh);
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const uint32_t a0 = load_u32_le(b + 2 + 8 * ib32);
+            const uint32_t a1 = load_u32_le(b + 2 + 8 * ib32 + 4);
+            const float db = d * (0.5f + (float) (a1 >> 28)) * 0.25f * xd[ib * 8 + ib32];
+            int32_t sum = 0;
+            const int8_t* xb = xq + ib * 256 + ib32 * 32;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* grid = (const uint8_t*) (iq2xxs_grid + ((a0 >> (8 * l)) & 255));
+                const uint8_t signs = ksigns_iq2xs[(a1 >> (7 * l)) & 127];
+                for (int j = 0; j < 8; ++j) {
+                    const int w = (signs & (1u << j)) ? -(int) grid[j] : (int) grid[j];
+                    sum += w * (int) xb[l * 8 + j];
+                }
+            }
+            acc += db * (float) sum;
+        }
+    }
+    return acc;
+#endif
+}
+
+inline void dot8_iq2xxs_q8_avx512(const uint8_t* row, int cnt,
+                                  const int8_t* const xq[8], const float* const xd[8],
+                                  int nb_k, float out[8]) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 facc[8];
+    for (int c = 0; c < cnt; ++c) facc[c] = _mm512_setzero_ps();
+    for (int ib = 0; ib < nb_k; ++ib) {
+        const uint8_t* b = row + (size_t) ib * IQ2XXS_BLOCK_BYTES;
+        uint16_t dh;
+        std::memcpy(&dh, b, 2);
+        const float d = fp16_to_f32_cpu(dh) * 0.125f;
+        const int xbase = ib * 256;
+        const int dbase = ib * 8;
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t* q = b + 2 + 16 * j;
+            const uint32_t a0 = load_u32_le(q + 0), a1 = load_u32_le(q + 4);
+            const uint32_t b0 = load_u32_le(q + 8), b1 = load_u32_le(q + 12);
+            const __m512i g = _mm512_set_epi64(
+                (long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
+                (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
+                (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
+                (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
+            const uint64_t s =
+                (uint64_t) ksigns_iq2xs[a1 & 127] | ((uint64_t) ksigns_iq2xs[(a1 >> 7) & 127] << 8) |
+                ((uint64_t) ksigns_iq2xs[(a1 >> 14) & 127] << 16) | ((uint64_t) ksigns_iq2xs[(a1 >> 21) & 127] << 24) |
+                ((uint64_t) ksigns_iq2xs[b1 & 127] << 32) | ((uint64_t) ksigns_iq2xs[(b1 >> 7) & 127] << 40) |
+                ((uint64_t) ksigns_iq2xs[(b1 >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(b1 >> 21) & 127] << 56);
+            const __mmask64 m = _cvtu64_mask64(s);
+            const float sa = d * (float) (2 * (int) (a1 >> 28) + 1);
+            const float sb = d * (float) (2 * (int) (b1 >> 28) + 1);
+            const int xoff = xbase + j * 64;
+            const int d0 = dbase + 2 * j;
+            const int d1 = d0 + 1;
+            for (int c = 0; c < cnt; ++c) {
+                const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq[c] + xoff));
+                const __m512i x_s = _mm512_mask_sub_epi8(x_i8, m, zero, x_i8);
+                const __m512i prod = _mm512_dpbusd_epi32(zero, g, x_s);
+                const __m512 sv = _mm512_mask_mov_ps(_mm512_set1_ps(sa * xd[c][d0]), 0xFF00u,
+                                                     _mm512_set1_ps(sb * xd[c][d1]));
+                facc[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), sv, facc[c]);
+            }
+        }
+    }
+    for (int c = 0; c < cnt; ++c) out[c] = _mm512_reduce_add_ps(facc[c]);
+#else
+    for (int c = 0; c < cnt; ++c) out[c] = dot_iq2xxs_q8_avx512(row, xq[c], xd[c], nb_k);
+#endif
+}
+
 }  // namespace
 
 CpuMoePool::CpuMoePool(int n_threads) : n_threads_(std::max(1, n_threads)) {
@@ -243,8 +378,10 @@ void CpuMoePool::run_range(int tid) {
     const int F = J.exp_ff;
     const int nb_L = L / QK;
     const int nb_F = F / QK;
-    const size_t up_row_bytes = (size_t) nb_L * MXFP4_BLOCK_BYTES;
-    const size_t down_row_bytes = (size_t) nb_F * MXFP4_BLOCK_BYTES;
+    const int nbk_L = L / 256;
+    const int nbk_F = F / 256;
+    const size_t up_row_bytes = J.is_iq2xxs ? ((size_t) nbk_L * IQ2XXS_BLOCK_BYTES) : ((size_t) nb_L * MXFP4_BLOCK_BYTES);
+    const size_t down_row_bytes = J.is_iq2xxs ? ((size_t) nbk_F * IQ2XXS_BLOCK_BYTES) : ((size_t) nb_F * MXFP4_BLOCK_BYTES);
     const size_t up_exp_bytes = (size_t) F * up_row_bytes;
     const size_t down_exp_bytes = (size_t) L * down_row_bytes;
     const int n_tasks = (int) tasks_.size();
@@ -269,7 +406,10 @@ void CpuMoePool::run_range(int tid) {
             const int32_t* xsum = x_sum_.data() + (size_t) pt.tok * nb_L;
             float* h_dst = hidden_buf_.data() + (size_t) ti * F;
             for (int r = r0; r < r1; ++r) {
-                const float v = dot_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, xsum, nb_L);
+                if (r + 2 < r1) _mm_prefetch((const char*) (w_up + (size_t) (r + 2) * up_row_bytes), _MM_HINT_T0);
+                const float v = J.is_iq2xxs
+                                    ? dot_iq2xxs_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, nbk_L)
+                                    : dot_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, xsum, nb_L);
                 h_dst[r] = clamped_relu2(v, J.clamp_scale);
             }
         }
@@ -295,17 +435,25 @@ void CpuMoePool::run_range(int tid) {
             const int32_t* hsum = x_sum_.data() + (size_t) ti * nb_F;
             float* dst = pout + (size_t) pt.tok * L;
             for (int r = r0; r < r1; ++r) {
-                dst[r] += pt.weight * dot_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, hsum, nb_F);
+                if (r + 2 < r1) _mm_prefetch((const char*) (w_down + (size_t) (r + 2) * down_row_bytes), _MM_HINT_T0);
+                const float v = J.is_iq2xxs
+                                    ? dot_iq2xxs_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, nbk_F)
+                                    : dot_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, hsum, nb_F);
+                dst[r] += pt.weight * v;
             }
         }
     } else {
-        // Grouped-by-expert task-parallel for prefill: reads each MXFP4 expert weight ONCE for up to 8 tokens!
+        // Grouped-by-expert task-parallel for prefill: reads each expert weight ONCE for up to 8 tokens!
         float* pout = partial_out_.data() + (size_t) tid * (size_t) J.n_tokens * L;
         std::memset(pout, 0, (size_t) J.n_tokens * L * sizeof(float));
-        std::vector<float> h_f32(8 * F);
-        std::vector<int8_t> h_q8(8 * F);
-        std::vector<float> h_d(8 * nb_F);
-        std::vector<int32_t> h_sum(8 * nb_F);
+        thread_local std::vector<float> h_f32;
+        thread_local std::vector<int8_t> h_q8;
+        thread_local std::vector<float> h_d;
+        thread_local std::vector<int32_t> h_sum;
+        if (h_f32.size() < (size_t) (8 * F)) h_f32.resize((size_t) (8 * F));
+        if (h_q8.size() < (size_t) (8 * F)) h_q8.resize((size_t) (8 * F));
+        if (h_d.size() < (size_t) (8 * nb_F)) h_d.resize((size_t) (8 * nb_F));
+        if (h_sum.size() < (size_t) (8 * nb_F)) h_sum.resize((size_t) (8 * nb_F));
         for (;;) {
             // Claim next group of up to 8 tasks with the same expert id
             int t0 = next_item_.load(std::memory_order_relaxed);
@@ -332,8 +480,10 @@ void CpuMoePool::run_range(int tid) {
                 xsum[c] = x_sum_.data() + (size_t) tk * nb_L;
             }
             for (int r = 0; r < F; ++r) {
+                if (r + 2 < F) _mm_prefetch((const char*) (w_up + (size_t) (r + 2) * up_row_bytes), _MM_HINT_T0);
                 float v[8];
-                dot8_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, xsum, nb_L, v);
+                if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, nbk_L, v);
+                else dot8_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, xsum, nb_L, v);
                 for (int c = 0; c < cnt; ++c) h_f32[(size_t) c * F + r] = clamped_relu2(v[c], J.clamp_scale);
             }
             const int8_t* hq[8];
@@ -347,8 +497,10 @@ void CpuMoePool::run_range(int tid) {
                 hsum[c] = h_sum.data() + (size_t) c * nb_F;
             }
             for (int r = 0; r < L; ++r) {
+                if (r + 2 < L) _mm_prefetch((const char*) (w_down + (size_t) (r + 2) * down_row_bytes), _MM_HINT_T0);
                 float v[8];
-                dot8_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, hsum, nb_F, v);
+                if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, nbk_F, v);
+                else dot8_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, hsum, nb_F, v);
                 for (int c = 0; c < cnt; ++c) {
                     const PairTask& pt = tasks_[t0 + c];
                     pout[(size_t) pt.tok * L + r] += pt.weight * v[c];
@@ -419,9 +571,9 @@ void CpuMoePool::launch(Job& job) {
         done_waiting_.store(false, std::memory_order_relaxed);
     };
 
-    // Single-phase expert-grouped (up+relu2+q8+down with dot8) whenever tasks >= 8:
-    // eliminates the inter-phase barrier and reuses expert weights across duplicate verify tokens!
-    if ((int) tasks_.size() >= 8) {
+    // Single-phase expert-grouped (up+relu2+q8+down with dot8) for prefill / larger batches (>= 24 pairs);
+    // for small decode verify batches (< 24 pairs), fine-grained row-parallel keeps all 12 cores balanced!
+    if ((int) tasks_.size() >= 24) {
         dispatch_phase(2);
         async_active_ = true;
     } else {

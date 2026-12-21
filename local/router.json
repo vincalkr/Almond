@@ -12,7 +12,8 @@
     {"model": "hy4", "config": "local/hy4-256k-local.json"},
     {"model": "glimmer"},
     {"model": "glimmer", "config": "local/glimmer-q8-local.json"},
-    {"model": "mistral"}
+    {"model": "mistral"},
+    {"model": "mistral", "config": "local/mistral-flash-local.json"}
   ],
   "default": "glm"
 }

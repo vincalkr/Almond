@@ -192,7 +192,9 @@ std::string VisionEncoder::load(const std::string& path, int n_threads) {
         ggml_tensor* t = ggml_get_tensor(meta_, a.c_str());
         if (!t && !b.empty()) t = ggml_get_tensor(meta_, b.c_str());
         if (!t) return req ? nullptr : nullptr;
-        ggml_tensor* d = ggml_dup_tensor(wctx_, t);
+        ggml_tensor* d = (ggml_n_dims(t) == 1 && (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16))
+                             ? ggml_new_tensor_1d(wctx_, GGML_TYPE_F32, t->ne[0])
+                             : ggml_dup_tensor(wctx_, t);
         ggml_set_name(d, t->name);
         return d;
     };
@@ -235,14 +237,35 @@ std::string VisionEncoder::load(const std::string& path, int n_threads) {
     const size_t data_off = gguf_get_data_offset(gguf_);
     size_t total = 0;
     for (ggml_tensor* t = ggml_get_first_tensor(wctx_); t; t = ggml_get_next_tensor(wctx_, t)) {
-        const int64_t tid = gguf_find_tensor(gguf_, ggml_get_name(t));
+        const char* tname = ggml_get_name(t);
+        const ggml_tensor* mt = ggml_get_tensor(meta_, tname);
+        const int64_t tid = gguf_find_tensor(gguf_, tname);
         const size_t off = data_off + gguf_get_tensor_offset(gguf_, tid);
-        const size_t nb = ggml_nbytes(t);
-        if (::pread(fd, t->data, nb, (off_t) off) != (ssize_t) nb) {
-            ::close(fd);
-            return "short read of mmproj tensor " + std::string(ggml_get_name(t));
+        const size_t src_nb = ggml_nbytes(mt);
+        if (mt->type != t->type && t->type == GGML_TYPE_F32) {
+            std::vector<uint16_t> raw(src_nb / 2);
+            if (::pread(fd, raw.data(), src_nb, (off_t) off) != (ssize_t) src_nb) {
+                ::close(fd);
+                return "short read of mmproj tensor " + std::string(tname);
+            }
+            float* dst = (float*) t->data;
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (mt->type == GGML_TYPE_BF16) {
+                    const uint32_t bits = (uint32_t) raw[i] << 16;
+                    std::memcpy(&dst[i], &bits, 4);
+                } else {
+                    dst[i] = ggml_fp16_to_fp32(raw[i]);
+                }
+            }
+            total += src_nb;
+        } else {
+            const size_t nb = ggml_nbytes(t);
+            if (::pread(fd, t->data, nb, (off_t) off) != (ssize_t) nb) {
+                ::close(fd);
+                return "short read of mmproj tensor " + std::string(tname);
+            }
+            total += nb;
         }
-        total += nb;
     }
     ::close(fd);
     loaded_ = true;

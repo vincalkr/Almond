@@ -89,7 +89,11 @@ std::string ModelHost::map_shard(const std::string& path) {
     sh->size = (size_t) st.st_size;
     sh->map = ::mmap(nullptr, sh->size, PROT_READ, MAP_PRIVATE, sh->fd, 0);
     if (sh->map == MAP_FAILED) return "mmap failed for " + path;
-    ::madvise(sh->map, sh->size, MADV_WILLNEED);
+    // Prefault smaller shards (e.g. Nano 49.7 GiB); avoid thrashing page cache on 116 GiB+ models
+    // where ~30 GiB of routed experts are immediately repacked into GPU VRAM.
+    if (sh->size < (80ull << 30)) {
+        ::madvise(sh->map, sh->size, MADV_WILLNEED);
+    }
 
     gguf_init_params gp = {true, &sh->meta};
     sh->gguf = gguf_init_from_file(path.c_str(), gp);
@@ -190,7 +194,7 @@ std::string ModelHost::load(const std::string& model_path, const std::string& mt
     tmap.reserve(all_tensors_.size() * 2);
     for (const HostTensor& t : all_tensors_) tmap[t.name] = &t;
 
-    // Optional MTP shard (contains blk.40.* plus its own token_embd/output which we ignore in favor of trunk's BF16)
+    // Optional MTP shard (or embedded blk.<n_layer> inside the main GGUF, e.g. Mistral 5 Flash)
     if (!mtp_path.empty()) {
         const size_t before = all_tensors_.size();
         if (std::string err = map_shard(mtp_path); !err.empty()) return err;
@@ -198,7 +202,17 @@ std::string ModelHost::load(const std::string& model_path, const std::string& mt
             const HostTensor& t = all_tensors_[i];
             if (t.name.rfind("blk.", 0) == 0) tmap[t.name] = &t;
         }
-        has_mtp = tmap.count("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight") > 0;
+    }
+    has_mtp = tmap.count("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight") > 0;
+    // Wait: if the main GGUF already contains the MTP block (e.g. Flash blk.52), block_count includes it!
+    // Detect whether blk.<n_layer-1> is an MTP block and adjust n_layer accordingly.
+    if (!has_mtp && hp.n_layer > 1 &&
+        tmap.count("blk." + std::to_string(hp.n_layer - 1) + ".nextn.eh_proj.weight") > 0) {
+        hp.n_layer -= 1;
+        hp.mixer.resize(hp.n_layer);
+        hp.ffn.resize(hp.n_layer);
+        hp.dense_ff.resize(hp.n_layer);
+        has_mtp = true;
     }
 
     auto req = [&](const std::string& name, HostTensor& dst) -> std::string {
@@ -276,8 +290,11 @@ std::string ModelHost::load(const std::string& model_path, const std::string& mt
             } else {
                 if (!is_mtp) {
                     if (auto e = req(p + "hc_moe_read.weight", l.hc_moe_read); !e.empty()) return e;
+                    if (auto e = req(p + "ffn_pre_exp_norm.weight", l.ffn_pre_exp_norm); !e.empty()) return e;
+                } else {
+                    opt(p + "ffn_pre_exp_norm.weight", l.ffn_pre_exp_norm);
+                    if (!l.ffn_pre_exp_norm.valid()) l.ffn_pre_exp_norm = l.ffn_norm;
                 }
-                if (auto e = req(p + "ffn_pre_exp_norm.weight", l.ffn_pre_exp_norm); !e.empty()) return e;
                 if (auto e = req(p + "ffn_gate_inp.weight", l.ffn_gate_inp); !e.empty()) return e;
                 opt(p + "exp_probs_b.bias", l.exp_probs_b);
                 if (auto e = req(p + "ffn_latent_down.weight", l.ffn_latent_down); !e.empty()) return e;

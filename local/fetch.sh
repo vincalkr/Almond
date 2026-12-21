@@ -48,10 +48,12 @@ MISTRAL_REPO=unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF
 MISTRAL_D=$M/mistral-5-nano
 MISTRAL_Q4_D=$M/mistral-5-nano-q4/UD-Q4_K_XL
 MISTRAL_Q4_SHARDS=$(for i in 1 2; do echo "$MISTRAL_Q4_D/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-0000$i-of-00002.gguf"; done)
+MISTRAL_FLASH_REPO=antirez/mistral-5-flash-gguf
+MISTRAL_FLASH_D=$M/mistral-5-flash-iq2
 
 ITEMS=(deepseek deepseek-vision glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen4-q8 qwen4-mtp qwen4-vision qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
-       glimmer glimmer-q8 glimmer-vision mistral mistral-mtp mistral-vision
+       glimmer glimmer-q8 glimmer-vision mistral mistral-mtp mistral-vision mistral-flash
        whisper tts voxtral embedding)
 desc() {
     case $1 in
@@ -77,6 +79,7 @@ desc() {
         mistral)             echo "Mistral 5 Nano 95B-A7B UD-Q4_K_XL (Unsloth), two cards + RAM                    53.4 GB";;
         mistral-mtp)         echo "Mistral 5 Nano MTP draft block (Q8_0, Unsloth)                                   3.5 GB";;
         mistral-vision)      echo "Mistral 5 Nano image encoder (mmproj BF16, Unsloth; runs on CPU)                 3.4 GB";;
+        mistral-flash)       echo "Mistral 5 Flash 422B-A24B IQ2_XXS + MTP + mmproj (antirez), two cards + RAM     126 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
         embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 + its picture/sound encoder, on the CPU  0.9 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
@@ -107,6 +110,7 @@ files() {   # the files that make the item present
         mistral)             echo "$MISTRAL_Q4_SHARDS"; echo "$MISTRAL_D/tokenizer";;
         mistral-mtp)         echo "$MISTRAL_D/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";;
         mistral-vision)      echo "$MISTRAL_D/mmproj-BF16.gguf";;
+        mistral-flash)       echo "$MISTRAL_FLASH_D/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf"; echo "$MISTRAL_FLASH_D/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"; echo "$MISTRAL_FLASH_D/tokenizer";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
         embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf"; echo "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
@@ -228,6 +232,9 @@ with open(sys.argv[1], "wb") as f:
                              tok_extract "$MISTRAL_Q4_D/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf" "$MISTRAL_D";;
         mistral-mtp)         get $MISTRAL_REPO mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf "$MISTRAL_D/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";;
         mistral-vision)      get $MISTRAL_REPO mmproj-BF16.gguf "$MISTRAL_D/mmproj-BF16.gguf";;
+        mistral-flash)       get $MISTRAL_FLASH_REPO NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf "$MISTRAL_FLASH_D/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf"
+                             get $MISTRAL_FLASH_REPO mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf "$MISTRAL_FLASH_D/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"
+                             tok_extract "$MISTRAL_FLASH_D/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf" "$MISTRAL_FLASH_D";;
         hy4)                 # the whole model from the EXL3 pack (Almond builds the trunk from it, linears made Q8_0 at load,
                              # Engram from its rings), the tokenizer from the pack's own files (tools/hy4/pack_tokenizer.py),
                              # Tencent's MTP block (as peasantsmith publishes it); the DFly2 drafter from Tencent's last shard, converted
@@ -318,6 +325,7 @@ fit() {   # why an item does not fit this machine, or nothing
         hy4)                 cards=2; ram=120;;   # the 52.3 GiB pinned expert arena
         glimmer-q8)          cards=2;;            # 27.6 GiB weights + DFlash2 + ViT
         mistral)             cards=2; ram=100;;   # 49.7 GiB GGUF, ~13% of experts on CPU + GDP checkpoints
+        mistral-flash)       cards=2; ram=120;;   # 116.2 GiB GGUF, ~68% of experts in RAM + 32% hot in VRAM
         qwen4-q8)            ram=100;;            # 60 GB of weights: what card 0 does not hold stays in RAM
     esac
     [ "$CARDS" -lt $cards ] && { echo "needs $cards cards of 24 GB"; return; }

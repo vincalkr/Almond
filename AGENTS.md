@@ -62,6 +62,15 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   for lossless agent-turn prefix reuse), fast exact GPU top-64 sampling, MTP + n-gram lookup speculative decoding with
   lossless GDP state rollback. PPL 9.6294 over 511 tokens (7.0325 over 4,088 tokens, +0.17% vs BF16 dense); 632.2 pp /
   53.82 tg on 1K bench, 568.4 pp / 46.5-57.2 tg live at 9K. docs/mistral/NOTES.md.
+- Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`): `local/mistral-flash-local.json` (`./almond -m mistral-5-flash`):
+  `antirez/mistral-5-flash-gguf` `IQ2_XXS` (`116.16 GiB`, 52 trunk layers + embedded `blk.52` `MXFP4` MTP + `3.16 GiB`
+  CPU Pixtral ViT `mmproj`, `BF16` norms widened to `F32` at load) in `models/mistral-5-flash-iq2/` inside
+  `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV in VRAM (`1.86 GiB`),
+  `--layer-split 27,25 --reserve-gb 0.25 --spec-steps 3`, `ALMOND_MISTRAL_MTP_CPU=1` + `ALMOND_MISTRAL_GLOBAL_PROF=1`
+  (`6,119` VRAM + `12,825` CPU experts), `sudot4` `IQ2_XXS`/`IQ4_NL`/`Q6_K` GPU + `47.4 GB/s` AVX-512 VNNI CPU pool.
+  PPL `6.5917` over 4,088 tokens (`90.7 s`, `-0.44` vs Nano). On 1K/256K bench: `146.4 pp / 17.50 tg` unseen
+  (`73.3%` VRAM hits with diverse `local/mistral-flash-profile.bin`), `195.4 pp / 21.39 tg` oracle (`84.4%` hits);
+  live server text + vision verified. docs/mistral/NOTES.md.
 - Qwen4-35B-A3B: `local/qwen4-q8-local.json` (one card, 256K); `local/qwen4-q8-1m-local.json` (`./almond -m qwen4-1m`) two cards
   (card 1 as peer device), 1M, the GGUF's own context length (no YaRN), int8 KV with 32K resident, `--peer-prefill-rows 0` (the peer's
   prompt path made prefill 2.8x slower): 3,893 tok/s prefill at 17.6K, 3,154 at 211K (docs/MODELS.md).

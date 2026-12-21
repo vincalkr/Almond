@@ -38,11 +38,16 @@ struct HParams {
     int gdp_v_dim = 64;
     int gdp_p = 3;
     int gdp_conv_k = 4;
-    int gdp_inner = 1536;  // 24 * 64
-    int gdp_q_dim() const { return gdp_heads * gdp_k_dim; }         // 3072
-    int gdp_k_total() const { return gdp_heads * gdp_p * gdp_k_dim; }  // 9216
-    int gdp_v_total() const { return gdp_heads * gdp_p * gdp_v_dim; }  // 4608
-    int gdp_channels() const { return gdp_q_dim() + gdp_k_total() + gdp_v_total(); }  // 16896
+    int gdp_inner = 1536;  // gdp_heads * gdp_v_dim
+    int gdp_q_dim() const { return gdp_heads * gdp_k_dim; }
+    int gdp_k_total() const { return gdp_heads * gdp_p * gdp_k_dim; }
+    int gdp_v_total() const { return gdp_heads * gdp_p * gdp_v_dim; }
+    int gdp_channels() const { return gdp_q_dim() + gdp_k_total() + gdp_v_total(); }
+    int max_dense_ff() const {
+        int m = 0;
+        for (int f : dense_ff) if (f > m) m = f;
+        return m;
+    }
 
     // MoE
     int n_experts = 512;

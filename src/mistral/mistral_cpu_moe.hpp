@@ -22,8 +22,9 @@ public:
     CpuMoePool& operator=(const CpuMoePool&) = delete;
 
     struct Job {
-        const uint8_t* up_exps = nullptr;    // base of blk.L.ffn_up_exps.weight (MXFP4)
-        const uint8_t* down_exps = nullptr;  // base of blk.L.ffn_down_exps.weight (MXFP4)
+        const uint8_t* up_exps = nullptr;    // base of blk.L.ffn_up_exps.weight (MXFP4 or IQ2_XXS)
+        const uint8_t* down_exps = nullptr;  // base of blk.L.ffn_down_exps.weight (MXFP4 or IQ2_XXS)
+        bool is_iq2xxs = false;              // false = MXFP4 (17 B / 32), true = IQ2_XXS (66 B / 256)
         int latent = 768;
         int exp_ff = 4096;
         float clamp_scale = 16.0f;

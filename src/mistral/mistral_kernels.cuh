@@ -24,7 +24,9 @@ struct GpuScratch {
     uint32_t* idx_meta = nullptr;    // [max_idx_T, 8] u32
 
     float* attn_partial = nullptr;   // [max_T * 16 * 8, 258] f32 (split-K partial out + m + l)
-    float* moe_hid = nullptr;        // [max_pairs, 4096] f32
+    float* moe_hid = nullptr;        // [max_pairs, exp_ff] f32
+    int8_t* moe_q8 = nullptr;        // [max_pairs, exp_ff] int8 (for sdot4 IQ2_XXS)
+    float* moe_d8 = nullptr;         // [max_pairs, exp_ff/32] f32 scales
     int32_t* moe_pairs = nullptr;    // [max_pairs * 2] i32 (tok, exp)
     float* moe_pair_w = nullptr;     // [max_pairs] f32
     float* topk_vals = nullptr;      // [max_spec, 256] f32 (fast exact top-k sampling)
@@ -68,10 +70,9 @@ void launch_gdp_conv1d_silu(hipStream_t s, float* hist, const float* qkv, const 
                             float* hist_snap = nullptr);
 
 // GDP P=3 Householder recurrence (exact for both T=1 decode and T>1 prefill; optional per-token snapshot).
-// conv_out: [T, 16896], decay_log: [T, 24], beta_log: [T, 72], ssm_a: [24], ssm_dt: [24],
-// state: [24, 64, 128] (updated in-place), out: [T, 1536].
+// Nano: n_heads=24, C=16896, D_Q=3072, D_V=1536; Flash: n_heads=40, C=28160, D_Q=5120, D_V=2560.
 void launch_gdp_recurrence(hipStream_t s, const float* conv_out, const float* decay_log, const float* beta_log,
-                           const float* ssm_a, const float* ssm_dt, float* state, int T, float* out,
+                           const float* ssm_a, const float* ssm_dt, float* state, int T, int n_heads, float* out,
                            float* state_snap = nullptr);
 
 // GDP gated group RMSNorm (group_size = 64, norm_before_gate = false):
@@ -113,6 +114,22 @@ void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
                                        const float* d_grp_w, const int32_t* d_grp_cnt, int n_groups,
                                        const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
                                        float* out_sum);
+
+// Aligned SoA IQ2_XXS VRAM experts (qs: 8x uint2 per 256-val block, d: 1x __half per 256-val block).
+void launch_iq2xxs_moe_vram_soa(hipStream_t s, GpuScratch& sc,
+                                const uint2* gpu_up_qs, const uint16_t* gpu_up_d,
+                                const uint2* gpu_down_qs, const uint16_t* gpu_down_d,
+                                const int32_t* exp_vram_idx, const float* x_latent, const int32_t* topk_ids,
+                                const float* topk_w, int T, int top_k, int latent, int exp_ff, float clamp_scale,
+                                float* out_sum);
+
+void launch_iq2xxs_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
+                                        const uint2* gpu_up_qs, const uint16_t* gpu_up_d,
+                                        const uint2* gpu_down_qs, const uint16_t* gpu_down_d,
+                                        const int32_t* d_grp_slot, const int32_t* d_grp_toks,
+                                        const int32_t* d_grp_pairs, const float* d_grp_w, const int32_t* d_grp_cnt,
+                                        int n_groups, const float* x_latent, int T, int latent, int exp_ff,
+                                        float clamp_scale, float* out_sum);
 
 // Concatenate two [T, E] tensors -> [T, 2*E] (for MTP eh_proj input).
 void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int E, float* out);

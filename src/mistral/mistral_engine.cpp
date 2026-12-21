@@ -71,6 +71,8 @@ struct Opts {
     int ubatch = 128;
     int cpu_threads = 12;
     int spec_steps = 3;
+    std::string expert_profile;
+    std::string expert_profile_save;
     bool serve = false;
     int bench = 0;
     std::string ppl_file;
@@ -111,14 +113,21 @@ struct LayerGpu {
     DevMat ffn_gate_inp, ffn_latent_down, ffn_latent_up;
     DevMat ffn_up_shexp, ffn_down_shexp;
 
-    // Routed MXFP4 experts split between VRAM (16-byte aligned uint4 SoA) and CPU RAM
+    // Routed experts (MXFP4 or IQ2_XXS) split between VRAM (16-byte aligned SoA) and CPU RAM
+    ggml_type exp_type = GGML_TYPE_MXFP4;
     int n_vram_exps = 0;
-    uint4* gpu_up_qs = nullptr;        // [n_vram_exps, exp_ff, latent/32]
-    uint8_t* gpu_up_e = nullptr;       // [n_vram_exps, exp_ff, latent/32]
-    uint4* gpu_down_qs = nullptr;      // [n_vram_exps, latent, exp_ff/32]
-    uint8_t* gpu_down_e = nullptr;     // [n_vram_exps, latent, exp_ff/32]
-    int32_t* d_exp_vram_idx = nullptr; // [512] -> slot in gpu_*_qs/e, or -1 if CPU
-    std::vector<uint8_t> h_on_gpu;     // [512] 1=VRAM, 0=CPU
+    uint4* gpu_up_qs = nullptr;        // MXFP4: [n_vram_exps, exp_ff, latent/32]
+    uint8_t* gpu_up_e = nullptr;       // MXFP4: [n_vram_exps, exp_ff, latent/32]
+    uint4* gpu_down_qs = nullptr;      // MXFP4: [n_vram_exps, latent, exp_ff/32]
+    uint8_t* gpu_down_e = nullptr;     // MXFP4: [n_vram_exps, latent, exp_ff/32]
+    uint2* gpu_up_iq_qs = nullptr;     // IQ2_XXS: [n_vram_exps, exp_ff, latent/256, 8]
+    uint16_t* gpu_up_iq_d = nullptr;   // IQ2_XXS: [n_vram_exps, exp_ff, latent/256]
+    uint2* gpu_down_iq_qs = nullptr;   // IQ2_XXS: [n_vram_exps, latent, exp_ff/256, 8]
+    uint16_t* gpu_down_iq_d = nullptr; // IQ2_XXS: [n_vram_exps, latent, exp_ff/256]
+    int32_t* d_exp_vram_idx = nullptr; // [n_experts] -> slot in gpu_* arrays, or -1 if CPU
+    std::vector<int32_t> h_vram_idx;   // [n_experts] -> slot in gpu_* arrays, or -1 if CPU
+    std::vector<uint8_t> h_on_gpu;     // [n_experts] 1=VRAM, 0=CPU
+    std::vector<uint64_t> exp_hits;    // [n_experts] usage count for --expert-profile-save
     const uint8_t* host_up_exps = nullptr;
     const uint8_t* host_down_exps = nullptr;
 
@@ -482,8 +491,24 @@ public:
 
     float* upload_f32(DevCtx& dc, const HostTensor& ht) {
         if (!ht.valid()) return nullptr;
-        float* p = (float*) dc.dalloc(ht.nbytes);
-        HIP_CHECK(hipMemcpy(p, ht.data, ht.nbytes, hipMemcpyHostToDevice));
+        const size_t n = (size_t) ht.nelements();
+        if (ht.type == GGML_TYPE_F32) {
+            float* p = (float*) dc.dalloc(ht.nbytes);
+            HIP_CHECK(hipMemcpy(p, ht.data, ht.nbytes, hipMemcpyHostToDevice));
+            return p;
+        }
+        std::vector<float> tmp(n);
+        if (ht.type == GGML_TYPE_BF16) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(ht.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = host_bf16_to_f32(src[i]);
+        } else if (ht.type == GGML_TYPE_F16) {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(ht.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = ggml_fp16_to_fp32(src[i]);
+        } else {
+            die("upload_f32: unsupported type " + std::string(ggml_type_name(ht.type)) + " for " + ht.name);
+        }
+        float* p = (float*) dc.dalloc(n * sizeof(float));
+        HIP_CHECK(hipMemcpy(p, tmp.data(), n * sizeof(float), hipMemcpyHostToDevice));
         return p;
     }
 
@@ -499,17 +524,37 @@ public:
         HIP_CHECK(hipSetDevice(dc.hip_id));
         const HParams& hp = host.hp;
         const int E = hp.n_embd;
+        const int C = hp.gdp_channels();
+        const int max_ff = std::max(12288, hp.max_dense_ff());
+        const int max_proj = std::max(C, max_ff);
 
-        // Scratch for hipblas BF16 prefill & Q8_0 dequant (size to largest Q8_0 layer when trunk uses Q8_0)
-        bool has_q8_trunk = false;
-        for (int il = 0; il < hp.n_layer; ++il)
-            if (host.layers[il].wo.type == GGML_TYPE_Q8_0) { has_q8_trunk = true; break; }
-        dc.sc.bf16_a_bytes = (size_t) MAX_UBATCH * 16896 * 2;
-        dc.sc.bf16_b_bytes = (size_t) MAX_UBATCH * 16896 * 2;
-        dc.sc.q8_deq_bytes = has_q8_trunk ? ((size_t) 16896 * 3072 * 2) : ((size_t) 6144 * 4096 * 2);
+        // Scratch for hipblas BF16 prefill & quantized-to-BF16 dequant (sized strictly to largest quantized matrix on this GPU)
+        size_t max_deq_elems = 0;
+        auto track_deq = [&](const HostTensor& ht) {
+            if (ht.valid() && (ht.type == GGML_TYPE_Q8_0 || ht.type == GGML_TYPE_IQ4_NL || ht.type == GGML_TYPE_Q6_K)) {
+                const size_t el = (size_t) ht.ne[0] * (size_t) ht.ne[1];
+                if (el > max_deq_elems) max_deq_elems = el;
+            }
+        };
+        for (int il = 0; il < (int) host.layers.size(); ++il) {
+            const LayerHost& lh = host.layers[il];
+            track_deq(lh.wq); track_deq(lh.wk); track_deq(lh.wv); track_deq(lh.wgate); track_deq(lh.wo);
+            track_deq(lh.ffn_up); track_deq(lh.ffn_down);
+            track_deq(lh.ffn_latent_down); track_deq(lh.ffn_latent_up);
+            track_deq(lh.ffn_up_shexp); track_deq(lh.ffn_down_shexp);
+        }
+        // For fused wqkv on GDP layers, account for full [C, E] when quantized
+        if (host.layers[0].wq.type == GGML_TYPE_Q8_0 || host.layers[0].wq.type == GGML_TYPE_IQ4_NL) {
+            const size_t el = (size_t) C * (size_t) E;
+            if (el > max_deq_elems) max_deq_elems = el;
+        }
+        // Note: output.weight [V, E] is NOT dequanted into bf16 (only called for <= MAX_SPEC rows via GEMV)
+        dc.sc.bf16_a_bytes = (size_t) MAX_UBATCH * max_proj * 2;
+        dc.sc.bf16_b_bytes = (size_t) MAX_UBATCH * max_proj * 2;
+        dc.sc.q8_deq_bytes = max_deq_elems * 2;
         dc.sc.bf16_a = dc.dalloc(dc.sc.bf16_a_bytes);
         dc.sc.bf16_b = dc.dalloc(dc.sc.bf16_b_bytes);
-        if (has_q8_trunk || (is_last && host.has_mtp)) dc.sc.q8_deq = dc.dalloc(dc.sc.q8_deq_bytes);
+        if (dc.sc.q8_deq_bytes > 0) dc.sc.q8_deq = dc.dalloc(dc.sc.q8_deq_bytes);
 
         dc.sc.idx_scores = (float*) dc.dalloc((size_t) IDX_CHUNK * o.max_ctx * sizeof(float));
         dc.sc.idx_topk = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_topk * sizeof(int32_t));
@@ -517,13 +562,15 @@ public:
         dc.sc.idx_meta = (uint32_t*) dc.dalloc((size_t) IDX_CHUNK * 8 * sizeof(uint32_t));
         dc.sc.attn_partial = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.n_head * 8 * (hp.head_dim + 2) * sizeof(float));
         dc.sc.moe_hid = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * hp.exp_ff * sizeof(float));
+        dc.sc.moe_q8 = (int8_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * hp.exp_ff);
+        dc.sc.moe_d8 = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * (hp.exp_ff / 32) * sizeof(float));
 
         dc.streams = (float*) dc.dalloc((size_t) MAX_UBATCH * 3 * E * sizeof(float));
         dc.x_norm = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
         dc.shortcut = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
         dc.mixer_out = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
-        dc.qkv = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_channels() * sizeof(float));
-        dc.conv_out = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_channels() * sizeof(float));
+        dc.qkv = (float*) dc.dalloc((size_t) MAX_UBATCH * C * sizeof(float));
+        dc.conv_out = (float*) dc.dalloc((size_t) MAX_UBATCH * C * sizeof(float));
         dc.gate = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_inner * sizeof(float));
         dc.decay = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_heads * sizeof(float));
         dc.beta = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.gdp_heads * hp.gdp_p * sizeof(float));
@@ -539,7 +586,7 @@ public:
         dc.idx_k = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_dim * sizeof(float));
         dc.idx_w = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.idx_heads * sizeof(float));
 
-        dc.ffn_mid = (float*) dc.dalloc((size_t) MAX_UBATCH * 12288 * sizeof(float));
+        dc.ffn_mid = (float*) dc.dalloc((size_t) MAX_UBATCH * max_ff * sizeof(float));
         dc.ffn_out = (float*) dc.dalloc((size_t) MAX_UBATCH * E * sizeof(float));
         dc.router_logits = (float*) dc.dalloc((size_t) MAX_UBATCH * hp.n_experts * sizeof(float));
         dc.topk_ids = (int32_t*) dc.dalloc((size_t) MAX_UBATCH * hp.top_k * sizeof(int32_t));
@@ -733,8 +780,10 @@ public:
                     lg.ffn_latent_up = upload_mat(dc, lh.ffn_latent_up);
                     lg.ffn_up_shexp = upload_mat(dc, lh.ffn_up_shexp);
                     lg.ffn_down_shexp = upload_mat(dc, lh.ffn_down_shexp);
+                    lg.exp_type = lh.ffn_up_exps.type;
                     lg.host_up_exps = lh.ffn_up_exps.data;
                     lg.host_down_exps = lh.ffn_down_exps.data;
+                    lg.exp_hits.assign(hp.n_experts, 0);
                 }
             }
         }
@@ -751,42 +800,66 @@ public:
         // Allocate activation workspaces BEFORE expert placement so free VRAM measurement is exact
         for (int d = 0; d < ng; ++d) init_dev_workspace(*devs[d], d == last_dev());
 
-        // Pass 2: Place MXFP4 routed experts into remaining free VRAM per card (keeping reserve_gb free).
-        // Each expert is repacked into 16-byte aligned uint4 SoA (qs + e) for coalesced 128-bit GPU bursts.
-        const size_t up_exp_blocks = (size_t) hp.exp_ff * (hp.moe_latent / 32);
-        const size_t down_exp_blocks = (size_t) hp.moe_latent * (hp.exp_ff / 32);
-        const size_t up_exp_bytes = up_exp_blocks * 17;
-        const size_t down_exp_bytes = down_exp_blocks * 17;
-        const size_t pair_bytes = up_exp_bytes + down_exp_bytes;
+        // Pass 2: Place routed experts (MXFP4 or IQ2_XXS) into remaining free VRAM per card (keeping reserve_gb free).
+        // Each expert is repacked into 16-byte aligned SoA for coalesced GPU bursts.
+        // Optional --expert-profile places the hottest experts in VRAM first!
         const size_t reserve_bytes = (size_t) (o.reserve_gb * 1073741824.0);
-
-        // Parallel AoS (17-byte blocks) -> SoA (uint4 qs + uint8 e) repacker using o.cpu_threads
-        auto repack_mxfp4_soa = [&](const uint8_t* src, size_t n_blocks, std::vector<uint4>& dst_qs,
-                                    std::vector<uint8_t>& dst_e) {
-            dst_qs.resize(n_blocks);
-            dst_e.resize(n_blocks);
-            const int nt = std::max(1, std::min(o.cpu_threads, 12));
-            std::vector<std::thread> ths;
-            ths.reserve(nt);
-            for (int t = 0; t < nt; ++t) {
-                const size_t b0 = (n_blocks * (size_t) t) / (size_t) nt;
-                const size_t b1 = (n_blocks * (size_t) (t + 1)) / (size_t) nt;
-                ths.emplace_back([src, &dst_qs, &dst_e, b0, b1]() {
-                    uint8_t* qs_bytes = reinterpret_cast<uint8_t*>(dst_qs.data());
-                    uint8_t* e_out = dst_e.data();
-                    for (size_t b = b0; b < b1; ++b) {
-                        const uint8_t* blk = src + b * 17;
-                        e_out[b] = blk[0];
-                        std::memcpy(qs_bytes + b * 16, blk + 1, 16);
-                    }
-                });
+        auto exp_pair_bytes = [&](ggml_type ty) -> size_t {
+            if (ty == GGML_TYPE_IQ2_XXS) {
+                return ((size_t) hp.exp_ff * (hp.moe_latent / 256) + (size_t) hp.moe_latent * (hp.exp_ff / 256)) * 66;
             }
-            for (auto& th : ths) th.join();
+            return ((size_t) hp.exp_ff * (hp.moe_latent / 32) + (size_t) hp.moe_latent * (hp.exp_ff / 32)) * 17;
         };
 
-        std::vector<uint4> tmp_qs;
-        std::vector<uint8_t> tmp_e;
+        // Load optional expert profile (simple binary: "MEXP" + u32 version=1 + u32 n_layer + u32 n_exp + u64[n_layer][n_exp])
+        std::vector<std::vector<int>> layer_order(total_layers);
+        std::vector<std::vector<uint64_t>> layer_hits(total_layers);
+        bool have_profile = false;
+        for (int il = 0; il < total_layers; ++il) {
+            layer_order[il].resize(hp.n_experts);
+            layer_hits[il].assign(hp.n_experts, 0);
+            for (int e = 0; e < hp.n_experts; ++e) layer_order[il][e] = e;
+        }
+        if (!o.expert_profile.empty()) {
+            if (FILE* pf = std::fopen(o.expert_profile.c_str(), "rb")) {
+                char magic[4] = {};
+                uint32_t hdr[3] = {};
+                if (std::fread(magic, 1, 4, pf) == 4 && std::memcmp(magic, "MEXP", 4) == 0 &&
+                    std::fread(hdr, 4, 3, pf) == 3 && hdr[0] == 1 && (int) hdr[2] == hp.n_experts) {
+                    const int nl = std::min<int>((int) hdr[1], total_layers);
+                    for (int il = 0; il < nl; ++il) {
+                        std::vector<uint64_t> cnt(hp.n_experts, 0);
+                        if (std::fread(cnt.data(), 8, hp.n_experts, pf) == (size_t) hp.n_experts) {
+                            layer_hits[il] = cnt;
+                            std::stable_sort(layer_order[il].begin(), layer_order[il].end(),
+                                             [&](int a, int b) { return cnt[a] > cnt[b]; });
+                        }
+                    }
+                    have_profile = true;
+                    std::fprintf(stderr, "mistral: loaded expert profile %s (%d layers)\n", o.expert_profile.c_str(), nl);
+                }
+                std::fclose(pf);
+            }
+        }
 
+        // Parallel AoS (17-byte blocks) -> SoA (uint4 qs + uint8 e) repacker for MXFP4
+        auto repack_mxfp4_one = [&](const uint8_t* src, size_t n_blocks, uint8_t* dst_qs, uint8_t* dst_e) {
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const uint8_t* blk = src + b * 17;
+                dst_e[b] = blk[0];
+                std::memcpy(dst_qs + b * 16, blk + 1, 16);
+            }
+        };
+        // AoS (66-byte blocks) -> SoA (8x uint2 qs + uint16 d) repacker for IQ2_XXS
+        auto repack_iq2xxs_one = [&](const uint8_t* src, size_t n_blocks, uint2* dst_qs, uint16_t* dst_d) {
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const uint8_t* blk = src + b * 66;
+                std::memcpy(&dst_d[b], blk, 2);
+                std::memcpy(dst_qs + b * 8, blk + 2, 64);
+            }
+        };
+
+        const bool mtp_to_cpu = std::getenv("ALMOND_MISTRAL_MTP_CPU") != nullptr;
         int total_vram_exps = 0, total_cpu_exps = 0;
         for (int d = 0; d < ng; ++d) {
             DevCtx& dc = *devs[d];
@@ -796,56 +869,147 @@ public:
             size_t avail = fr > reserve_bytes ? (fr - reserve_bytes) : 0;
 
             std::vector<int> moe_layers;
-            // Prioritize MTP layer first so speculative drafting is always 100% VRAM with zero CPU stalls!
-            for (int il = 0; il < total_layers; ++il)
-                if (lgpu[il].dev_idx == d && lgpu[il].ffn == FfnKind::MoE && lgpu[il].is_mtp) moe_layers.push_back(il);
+            if (!mtp_to_cpu) {
+                for (int il = 0; il < total_layers; ++il)
+                    if (lgpu[il].dev_idx == d && lgpu[il].ffn == FfnKind::MoE && lgpu[il].is_mtp) moe_layers.push_back(il);
+            }
             for (int il = 0; il < total_layers; ++il)
                 if (lgpu[il].dev_idx == d && lgpu[il].ffn == FfnKind::MoE && !lgpu[il].is_mtp) moe_layers.push_back(il);
+            if (mtp_to_cpu) {
+                for (int il = 0; il < total_layers; ++il)
+                    if (lgpu[il].dev_idx == d && lgpu[il].ffn == FfnKind::MoE && lgpu[il].is_mtp) moe_layers.push_back(il);
+            }
 
-            // Total experts needed on this card
-            const int max_exps_fit = (int) (avail / pair_bytes);
-            const int total_need = (int) moe_layers.size() * hp.n_experts;
-            int rem_fit = std::min(max_exps_fit, total_need);
             const bool balanced = std::getenv("ALMOND_MISTRAL_PACK_FULL") == nullptr;
+            const bool global_prof = have_profile && std::getenv("ALMOND_MISTRAL_GLOBAL_PROF") != nullptr;
+            std::vector<int> layer_take(moe_layers.size(), 0);
+            if (global_prof) {
+                // First reserve MTP if kept in VRAM, then assign remaining trunk slots globally by hit count
+                size_t g_rem = avail;
+                std::vector<std::tuple<uint64_t, size_t, int>> cands;
+                for (size_t idx = 0; idx < moe_layers.size(); ++idx) {
+                    const int il = moe_layers[idx];
+                    const size_t pb = exp_pair_bytes(lgpu[il].exp_type);
+                    if (lgpu[il].is_mtp) {
+                        if (!mtp_to_cpu) {
+                            layer_take[idx] = std::min(hp.n_experts, (int) (g_rem / pb));
+                            g_rem -= (size_t) layer_take[idx] * pb;
+                        }
+                    } else {
+                        for (int s = 0; s < hp.n_experts; ++s) {
+                            const int e = layer_order[il][s];
+                            cands.emplace_back(layer_hits[il][e], idx, e);
+                        }
+                    }
+                }
+                std::stable_sort(cands.begin(), cands.end(),
+                                 [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+                for (const auto& [h, idx, e] : cands) {
+                    (void) h; (void) e;
+                    const size_t pb = exp_pair_bytes(lgpu[moe_layers[idx]].exp_type);
+                    if (g_rem < pb) continue;
+                    g_rem -= pb;
+                    layer_take[idx]++;
+                }
+            }
+            size_t rem_bytes = avail;
             int card_vram = 0, card_cpu = 0;
 
             for (size_t idx = 0; idx < moe_layers.size(); ++idx) {
                 const int il = moe_layers[idx];
                 LayerGpu& lg = lgpu[il];
+                const bool is_iq = (lg.exp_type == GGML_TYPE_IQ2_XXS);
+                const size_t pb = exp_pair_bytes(lg.exp_type);
                 int take = 0;
-                if (lg.is_mtp || !balanced) {
-                    take = std::min(hp.n_experts, rem_fit);
+                if (global_prof) {
+                    take = layer_take[idx];
+                } else if (lg.is_mtp && mtp_to_cpu) {
+                    take = 0;
+                } else if (lg.is_mtp || !balanced) {
+                    take = std::min(hp.n_experts, (int) (rem_bytes / pb));
                 } else {
-                    const int rem_layers = (int) (moe_layers.size() - idx);
-                    take = std::min(hp.n_experts, (rem_fit + rem_layers - 1) / rem_layers);
+                    int rem_trunk = 0;
+                    for (size_t j = idx; j < moe_layers.size(); ++j)
+                        if (!lgpu[moe_layers[j]].is_mtp) ++rem_trunk;
+                    const size_t budget = rem_bytes / (size_t) std::max(1, rem_trunk);
+                    take = std::min(hp.n_experts, (int) (budget / pb));
                 }
-                rem_fit -= take;
+                rem_bytes -= (size_t) take * pb;
                 lg.n_vram_exps = take;
                 lg.h_on_gpu.assign(hp.n_experts, 0);
-                std::vector<int32_t> h_idx(hp.n_experts, -1);
+                lg.h_vram_idx.assign(hp.n_experts, -1);
+
                 if (take > 0) {
-                    const size_t n_up = (size_t) take * up_exp_blocks;
-                    const size_t n_down = (size_t) take * down_exp_blocks;
-                    lg.gpu_up_qs = (uint4*) dc.dalloc(n_up * sizeof(uint4));
-                    lg.gpu_up_e = (uint8_t*) dc.dalloc(n_up);
-                    lg.gpu_down_qs = (uint4*) dc.dalloc(n_down * sizeof(uint4));
-                    lg.gpu_down_e = (uint8_t*) dc.dalloc(n_down);
+                    const size_t up_blks = is_iq ? ((size_t) hp.exp_ff * (hp.moe_latent / 256))
+                                                 : ((size_t) hp.exp_ff * (hp.moe_latent / 32));
+                    const size_t dn_blks = is_iq ? ((size_t) hp.moe_latent * (hp.exp_ff / 256))
+                                                 : ((size_t) hp.moe_latent * (hp.exp_ff / 32));
+                    const size_t blk_sz = is_iq ? 66 : 17;
+                    const size_t n_up = (size_t) take * up_blks;
+                    const size_t n_dn = (size_t) take * dn_blks;
+                    const int nt = std::max(1, std::min(o.cpu_threads, 12));
 
-                    repack_mxfp4_soa(lg.host_up_exps, n_up, tmp_qs, tmp_e);
-                    HIP_CHECK(hipMemcpy(lg.gpu_up_qs, tmp_qs.data(), n_up * sizeof(uint4), hipMemcpyHostToDevice));
-                    HIP_CHECK(hipMemcpy(lg.gpu_up_e, tmp_e.data(), n_up, hipMemcpyHostToDevice));
+                    if (is_iq) {
+                        std::vector<uint2> uqs(n_up * 8), dqs(n_dn * 8);
+                        std::vector<uint16_t> ud(n_up), dd(n_dn);
+                        std::vector<std::thread> ths;
+                        for (int t = 0; t < nt; ++t) {
+                            ths.emplace_back([&, t]() {
+                                for (int s = t; s < take; s += nt) {
+                                    const int e = layer_order[il][s];
+                                    repack_iq2xxs_one(lg.host_up_exps + (size_t) e * up_blks * blk_sz, up_blks,
+                                                      uqs.data() + (size_t) s * up_blks * 8, ud.data() + (size_t) s * up_blks);
+                                    repack_iq2xxs_one(lg.host_down_exps + (size_t) e * dn_blks * blk_sz, dn_blks,
+                                                      dqs.data() + (size_t) s * dn_blks * 8, dd.data() + (size_t) s * dn_blks);
+                                }
+                            });
+                        }
+                        for (auto& th : ths) th.join();
+                        lg.gpu_up_iq_qs = (uint2*) dc.dalloc(uqs.size() * sizeof(uint2));
+                        lg.gpu_up_iq_d = (uint16_t*) dc.dalloc(ud.size() * sizeof(uint16_t));
+                        lg.gpu_down_iq_qs = (uint2*) dc.dalloc(dqs.size() * sizeof(uint2));
+                        lg.gpu_down_iq_d = (uint16_t*) dc.dalloc(dd.size() * sizeof(uint16_t));
+                        HIP_CHECK(hipMemcpy(lg.gpu_up_iq_qs, uqs.data(), uqs.size() * sizeof(uint2), hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemcpy(lg.gpu_up_iq_d, ud.data(), ud.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemcpy(lg.gpu_down_iq_qs, dqs.data(), dqs.size() * sizeof(uint2), hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemcpy(lg.gpu_down_iq_d, dd.data(), dd.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+                    } else {
+                        std::vector<uint4> uqs(n_up), dqs(n_dn);
+                        std::vector<uint8_t> ue(n_up), de(n_dn);
+                        std::vector<std::thread> ths;
+                        for (int t = 0; t < nt; ++t) {
+                            ths.emplace_back([&, t]() {
+                                for (int s = t; s < take; s += nt) {
+                                    const int e = layer_order[il][s];
+                                    repack_mxfp4_one(lg.host_up_exps + (size_t) e * up_blks * blk_sz, up_blks,
+                                                     reinterpret_cast<uint8_t*>(uqs.data()) + (size_t) s * up_blks * 16,
+                                                     ue.data() + (size_t) s * up_blks);
+                                    repack_mxfp4_one(lg.host_down_exps + (size_t) e * dn_blks * blk_sz, dn_blks,
+                                                     reinterpret_cast<uint8_t*>(dqs.data()) + (size_t) s * dn_blks * 16,
+                                                     de.data() + (size_t) s * dn_blks);
+                                }
+                            });
+                        }
+                        for (auto& th : ths) th.join();
+                        lg.gpu_up_qs = (uint4*) dc.dalloc(uqs.size() * sizeof(uint4));
+                        lg.gpu_up_e = (uint8_t*) dc.dalloc(ue.size());
+                        lg.gpu_down_qs = (uint4*) dc.dalloc(dqs.size() * sizeof(uint4));
+                        lg.gpu_down_e = (uint8_t*) dc.dalloc(de.size());
+                        HIP_CHECK(hipMemcpy(lg.gpu_up_qs, uqs.data(), uqs.size() * sizeof(uint4), hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemcpy(lg.gpu_up_e, ue.data(), ue.size(), hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemcpy(lg.gpu_down_qs, dqs.data(), dqs.size() * sizeof(uint4), hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemcpy(lg.gpu_down_e, de.data(), de.size(), hipMemcpyHostToDevice));
+                    }
 
-                    repack_mxfp4_soa(lg.host_down_exps, n_down, tmp_qs, tmp_e);
-                    HIP_CHECK(hipMemcpy(lg.gpu_down_qs, tmp_qs.data(), n_down * sizeof(uint4), hipMemcpyHostToDevice));
-                    HIP_CHECK(hipMemcpy(lg.gpu_down_e, tmp_e.data(), n_down, hipMemcpyHostToDevice));
-
-                    for (int e = 0; e < take; ++e) {
+                    for (int s = 0; s < take; ++s) {
+                        const int e = layer_order[il][s];
                         lg.h_on_gpu[e] = 1;
-                        h_idx[e] = e;
+                        lg.h_vram_idx[e] = s;
                     }
                 }
                 lg.d_exp_vram_idx = (int32_t*) dc.dalloc((size_t) hp.n_experts * sizeof(int32_t));
-                HIP_CHECK(hipMemcpy(lg.d_exp_vram_idx, h_idx.data(), (size_t) hp.n_experts * sizeof(int32_t), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(lg.d_exp_vram_idx, lg.h_vram_idx.data(), (size_t) hp.n_experts * sizeof(int32_t),
+                                    hipMemcpyHostToDevice));
                 total_vram_exps += take;
                 total_cpu_exps += (hp.n_experts - take);
                 card_vram += take;
@@ -864,10 +1028,10 @@ public:
         }
 
         std::fprintf(stderr,
-                     "mistral: 40 layers (split %d,%d), ctx %lld q8_0 KV, %d VRAM experts + %d CPU experts (%dT AVX-512), "
+                     "mistral: %d layers (split %d,%d), ctx %lld q8_0 KV, %d VRAM experts + %d CPU experts (%dT AVX-512), "
                      "mtp=%d, vision=%d; loaded in %.1f s\n",
-                     split, hp.n_layer - split, (long long) o.max_ctx, total_vram_exps, total_cpu_exps, o.cpu_threads,
-                     host.has_mtp ? 1 : 0, vision.loaded() ? 1 : 0, ms_since(t0) / 1000.0);
+                     hp.n_layer, split, hp.n_layer - split, (long long) o.max_ctx, total_vram_exps, total_cpu_exps,
+                     o.cpu_threads, host.has_mtp ? 1 : 0, vision.loaded() ? 1 : 0, ms_since(t0) / 1000.0);
     }
 
     void clear() {
@@ -988,11 +1152,13 @@ public:
         launch_linear(s, dc.blas, dc.sc, lg.ffn_latent_down, shortcut_in, T, dc.latent_in);
 
         const bool need_cpu = (lg.n_vram_exps < hp.n_experts);
+        const bool is_iq = (lg.exp_type == GGML_TYPE_IQ2_XXS);
         const bool use_grouped = (T >= 8 && lg.n_vram_exps > 0);
         CpuMoePool::Job cjob;
         if (need_cpu) {
             cjob.up_exps = lg.host_up_exps;
             cjob.down_exps = lg.host_down_exps;
+            cjob.is_iq2xxs = is_iq;
             cjob.latent = L;
             cjob.exp_ff = F;
             cjob.clamp_scale = hp.clamp_scale;
@@ -1015,6 +1181,12 @@ public:
         if (use_grouped) {
             HIP_CHECK(hipEventSynchronize(dc.ev_d2h));
             if (prof) t_moe_pre += ms_since(tp0);
+            if (!o.expert_profile_save.empty()) {
+                for (int p = 0; p < T * K; ++p) {
+                    const int e = dc.h_pin_ids[p];
+                    if (e >= 0 && e < hp.n_experts) lg.exp_hits[e]++;
+                }
+            }
             if (need_cpu) cpu_pool->launch(cjob);
             // Bucket (tok, pair, weight) by expert id for all VRAM experts -> tiles of up to 8 tokens per expert
             static thread_local std::vector<int32_t> head, nxt, g_slot, g_toks, g_pairs, g_cnt;
@@ -1043,7 +1215,7 @@ public:
                         p = nxt[p];
                         ++c;
                     }
-                    g_slot.push_back(e);
+                    g_slot.push_back(lg.h_vram_idx[e]);
                     g_cnt.push_back(c);
                     for (int i = 0; i < 8; ++i) {
                         g_toks.push_back(tk[i]);
@@ -1061,9 +1233,16 @@ public:
                 HIP_CHECK(hipMemcpyAsync(dc.d_grp_w, g_w.data(), (size_t) ng * 32, hipMemcpyHostToDevice, s));
             }
             const auto tp1 = Clock::now();
-            launch_mxfp4_moe_vram_soa_grouped(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
-                                              dc.d_grp_slot, dc.d_grp_toks, dc.d_grp_pairs, dc.d_grp_w, dc.d_grp_cnt,
-                                              ng, dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+            if (is_iq) {
+                launch_iq2xxs_moe_vram_soa_grouped(s, dc.sc, lg.gpu_up_iq_qs, lg.gpu_up_iq_d,
+                                                   lg.gpu_down_iq_qs, lg.gpu_down_iq_d,
+                                                   dc.d_grp_slot, dc.d_grp_toks, dc.d_grp_pairs, dc.d_grp_w, dc.d_grp_cnt,
+                                                   ng, dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+            } else {
+                launch_mxfp4_moe_vram_soa_grouped(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
+                                                  dc.d_grp_slot, dc.d_grp_toks, dc.d_grp_pairs, dc.d_grp_w, dc.d_grp_cnt,
+                                                  ng, dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+            }
             psync();
             const auto tp2 = Clock::now();
             if (prof) t_moe_mxfp4 += ms_since(tp1);
@@ -1073,20 +1252,36 @@ public:
             psync();
             if (prof) t_moe_shexp += ms_since(tp2);
         } else {
-            // Decode / verify: enqueue GPU MXFP4 + shared expert BEFORE waiting on D2H event -> ZERO GPU bubble!
+            // Decode / verify: enqueue GPU experts + shared expert BEFORE waiting on D2H event -> ZERO GPU bubble!
             const auto tp1 = Clock::now();
-            launch_mxfp4_moe_vram_soa(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
-                                      lg.d_exp_vram_idx, dc.latent_in, dc.topk_ids, dc.topk_w, T, K, L, F,
-                                      hp.clamp_scale, dc.latent_sum);
+            if (is_iq) {
+                launch_iq2xxs_moe_vram_soa(s, dc.sc, lg.gpu_up_iq_qs, lg.gpu_up_iq_d,
+                                           lg.gpu_down_iq_qs, lg.gpu_down_iq_d,
+                                           lg.d_exp_vram_idx, dc.latent_in, dc.topk_ids, dc.topk_w, T, K, L, F,
+                                           hp.clamp_scale, dc.latent_sum);
+            } else {
+                launch_mxfp4_moe_vram_soa(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
+                                          lg.d_exp_vram_idx, dc.latent_in, dc.topk_ids, dc.topk_w, T, K, L, F,
+                                          hp.clamp_scale, dc.latent_sum);
+            }
+            psync();
+            const auto tp2 = Clock::now();
+            if (prof) t_moe_mxfp4 += ms_since(tp1);
             launch_linear(s, dc.blas, dc.sc, lg.ffn_up_shexp, normed_ffn, T, dc.shared_hid);
             launch_clamped_relu2_inplace(s, dc.shared_hid, T * F, hp.clamp_scale);
             launch_linear(s, dc.blas, dc.sc, lg.ffn_down_shexp, dc.shared_hid, T, dc.shared_out);
+            psync();
+            if (prof) t_moe_shexp += ms_since(tp2);
             if (need_cpu) {
                 HIP_CHECK(hipEventSynchronize(dc.ev_d2h));
+                if (!o.expert_profile_save.empty()) {
+                    for (int p = 0; p < T * K; ++p) {
+                        const int e = dc.h_pin_ids[p];
+                        if (e >= 0 && e < hp.n_experts) lg.exp_hits[e]++;
+                    }
+                }
                 cpu_pool->launch(cjob);
             }
-            psync();
-            if (prof) t_moe_mxfp4 += ms_since(tp1);
         }
 
         // 3. Merge CPU expert partial sums if any
@@ -1214,7 +1409,7 @@ public:
                 launch_gdp_conv1d_silu(s, lg.gdp_conv_hist, dc->qkv, lg.ssm_conv1d, T, hp.gdp_channels(), dc->conv_out,
                                        conv_snap);
                 launch_gdp_recurrence(s, dc->conv_out, dc->decay, dc->beta, lg.ssm_a, lg.ssm_dt, lg.gdp_state, T,
-                                      dc->gdp_o, state_snap);
+                                      hp.gdp_heads, dc->gdp_o, state_snap);
                 if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_rec += ms_since(tg1); }
                 const auto tg2 = Clock::now();
                 launch_rms_norm_gated_g64(s, dc->gdp_o, dc->gate, lg.ssm_norm, T, hp.gdp_heads, hp.rms_eps,
@@ -2083,6 +2278,8 @@ int mistral_main(int argc, char** argv) {
         else if (a == "--ubatch") o.ubatch = std::atoi(next().c_str());
         else if (a == "--threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--spec-steps") o.spec_steps = std::atoi(next().c_str());
+        else if (a == "--expert-profile") o.expert_profile = next();
+        else if (a == "--expert-profile-save") o.expert_profile_save = next();
         else if (a == "--vision-cpu") { /* native Pixtral ViT runs on CPU by default */ }
         else if (a == "--serve") o.serve = true;
         else if (a == "--bench") o.bench = std::atoi(next().c_str());
@@ -2102,9 +2299,28 @@ int mistral_main(int argc, char** argv) {
     o.max_ctx = (o.max_ctx + 255) / 256 * 256;
     if (!o.ppl_file.empty()) o.max_ctx = std::max<int64_t>(o.max_ctx, (o.ppl_ctx + 255) / 256 * 256);
 
+    auto save_prof = [&]() {
+        if (o.expert_profile_save.empty()) return;
+        FILE* pf = std::fopen(o.expert_profile_save.c_str(), "wb");
+        if (!pf) return;
+        const uint32_t hdr[3] = {1u, (uint32_t) E.lgpu.size(), (uint32_t) E.host.hp.n_experts};
+        std::fwrite("MEXP", 1, 4, pf);
+        std::fwrite(hdr, 4, 3, pf);
+        for (const auto& lg : E.lgpu) {
+            std::vector<uint64_t> cnt(E.host.hp.n_experts, 0);
+            if (lg.exp_hits.size() == cnt.size()) cnt = lg.exp_hits;
+            std::fwrite(cnt.data(), 8, cnt.size(), pf);
+        }
+        std::fclose(pf);
+        std::fprintf(stderr, "mistral: saved expert profile to %s\n", o.expert_profile_save.c_str());
+    };
+
     E.load_and_init();
-    if (!o.ppl_file.empty()) return ppl(E);
-    if (o.bench > 0) return bench(E);
-    if (o.serve) return serve(E);
-    die("nothing to do: --serve, --bench N or --ppl FILE");
+    int rc = 0;
+    if (!o.ppl_file.empty()) rc = ppl(E);
+    else if (o.bench > 0) rc = bench(E);
+    else if (o.serve) rc = serve(E);
+    else die("nothing to do: --serve, --bench N or --ppl FILE");
+    save_prof();
+    return rc;
 }

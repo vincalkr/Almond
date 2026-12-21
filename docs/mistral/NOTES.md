@@ -50,3 +50,56 @@ Measured on 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each, factory clocks/voltage; 
 
 - 40 hybrid layers (32 GDP P=3 Householder recurrent layers with fused `wq+wk+wv` `[16896, 3072]` + 8 Sparse MQA DSA top-2048 layers with Lightning Indexer and exact parallelized 4-pass MSB radix top-k), 3-stream HyperConnections, 28 Latent-Shortcut MXFP4 MoE layers (`512` experts, top-10, `latent=768`, `exp_ff=4096`, `max(16*tanh(x/16), 0)^2`), 4 dense FFN layers, 8 no-FFN layers, plus `blk.40` MTP.
 - Tokenizer and wire protocol (`[THINK]...[/THINK]`, `[TOOL_CALLS]NAME[ARGS]{...}`, `</s>`, `[IMG]`/`[IMG_BREAK]`/`[IMG_END]`) handled by `tools/mistral/serve/serve_mistral.py`, including OpenAI `tools` wrapping and `id`/`tool_call_id` normalization for the Jinja chat template.
+
+---
+
+# Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`)
+
+Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` (`--mistral`, `src/mistral/`), generalized for Flash's larger geometry, mixed quantizations, embedded MTP block (`blk.52`), and `BF16` 1D norms (widened to `F32` at load in both trunk and `mmproj`).
+
+## Configuration (`local/mistral-flash-local.json`)
+
+- **Model**: `antirez/mistral-5-flash-gguf` `NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf` (`116.16 GiB`, 52 trunk layers + embedded `blk.52` MTP, `d=5632`, `moe_latent=1536`, `exp_ff=7168`, `512` experts top-10, 40 GDP `H=40` `C=28160` + 12 Sparse MQA `32Q/1KV/256D` `IH=8` top-2048 layers, `36` `IQ2_XXS` MoE layers `97.45 GiB` + 4 `Q6_K` dense FFN layers `F=22528` + `IQ4_NL` GDP attn + `Q6_K` `output.weight` + `BF16` `token_embd`/`ssm_alpha`/`ssm_beta`/router/indexer/norms, `router_bias_space=logit`).
+- **MTP drafter**: embedded `blk.52` (`MXFP4` experts `5.58 GiB`, `BF16` dense `0.50 GiB`, no `ffn_pre_exp_norm.weight` -> falls back to `ffn_norm.weight`), `--spec-steps 3`, `ALMOND_MISTRAL_MTP_CPU=1` (frees `5.58 GiB` on Card 1 for **`+1,055` hot trunk `IQ2_XXS` experts**; measured faster than keeping MTP experts in VRAM).
+- **Vision**: `models/mistral-5-flash-iq2/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf` (`3.16 GiB`, 30L Pixtral ViT `2048 -> 5632`, `BF16` norms widened to `F32`, CPU 12T, zero VRAM cost).
+- **Context & KV**: `--ctx 262144` with full 256K `q8_0` KV cache resident in VRAM (`1.86 GiB` across 12 Sparse MQA + 1 MTP layers).
+- **Balanced placement + global expert profile**: `--layer-split 27,25 --reserve-gb 0.25 --ubatch 256 --threads 12 --spec-steps 3 --expert-profile local/mistral-flash-profile.bin`, `ALMOND_MISTRAL_GLOBAL_PROF=1`:
+  - Card 0 (18 MoE layers): **3,213 VRAM + 6,003 CPU experts** (`avail 16.99 GiB`).
+  - Card 1 (18 trunk + 1 MTP MoE layers): **2,906 VRAM + 6,822 CPU experts** (`avail 15.37 GiB`).
+  - Total: **6,119 VRAM experts (32.3%) + 12,825 CPU experts (67.7%)**, ready in **`~19.3 s`**.
+  - Cross-layer greedy-hit assignment (`ALMOND_MISTRAL_GLOBAL_PROF=1`) outperforms equal-per-layer allocation on unseen text (`+6,259` VRAM hits).
+  - Diverse calibration profile `local/mistral-flash-profile.bin` (`11,839` tokens spanning `AGENTS.md`, `README.md`, C++/Python code, Italian/English prose, tool JSON; gitignored under `/local/*.bin`).
+
+## Kernel Optimizations (Zero Quality Loss)
+
+- **GPU `IQ2_XXS`**: aligned SoA (`8x uint2` `qs` + `uint16_t` `d`), zero `__shared__` table copies, zero `__syncthreads()`, branchless `iq2xxs_signed_pair()` + RDNA3 hardware **`__builtin_amdgcn_sudot4`** (`v_dot4_i32_iu8`) on quantized `q8` activations; 8-token expert-grouped prefill.
+- **GPU `IQ4_NL` & `Q6_K`**: `v_perm_b32` codebook decode (`IQ4_NL`) + exact bytewise `q6 - 32` (`Q6_K`) using **`sudot4`** for `T <= 8`, GPU dequant-to-`BF16` + `hipblasGemmEx` WMMA for `T > 8`.
+- **CPU AVX-512 VNNI `IQ2_XXS`**: `-mf16c` hardware `vcvtph2ps`, `thread_local` buffers, software prefetch (`_MM_HINT_T0`), single `_mm512_reduce_add_ps` per row via `_mm512_fmadd_ps` (**`22.7 -> 47.4 GB/s`**, `77.7%` of the `61.0 GB/s` 12-core DDR5 read roof), fine-grained row-parallel below `24` tasks for balanced decode verify across all 12 cores.
+
+## Quality Verification (`docs/OPTIMIZATION_PLAYBOOK.md`, `q8_0` KV)
+
+| Configuration | Tokens | PPL | Time | Notes |
+|---|---:|---:|---:|---|
+| Initial F32 `IQ2_XXS`/`IQ4_NL`/`Q6_K` | 511 / 4,088 | 9.2414 / **6.5854** | 255.0 s | vs Nano `UD-Q4_K_XL` `7.0325` (`-0.447`, `-6.4%`) |
+| `sudot4` `IQ2_XXS`/`IQ4_NL` + `F16C` CPU | 511 / 4,088 | 9.2046 / **6.5826** | 120.8 s | `-0.0028` vs F32, `2.11x` faster |
+| + `Q6_K` `sudot4` + `dot1_opt2`/`dot8_opt2` | 511 / 4,088 | 9.2431 / **6.5917** | **90.7 s** | `+0.006` (`+0.09%`), `2.81x` faster |
+
+## Measured Throughput (`--bench 128`, `1,024`-tok prompt, 256K ctx)
+
+| Step | Prompt (tok/s) | Decode (tok/s) | VRAM Hits | Notes |
+|---|---:|---:|---:|---|
+| Baseline (no profile, F32 kernels) | `44.9` | `7.32` | `30.2%` | `cpu_w` 84% of prompt, 59% of decode |
+| + `--expert-profile` (in-domain oracle) | `123.0` | `13.83` | `82.1%` | `2.74x` pp / `1.89x` tg |
+| + `sudot4` `IQ2_XXS`/`IQ4_NL` + `-mf16c` | `127.5` | `14.67` | `82.2%` | `gdp_lin` decode `1566 -> 985 ms` |
+| + AVX-512 `opt2` (`47.4 GB/s`) | `189.5` | `~15.5` | `82.4%` | `cpu_w` prompt `4216 -> 2093 ms` |
+| + `Q6_K` `sudot4` + row-parallel `< 24` | `194.0` | `19.82` | `82.1%` | 32/32 greedy parity |
+| + `MTP_CPU=1` (`27,25`, `spec=3`, oracle) | **`195.4`** | **`21.39`** | **`84.4%`** | `75/188` drafts accepted (`39.9%`) |
+| Diverse profile, **unseen** text, equal-per-layer | `143.4` | `15.11–16.56` | `72.0%` | held-out `OPTIMIZATION_PLAYBOOK.md` |
+| Diverse profile, **unseen** text, **`GLOBAL_PROF=1`** | **`146.4`** | **`17.50`** | **`73.3%`** | **`+6,259` VRAM hits, active default** |
+
+### Live Server Smoke Test (`serve_mistral.py`, `local/mistral-flash-local.json`)
+
+- Ready in `20.0 s` (`mistral-5-flash`, `262144` ctx, text + image modalities).
+- Text (`temp=0`, `low`): `"La capitale d’Italia è Roma."` (`2.82 s`).
+- Vision (`224x224` yellow square on blue background): `"A yellow square centered on a blue background."` (`18.07 s`).
+- Multi-turn (`temp=0`, `low`): `"Parigi"` (`6.69 s`).

@@ -87,7 +87,7 @@ QW27=(local/qwen27-local.json local/qwen27-local-vision.json local/qwen27-q8-loc
 QW4=(local/qwen4-q8-local.json)
 HY4=(local/hy4-local.json local/hy4-local-vision.json)
 GM=(local/glimmer-local.json local/glimmer-q8-local.json)
-MS=(local/mistral-nano-local.json)
+MS=(local/mistral-nano-local.json local/mistral-flash-local.json)
 cur=$(ctx_of local/ds41-local.json --ctx)
 echo "  DeepSeek-V4.1-Flash: $cur tokens now (trained for 1,048,576; KV in q8: ~the context costs little VRAM)"
 if [ "$CHECK" = 0 ]; then
@@ -138,11 +138,11 @@ if [ -f local/glimmer-local.json ]; then
         [ -n "$v" ] && set_ctx --ctx "$v" "${GM[@]}"
     fi
 fi
-if [ -f local/mistral-nano-local.json ]; then
+if [ -f local/mistral-nano-local.json ] || [ -f local/mistral-flash-local.json ]; then
     cur=$(ctx_of local/mistral-nano-local.json --ctx)
-    echo "  Mistral 5 Nano: $cur tokens now (q8_0 KV: 1.49 GiB at 256K)"
+    echo "  Mistral 5 Nano / Flash: $cur tokens now (q8_0 KV: 1.49 / 1.86 GiB at 256K)"
     if [ "$CHECK" = 0 ]; then
-        read -r -p "  new context for Mistral 5 Nano (empty = keep $cur): " v
+        read -r -p "  new context for Mistral 5 Nano / Flash (empty = keep $cur): " v
         [ -n "$v" ] && set_ctx --ctx "$v" "${MS[@]}"
     fi
 fi

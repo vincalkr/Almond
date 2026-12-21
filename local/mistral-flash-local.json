@@ -1,0 +1,50 @@
+{
+  "exe": "build-hip-fused/almond-engine",
+  "args": [
+    "--mistral",
+    "-m",
+    "models/mistral-5-flash-iq2/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf",
+    "--mmproj",
+    "models/mistral-5-flash-iq2/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf",
+    "--gpus",
+    "0,1",
+    "--layer-split",
+    "27,25",
+    "--reserve-gb",
+    "0.25",
+    "--ctx",
+    "262144",
+    "--ubatch",
+    "256",
+    "--threads",
+    "12",
+    "--spec-steps",
+    "3",
+    "--expert-profile",
+    "local/mistral-flash-profile.bin"
+  ],
+  "cwd": ".",
+  "tokenizer": "models/mistral-5-flash-iq2/tokenizer",
+  "model_name": "mistral-5-flash",
+  "log": "local/serve-mistral-flash-engine.log",
+  "port": 8150,
+  "backend": "hip",
+  "gpu": "0,1",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  },
+  "loop_guard": true,
+  "fit_max_tokens": true,
+  "vision": {
+    "mode": "mmi1",
+    "max_tokens": 3080
+  },
+  "env": {
+    "HIP_VISIBLE_DEVICES": "0,1",
+    "ALMOND_MISTRAL_MTP_CPU": "1",
+    "ALMOND_MISTRAL_GLOBAL_PROF": "1",
+    "ALMOND_H2D_COUNTER": "local/h2d-mistral-flash.bin"
+  }
+}
