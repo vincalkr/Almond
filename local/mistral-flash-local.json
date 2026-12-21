@@ -26,6 +26,8 @@
   "cwd": ".",
   "tokenizer": "models/mistral-5-flash-iq2/tokenizer",
   "model_name": "mistral-5-flash",
+  "expert_profile_save": "local/mistral-flash-profile-live.bin",
+  "expert_profile_save_every": 5,
   "log": "local/serve-mistral-flash-engine.log",
   "port": 8150,
   "backend": "hip",

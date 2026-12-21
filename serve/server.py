@@ -2627,6 +2627,9 @@ def profile_shape(path: str) -> tuple[int, int] | None:
             size = os.fstat(f.fileno()).st_size
     except OSError:
         return None
+    if len(head) >= 16 and head[:4] == b"MEXP":
+        ver, nl, ne = struct.unpack("<3I", head[4:16])
+        return (nl, ne) if ver == 1 and size >= 16 + nl * ne * 8 else None
     if len(head) < 24 or head[:4] != b"STRP":
         return None
     _, nl, ne, _, n = struct.unpack("<5I", head[4:])

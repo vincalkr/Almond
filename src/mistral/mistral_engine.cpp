@@ -73,6 +73,7 @@ struct Opts {
     int spec_steps = 3;
     std::string expert_profile;
     std::string expert_profile_save;
+    double expert_profile_save_every = 10.0;
     bool serve = false;
     int bench = 0;
     std::string ppl_file;
@@ -426,6 +427,30 @@ public:
         std::fprintf(stderr, "prof %-6s: gdp_lin=%.1f gdp_rec=%.1f sparse=%.1f dense=%.1f moe=%.1f (pre=%.1f mxfp4=%.1f shexp=%.1f cpu_w=%.1f post=%.1f) head=%.1f mtp=%.1f ms\n",
                      tag, t_gdp_lin, t_gdp_rec, t_sparse, t_dense, t_moe_gpu,
                      t_moe_pre, t_moe_mxfp4, t_moe_shexp, t_moe_cpu, t_moe_post, t_head, t_mtp);
+    }
+
+    Clock::time_point last_prof_save = Clock::now();
+    bool save_expert_profile() {
+        if (o.expert_profile_save.empty()) return false;
+        const std::string tmp = o.expert_profile_save + ".tmp";
+        FILE* pf = std::fopen(tmp.c_str(), "wb");
+        if (!pf) return false;
+        const uint32_t hdr[3] = {1u, (uint32_t) lgpu.size(), (uint32_t) host.hp.n_experts};
+        bool ok = std::fwrite("MEXP", 1, 4, pf) == 4 && std::fwrite(hdr, 4, 3, pf) == 3;
+        for (const auto& lg : lgpu) {
+            if (!ok) break;
+            std::vector<uint64_t> cnt(host.hp.n_experts, 0);
+            if (lg.exp_hits.size() == cnt.size()) cnt = lg.exp_hits;
+            ok = std::fwrite(cnt.data(), 8, cnt.size(), pf) == cnt.size();
+        }
+        if (std::fclose(pf) != 0) ok = false;
+        if (ok && std::rename(tmp.c_str(), o.expert_profile_save.c_str()) == 0) {
+            last_prof_save = Clock::now();
+            std::fprintf(stderr, "mistral: saved expert profile to %s\n", o.expert_profile_save.c_str());
+            return true;
+        }
+        std::remove(tmp.c_str());
+        return false;
     }
 
     int last_dev() const { return (int) devs.size() - 1; }
@@ -896,6 +921,13 @@ public:
                         }
                     }
                     have_profile = true;
+                    // Seed live hit counters from loaded profile so --expert-profile-save merges instead of wiping it.
+                    if (!o.expert_profile_save.empty()) {
+                        for (int il = 0; il < nl; ++il) {
+                            if (lgpu[il].ffn == FfnKind::MoE && lgpu[il].exp_hits.size() == layer_hits[il].size())
+                                lgpu[il].exp_hits = layer_hits[il];
+                        }
+                    }
                     std::fprintf(stderr, "mistral: loaded expert profile %s (%d layers)\n", o.expert_profile.c_str(), nl);
                 }
                 std::fclose(pf);
@@ -2313,6 +2345,10 @@ int serve(MistralEngine& E) {
                     gr.finish.c_str(), (long long) E.drafts_accepted, (long long) E.drafts_offered,
                     (long long) po.reused);
         std::fflush(stdout);
+        if (!E.o.expert_profile_save.empty() && E.o.expert_profile_save_every > 0.0 &&
+            ms_since(E.last_prof_save) >= E.o.expert_profile_save_every * 60000.0) {
+            E.save_expert_profile();
+        }
     }
     return 0;
 }
@@ -2449,6 +2485,7 @@ int mistral_main(int argc, char** argv) {
         else if (a == "--spec-steps") o.spec_steps = std::atoi(next().c_str());
         else if (a == "--expert-profile") o.expert_profile = next();
         else if (a == "--expert-profile-save") o.expert_profile_save = next();
+        else if (a == "--expert-profile-save-every") o.expert_profile_save_every = std::atof(next().c_str());
         else if (a == "--vision-cpu") { /* native Pixtral ViT runs on CPU by default */ }
         else if (a == "--serve") o.serve = true;
         else if (a == "--bench") o.bench = std::atoi(next().c_str());
@@ -2468,21 +2505,7 @@ int mistral_main(int argc, char** argv) {
     o.max_ctx = (o.max_ctx + 255) / 256 * 256;
     if (!o.ppl_file.empty()) o.max_ctx = std::max<int64_t>(o.max_ctx, (o.ppl_ctx + 255) / 256 * 256);
 
-    auto save_prof = [&]() {
-        if (o.expert_profile_save.empty()) return;
-        FILE* pf = std::fopen(o.expert_profile_save.c_str(), "wb");
-        if (!pf) return;
-        const uint32_t hdr[3] = {1u, (uint32_t) E.lgpu.size(), (uint32_t) E.host.hp.n_experts};
-        std::fwrite("MEXP", 1, 4, pf);
-        std::fwrite(hdr, 4, 3, pf);
-        for (const auto& lg : E.lgpu) {
-            std::vector<uint64_t> cnt(E.host.hp.n_experts, 0);
-            if (lg.exp_hits.size() == cnt.size()) cnt = lg.exp_hits;
-            std::fwrite(cnt.data(), 8, cnt.size(), pf);
-        }
-        std::fclose(pf);
-        std::fprintf(stderr, "mistral: saved expert profile to %s\n", o.expert_profile_save.c_str());
-    };
+    auto save_prof = [&]() { (void) E.save_expert_profile(); };
 
     E.load_and_init();
     int rc = 0;
