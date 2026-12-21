@@ -45,6 +45,7 @@ Measured on 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each, factory clocks/voltage; 
 ## Architecture Notes
 
 - `52` dense layers (`d=6656`, `F=19968`, `32` Q / `2` KV heads, `head_dim=128`), weightless `embd_norm` after image embedding substitution, SWA 2048 (`GGML_ROPE_TYPE_NORMAL`) on `[T,T,T,F]` x 13, Global NoPE on `il%4==3`, attention output sigmoid gate (`attn_gate`), `post_attn_norm` / `post_ffn_norm` (`eps=1e-8`), `logit_scale=0.196116`, `softcap=20.0`.
+- Conversations on disk (`conversation_dir` in the configuration, `local/glimmer-slots` / `local/glimmer-q8-slots`, 16 GiB): the wrapper saves the engine's KV state (`SAVE`/`RESTORE`, `src/glimmer/glimmer.cpp`) after each reply and restores the longest matching one when the engine no longer holds it (a restart, a model switch on the router). Without it the engine's only reuse was its single in-RAM prefix cache (`prompt()`), so every restore re-read the prompt from token 0.
 - DFlash2 drafter runs with `GGML_ROPE_TYPE_NEOX` and verifies greedily with 100% bit-exact parity against target-only decode.
 - Tokenizer pre-regex is `inkling2` (`tools/almond_tokenizer.py`), chat template emits `to=self` / `to=commentary` / `to=user` / `to=<tool>` + `<atem:function_calls>` (translated in `tools/glimmer/serve/serve_glimmer.py`).
 - Vision uses `<|patch|>` (id `200092`) packed via `MMI1` (`w, h, RGB` resized to multiples of 28) and encoded directly in-process by `src/glimmer/glimmer_vision.cpp`.

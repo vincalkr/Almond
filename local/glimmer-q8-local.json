@@ -22,6 +22,8 @@
   "cwd": ".",
   "tokenizer": "models/muse-glimmer-1.5/tokenizer",
   "model_name": "muse-glimmer-1.5-q8",
+  "conversation_dir": "local/glimmer-q8-slots",
+  "conversation_dir_gib": 16,
   "log": "local/serve-glimmer-q8-engine.log",
   "port": 8150,
   "backend": "hip",
