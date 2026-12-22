@@ -224,7 +224,8 @@ two-line chat batch answered "4" and "Roma".
   context in use, active mode badges (`PLAN`, `AUTO`, `GOAL`), this conversation's cache hit and reused tokens
   (`cache hit 97%, reused 18.9M`), the thinking level and the model - one request's own numbers are in `/tokens`, so
   the line stays short; `-p` and piped output have none. When background jobs (`JOBS`), scheduled tasks (`SCHEDULE`),
-  or an `in_progress` `TODO` step exist, a dedicated row stays pinned above the status bar (refreshed every second
+  or an `in_progress` `TODO` step exist, each one stays on its own pinned row above the status bar (up to 6 rows,
+  refreshed every second
   and immediately on state changes) until they finish.
 - `--agent` (or `/agent on`): the model gets tools - `read_file`, `write_file`, `edit_file`, `list_dir`,
   `run_command` (bash in the working directory, the output cut to 8 KB) - and the chat runs them until an answer

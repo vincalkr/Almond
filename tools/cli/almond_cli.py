@@ -1189,11 +1189,15 @@ def _notify_tasks_changed():
             pass
 
 
-def active_tasks_line(width: int) -> tuple[str, str]:
-    """Single-line summary of running background jobs, scheduled tasks, and active TODO step.
-    Returns (plain, colored), or ("", "") when nothing is active."""
-    if width < 12:
-        return "", ""
+def _truncate_line(text: str, width: int) -> str:
+    return text if len(text) <= width else text[:max(1, width - 1)] + "…"
+
+
+def active_tasks_lines(width: int, max_rows: int = 6) -> list[tuple[str, str]]:
+    """Separate pinned rows for running background jobs, scheduled tasks, and active TODO step.
+    Returns a list of (plain, colored) lines (up to `max_rows`), empty when nothing is active."""
+    if width < 12 or max_rows <= 0:
+        return []
     now = time.time()
     items: list[tuple[str, str]] = []  # (plain, colored)
 
@@ -1201,23 +1205,33 @@ def active_tasks_line(width: int) -> tuple[str, str]:
         running = [j for j in sorted(JOBS.jobs.values(), key=lambda x: x["id"]) if j["t1"] is None]
     for j in running:
         cmd = " ".join((j["cmd"].splitlines() or [""])[0].split())
-        if len(cmd) > 28:
-            cmd = cmd[:27] + "…"
         elapsed = fmt_secs(max(0.0, now - j["t0"]))
-        plain = f"● job {j['id']}: {cmd} ({elapsed})"
-        colored = f"{GREEN}● job {j['id']}{RESET}: {DIM}{cmd} ({elapsed}){RESET}"
+        prefix = f"● job {j['id']}: "
+        suffix = f" ({elapsed})"
+        room = max(8, width - len(prefix) - len(suffix))
+        cmd = _truncate_line(cmd, room)
+        plain = f"{prefix}{cmd}{suffix}"
+        colored = f"{GREEN}● job {j['id']}{RESET}: {DIM}{cmd}{suffix}{RESET}"
+        if len(plain) > width:
+            plain = _truncate_line(plain, width)
+            colored = f"{GREEN}{plain}{RESET}"
         items.append((plain, colored))
 
     with SCHEDULE.lock:
         sched = sorted(SCHEDULE.tasks.values(), key=lambda x: x["at"])
     for t in sched:
         prompt = " ".join(t["prompt"].split())
-        if len(prompt) > 24:
-            prompt = prompt[:23] + "…"
         rem = t["at"] - now
         when = "due" if rem <= 0 else f"in {fmt_secs(rem)}"
-        plain = f"⏱ task {t['id']}: {prompt} ({when})"
-        colored = f"{YELLOW}⏱ task {t['id']}{RESET}: {DIM}{prompt} ({when}){RESET}"
+        prefix = f"⏱ task {t['id']}: "
+        suffix = f" ({when})"
+        room = max(8, width - len(prefix) - len(suffix))
+        prompt = _truncate_line(prompt, room)
+        plain = f"{prefix}{prompt}{suffix}"
+        colored = f"{YELLOW}⏱ task {t['id']}{RESET}: {DIM}{prompt}{suffix}{RESET}"
+        if len(plain) > width:
+            plain = _truncate_line(plain, width)
+            colored = f"{YELLOW}{plain}{RESET}"
         items.append((plain, colored))
 
     todo_snap = list(TODO)
@@ -1225,37 +1239,29 @@ def active_tasks_line(width: int) -> tuple[str, str]:
     if active:
         done = sum(1 for x in todo_snap if x.get("status") == "completed")
         label = " ".join(str(active.get("content") or "").split())
-        if len(label) > 32:
-            label = label[:31] + "…"
-        plain = f"▸ {done}/{len(todo_snap)}: {label}"
+        prefix = f"▸ {done}/{len(todo_snap)}: "
+        label = _truncate_line(label, max(8, width - len(prefix)))
+        plain = f"{prefix}{label}"
         colored = f"{CYAN}▸ {done}/{len(todo_snap)}{RESET}: {DIM}{label}{RESET}"
+        if len(plain) > width:
+            plain = _truncate_line(plain, width)
+            colored = f"{CYAN}{plain}{RESET}"
         items.append((plain, colored))
 
-    if not items:
-        return "", ""
+    if len(items) > max_rows:
+        kept = items[:max_rows - 1]
+        more = _truncate_line(f"… +{len(items) - len(kept)} more (/jobs · /schedule)", width)
+        kept.append((more, f"{DIM}{more}{RESET}"))
+        return kept
+    return items
 
-    sep_p = "  ·  "
-    sep_c = f"  {GRAY}·{RESET}  "
-    out_p, out_c = [], []
-    used = 0
-    for idx, (p, c) in enumerate(items):
-        need = len(p) + (len(sep_p) if idx else 0)
-        if used + need <= width:
-            out_p.append(p)
-            out_c.append(c)
-            used += need
-        elif not out_p:
-            # First item alone exceeds terminal width: truncate cleanly on plain text
-            cut = p[:max(1, width - 1)] + "…"
-            return cut, f"{DIM}{cut}{RESET}"
-        else:
-            rem_n = len(items) - idx
-            more = f" (+{rem_n})"
-            if used + len(sep_p) + len(more) <= width:
-                out_p.append(more.strip())
-                out_c.append(f"{DIM}{more.strip()}{RESET}")
-            break
-    return sep_p.join(out_p), sep_c.join(out_c)
+
+def active_tasks_line(width: int) -> tuple[str, str]:
+    """Compatibility wrapper returning the pinned task rows joined with a separator."""
+    lines = active_tasks_lines(width)
+    if not lines:
+        return "", ""
+    return "  ·  ".join(p for p, _ in lines), f"  {GRAY}·{RESET}  ".join(c for _, c in lines)
 
 
 class Bar:
@@ -1264,8 +1270,8 @@ class Bar:
     four times a second (the prompt's reading: a bar, read / total, tok/s; the answer: tokens, tok/s, the time,
     thinking or answer); idle, the context, this conversation's cache hit and reused tokens, the thinking level and
     the model - what one request did is /tokens, the line stays short.  When background jobs, scheduled tasks, or an
-    in-progress TODO step exist, one extra row above the status line stays pinned until they finish.  Only on a
-    terminal: -p into a pipe never sees it."""
+    in-progress TODO step exist, dedicated rows above the status line stay pinned until they finish (one row each,
+    capped).  Only on a terminal: -p into a pipe never sees it."""
 
     def __init__(self, api: Api):
         self.api, self.on, self.text = api, False, ""
@@ -1277,8 +1283,8 @@ class Bar:
         self.drawn = 0                          # the columns the line took when it was last drawn
         self.phase = "thinking"                 # what the stream shows: thinking / answer
         self.extra = 0                          # 1: the row above the line holds what you type while it answers
-        self.task_row = 0                       # 1: a dedicated row holds active background/scheduled/TODO tasks
-        self.task_drawn = 0                     # columns the task row took when last drawn
+        self.task_row = 0                       # N: dedicated rows above the line hold active jobs/tasks/TODO
+        self.task_drawn = 0                     # max columns the task rows took when last drawn
         self._task_stop = None
         self._task_wake = None
 
@@ -1301,7 +1307,7 @@ class Bar:
             if self.busy is not None and not woke:
                 continue
             try:
-                has_tasks = bool(active_tasks_line(self.rows()[1] - 1)[0])
+                has_tasks = bool(active_tasks_lines(self.rows()[1] - 1))
             except OSError:
                 continue
             if has_tasks or self.task_row or woke:
@@ -1354,13 +1360,13 @@ class Bar:
             self.draw()
 
     def _reserve_layout(self, want_extra: int, want_task: int, h: int):
-        """Reserve 0..2 rows above the bottom status line: typing row at h-1 (when extra=1), active-task row at
-        h-1-extra (when task_row=1).  Scrolls the conversation up first when growing so no output line is covered."""
+        """Reserve rows above the bottom status line: typing row at h-1 (when extra=1), active-task rows directly
+        above it (one per job / scheduled task / active TODO).  Scrolls up first when growing so nothing is covered."""
         if h < 4:
             want_extra = 0
             want_task = 0
-        elif h < 5 and want_extra and want_task:
-            want_task = 0
+        else:
+            want_task = max(0, min(want_task, h - 3 - want_extra))
         old_tot = self.extra + self.task_row
         new_tot = want_extra + want_task
         if want_extra == self.extra and want_task == self.task_row:
@@ -1413,14 +1419,16 @@ class Bar:
                 pre_p, pre_c = TYPEAHEAD.status()
                 typed = TYPEAHEAD.typing(w - 1)
                 want_extra = 1 if typed is not None and (typed[0] or self.extra) else 0
-                task_p, task_c = active_tasks_line(w - 1)
-                want_task = 1 if task_p else 0
-                # the typing row stays until the answer ends (no jumping per key); the task row stays while active
+                task_lines = active_tasks_lines(w - 1, max_rows=max(0, min(6, h - 3 - want_extra)))
+                want_task = len(task_lines)
+                # the typing row stays until the answer ends (no jumping per key); the task rows stay while active
                 self._reserve_layout(want_extra, want_task, h)
                 line = self.text[:max(0, w - 1 - len(pre_p))]
                 self.drawn = len(pre_p) + len(line)
-                self.task_drawn = len(task_p) if self.task_row else 0
-                task_out = f"\x1b[{h - 1 - self.extra};1H\x1b[2K{task_c}{RESET}" if self.task_row else ""
+                shown = task_lines[:self.task_row]
+                self.task_drawn = max((len(p) for p, _ in shown), default=0)
+                top_task = h - self.extra - self.task_row
+                task_out = "".join(f"\x1b[{top_task + i};1H\x1b[2K{c}{RESET}" for i, (_, c) in enumerate(shown))
                 row = f"\x1b[{h - 1};1H\x1b[2K{typed[1]}" if self.extra and typed else ""
                 sys.stdout.write(f"\x1b7{task_out}{row}\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
                 sys.stdout.flush()
