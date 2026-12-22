@@ -5165,14 +5165,35 @@ class Chat:
 
     def show_matches(self, substitution, matches, longest):
         what = {"/" + n: (args, w) for n, args, w in COMMANDS}
-        sys.stdout.write("\n")
+        try:
+            ts = os.get_terminal_size(sys.stdout.fileno())
+            cols, h = max(20, ts.columns), ts.lines
+        except OSError:
+            cols, h = term_width() + 1, 24
+        out_lines = []
         for m in matches:
             m = m.rstrip()
             if m in what:
                 args, w = what[m]
-                sys.stdout.write(f"  {m + (' ' + args if args else ''):<20} {DIM}{w}{RESET}\n")
+                plain = f"  {m + (' ' + args if args else ''):<20} {w}"
+                colored = f"  {m + (' ' + args if args else ''):<20} {DIM}{w}{RESET}"
             else:
-                sys.stdout.write(f"  {m}\n")
+                plain = f"  {m}"
+                colored = plain
+            out_lines.append((plain, colored))
+        # Overwrite the current prompt row (and any previous completion menu above it) so Tab never stacks
+        # duplicate menus and Esc leaves a single prompt line with no blank gap or orphaned copy above it.
+        if MENU_ROWS[0] > 0:
+            up = min(MENU_ROWS[0], max(0, h - 2))
+            sys.stdout.write("\r\x1b[2K" + ("\x1b[A\r\x1b[2K" * up))
+        else:
+            sys.stdout.write("\r\x1b[2K")
+        n_rows = 0
+        for plain, colored in out_lines:
+            sys.stdout.write(colored + "\n")
+            pw = sum(Tail._cw(ch) for ch in plain)
+            n_rows += max(1, (pw + cols - 1) // cols)
+        MENU_ROWS[0] = n_rows
         # the prompt and the line drawn again by readline itself: writing them here left readline believing the
         # screen still showed the text before the completion, so it added the completed part again ("/thi" + Tab
         # showed "/thinknk" with "/think" in the line) and edits made by eye went to the wrong characters ("/thi"
@@ -5703,6 +5724,7 @@ def read_input(prompt: str, prefill: str = "", wake: bool = False) -> str:
 
 
 PASTE_MARK = "@@almond-paste@@"
+MENU_ROWS = [0]                         # screen rows printed by the latest completion menu (cleared on Esc)
 PASTES: dict[str, str] = {}             # placeholder -> pasted text (kept, so a recalled history line still expands)
 PASTE_INLINE = 200                      # a one-line paste up to this many characters goes in the line as it is
 
@@ -5872,23 +5894,154 @@ def _rl_redraw() -> bool:
     return True
 
 
+_RL_ESC: dict = {}
+
+
+def _display_width(text: str) -> int:
+    return sum(Tail._cw(ch) for ch in text)
+
+
+def _rl_esc_init(readline) -> dict | None:
+    """Lazily resolve GNU readline symbols needed to clear the completion menu on bare ESC."""
+    if "state" in _RL_ESC:
+        return _RL_ESC["state"]
+    state = None
+    try:
+        import ctypes
+        lib = None
+        for path in (getattr(readline, "__file__", None), None):
+            try:
+                cand = ctypes.CDLL(path)
+                ctypes.c_void_p.in_dll(cand, "rl_getc_function")
+                lib = cand
+                break
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue
+        if lib is not None:
+            getc_ptr = ctypes.c_void_p.in_dll(lib, "rl_getc_function")
+            rl_upd = lib.rl_forced_update_display
+            rl_upd.argtypes = []
+            rl_upd.restype = ctypes.c_int
+            rl_point = ctypes.c_int.in_dll(lib, "rl_point")
+            rl_buf = ctypes.c_char_p.in_dll(lib, "rl_line_buffer")
+            rl_bind = lib.rl_bind_key
+            rl_fn = lib.rl_function_of_keyseq
+            rl_fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            rl_fn.restype = ctypes.c_void_p
+            rl_get_km = lib.rl_get_keymap
+            rl_get_km.restype = ctypes.c_void_p
+            CMD_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int)
+            rl_bind.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            rl_bind.restype = ctypes.c_int
+            km = rl_get_km()
+            ktype = ctypes.c_int(0)
+            noop_key = None
+            for cand_key in (0x1c, 0x1e):
+                if not rl_fn(bytes([cand_key]), km, ctypes.byref(ktype)):
+                    noop_key = cand_key
+                    break
+            if noop_key is not None:
+                GETC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+                orig_val = getc_ptr.value
+                orig_getc = GETC(orig_val)
+                noop_cb = CMD_FN(lambda _count, _key: 0)
+                st = {
+                    "getc_ptr": getc_ptr,
+                    "orig_val": orig_val,
+                    "orig_getc": orig_getc,
+                    "rl_upd": rl_upd,
+                    "rl_point": rl_point,
+                    "rl_buf": rl_buf,
+                    "rl_bind": rl_bind,
+                    "noop_key": noop_key,
+                    "noop_cb": noop_cb,
+                    "noop_ptr": ctypes.cast(noop_cb, ctypes.c_void_p),
+                    "prompt_w": 2,
+                    "active": False,
+                }
+
+                def _clear_menu():
+                    m = MENU_ROWS[0]
+                    MENU_ROWS[0] = 0
+                    if m <= 0:
+                        return
+                    try:
+                        ts = os.get_terminal_size(sys.stdout.fileno())
+                        cols, h = max(20, ts.columns), ts.lines
+                    except OSError:
+                        cols, h = term_width() + 1, 24
+                    pw = st["prompt_w"]
+                    raw = st["rl_buf"].value or b""
+                    pt = max(0, min(st["rl_point"].value, len(raw)))
+                    cur_w = pw + _display_width(raw[:pt].decode("utf-8", "replace"))
+                    tot_w = pw + _display_width(raw.decode("utf-8", "replace"))
+                    cur_row = cur_w // cols
+                    p_rows = max(1, (tot_w + cols - 1) // cols)
+                    down = max(0, p_rows - 1 - cur_row)
+                    m_rows = min(m, max(0, h - 1 - p_rows))
+                    seq = (f"\x1b[{down}B" if down else "") + "\r\x1b[2K" + ("\x1b[A\r\x1b[2K" * (down + cur_row + m_rows))
+                    sys.stdout.write(seq)
+                    sys.stdout.flush()
+                    st["rl_upd"]()
+
+                def _my_getc(stream):
+                    c = orig_getc(stream)
+                    if st["active"] and c == 0x1b and MENU_ROWS[0] > 0:
+                        try:
+                            fd = sys.stdin.fileno()
+                            r, _, _ = select.select([fd], [], [], 0.05)
+                        except (OSError, ValueError):
+                            return c
+                        if not r:
+                            try:
+                                _clear_menu()
+                            except Exception:
+                                MENU_ROWS[0] = 0
+                            return noop_key
+                    return c
+
+                cb = GETC(_my_getc)
+                st["cb"] = cb
+                st["cb_val"] = ctypes.cast(cb, ctypes.c_void_p).value
+                state = st
+    except (ImportError, OSError, AttributeError, ValueError, TypeError):
+        state = None
+    _RL_ESC["state"] = state
+    return state
+
+
 def _input(prompt: str, readline) -> str:
     """input() with xterm's modifyOtherKeys 1 on, so Shift+Enter comes as CSI 27;2;13~ and not as Enter.
     A paste longer than a short line shows as [Pasted text #N +L lines]; the returned line has the text."""
     if not (readline and TTY):
         return input(prompt)
+    st = _rl_esc_init(readline)
+    clean_prompt = strip_ansi(prompt).replace("\001", "").replace("\002", "")
     prefix = None
     while True:
         if prefix is not None:
             readline.set_startup_hook(lambda p=prefix: readline.insert_text(p))
+        if st is not None:
+            st["prompt_w"] = _display_width(clean_prompt)
+            st["active"] = True
+            st["rl_bind"](st["noop_key"], st["noop_ptr"])
+            st["getc_ptr"].value = st["cb_val"]
         sys.stdout.write("\x1b[>4;1m")
         try:
             line = input(prompt)
+        except BaseException:
+            MENU_ROWS[0] = 0
+            raise
         finally:
+            if st is not None:
+                st["active"] = False
+                st["getc_ptr"].value = st["orig_val"]
+                st["rl_bind"](st["noop_key"], None)
             sys.stdout.write("\x1b[>4m")
             sys.stdout.flush()
             if prefix is not None:
                 readline.set_startup_hook(None)
+        MENU_ROWS[0] = 0
         mark = PASTE_MARK if PASTE_MARK in line else CLIP_MARK if CLIP_MARK in line else None
         if not mark or not termios:
             return paste_expand(line)
