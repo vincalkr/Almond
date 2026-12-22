@@ -198,3 +198,18 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | `4,096` tok | `ubatch=4096` + `MXFP4` GPU+CPU BF16 + `MTP_TAIL=1` | **`3,152.1 ms` / `1,299.5`** | `50.55` | **`2.29x`** vs `256`, 32/32 `ids:` parity |
 | `16,384` tok | `ubatch=2048` + `MTP_TAIL=1` (`ADAPT=0 / 1`) | `15,578 / 15,587 ms` / `1,051.7` | `74.81 / 74.38` | `drafts 45/78` |
 | `16,384` tok | `ubatch=4096` + `MTP_TAIL=1` (`ADAPT=1`) | **`13,762.2 ms` / `1,190.5`** | **`74.79`** | **`+13.2%`** vs `2048`, 32/32 `ids:` parity |
+
+## Disk Session Persistence (`SAVE` / `RESTORE`) & `min_p` A/B (2026-12-22)
+
+- **Disk `SAVE` / `RESTORE` (`src/mistral/mistral_engine.cpp`, `tools/mistral/serve/serve_mistral.py`, `conversation_dir` 16 GiB on both Nano and Flash)**:
+  - Tested live on `mistral-5-flash` (`IQ2_XXS`, 256K ctx, `spec=1`): `SAVED 31` (`66,241,948 B`) in `28.9 ms`, `CONVCLEAR`, `RESTORED 31` in `18.4 ms`, `RESUME 31`, prompt `701.6 -> 91.6 ms` (`7.66x`), **8/8 exact greedy token parity** and identical `4/4` drafts accepted.
+- **`min_p` A/B on `mistral-5-flash`** (`temp=1.0`, `top_p=1.0`, `seed=42`, `reasoning_effort="low"`, 12 stratified tasks/suite from `local/bench/data/`):
+
+| `min_p` | `bfcl` | `humaneval+` | `ifeval` | Total | Tokens | Truncated | `bad_json` / `loops` | Time |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`0.005`** (kept) | 11/12 (`91.7%`) | 11/12 (`91.7%`) | **9/12** (`75.0%`) | **31/36** (`86.1%`) | `13,027` | `2` | `0 / 0` | `503.8 s` |
+| `0.02` | 11/12 (`91.7%`) | 11/12 (`91.7%`) | **9/12** (`75.0%`) | **31/36** (`86.1%`) | `12,952` | `1` | `0 / 0` | `459.8 s` |
+| `0.05` | 11/12 (`91.7%`) | 11/12 (`91.7%`) | 8/12 (`66.7%`) | 30/36 (`83.3%`) | `13,637` | `3` | `0 / 0` | `482.3 s` |
+
+  - `0.005` (official NemoChonk value) and `0.02` tie at `31/36` (`86.1%`); `0.05` dropped 1 `ifeval` task with more tokens and truncations (`3`), so the official default **`min_p: 0.005`** is kept unchanged.
+  - Zero malformed tool calls and zero loops on all three values at short context, confirming the earlier loops/echoes came from very long `IQ2_XXS` context (`159K–227K`) + the fixed `MistralRewriter` / missing `[TOOL_RESULTS]` stop IDs.
