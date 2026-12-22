@@ -2958,7 +2958,7 @@ class Agent:
             clean.append({"content": str(it["content"]).strip(), "status": st})
         TODO[:] = clean
         _notify_tasks_changed()
-        say("\n" + todo_text(TODO))
+        say("\n" + todo_text(TODO) + "\n")
         done = sum(1 for x in TODO if x["status"] == "completed")
         return f"the list is updated ({done} of {len(TODO)} completed)"
 
