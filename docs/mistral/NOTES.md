@@ -12,7 +12,7 @@ Measured on 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each, factory clocks/voltage; 
 - **Vision**: `models/mistral-5-nano/mmproj-BF16.gguf` (`3.14 GiB`) run in-process on CPU (native Pixtral ViT on Almond's vendored `ggml-cpu`, 12 AVX-512 threads, zero VRAM cost) via `MMI1` protocol (`tools/mistral/serve/serve_mistral.py`).
 - **Engine**: `build-hip-fused/almond-engine --mistral`.
 - **Context & KV**: `--ctx 262144` with full 256K `q8_0` KV cache resident in VRAM (`1.49 GiB` total across the 8 Sparse MQA + 1 MTP layers).
-- **Balanced GPU/CPU placement**: `--layer-split 22,18 --reserve-gb 0.25 --ubatch 256 --threads 12`
+- **Balanced GPU/CPU placement**: `--layer-split 22,18 --reserve-gb 0.25 --ubatch 4096 --threads 12` (`ALMOND_MISTRAL_MTP_TAIL=1`)
   - Card 0 (PCIe 4.0 x16): 22 layers (15 MoE) -> **6,542 VRAM experts + 1,138 CPU experts** (`avail 20.37 GiB`).
   - Card 1 (PCIe 4.0 x2): 18 layers + MTP (14 MoE) -> **6,314 VRAM experts + 854 CPU experts** (`avail 19.66 GiB`).
   - Total: **12,856 VRAM experts (86.6%) + 1,992 CPU experts (13.4%)** — `+1,097` more VRAM experts and `-35.5%` CPU traffic vs `UD-Q8_K_XL`.
@@ -63,7 +63,7 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 - **MTP drafter**: embedded `blk.52` (`MXFP4` experts `5.58 GiB`, `BF16` dense `0.50 GiB`, no `ffn_pre_exp_norm.weight` -> falls back to `ffn_norm.weight`), `--spec-steps 1`, `ALMOND_MISTRAL_MTP_WEIGHT=0.5` (includes `blk.52` in Card 1's global hit ranking at 0.5x weight, placing the top **`76` hottest MTP experts** in VRAM = `49.2%` MTP hit rate while keeping `2,750` hot trunk `IQ2_XXS` experts on Card 1; `ALMOND_MISTRAL_MTP_CPU=1` kept as fallback when `GLOBAL_PROF` is off).
 - **Vision**: `models/mistral-5-flash-iq2/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf` (`3.16 GiB`, 30L Pixtral ViT `2048 -> 5632`, `BF16` norms widened to `F32`, CPU 12T, zero VRAM cost).
 - **Context & KV**: `--ctx 262144` with full 256K `q8_0` KV cache resident in VRAM (`1.86 GiB` across 12 Sparse MQA + 1 MTP layers).
-- **Balanced placement + global expert profile**: `--layer-split 27,25 --reserve-gb 0.25 --ubatch 256 --threads 12 --spec-steps 3 --expert-profile local/mistral-flash-profile.bin`, `ALMOND_MISTRAL_GLOBAL_PROF=1`:
+- **Balanced placement + global expert profile**: `--layer-split 27,25 --reserve-gb 0.25 --ubatch 8192 --threads 12 --spec-steps 1 --expert-profile local/mistral-flash-profile.bin`, `ALMOND_MISTRAL_GLOBAL_PROF=1`:
   - Card 0 (18 MoE layers): **3,213 VRAM + 6,003 CPU experts** (`avail 16.99 GiB`).
   - Card 1 (18 trunk + 1 MTP MoE layers): **2,906 VRAM + 6,822 CPU experts** (`avail 15.37 GiB`).
   - Total: **6,119 VRAM experts (32.3%) + 12,825 CPU experts (67.7%)**, ready in **`~19.3 s`**.

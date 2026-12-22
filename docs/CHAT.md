@@ -221,8 +221,11 @@ two-line chat batch answered "4" and "Roma".
   their share), the rest read, what was written, and the two speeds. `/forget` clears the conversation cache.
 - on a terminal the last line is a status bar (a scroll region the chat scrolls above): reading the
   prompt a bar with tokens read / total and tok/s, writing the tokens, tok/s, the time and thinking or answer, idle the
-  context in use, this conversation's cache hit and reused tokens (`cache hit 97%, reused 18.9M`), the thinking level
-  and the model - one request's own numbers are in `/tokens`, so the line stays short; `-p` and piped output have none.
+  context in use, active mode badges (`PLAN`, `AUTO`, `GOAL`), this conversation's cache hit and reused tokens
+  (`cache hit 97%, reused 18.9M`), the thinking level and the model - one request's own numbers are in `/tokens`, so
+  the line stays short; `-p` and piped output have none. When background jobs (`JOBS`), scheduled tasks (`SCHEDULE`),
+  or an `in_progress` `TODO` step exist, a dedicated row stays pinned above the status bar (refreshed every second
+  and immediately on state changes) until they finish.
 - `--agent` (or `/agent on`): the model gets tools - `read_file`, `write_file`, `edit_file`, `list_dir`,
   `run_command` (bash in the working directory, the output cut to 8 KB) - and the chat runs them until an answer
   without calls (at most 50 steps, 1000 with `--long-task` or `/long`; Ctrl+C stops). Reads and listings inside the working directory go ahead; a write,
@@ -322,10 +325,18 @@ two-line chat batch answered "4" and "Roma".
 - `/image FILE` (png, jpg, webp, gif, bmp), or `/image` alone for the clipboard's image (`wl-paste` or `xclip`): sent
   with the next message, to a model with images on (the `-vision` configurations). Checked with
   `local/qwen27-local-vision.json`: a 175 KB png and a three-line pasted question, answered at 55 tok/s.
+- `/diff` (shows a colored unified diff of the files the agent changed in the last turn, from the same checkpoint as
+  `/revert`), `/copy [code]` (copies the last answer or its last fenced code block via `wl-copy` / `xclip` / `xsel`),
+  `/jobs [log N [L]|stop N]` (`log N` prints the last `L` lines, default 40, even while the job runs).
 - Type while the model answers: the keys do not mix into the answer, the line being written and the messages waiting
-  show on the status bar, each Enter queues a message (a block pasted in one go is one), and they go in order when
-  the turn ends, a `/` command too; a line left unfinished comes back on the prompt. `/queue` lists them, `/queue
-  clear` or `/queue drop N` drops them. Only while an answer streams: a tool's y / n / a reads the terminal as before.
+  show on the status bar (`N queued (↑ edit)` when the line is empty), each Enter queues a message (a block pasted in
+  one go is one), and they go in order when the turn ends, a `/` command too; `↑` pulls the last queued message back
+  into the line to edit (multiline messages show `↵`, `←`/`→` move the cursor inside the line, and pressing `↑` while
+  typing does not overwrite it); a line left unfinished comes back on the prompt. `/queue` lists them, `/queue edit [N]`
+  loads one into the prompt, `/queue clear` or `/queue drop N` drops them. Tab completes arguments for `model`,
+  `think`, `set`, `load`, `delete`, `jobs` (`log`/`stop` + ids), `queue` (`edit`/`drop`/`clear` + ids), `schedule`
+  (`stop` + ids), `tools`, `copy`, `read`, `cd`, `export`, `image`, `audio` and `index`. Only while an answer streams:
+  a tool's y / n / a reads the terminal as before.
   Checked in a pty against a stub server: two messages typed during an answer went in order, the third half-written
   came back on the prompt.
 - `/free [COMMAND]`: the model unloaded through the router (its cards and RAM free), COMMAND run on the terminal

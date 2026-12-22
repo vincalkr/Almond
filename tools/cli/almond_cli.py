@@ -25,9 +25,10 @@ Saved chats and engine sessions (nothing is started):
   ./almond --clear-sessions [-m MODEL] the engines' caches to the trash (no engine running): a chat whose cache is
                                        gone is kept, only its prompt is read again
 
-Models (-m, a name from /models or its start): glm, deepseek, qwen, qwen4, qwen27, qwen27-q8, qwen27-dspine,
-hy4, glimmer, glimmer-q8, mistral ...  Thinking levels are the model's own: GLM-5.3-Flash low / high / max (it always
-thinks); DeepSeek-V4.1 off / low / high / max (= 0 / 50 / 75 / 100); Qwen3.8 off / low / medium / xhigh.
+Models (-m, a name from /models or its start): glm, deepseek, qwen, qwen4, qwen4-1m, qwen27, qwen27-q8,
+hy4, hy4-256k, glimmer, glimmer-q8, mistral, mistral-5-flash ...  Thinking levels are the model's own:
+GLM-5.3-Flash low / high / max (it always thinks); DeepSeek-V4.1 off / low / high / max (= 0 / 50 / 75 / 100);
+Qwen3.8 off / low / medium / xhigh.
 """
 
 CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /read FILE  /system TEXT  /ctx  /status
@@ -95,12 +96,12 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      gui_click, gui_drag, gui_type, gui_key, gui_scroll, gui_wait) through the desktop portals; it
                      turns the agent on; each action asks y / n / a (a: every gui action, this session); needs a model
                      that reads images
+  /diff              show a unified diff of the files the agent changed in the last turn
   /revert            put back the files the agent wrote or edited in the last turn (each turn's are kept, the last 20)
-  --mcp-config FILE  the tools of the MCP servers in FILE (Claude Desktop's {"mcpServers": {...}}), named
-                     server__tool; each call asks y / n / a like a command (--auto-approve does not ask)
-  --agents-md        AGENTS.md / CLAUDE.md / AGENT.md / GEMINI.md from the repository's root to the working directory in
-                     the agent's system prompt, each file named on the screen when it is loaded; read_file names one
-                     too when the model reads it
+  /copy [code]       copy the last answer (or its last fenced code block) to the clipboard
+  /auto-approve [on|off]
+                     writes, edits and commands without asking (alias /yes; paths outside and plan mode still ask)
+  /long [on|off]     long-task mode: up to 1000 agent steps per turn instead of 50
   /plan [on|off|TASK]
                      plan mode: the agent only reads (files, listings, the web; a command asks every time, even with
                      --auto-approve; writes and edits are refused) and ends with a plan; you approve it (y), keep planning (n,
@@ -112,13 +113,16 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      ALMOND_GOAL_ROUNDS times (20) per message; Ctrl+C stops.  /goal CONDITION sets it and starts;
                      /goal alone shows it; /goal clear drops it
   /todo [clear]      the agent's task list (todo_write); it asks you with ask_user when a decision is yours
-  /jobs [stop N]     the agent's background commands (run_command with background): each one's state; stop N stops
-                     one.  When one ends its exit code and last lines go to the model: with the next tool result
-                     while it works, as a new turn while the prompt waits (what you were typing stays)
-  /queue [clear|drop N]
+  /jobs [log N [L]|stop N]
+                     the agent's background commands (run_command with background): each one's state; log N shows
+                     the last L lines (default 40) even while running; stop N stops one.  When one ends its exit code
+                     and last lines go to the model: with the next tool result while it works, as a new turn while
+                     the prompt waits (what you were typing stays)
+  /queue [edit [N]|clear|drop N]
                      what you type while the model answers does not mix into the answer: it shows on the status bar,
                      and each Enter queues a message (a pasted block is one), sent in order when the turn ends
-                     (a / command too); a line left unfinished comes back on the prompt
+                     (a / command too); ↑ recalls the last queued message to edit (←/→ move inside the line);
+                     a line left unfinished comes back on the prompt
   /free [COMMAND]    unload the model (its GPUs and RAM free), run COMMAND in the working directory on this terminal
                      (alone: until Enter, for work in another terminal), load the same model again; through the
                      router only.  The agent does the same with run_command's free_gpu, which asks even with --auto-approve
@@ -874,6 +878,8 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("plan", "[on|off|TASK]", "plan mode: read only, then a plan to approve"),
     ("tools", "[all|none|NAMES]", "the agent's optional tools (grep, glob, edit_files, git, symbols, ...)"),
     ("revert", "", "put back the files the agent changed in the last turn"),
+    ("diff", "", "unified diff of the files the agent changed in the last turn"),
+    ("copy", "[code]", "copy the last answer (or its last code block) to the clipboard"),
     ("cd", "DIR", "the agent's working directory"), ("hide", "", "hide the thinking"), ("show", "[full|N]", "show the thinking (its last N lines or in full)"),
     ("thinking", "", "the last answer's thinking in full"),
     ("cmd", "[full|short]", "the last run_command in full; full / short: allowed commands whole or cut"),
@@ -881,7 +887,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("stats", "", "the server's monitor"),
     ("tokens", "", "this conversation's tokens: cache hit, reused, read, written, the last request"),
     ("forget", "", "clear the engine's conversation cache"),
-    ("jobs", "[stop N]", "the agent's background commands"),
+    ("jobs", "[log N [L]|stop N]", "the agent's background commands"),
     ("queue", "[edit [N]|clear|drop N]", "the messages typed during an answer, sent when it ends"),
     ("free", "[COMMAND]", "unload the model, run COMMAND (alone: until Enter), load it again"),
     ("schedule", "[DUR|at HH:MM|every DUR] PROMPT", "a prompt sent later (stop N|all; alone: the list)"), ("todo", "[clear]", "the agent's task list"),
@@ -1489,6 +1495,15 @@ class Bar:
         if not self.on:
             return
         parts = [f"context {_f(chat.ctx_used)} / {_f(chat.model.get('max_context'))}"]
+        modes = []
+        if chat.agent and chat.agent.plan:
+            modes.append("PLAN")
+        if chat.agent and chat.agent.yes:
+            modes.append("AUTO")
+        if chat.goal:
+            modes.append("GOAL")
+        if modes:
+            parts.append(" ".join(modes))
         used = chat.usage_line()                # cache hit and reused; a narrow terminal cuts the line's end,
         if used:                                # which is the model's name
             parts.append(used)
@@ -1746,7 +1761,7 @@ class TypeAhead:
     pasted in one go is one message.  Only while an answer streams: a tool's y / n / a reads the terminal as before."""
 
     def __init__(self):
-        self.lock, self.queue, self.buf = threading.Lock(), [], ""
+        self.lock, self.queue, self.buf, self.cur = threading.Lock(), [], "", 0
         self.on, self.stop_ev, self.thread, self.saved, self.redraw = False, None, None, None, None
 
     def start(self, redraw=None):
@@ -1795,37 +1810,54 @@ class TypeAhead:
                 self.feed(dec.decode(data))
 
     def feed(self, text: str):
-        """Keys as they come: text, Backspace, Ctrl+U / Ctrl+W, Enter, Up (recall last queued when line is empty);
-        other escape sequences dropped."""
-        # Preserve Up arrow (\x1b[A or \x1bOA) as a sentinel before stripping other escapes.
-        text = text.replace("\x1b[A", "\x1e").replace("\x1bOA", "\x1e")
+        """Keys as they come: text, Backspace, Left/Right, Ctrl+U / Ctrl+W, Enter, Up (recall last queued when line
+        is empty); other escape sequences dropped."""
+        # Preserve Up/Left/Right arrows as sentinels before stripping other escapes.
+        text = (text.replace("\x1b[A", "\x1e").replace("\x1bOA", "\x1e")
+                    .replace("\x1b[D", "\x1c").replace("\x1bOD", "\x1c")
+                    .replace("\x1b[C", "\x1d").replace("\x1bOC", "\x1d"))
         text = re.sub(r"\x1b\[[0-9;?]*[@-~]|\x1bO.|\x1b.?", "", text).replace("\r\n", "\n").replace("\r", "\n")
-        pasted = text.replace("\x1e", "").strip("\n").count("\n") >= 1   # several lines in one read: a paste, one message
+        clean_nl = text.replace("\x1e", "").replace("\x1c", "").replace("\x1d", "")
+        pasted = clean_nl.strip("\n").count("\n") >= 1   # several lines in one read: a paste, one message
         with self.lock:
             if pasted:
-                text = text.replace("\x1e", "")
+                text = clean_nl
                 body, _, rest = text.rpartition("\n") if not text.endswith("\n") else (text.rstrip("\n"), "", "")
                 msg = (self.buf + body).strip("\n")
                 if msg.strip():
                     self.queue.append(msg)
                 self.buf = rest
+                self.cur = len(self.buf)
             else:
+                self.cur = max(0, min(self.cur, len(self.buf)))
                 for ch in text:
                     if ch == "\x1e":                    # Up arrow: pull last queued message into the line to edit
                         if not self.buf and self.queue:
                             self.buf = self.queue.pop()
+                            self.cur = len(self.buf)
+                    elif ch == "\x1c":                  # Left arrow
+                        self.cur = max(0, self.cur - 1)
+                    elif ch == "\x1d":                  # Right arrow
+                        self.cur = min(len(self.buf), self.cur + 1)
                     elif ch == "\n":
                         if self.buf.strip():
                             self.queue.append(self.buf)
                         self.buf = ""
+                        self.cur = 0
                     elif ch in ("\x7f", "\x08"):
-                        self.buf = self.buf[:-1]
+                        if self.cur > 0:
+                            self.buf = self.buf[:self.cur - 1] + self.buf[self.cur:]
+                            self.cur -= 1
                     elif ch == "\x15":                 # Ctrl+U
                         self.buf = ""
+                        self.cur = 0
                     elif ch == "\x17":                 # Ctrl+W
-                        self.buf = re.sub(r"\S*\s*$", "", self.buf)
+                        left = re.sub(r"\S*\s*$", "", self.buf[:self.cur])
+                        self.buf = left + self.buf[self.cur:]
+                        self.cur = len(left)
                     elif ch >= " " or ch == "\t":
-                        self.buf += ch
+                        self.buf = self.buf[:self.cur] + ch + self.buf[self.cur:]
+                        self.cur += 1
         if self.redraw:
             self.redraw()
 
@@ -1845,14 +1877,25 @@ class TypeAhead:
         return " ".join(parts_p) + "  │ ", " ".join(parts_c) + f"  {GRAY}│{RESET} "
 
     def typing(self, width: int) -> tuple[str, str] | None:
-        """(plain, colored) for the typing row while an answer streams (None when not): the line's end that fits."""
+        """(plain, colored) for the typing row while an answer streams (None when not): window around cursor."""
         with self.lock:
             if not self.on:
                 return None
-            buf = self.buf.replace("\n", " ↵ ")
+            raw = self.buf
+            cur_raw = max(0, min(self.cur, len(raw)))
+            buf = raw.replace("\n", " ↵ ")
+            cur = cur_raw + raw[:cur_raw].count("\n") * 2
         room = max(8, width - 4)
-        tail = ("…" + buf[-(room - 1):]) if len(buf) > room else buf
-        return buf, f"{GREEN}❯{RESET} {tail}{CYAN}▏{RESET}"
+        if len(buf) <= room:
+            vis, vc = buf, cur
+        else:
+            start = max(0, min(len(buf) - room, cur - room + 2))
+            vis = buf[start:start + room]
+            vc = cur - start
+            if start > 0:
+                vis = "…" + vis[1:]
+        left, right = vis[:vc], vis[vc:]
+        return buf, f"{GREEN}❯{RESET} {left}{CYAN}▏{RESET}{right}"
 
     def pop(self) -> str | None:
         with self.lock:
@@ -1860,7 +1903,7 @@ class TypeAhead:
 
     def take_buf(self) -> str:
         with self.lock:
-            b, self.buf = self.buf, ""
+            b, self.buf, self.cur = self.buf, "", 0
             return b
 
 
@@ -4470,7 +4513,68 @@ class Chat:
                                       f"files you changed in the turn {label!r}: " + ", ".join(map(str, saved))
                                       + ". They are as they were before it; read them again before editing."})
                 self.messages.append({"role": "assistant", "content": "Understood."})
-            say(f"{DIM}system prompt {'set' if arg else 'cleared'}{RESET}")
+        elif cmd == "diff":
+            last = self.agent.ckpt.last() if self.agent else None
+            if not last:
+                say(f"{DIM}no file changes kept from the last turn{RESET}")
+                return True
+            label, saved = last
+            say(f"{BOLD}changes since before {label!r} ({len(saved)} file(s)):{RESET}")
+            any_diff = False
+            for fp, old in saved.items():
+                if old is False:
+                    say(f"  {DIM}{fp}: binary / non-text{RESET}")
+                    continue
+                try:
+                    cur = fp.read_text(encoding="utf-8") if fp.is_file() else None
+                except (OSError, UnicodeDecodeError):
+                    say(f"  {DIM}{fp}: unreadable{RESET}")
+                    continue
+                if old == cur:
+                    continue
+                any_diff = True
+                old_lines = [] if old is None else old.splitlines(keepends=True)
+                cur_lines = [] if cur is None else cur.splitlines(keepends=True)
+                from_name = "/dev/null" if old is None else f"a/{fp}"
+                to_name = "/dev/null" if cur is None else f"b/{fp}"
+                for dl in difflib.unified_diff(old_lines, cur_lines, fromfile=from_name, tofile=to_name):
+                    dl = dl.rstrip("\n")
+                    if dl.startswith(("+++", "---", "@@")):
+                        say(f"  {CYAN}{dl}{RESET}")
+                    elif dl.startswith("+"):
+                        say(f"  {GREEN}{dl}{RESET}")
+                    elif dl.startswith("-"):
+                        say(f"  {RED}{dl}{RESET}")
+                    else:
+                        say(f"  {DIM}{dl}{RESET}")
+            if not any_diff:
+                say(f"  {DIM}(identical to checkpoint){RESET}")
+        elif cmd == "copy":
+            last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
+                         and isinstance(m.get("content"), str) and m["content"].strip()), None)
+            if not last:
+                say(f"{DIM}no assistant answer yet{RESET}")
+                return True
+            text = last["content"]
+            if arg.strip().lower() == "code":
+                blocks = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
+                if not blocks:
+                    say(f"{DIM}no fenced code block in the last answer{RESET}")
+                    return True
+                text = blocks[-1].rstrip("\n")
+            clip_cmd = (["wl-copy"] if shutil.which("wl-copy")
+                        else ["xclip", "-selection", "clipboard"] if shutil.which("xclip")
+                        else ["xsel", "--clipboard", "--input"] if shutil.which("xsel")
+                        else None)
+            if not clip_cmd:
+                say(f"{RED}no clipboard tool found (install wl-copy, xclip or xsel){RESET}")
+                return True
+            try:
+                subprocess.run(clip_cmd, input=text.encode("utf-8"), check=True, timeout=5)
+                what = "code block" if arg.strip().lower() == "code" else "answer"
+                say(f"{DIM}copied last {what} ({len(text)} chars){RESET}")
+            except (OSError, subprocess.SubprocessError) as e:
+                say(f"{RED}clipboard: {e}{RESET}")
         elif cmd == "set":
             self.set(arg)
         elif cmd == "stats":
@@ -4675,12 +4779,26 @@ class Chat:
                 _notify_tasks_changed()
             say(todo_text(TODO) if TODO else f"{DIM}no task list{RESET}")
         elif cmd == "jobs":
-            if arg.startswith("stop"):
+            parts = arg.split()
+            if parts and parts[0] == "stop":
                 try:
-                    j = JOBS.stop(arg[4:].strip())
+                    j = JOBS.stop(parts[1] if len(parts) > 1 else "")
                     say(f"{DIM}job {j['id']}: {JOBS.state(j)}{RESET}")
                 except ValueError as e:
                     say(f"{RED}{e} (/jobs lists them){RESET}")
+            elif parts and parts[0] == "log":
+                if len(parts) < 2 or not parts[1].isdigit():
+                    say(f"{RED}/jobs log N [LINES]{RESET}")
+                else:
+                    n_lines = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 40
+                    n_lines = max(1, min(n_lines, 500))
+                    try:
+                        j = JOBS.get(parts[1])
+                        say(f"{DIM}$ {j['cmd']}  [{JOBS.state(j)}]{RESET}")
+                        tail = JOBS.tail(j, n_lines)
+                        say(tail if tail else f"{DIM}(no output yet){RESET}")
+                    except ValueError as e:
+                        say(f"{RED}{e} (/jobs lists them){RESET}")
             else:
                 say(f"{DIM}{JOBS.listing() or 'no background jobs'}{RESET}")
         elif cmd == "compact":
@@ -5002,15 +5120,30 @@ class Chat:
                 self.matches = ["/" + n for n, *_ in COMMANDS if ("/" + n).startswith(text)]
             else:
                 cmd = head.split()[0][1:]
+                words = head.split()
+                def _job_ids():
+                    with JOBS.lock:
+                        return [str(j["id"]) for j in sorted(JOBS.jobs.values(), key=lambda x: x["id"])]
+                def _sched_ids():
+                    with SCHEDULE.lock:
+                        return [str(t["id"]) for t in sorted(SCHEDULE.tasks.values(), key=lambda x: x["at"])]
+                def _queue_ids():
+                    with TYPEAHEAD.lock:
+                        return [str(i) for i in range(1, len(TYPEAHEAD.queue) + 1)]
                 opts = {"model": lambda: [m["id"] for m in self.models],
-                        "think": self.values, "agent": lambda: ["on", "off"], "plan": lambda: ["on", "off"], "long": lambda: ["on", "off"], "auto-approve": lambda: ["on", "off"], "yes": lambda: ["on", "off"], "goal": lambda: ["clear"],
+                        "think": self.values, "agent": lambda: ["on", "off"], "plan": lambda: ["on", "off"],
+                        "long": lambda: ["on", "off"], "auto-approve": lambda: ["on", "off"],
+                        "yes": lambda: ["on", "off"], "goal": lambda: ["clear"], "copy": lambda: ["code"],
+                        "tools": lambda: ["all", "none"] + list(AX.EXTRA_NAMES),
+                        "jobs": lambda: _job_ids() if len(words) >= 2 and words[1] in ("stop", "log") else ["log", "stop"],
+                        "queue": lambda: _queue_ids() if len(words) >= 2 and words[1] in ("edit", "drop") else ["edit", "drop", "clear"],
+                        "schedule": lambda: _sched_ids() + ["all"] if len(words) >= 2 and words[1] == "stop" else ["stop"],
                         "set": lambda: ["temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty",
                                         "seed", "max_tokens"],
                         "load": lambda: [f.stem for f, _ in self.saved()],
                         "delete": lambda: [f.stem for f, _ in self.saved()]}.get(cmd)
                 self.matches = [o for o in (opts() if opts else []) if o.startswith(text)]
-                if not opts and cmd in ("read", "cd", "export"):
-                    import glob
+                if not opts and cmd in ("read", "cd", "export", "image", "audio", "index"):
                     self.matches = [p + ("/" if os.path.isdir(p) else "") for p in glob.glob(os.path.expanduser(text) + "*")]
         try:
             return self.matches[state] + ("" if self.matches[state].endswith("/") or len(self.matches) > 1 else " ")

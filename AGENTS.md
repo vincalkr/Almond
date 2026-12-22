@@ -32,7 +32,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   1214 packs compared"). The 1017 and AtomicChat packs' numbers stay in that file.
 - GLM: `local/glm-local.json` (`local/glm-local-vision.json` with its encoder in `models/glm53-vision`).
 - Muse Glimmer 1.5 (30B dense): `local/glimmer-local.json` (`./almond -m glimmer`, `./almond serve --model glimmer`):
-  Unsloth's UD-Q4_K_XL on card 0, 256K, `q8_0` KV (`1.89 GiB`), native DFlash2 drafter (`--dflash`, `--dflash-n 15`)
+  Unsloth's UD-Q4_K_XL on card 0, 256K, `q8_0` KV (`1.89 GiB`), `--ubatch 2048` (`16K` pp `954.0 -> 1,024.8 tok/s`,
+  `1,018.7 tok/s` with `--mmproj`), native DFlash2 drafter (`--dflash`, `--dflash-n 15`)
   and native 50-layer GPU ViT (`--mmproj`, `MMI1`) inside `build-hip-fused/almond-engine` (`src/glimmer`, `--glimmer`);
   `local/glimmer-q8-local.json` (`./almond -m glimmer-q8`) the Q8_0 on two cards (layer split, optional `--tp`).
   Through the server at 18K-64K: Q4 983-824 tok/s prefill, 60.3-50.1 decode (134.5 on vision); Q8 963-799 prefill,
@@ -56,21 +57,24 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   dense / `output.weight` / `token_embd.weight`, 49.72 GiB) in `models/mistral-5-nano-q4/UD-Q4_K_XL/` +
   `models/mistral-5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` + `mmproj-BF16.gguf` (native Pixtral ViT `MMI1`
   vision on CPU, zero VRAM cost) inside `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV
-  fully resident in VRAM (`1.49 GiB` total), balanced `--layer-split 22,18 --reserve-gb 0.25` (6,542 VRAM + 1,138 CPU
-  experts on card 0, 6,314 VRAM + 854 CPU on card 1; 86.6% VRAM), zero-`ds_bpermute`/zero-`v_cvt_f32` IEEE-754 MXFP4
-  decode + 12-thread spin-wait AVX-512 VNNI `dot8` overlap on every layer, host-RAM GDP checkpoints (up to 32 snapshots
+  fully resident in VRAM (`1.49 GiB` total), balanced `--layer-split 22,18 --reserve-gb 0.25 --ubatch 4096` with
+  `ALMOND_MISTRAL_MTP_TAIL=1`, batched GPU `MXFP4` BF16 WMMA (`mxfp4` `2,954 -> 1,330 ms`) + Zen 5 AVX-512 BF16 CPU
+  MoE (`cpu_w` `3,631 -> 276 ms`), host-RAM GDP checkpoints (up to 32 snapshots
   for lossless agent-turn prefix reuse), fast exact GPU top-64 sampling, MTP + n-gram lookup speculative decoding with
-  lossless GDP state rollback. PPL 9.6294 over 511 tokens (7.0325 over 4,088 tokens, +0.17% vs BF16 dense); 632.2 pp /
-  53.82 tg on 1K bench, 568.4 pp / 46.5-57.2 tg live at 9K. docs/mistral/NOTES.md.
+  lossless GDP state rollback. PPL 9.6294 over 511 tokens (7.0269 ref / 7.0279 BF16 over 4,088 tokens); on 4K/16K
+  bench: `1,299.5` pp / `50.55` tg (4K), `1,190.5` pp / `74.79` tg (16K), `568.4 pp / 46.5-57.2 tg` live at 9K.
+  docs/mistral/NOTES.md.
 - Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`): `local/mistral-flash-local.json` (`./almond -m mistral-5-flash`):
   `antirez/mistral-5-flash-gguf` `IQ2_XXS` (`116.16 GiB`, 52 trunk layers + embedded `blk.52` `MXFP4` MTP + `3.16 GiB`
   CPU Pixtral ViT `mmproj`, `BF16` norms widened to `F32` at load) in `models/mistral-5-flash-iq2/` inside
   `build-hip-fused/almond-engine` (`src/mistral`, `--mistral`), 256K `q8_0` KV in VRAM (`1.86 GiB`),
-  `--layer-split 27,25 --reserve-gb 0.25 --spec-steps 3`, `ALMOND_MISTRAL_MTP_CPU=1` + `ALMOND_MISTRAL_GLOBAL_PROF=1`
-  (`6,119` VRAM + `12,825` CPU experts), `sudot4` `IQ2_XXS`/`IQ4_NL`/`Q6_K` GPU + `47.4 GB/s` AVX-512 VNNI CPU pool.
-  PPL `6.5917` over 4,088 tokens (`90.7 s`, `-0.44` vs Nano). On 1K/256K bench: `146.4 pp / 17.50 tg` unseen
-  (`73.3%` VRAM hits with diverse `local/mistral-flash-profile.bin`), `195.4 pp / 21.39 tg` oracle (`84.4%` hits);
-  live server text + vision verified. docs/mistral/NOTES.md.
+  `--layer-split 27,25 --reserve-gb 0.25 --ubatch 8192 --spec-steps 1`, `ALMOND_MISTRAL_MTP_CPU=1` +
+  `ALMOND_MISTRAL_MTP_WEIGHT=0.5` + `ALMOND_MISTRAL_MTP_TAIL=1` + `ALMOND_MISTRAL_GLOBAL_PROF=1` + `ALMOND_MISTRAL_ADAPT=1`
+  (`5,777` VRAM + `13,167` CPU experts), `MADV_DONTNEED` on VRAM experts + 8-thread synchronous buffered `pread`
+  warm-up (`72.10 GiB` in `3.8 s`), Zen 5 AVX-512 BF16 `4x(1..6)` CPU MoE + parallel `partial_out_` reduction +
+  batched GPU `IQ2_XXS` BF16 WMMA (`B<=10`, `T>=512`). PPL `6.5854` ref / `6.5810` `CPU_BF16` / `6.5802` `GPU_WMMA`
+  over 4,088 tokens. On bench: `543.5 pp` (4K warm), `492.1 pp / 39.31 tg` (16K), `506.1 pp / 43.66 tg` (32K,
+  `78.0%` VRAM hits); live server text + vision verified. docs/mistral/NOTES.md.
 - Qwen4-35B-A3B: `local/qwen4-q8-local.json` (one card, 256K); `local/qwen4-q8-1m-local.json` (`./almond -m qwen4-1m`) two cards
   (card 1 as peer device), 1M, the GGUF's own context length (no YaRN), int8 KV with 32K resident, `--peer-prefill-rows 0` (the peer's
   prompt path made prefill 2.8x slower): 3,893 tok/s prefill at 17.6K, 3,154 at 211K (docs/MODELS.md).
