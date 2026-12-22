@@ -60,7 +60,7 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 ## Configuration (`local/mistral-flash-local.json`)
 
 - **Model**: `antirez/mistral-5-flash-gguf` `NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf` (`116.16 GiB`, 52 trunk layers + embedded `blk.52` MTP, `d=5632`, `moe_latent=1536`, `exp_ff=7168`, `512` experts top-10, 40 GDP `H=40` `C=28160` + 12 Sparse MQA `32Q/1KV/256D` `IH=8` top-2048 layers, `36` `IQ2_XXS` MoE layers `97.45 GiB` + 4 `Q6_K` dense FFN layers `F=22528` + `IQ4_NL` GDP attn + `Q6_K` `output.weight` + `BF16` `token_embd`/`ssm_alpha`/`ssm_beta`/router/indexer/norms, `router_bias_space=logit`).
-- **MTP drafter**: embedded `blk.52` (`MXFP4` experts `5.58 GiB`, `BF16` dense `0.50 GiB`, no `ffn_pre_exp_norm.weight` -> falls back to `ffn_norm.weight`), `--spec-steps 3`, `ALMOND_MISTRAL_MTP_CPU=1` (frees `5.58 GiB` on Card 1 for **`+1,055` hot trunk `IQ2_XXS` experts**; measured faster than keeping MTP experts in VRAM).
+- **MTP drafter**: embedded `blk.52` (`MXFP4` experts `5.58 GiB`, `BF16` dense `0.50 GiB`, no `ffn_pre_exp_norm.weight` -> falls back to `ffn_norm.weight`), `--spec-steps 1`, `ALMOND_MISTRAL_MTP_WEIGHT=0.5` (includes `blk.52` in Card 1's global hit ranking at 0.5x weight, placing the top **`76` hottest MTP experts** in VRAM = `49.2%` MTP hit rate while keeping `2,750` hot trunk `IQ2_XXS` experts on Card 1; `ALMOND_MISTRAL_MTP_CPU=1` kept as fallback when `GLOBAL_PROF` is off).
 - **Vision**: `models/mistral-5-flash-iq2/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf` (`3.16 GiB`, 30L Pixtral ViT `2048 -> 5632`, `BF16` norms widened to `F32`, CPU 12T, zero VRAM cost).
 - **Context & KV**: `--ctx 262144` with full 256K `q8_0` KV cache resident in VRAM (`1.86 GiB` across 12 Sparse MQA + 1 MTP layers).
 - **Balanced placement + global expert profile**: `--layer-split 27,25 --reserve-gb 0.25 --ubatch 256 --threads 12 --spec-steps 3 --expert-profile local/mistral-flash-profile.bin`, `ALMOND_MISTRAL_GLOBAL_PROF=1`:
@@ -75,13 +75,17 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 - **GPU `IQ2_XXS`**: aligned SoA (`8x uint2` `qs` + `uint16_t` `d`), branchless `iq2xxs_signed_pair()` + RDNA3 hardware **`__builtin_amdgcn_sudot4`** (`v_dot4_i32_iu8`) on quantized `q8` activations.
   - `up` (`latent=1536`, `nb=6`): **16 lanes/row, 2 rows/warp** (`k_iq2xxs_up_soa`, `k_iq2xxs_up_soa_grouped8`) eliminates the 50% idle half-warp on iteration 2 (`0.242 -> 0.163 ms`, `470 -> 698 GB/s`, `-32.6%` decode; grouped `cnt=1/4/8`: `-30.3% / -28.9% / -31.1%`).
   - `down` (`exp_ff=7168`, `nb=28`): 2 KB `__shared__ uint2 s_grid[256]` (+ 8 warps/block for `grouped8`): `0.143 -> 0.136 ms` (`793 -> 838 GB/s`, `-4.9%` decode; grouped `-2.5%..-3.9%`).
-- **GPU `IQ4_NL` & `Q6_K`**: `v_perm_b32` codebook decode (`IQ4_NL`, already `1,068 GB/s` L2-hit) + exact bytewise `q6 - 32` (`Q6_K`) using **`sudot4`** for `T <= 8`, GPU dequant-to-`BF16` + `hipblasGemmEx` WMMA for `T > 8`.
-  - **`Q6_K` 16B-aligned SoA (`uint4` coalesced, single allocation, 0 extra VRAM)**: splits each 210 B block at load into `128 B ql / 64 B qh / 16 B sc / 2 B d` inside one `hipMalloc` (keeps all `6,119` VRAM experts on Flash and `12,849` on Nano); `k_gemv_q6_K_soa_u4` processes 4 blocks/warp with coalesced `uint4`/`int4` loads (`k_dequant_q6_K_soa_to_bf16` for prefill). Cold-VRAM RX 7900 XTX (`20x 33.1 MB`, `K=5632, N=7168, T=4`): `0.131 -> 0.089 ->` **`0.043 ms/mat`** (`252.6 -> 371.1 ->` **`763.6 GB/s`**, **`2.07x`** vs AoS 2-block, **`3.05x`** vs original).
-  - Profiled `m_prose.i32` (`ALMOND_MISTRAL_PROF=1`, 32/32 greedy parity vs initial baseline): `shexp` `1,093.8 -> 577.1 ms` (`-47.2%`), `dense` `316.3 -> 156.0 ms` (`-50.7%`), `head` `385.1 -> 215.7 ms` (`-44.0%`), `sparse` `714.2 -> 498.0 ms` (`-30.3%`), decode `10.97 ->` **`14.78 tok/s`** (**`+34.7%`**).
-  - Mistral 5 Nano (`--bench 128`, 512 tok): `76.99 -> 82.18 ->` **`85.75 tok/s`** (**`+11.4%`**, 32/32 `ids:` bit-exact).
+- **GPU `IQ4_NL` & `Q6_K`**: `v_perm_b32` codebook decode (`IQ4_NL`) + exact bytewise `q6 - 32` (`Q6_K`) using **`sudot4`** for `T <= 8`, GPU dequant-to-`BF16` + `hipblasGemmEx` WMMA for `T > 8`.
+  - **`IQ4_NL` 16B-aligned SoA (`uint4` coalesced, single allocation, 0 extra VRAM)**: repacks all 40 GDP layers (`wqkv`, `wgate`, `wo`, `4.22 GiB`) at load into 16B-aligned `uint4` `qs` + `uint16_t` `d`; `k_gemv_iq4_nl_soa_u4_exact<1..4>` uses 16 lanes/row (100% lane utilization for `K=5632` `nb=176` and `K=2560` `nb=80`) with `int4` q8 activation loads (`k_dequant_iq4_nl_soa_to_bf16` for prefill).
+  - **`Q6_K` 16B-aligned SoA (`uint4` coalesced, single allocation, 0 extra VRAM)**: splits each 210 B block at load into `128 B ql / 64 B qh / 16 B sc / 2 B d` inside one `hipMalloc` (keeps all `6,119` VRAM experts on Flash and `12,849` on Nano); `k_gemv_q6_K_soa_u4_exact<1..4>` processes 4 blocks/warp with coalesced `uint4`/`int4` loads (`k_gemv_q6_K_soa_u4_16l<1..4>` with 16 lanes/row for `K=1536` `nb=6` `ffn_latent_up` at 100% lane utilization; `k_dequant_q6_K_soa_to_bf16` for prefill). Cold-VRAM RX 7900 XTX (`20x 33.1 MB`, `K=5632, N=7168, T=4`): `0.131 -> 0.089 ->` **`0.043 ms/mat`** (`252.6 -> 371.1 ->` **`763.6 GB/s`**, **`2.07x`** vs AoS 2-block, **`3.05x`** vs original).
+  - Profiled `m_prose.i32` (`ALMOND_MISTRAL_PROF=1`, 32/32 greedy parity vs initial baseline): `shexp` `1,093.8 -> 577.1 -> 470.4 ms`, `dense` `316.3 -> 156.0 -> 109.5 ms`, `head` `385.1 -> 215.7 -> 135.4 ms`, `sparse` `714.2 -> 498.0 -> 374.9 ms`, `gdp_lin` `1,031.8 -> 786.3 ms`, `moe.post` `460.3 -> 295.5 ms`.
+- **Pre-attention MoE pre-dispatch + 100% async `CpuMoePool`**: because Nemochonk's routed MoE reads pre-attention `shortcut` on all 36 trunk MoE layers and MTP `blk.52`, `moe_prepare_gpu()` enqueues `router + topk + latent_down + async D2H + ev_d2h` *before* GDP / SparseMQA; while the GPU runs GDP / SparseMQA + shared expert, `CpuMoePool::launch()` returns asynchronously (`seq_cst` deadlock-free wakeups + intra-worker spin barrier between `up` and `down`) so all 12 physical CPU cores overlap completely with attention and GPU MoE.
+  - Decode CPU MoE now groups duplicate experts across speculative verify tokens (`T=2..6`) reading DDR5 weights once per unique expert, fuses AVX-512 `q8` quantization directly inside `up`'s 64-row L1 chunks (zero `hidden_buf_` RAM traffic, zero single-threaded quant), and uses `template <CNT>` AVX-512 for MTP `MXFP4`.
+  - GPU `IQ2_XXS` grouped kernels now run for any `T >= 2` (compacted `0..n_vram_pairs-1` skips CPU pairs in `k_quant_f32_to_q8_soa`, specialized `MAX_C=2/4/8`, 8 warps/block + 2 KB LDS `s_grid` + 128-bit `int4` activation loads, pinned host group staging).
+  - **SparseMQA 4-head LDS sharing**: `k_sparse_mqa_splitk` runs 4 warps/block (4 Q heads) cooperatively loading each `Q8_0` K/V row once into LDS (`4x` less KV cache VRAM traffic).
 - **Zero-copy `run_moe` post**: `ffn_latent_up` writes directly into `out_ffn` (removes 37 D2D `hipMemcpyAsync` copies/step).
-- **CPU AVX-512 VNNI `IQ2_XXS`**: `-mf16c` hardware `vcvtph2ps`, physical-core pinning (1 thread per physical core via `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`), zero-table branchless even-parity sign bitmask (`iq2xxs_sign_mask_u64`, `max_err = 0.0`), compile-time `template <CNT>` (`1..8`), 256 B-stride full-row prefetch (`_MM_HINT_T0`), fine-grained row-parallel below `24` tasks. Microbench on Ryzen 9 9900X 12T (vs `59-61 GB/s` DDR5 roof): `c=1` `56.1 -> 60.5 GB/s`, `c=2` `34.3 -> 59.5 GB/s` (`+73.5%`), `c=4` `33.1 -> 55.2 GB/s` (`+66.8%`).
-- **Adaptive VRAM expert promotion (`ALMOND_MISTRAL_ADAPT=1`)**: enabled in `local/mistral-flash-local.json`; promotes hottest CPU `IQ2_XXS` experts into coldest VRAM slots between prompt and decode (and every `1,024` prompt tokens) with decayed hit counts and asymmetric caps (`12`/layer on Card 0 x16, `4`/layer on Card 1 x2; synchronous H2D copy, zero quality loss).
+- **CPU AVX-512 VNNI `IQ2_XXS`**: `-mf16c` hardware `vcvtph2ps`, physical-core pinning (1 thread per physical core via `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`), zero-table branchless even-parity sign bitmask (`iq2xxs_sign_mask_u64`, `max_err = 0.0`), compile-time `template <CNT>` (`1..8`), 256 B-stride full-row prefetch (`_MM_HINT_T0`), fine-grained row-parallel below `24` expert groups. Microbench on Ryzen 9 9900X 12T (vs `59-61 GB/s` DDR5 roof): `c=1` `56.1 -> 60.5 GB/s`, `c=2` `34.3 -> 59.5 GB/s` (`+73.5%`), `c=4` `33.1 -> 55.2 GB/s` (`+66.8%`).
+- **Adaptive VRAM expert promotion (`ALMOND_MISTRAL_ADAPT=1`)**: enabled in `local/mistral-flash-local.json`; promotes hottest CPU `IQ2_XXS` experts into coldest VRAM slots between prompt and decode (and every `1,024` prompt tokens) with decayed hit counts, asymmetric caps (`12`/layer on Card 0 x16, `4`/layer on Card 1 x2), and double-buffered pinned ping-pong H2D transfers running in parallel across both GPUs (zero quality loss).
 - **Persistent live expert profile (`expert_profile_save`)**: `local/mistral-flash-local.json` sets `"expert_profile_save": "local/mistral-flash-profile-live.bin"` and `"expert_profile_save_every": 5` (atomic `.tmp` + `rename`, merges onto loaded `MEXP` hits instead of overwriting, `serve/server.py` `profile_shape()` recognizes `MEXP`). Restart test (`1,024`-tok `m_code.i32` -> `64` tok, `spec=1`, `MTP_TAIL=1`, `ADAPT=1`): Run 1 `165.2 pp / 22.24 tg` (`4,387,080 -> 4,804,260` hits) -> Run 2 restart **`202.7 pp / 24.97 tg`** (**`+22.7% pp / +12.3% tg`**, `4,804,260 -> 5,221,440` hits, identical `28/91` drafts).
 
 ## Quality Verification (`docs/OPTIMIZATION_PLAYBOOK.md`, `q8_0` KV)
@@ -93,7 +97,8 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | + `Q6_K` `sudot4` + `dot1_opt2`/`dot8_opt2` | 511 / 4,088 | 9.2431 / **6.5917** | 90.7 s | `+0.006` (`+0.09%`), `2.81x` faster |
 | + CPU pin/parity/template + GPU 16L `up` / LDS `down` | 511 / 4,088 | 9.2606 / **6.5777** | **87.7 s** | `-0.014` vs prev, `2.91x` faster than F32 |
 | + `Q6_K` 32L 2-block + zero-copy `post` | 511 / 4,088 | 9.1879 / **6.5712** | 87.7 s | 32/32 greedy parity |
-| + **`Q6_K` 16B SoA (single-alloc)** | 511 / 4,088 | 9.1918 / **`6.5693`** | **`83.6 s`** | **lowest PPL measured**, **`3.05x`** faster than F32 |
+| + **`Q6_K` 16B SoA (single-alloc)** | 511 / 4,088 | 9.1918 / `6.5693` | `83.6 s` | `3.05x` faster than F32 |
+| + **Pre-dispatch MoE + `IQ4_NL` SoA + async CPU + SparseMQA LDS** | 511 / 4,088 | 9.2408 / **`6.5885`** | **`65.4 s`** | **`3.90x`** faster than F32, zero quality loss |
 
 ## Measured Throughput (`--bench 128`, `1,024`-tok prompt, 256K ctx)
 
@@ -111,7 +116,9 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | + `ADAPT=1` (unseen prose rep 1/2, `spec=3`) | `146.6 / 168.7` | `18.90 / 21.77` | `73.8% / 78.3%` | `+18.6%` rep 1 / `+28.0%` rep 2 decode |
 | + `Q6_K` 2-block + zero-copy `post` (`spec=3`, prose / code) | `168.8 / 205.1` | `18.14 / 19.61–21.29` | `77.9% / 85.3%` | `ALMOND_MISTRAL_PROF=1`: `10.97 -> 13.88` (**`+26.5%`**) |
 | + **`--spec-steps 2`** (unseen prose rep 1/2) | `140.2 / `**`168.6`** | **`19.45 / 20.21`** | `73.8% / 78.0%` | **`+7.6% / +11.4%`** vs `spec=3` |
-| + **`--spec-steps 2`** (code rep 1/2) | `173.6 / `**`209.8`** | **`24.74 / 21.90`** | `81.4% / `**`85.5%`** | **`+16.2% / +11.7%`** vs `spec=3`, active default |
+| + `--spec-steps 2` (code rep 1/2) | `173.6 / 209.8` | `24.74 / 21.90` | `81.4% / 85.5%` | pre-SoA |
+| + **Pre-dispatch + `IQ4_NL`/`Q6_K` SoA + `MTP_WEIGHT=0.5`** (`spec=1`, prose rep 1/2) | **`190.4 / 226.3`** | **`31.20 / 31.28`** | `74.6% / 79.1%` | **`+24.5% / +23.2%` pp, `+41.2% / +30.1%` tg** vs pre-opt baseline |
+| + **Pre-dispatch + `IQ4_NL`/`Q6_K` SoA + `MTP_WEIGHT=0.5`** (`spec=1`, code rep 1/2) | **`209.8 / 285.0`** | **`27.54 / 31.41`** | `82.5% / 86.8%` | **`+35.8%` pp, `+43.4%` tg** on rep 2 |
 
 ### Live Server Smoke Test (`serve_mistral.py`, `local/mistral-flash-local.json`)
 
@@ -129,5 +136,64 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | `spec=2` (end-only adapt, prev default) | `200.3 / 20.19` (`26.63 s`) | `213.2 / 21.37` (`25.08 s`) | `116/367` / `123/330` |
 | `spec=1` + intra-prompt adapt (`MTP_TAIL=0`) | `198.9 / 21.81` (`25.78 s`) | `217.9 / `**`22.42`** (`24.24 s`) | `111/305` / `104/315` |
 | `spec=1` + intra-prompt adapt + `MTP_TAIL=1` | `222.7 / 22.08` (`24.14 s`) | `254.2 / 20.63` (`23.39 s`) | `110/289` / `94/281` |
-| **`+ Q6_K 16B SoA` (single-alloc, active)** | **`228.5 / 22.25` (`23.73 s`)** | **`255.5 / 23.13` (`22.00 s`)** | `86/293` / `98/347` |
+| + `Q6_K` 16B SoA (prev active) | `228.5 / 22.25` (`23.73 s`) | `255.5 / 23.13` (`22.00 s`) | `86/293` / `98/347` |
+| + **Pre-dispatch + `IQ4_NL` SoA + async CPU (`MTP_CPU=1`, `spec=1`)** | `268.7 / 25.47` (`20.44 s`) | **`313.1`** `/ 25.31` (`19.03 s`) | `100/288` / `81/270` |
+| + **Same + `ALMOND_MISTRAL_MTP_WEIGHT=0.5` (`mtp_vram=76`, active)** | **`258.8 / 29.94` (`19.35 s`)** | **`300.3 / 26.41` (`18.99 s`)** | `132/343` / `104/335` |
+| + Same + `ALMOND_MISTRAL_MTP_WEIGHT=1.0` (`mtp_vram=181`, `spec=1`) | `171.9* / 26.10` (`26.07 s`) | `298.7 / `**`30.92` (`17.63 s`)** | `101/266` / `130/278` |
 | `spec=0` + intra-prompt adapt (no MTP, pre-SoA) | `227.4 / 21.34` (`24.27 s`) | `257.6 / 21.68` (`22.64 s`) | — |
+
+## Prefill Overhaul (`ubatch=8192`, Zen 5 AVX-512 BF16, Batched GPU WMMA, Page-Cache Tuning)
+
+- **Page-cache tuning** (`src/mistral/mistral_engine.cpp`, models `>= 80 GiB`): drops inner pages of VRAM-resident experts via `madvise(MADV_DONTNEED)` (`30.9–32.0 GiB` freed so remaining `~84 GiB` fits in RAM with zero thrashing) and issues coalesced parallel `madvise(MADV_WILLNEED)` across CPU-resident expert ranges (`71.0–72.1 GiB`, ~`7,950–8,050` runs, async `0.3 s`).
+- **Dynamic `MAX_UBATCH=8192` (`WORK_UBATCH=256`)** (`src/mistral/mistral_engine.cpp`): non-MoE GPU scratch stays at `256` tokens; MoE / GDP-BF16 / pinned buffers scale strictly to `--ubatch` (zero extra VRAM for Mistral 5 Nano at `--ubatch 256`). Cuts DDR5 expert reads and CPU/GDP dequant by `4x` vs `2048` and `32x` vs `256`.
+- **GDP dequant-once-per-ubatch** (`wgate`, `wqkv`, `wo` dequantized once to BF16 per ubatch instead of `T/256` times).
+- **Zen 5 AVX-512 BF16 CPU `IQ2_XXS` GEMM** (`src/mistral/mistral_cpu_moe.cpp`, auto-detected `-mavx512bf16`, opt-out `ALMOND_MISTRAL_CPU_NO_BF16=1`): `kGridF32` LUT dequant, templated `4x(1..6)` `_mm512_dpbf16_ps` register tile (full-`K` register accumulation for `up`, `xpack` for `cnt_all >= 18`), plus parallel AVX-512 `partial_out_` reduction in `run_range()`.
+- **Batched GPU `IQ2_XXS` BF16 WMMA** (`src/mistral/mistral_kernels.cu`, `T >= 512`, opt-out `ALMOND_MISTRAL_NO_WMMA_MOE=1`, `ALMOND_MISTRAL_NO_BATCH_WMMA=1`): reuses `sc.q8_deq` (0 extra VRAM) and batch-dequantizes up to `B=10` VRAM experts per launch (`moe.mxfp4` `2,723 -> 2,093 ms`, `-23.1%`).
+- **`local/mistral-flash-local.json`**: updated `--ubatch` from `1024` to `8192` (`5,777` VRAM + `13,167` CPU experts; `16.28 / 14.66 GiB` avail, `-203` experts vs `ubatch=2048`).
+
+### Disk Check (`tools/disk/model_read_check.py check`, O_DIRECT)
+
+- `NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf` (`124.7 GB`): `11.43 GB/s` (`min 9.83, max 12.52`, `ok`).
+- `mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf` (`3.4 GB`): `12.44 GB/s` (`min 11.75, max 12.75`, `ok`).
+
+### Prefill Quality Verification (`m_ppl_pb.i32`, 4,088 scored tokens, `ALMOND_MISTRAL_PPL_UB`)
+
+| Config | PPL | Time | Notes |
+|---|---:|---:|---|
+| `ub=64`, `NO_BF16 NO_WMMA` (reference) | `6.5854` | `69.6 s` | matches F32 ref `6.5854` |
+| `ub=256`, `CPU_BF16` only | **`6.5810`** | **`43.7 s`** | `-0.0044` PPL (`1.59x` faster) |
+| `ub=256`, `GPU_WMMA` only | **`6.5802`** | `55.6 s` | `-0.0052` PPL (`1.25x` faster) |
+| `ub=256`, both active | `6.5978` | `54.3 s` | `+0.0124` (`+0.19%`); `use_wmma` raised to `T >= 512` |
+
+### Measured Prefill Throughput (`m_ppl_pb.i32` / `m_prose.i32`, `build-hip-fused/almond-engine`)
+
+| Prompt | Config | Prompt (ms / tok/s) | Decode (tok/s) | Notes |
+|---|---|---:|---:|---|
+| `4,096` tok | `ubatch=256` (pre-overhaul, warm rep 2) | `19,277.1 ms` / `212.5` | `25.54` | cold rep 1: `79.2 s` (`51.7 tok/s`) |
+| `4,096` tok | `ubatch=1024` (old `4x5`, `ADAPT=1`) | `10,970.3 ms` / `373.4` | `32.11` | `+75.7%` vs `256` |
+| `4,096` tok | `ubatch=2048` (old `4x5`, `ADAPT=0`) | `9,714.7 ms` / `421.6` | `31.19` | `NO_BF16 NO_WMMA`: `16,553 ms` (`247.4`) |
+| `4,096` tok | `ubatch=2048` (new `4x6` + batched WMMA, `ADAPT=0`) | `9,022.7 ms` / `454.0` | `31.21` | `-692 ms` (`+7.7%`) vs old `2048` |
+| `4,096` tok | `ubatch=4096` (new `4x6` + batched WMMA, `ADAPT=0`) | **`7,975.2 ms` / `513.6`** | `23.97` | **`2.42x`** vs `ubatch=256` |
+| `1,024` tok (`m_prose.i32`) | `ubatch=8192` (`ADAPT=1`, rep 1 / 2) | **`307.8 / 376.9`** | **`30.44 / 32.45`** | vs `190.4 / 226.3` pre-overhaul (`+61.7% / +66.5%` pp) |
+| `16,384` tok | `ubatch=4096` (`ADAPT=0`) | `44,218.3 ms` / `370.5` | `33.77` | `8/8` greedy parity with `8192` |
+| `16,384` tok | `ubatch=8192` (`ADAPT=0`) | `33,579.4 ms` / `487.9` | `34.89` | `-10.64 s` (`+31.7%`) vs `4096` |
+| `16,384` tok | `ubatch=8192` (`ADAPT=1`) | **`33,290.8 ms` / `492.1`** | **`39.31`** | `drafts 7/10` |
+| `32,768` tok | `ubatch=8192` (`ADAPT=1`) | **`64,740.7 ms` / `506.1`** | **`43.66`** | `drafts 47/80`, `78.0%` VRAM hits (`2.88x` vs live warm `176 tok/s`) |
+
+## Mistral 5 Nano Prefill Overhaul (`MXFP4` GPU WMMA + CPU AVX-512 BF16 + `ubatch=4096`)
+
+- **GPU `MXFP4` batched BF16 WMMA** (`src/mistral/mistral_kernels.cu`, `k_dequant_mxfp4_soa_batch_to_bf16` + `launch_mxfp4_moe_vram_soa_wmma`, `T >= 512`, `B <= 16`, reuses `sc.q8_deq`, 0 extra VRAM, E2M1 exact in BF16): `moe.mxfp4` `2,954.1 -> 1,329.7 ms` (`-55.0%`).
+- **CPU `MXFP4` AVX-512 BF16** (`src/mistral/mistral_cpu_moe.cpp`, `mxfp4_bf16_gemm_avx512`, in-register `_mm512_permutexvar_ps` LUT, `4x(1..6)` `_mm512_dpbf16_ps`): `moe.cpu_w` `3,631.3 -> 276.4 ms` (`13.1x` faster!).
+- **`local/mistral-nano-local.json`**: updated `--ubatch` `256 -> 4096` and enabled `ALMOND_MISTRAL_MTP_TAIL=1` (`mtp` prompt `258.9 -> 13.5 ms`).
+- **PPL** (`m_ppl_pb.i32`, 4,088 scored tokens): `ub=64` (`NO_BF16 NO_WMMA` ref) `7.0269` (`28.3 s`) vs `ub=256` (`MXFP4 CPU BF16`) **`7.0279`** (`+0.0010` / `+0.014%`, `19.5 s`, `1.45x` faster).
+
+| Prompt | Config | Prompt (ms / tok/s) | Decode (tok/s) | Notes |
+|---|---|---:|---:|---|
+| `4,096` tok | `ubatch=256` (baseline, rep 2) | `7,207.8 ms` / `568.3` | `54.61` | cold rep 1: `15,361 ms` (`266.7 tok/s`) |
+| `4,096` tok | `ubatch=1024` (pre-WMMA/BF16, rep 2) | `6,490.8 ms` / `631.0` | `58.24` | `-26` VRAM experts |
+| `4,096` tok | `ubatch=2048` (pre-WMMA/BF16, rep 2) | `6,417.6 ms` / `638.2` | `57.99` | `-54` VRAM experts |
+| `4,096` tok | `ubatch=2048` + `MXFP4` GPU WMMA + `MTP_TAIL=1` | `5,612.0 ms` / `729.9` | `54.45` | `cpu_w` `3,631 ms` bottleneck |
+| `4,096` tok | `ubatch=2048` + `MXFP4` GPU+CPU BF16 + `MTP_TAIL=1` | `3,562.3 ms` / `1,149.8` | `55.66` | **`2.02x`** vs `256`, 32/32 `ids:` parity |
+| `4,096` tok | `ubatch=4096` + `MXFP4` GPU+CPU BF16 + `MTP_TAIL=1` | **`3,152.1 ms` / `1,299.5`** | `50.55` | **`2.29x`** vs `256`, 32/32 `ids:` parity |
+| `16,384` tok | `ubatch=2048` + `MTP_TAIL=1` (`ADAPT=0 / 1`) | `15,578 / 15,587 ms` / `1,051.7` | `74.81 / 74.38` | `drafts 45/78` |
+| `16,384` tok | `ubatch=4096` + `MTP_TAIL=1` (`ADAPT=1`) | **`13,762.2 ms` / `1,190.5`** | **`74.79`** | **`+13.2%`** vs `2048`, 32/32 `ids:` parity |

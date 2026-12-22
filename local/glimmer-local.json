@@ -11,7 +11,7 @@
     "--kv",
     "q8_0",
     "--ubatch",
-    "1024",
+    "2048",
     "--dflash",
     "models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
     "--dflash-n",

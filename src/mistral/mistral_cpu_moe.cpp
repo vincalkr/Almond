@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #if defined(__linux__)
@@ -49,6 +50,33 @@ inline float e8m0_to_fp32_half(uint8_t e) {
 
 inline void quantize_f32_to_q8(const float* src, int n, int8_t* dst_q, float* dst_d, int32_t* dst_sum) {
     const int nb = n / QK;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512i vlo = _mm512_set1_epi32(-127);
+    const __m512i vhi = _mm512_set1_epi32(127);
+    const __m256i vzero256 = _mm256_setzero_si256();
+    for (int b = 0; b < nb; ++b) {
+        const float* x = src + b * QK;
+        const __m512 v0 = _mm512_loadu_ps(x);
+        const __m512 v1 = _mm512_loadu_ps(x + 16);
+        const __m512 am = _mm512_max_ps(_mm512_and_ps(v0, vabs_mask), _mm512_and_ps(v1, vabs_mask));
+        const float amax = _mm512_reduce_max_ps(am);
+        if (amax == 0.0f) {
+            dst_d[b] = 0.0f;
+            if (dst_sum) dst_sum[b] = 0;
+            _mm256_storeu_si256((__m256i*) (dst_q + b * QK), vzero256);
+            continue;
+        }
+        const float d = amax * (1.0f / 127.0f);
+        const __m512 vid = _mm512_set1_ps(127.0f / amax);
+        dst_d[b] = d;
+        const __m512i i0 = _mm512_max_epi32(vlo, _mm512_min_epi32(vhi, _mm512_cvtps_epi32(_mm512_mul_ps(v0, vid))));
+        const __m512i i1 = _mm512_max_epi32(vlo, _mm512_min_epi32(vhi, _mm512_cvtps_epi32(_mm512_mul_ps(v1, vid))));
+        _mm_storeu_si128((__m128i*) (dst_q + b * QK), _mm512_cvtepi32_epi8(i0));
+        _mm_storeu_si128((__m128i*) (dst_q + b * QK + 16), _mm512_cvtepi32_epi8(i1));
+        if (dst_sum) dst_sum[b] = _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
+    }
+#else
     for (int b = 0; b < nb; ++b) {
         const float* x = src + b * QK;
         float amax = 0.0f;
@@ -67,8 +95,9 @@ inline void quantize_f32_to_q8(const float* src, int n, int8_t* dst_q, float* ds
             q[i] = c;
             s += c;
         }
-        dst_sum[b] = s;
+        if (dst_sum) dst_sum[b] = s;
     }
+#endif
 }
 
 inline float clamped_relu2(float x, float scale) {
@@ -145,12 +174,20 @@ inline float dot_mxfp4_q8_avx512(const uint8_t* row, const int8_t* xq, const flo
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
-                                 const int8_t* const xq[8], const float* const xd[8],
-                                 const int32_t* const xsum[8], int nb, float out[8]) {
+template <int CNT>
+inline void dot_mxfp4_q8_avx512_c(const uint8_t* row,
+                                  const int8_t* const xq[8], const float* const xd[8],
+                                  const int32_t* const xsum[8], int nb, float out[8]) {
     const __m512i lut = _mm512_load_si512(kLutShift12);
     const __m512i mask0f = _mm512_set1_epi8(0x0F);
-    for (int c = 0; c < cnt; ++c) out[c] = 0.0f;
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 facc[CNT];
+    float corr[CNT];
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) {
+        facc[c] = _mm512_setzero_ps();
+        corr[c] = 0.0f;
+    }
     int b = 0;
     for (; b + 2 <= nb; b += 2) {
         const uint8_t* b0 = row + (size_t) b * MXFP4_BLOCK_BYTES;
@@ -163,24 +200,24 @@ inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
         const __m256i p1 = _mm256_inserti128_si256(_mm256_castsi128_si256(q1), _mm_srli_epi16(q1, 4), 1);
         const __m512i nibs = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(p0), p1, 1), mask0f);
         const __m512i w_u8 = _mm512_shuffle_epi8(lut, nibs);
-        for (int c = 0; c < cnt; ++c) {
+        #pragma unroll
+        for (int c = 0; c < CNT; ++c) {
+            const float s0 = e0 * xd[c][b];
+            const float s1 = e1 * xd[c][b + 1];
             const __m512i x_i8 = _mm512_loadu_si512((const __m512i*) (xq[c] + b * QK));
-            const __m512i prod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
-            const __m256i lo256 = _mm512_castsi512_si256(prod);
-            const __m256i hi256 = _mm512_extracti64x4_epi64(prod, 1);
-            const __m128i lo128 = _mm_add_epi32(_mm256_castsi256_si128(lo256), _mm256_extracti128_si256(lo256, 1));
-            const __m128i hi128 = _mm_add_epi32(_mm256_castsi256_si128(hi256), _mm256_extracti128_si256(hi256, 1));
-            const __m128i hsum = _mm_hadd_epi32(lo128, hi128);
-            const __m128i hsum2 = _mm_hadd_epi32(hsum, hsum);
-            const int32_t d0 = _mm_cvtsi128_si32(hsum2) - 12 * xsum[c][b];
-            const int32_t d1 = _mm_extract_epi32(hsum2, 1) - 12 * xsum[c][b + 1];
-            out[c] += (e0 * xd[c][b]) * (float) d0 + (e1 * xd[c][b + 1]) * (float) d1;
+            const __m512i prod = _mm512_dpbusd_epi32(zero, w_u8, x_i8);
+            const __m512 sv = _mm512_mask_mov_ps(_mm512_set1_ps(s0), 0xFF00u, _mm512_set1_ps(s1));
+            facc[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), sv, facc[c]);
+            corr[c] -= 12.0f * (s0 * (float) xsum[c][b] + s1 * (float) xsum[c][b + 1]);
         }
     }
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) out[c] = _mm512_reduce_add_ps(facc[c]) + corr[c];
     for (; b < nb; ++b) {
         const uint8_t* blk = row + (size_t) b * MXFP4_BLOCK_BYTES;
         const float e = e8m0_to_fp32_half(blk[0]);
-        for (int c = 0; c < cnt; ++c) {
+        #pragma unroll
+        for (int c = 0; c < CNT; ++c) {
             int32_t sum = 0;
             const int8_t* xb = xq[c] + b * QK;
             for (int j = 0; j < 16; ++j) {
@@ -189,6 +226,21 @@ inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
             }
             out[c] += (e * xd[c][b]) * (float) sum;
         }
+    }
+}
+
+inline void dot8_mxfp4_q8_avx512(const uint8_t* row, int cnt,
+                                 const int8_t* const xq[8], const float* const xd[8],
+                                 const int32_t* const xsum[8], int nb, float out[8]) {
+    switch (cnt) {
+        case 1: dot_mxfp4_q8_avx512_c<1>(row, xq, xd, xsum, nb, out); return;
+        case 2: dot_mxfp4_q8_avx512_c<2>(row, xq, xd, xsum, nb, out); return;
+        case 3: dot_mxfp4_q8_avx512_c<3>(row, xq, xd, xsum, nb, out); return;
+        case 4: dot_mxfp4_q8_avx512_c<4>(row, xq, xd, xsum, nb, out); return;
+        case 5: dot_mxfp4_q8_avx512_c<5>(row, xq, xd, xsum, nb, out); return;
+        case 6: dot_mxfp4_q8_avx512_c<6>(row, xq, xd, xsum, nb, out); return;
+        case 7: dot_mxfp4_q8_avx512_c<7>(row, xq, xd, xsum, nb, out); return;
+        default: dot_mxfp4_q8_avx512_c<8>(row, xq, xd, xsum, nb, out); return;
     }
 }
 #else
@@ -339,6 +391,439 @@ inline void dot8_iq2xxs_q8_avx512(const uint8_t* row, int cnt,
 #endif
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BF16__) && defined(__AVX512BW__)
+// Native Zen 5 AVX-512 BF16 prefill GEMM for IQ2_XXS (4 rows x 6 tokens register-tiled _mm512_dpbf16_ps
+// with kGridF32 LUT dequant + packed X[k32][C][32] + full-K register accumulation for up).
+// Microbench on Ryzen 9 9900X: up C=40 2.772 -> 2.044 ms (1.36x, 2.59 TMAC/s), dn C=40 2.484 -> 2.065 ms (1.20x).
+inline uint32_t iq2xxs_sign_mask_u32(uint32_t a1) {
+    uint32_t sb = (a1 & 127u) | ((a1 >> 7) & 127u) << 8 | ((a1 >> 14) & 127u) << 16 | ((a1 >> 21) & 127u) << 24;
+    uint32_t p = sb ^ (sb >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    return sb | ((p & 0x01010101u) << 7);
+}
+
+struct Iq2GridF32Table {
+    alignas(64) float data[256][8];
+    Iq2GridF32Table() {
+        for (int i = 0; i < 256; ++i) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&iq2xxs_grid[i]);
+            for (int j = 0; j < 8; ++j) data[i][j] = (float) p[j];
+        }
+    }
+};
+
+inline const Iq2GridF32Table& iq2_grid_f32_table() {
+    static const Iq2GridF32Table kTable;
+    return kTable;
+}
+
+template <typename T>
+struct AlignedScratch {
+    T* p = nullptr;
+    size_t cap = 0;
+    void resize(size_t n) {
+        if (n <= cap) return;
+        std::free(p);
+        void* raw = nullptr;
+        const size_t bytes = ((n * sizeof(T)) + 63u) & ~size_t(63u);
+        if (posix_memalign(&raw, 64, std::max<size_t>(64, bytes)) != 0) std::abort();
+        p = static_cast<T*>(raw);
+        cap = n;
+    }
+    ~AlignedScratch() { std::free(p); }
+};
+
+inline void iq2xxs_dequant_rows_bf16(const uint8_t* w, size_t rb, int r0, int nr,
+                                     int ib0, int nb_t, const float (&grid)[256][8],
+                                     __m512bh* wbuf_base, int wbuf_stride) {
+    const __m512 sign_f = _mm512_set1_ps(-0.0f);
+    for (int r = 0; r < nr; ++r) {
+        const uint8_t* row = w + (size_t) (r0 + r) * rb;
+        __m512bh* dst = wbuf_base + (size_t) r * wbuf_stride;
+        for (int ibi = 0; ibi < nb_t; ++ibi) {
+            const uint8_t* b = row + (size_t) (ib0 + ibi) * IQ2XXS_BLOCK_BYTES;
+            uint16_t dh;
+            std::memcpy(&dh, b, 2);
+            const float d = fp16_to_f32_cpu(dh) * 0.125f;
+            #pragma unroll
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const uint8_t* q = b + 2 + 8 * ib32;
+                const uint32_t a0 = load_u32_le(q + 0), a1 = load_u32_le(q + 4);
+                const uint32_t sm = iq2xxs_sign_mask_u32(a1);
+                const __m512 sc = _mm512_set1_ps(d * (float) (2 * (int) (a1 >> 28) + 1));
+                const __m256 g0 = _mm256_load_ps(grid[a0 & 255]);
+                const __m256 g1 = _mm256_load_ps(grid[(a0 >> 8) & 255]);
+                const __m256 g2 = _mm256_load_ps(grid[(a0 >> 16) & 255]);
+                const __m256 g3 = _mm256_load_ps(grid[a0 >> 24]);
+                const __m512 lo = _mm512_insertf32x8(_mm512_castps256_ps512(g0), g1, 1);
+                const __m512 hi = _mm512_insertf32x8(_mm512_castps256_ps512(g2), g3, 1);
+                const __m512 slo = _mm512_mask_xor_ps(lo, (__mmask16) (sm & 0xFFFFu), lo, sign_f);
+                const __m512 shi = _mm512_mask_xor_ps(hi, (__mmask16) (sm >> 16), hi, sign_f);
+                dst[ibi * 8 + ib32] = _mm512_cvtne2ps_pbh(_mm512_mul_ps(shi, sc), _mm512_mul_ps(slo, sc));
+            }
+        }
+    }
+}
+
+template <int NC, bool PACKED, bool ACCUM>
+inline void iq2xxs_bf16_tile4(const __m512bh* wbuf, int stride, int k32_t,
+                              const uint16_t* xpack_ptr, int xpack_stride,
+                              const uint16_t* const* xp, int k_off,
+                              float* out_c4, float* v_acc) {
+    __m512 acc[4][NC];
+    if constexpr (ACCUM) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+            #pragma unroll
+            for (int c = 0; c < NC; ++c)
+                acc[r][c] = _mm512_load_ps(v_acc + ((size_t) c * 4 + r) * 16);
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) acc[r][c] = _mm512_setzero_ps();
+    }
+    const uint16_t* xptr = xpack_ptr;
+    for (int k = 0; k < k32_t; ++k) {
+        const __m512bh w0 = wbuf[0 * stride + k];
+        const __m512bh w1 = wbuf[1 * stride + k];
+        const __m512bh w2 = wbuf[2 * stride + k];
+        const __m512bh w3 = wbuf[3 * stride + k];
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const __m512bh xc = PACKED
+                ? (__m512bh) _mm512_load_si512(xptr + c * 32)
+                : (__m512bh) _mm512_loadu_si512(xp[c] + k_off + k * 32);
+            acc[0][c] = _mm512_dpbf16_ps(acc[0][c], w0, xc);
+            acc[1][c] = _mm512_dpbf16_ps(acc[1][c], w1, xc);
+            acc[2][c] = _mm512_dpbf16_ps(acc[2][c], w2, xc);
+            acc[3][c] = _mm512_dpbf16_ps(acc[3][c], w3, xc);
+        }
+        if constexpr (PACKED) xptr += (size_t) xpack_stride;
+    }
+    if constexpr (ACCUM) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+            #pragma unroll
+            for (int c = 0; c < NC; ++c)
+                _mm512_store_ps(v_acc + ((size_t) c * 4 + r) * 16, acc[r][c]);
+    } else {
+        #pragma unroll
+        for (int c = 0; c < NC; ++c)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                out_c4[c * 4 + r] = _mm512_reduce_add_ps(acc[r][c]);
+    }
+}
+
+template <bool PACKED, bool ACCUM>
+inline void dispatch_tile4(int nc, const __m512bh* wbuf, int stride, int k32_t,
+                           const uint16_t* xpack_ptr, int xpack_stride,
+                           const uint16_t* const* xp, int k_off,
+                           float* out_c4, float* v_acc) {
+    switch (nc) {
+        case 6: iq2xxs_bf16_tile4<6, PACKED, ACCUM>(wbuf, stride, k32_t, xpack_ptr, xpack_stride, xp, k_off, out_c4, v_acc); return;
+        case 5: iq2xxs_bf16_tile4<5, PACKED, ACCUM>(wbuf, stride, k32_t, xpack_ptr, xpack_stride, xp, k_off, out_c4, v_acc); return;
+        case 4: iq2xxs_bf16_tile4<4, PACKED, ACCUM>(wbuf, stride, k32_t, xpack_ptr, xpack_stride, xp, k_off, out_c4, v_acc); return;
+        case 3: iq2xxs_bf16_tile4<3, PACKED, ACCUM>(wbuf, stride, k32_t, xpack_ptr, xpack_stride, xp, k_off, out_c4, v_acc); return;
+        case 2: iq2xxs_bf16_tile4<2, PACKED, ACCUM>(wbuf, stride, k32_t, xpack_ptr, xpack_stride, xp, k_off, out_c4, v_acc); return;
+        default: iq2xxs_bf16_tile4<1, PACKED, ACCUM>(wbuf, stride, k32_t, xpack_ptr, xpack_stride, xp, k_off, out_c4, v_acc); return;
+    }
+}
+
+inline void iq2xxs_bf16_gemm_avx512(const uint8_t* w, int R, int nb_k, int cnt_all,
+                                    const uint16_t* const* xp, const int* x_stride_u16,
+                                    float* out_col_major, bool apply_relu2, float clamp_scale) {
+    (void) x_stride_u16;
+    const auto& grid = iq2_grid_f32_table().data;
+    const int K = nb_k * 256;
+    const int K32 = K / 32;
+    const size_t rb = (size_t) nb_k * IQ2XXS_BLOCK_BYTES;
+
+    // Only pack X into contiguous [K32][cnt_all][32] when cnt_all is large enough to amortize the copy.
+    const bool use_pack = (cnt_all >= 18);
+    const int xpack_stride = cnt_all * 32;
+    thread_local AlignedScratch<uint16_t> xpack;
+    if (use_pack) {
+        xpack.resize((size_t) K32 * cnt_all * 32);
+        for (int c = 0; c < cnt_all; ++c) {
+            const uint16_t* src = xp[c];
+            for (int k = 0; k < K32; ++k) {
+                std::memcpy(xpack.p + ((size_t) k * cnt_all + c) * 32, src + k * 32, 64);
+            }
+        }
+    }
+
+    if (nb_k <= 6) {
+        // Fast full-K register-accumulated path for up projection (nb_k=6 -> K32=48, 12 KB wbuf in L1).
+        constexpr int WBUF_STRIDE = 48;
+        alignas(64) __m512bh wbuf[4 * WBUF_STRIDE];
+        float tmp[6 * 4];
+        for (int r0 = 0; r0 < R; r0 += 4) {
+            const int nr = std::min(4, R - r0);
+            iq2xxs_dequant_rows_bf16(w, rb, r0, nr, 0, nb_k, grid, wbuf, WBUF_STRIDE);
+            if (r0 + 4 < R) {
+                for (int r = 0; r < 4 && r0 + 4 + r < R; ++r)
+                    prefetch_row(w + (size_t) (r0 + 4 + r) * rb, rb);
+            }
+            if (nr == 4) {
+                for (int c0 = 0; c0 < cnt_all; c0 += 6) {
+                    const int nc = std::min(6, cnt_all - c0);
+                    if (use_pack) {
+                        dispatch_tile4<true, false>(nc, wbuf, WBUF_STRIDE, K32,
+                                                    xpack.p + (size_t) c0 * 32, xpack_stride,
+                                                    nullptr, 0, tmp, nullptr);
+                    } else {
+                        dispatch_tile4<false, false>(nc, wbuf, WBUF_STRIDE, K32,
+                                                     nullptr, 0, xp + c0, 0, tmp, nullptr);
+                    }
+                    for (int c = 0; c < nc; ++c) {
+                        float* dst = out_col_major + (size_t) (c0 + c) * R + r0;
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const float v = tmp[c * 4 + r];
+                            dst[r] = apply_relu2 ? clamped_relu2(v, clamp_scale) : v;
+                        }
+                    }
+                }
+            } else {
+                for (int c0 = 0; c0 < cnt_all; ++c0) {
+                    __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+                    const uint16_t* x0 = xp[c0];
+                    for (int k = 0; k < K32; ++k) {
+                        const __m512bh xc = (__m512bh) _mm512_loadu_si512(x0 + k * 32);
+                        for (int r = 0; r < nr; ++r) acc[r] = _mm512_dpbf16_ps(acc[r], wbuf[r * WBUF_STRIDE + k], xc);
+                    }
+                    float* dst = out_col_major + (size_t) c0 * R + r0;
+                    for (int r = 0; r < nr; ++r) {
+                        const float v = _mm512_reduce_add_ps(acc[r]);
+                        dst[r] = apply_relu2 ? clamped_relu2(v, clamp_scale) : v;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // K-tiled path for down projection (nb_k=28 -> IB_TILE=4 -> 8 KB wbuf in L1, 64B-aligned __m512 v_acc).
+    constexpr int IB_TILE = 4;
+    constexpr int WBUF_STRIDE = IB_TILE * 8;
+    alignas(64) __m512bh wbuf[4 * WBUF_STRIDE];
+    thread_local AlignedScratch<float> v_acc_f;  // 16 floats per __m512 accumulator, 64B aligned
+    v_acc_f.resize((size_t) cnt_all * 4 * 16);
+
+    for (int r0 = 0; r0 < R; r0 += 4) {
+        const int nr = std::min(4, R - r0);
+        std::memset(v_acc_f.p, 0, (size_t) cnt_all * 4 * 64);
+        for (int ib0 = 0; ib0 < nb_k; ib0 += IB_TILE) {
+            const int nb_t = std::min(IB_TILE, nb_k - ib0);
+            const int k32_t = nb_t * 8;
+            iq2xxs_dequant_rows_bf16(w, rb, r0, nr, ib0, nb_t, grid, wbuf, WBUF_STRIDE);
+            if (r0 + 4 < R && ib0 == 0) {
+                for (int r = 0; r < 4 && r0 + 4 + r < R; ++r)
+                    prefetch_row(w + (size_t) (r0 + 4 + r) * rb, rb);
+            }
+            const int k32_off = ib0 * 8;
+            const int k_off = ib0 * 256;
+            if (nr == 4) {
+                for (int c0 = 0; c0 < cnt_all; c0 += 6) {
+                    const int nc = std::min(6, cnt_all - c0);
+                    float* va = v_acc_f.p + (size_t) c0 * 4 * 16;
+                    if (use_pack) {
+                        dispatch_tile4<true, true>(nc, wbuf, WBUF_STRIDE, k32_t,
+                                                   xpack.p + ((size_t) k32_off * cnt_all + c0) * 32, xpack_stride,
+                                                   nullptr, 0, nullptr, va);
+                    } else {
+                        dispatch_tile4<false, true>(nc, wbuf, WBUF_STRIDE, k32_t,
+                                                    nullptr, 0, xp + c0, k_off, nullptr, va);
+                    }
+                }
+            } else {
+                for (int c0 = 0; c0 < cnt_all; ++c0) {
+                    __m512 acc[4];
+                    for (int r = 0; r < nr; ++r) acc[r] = _mm512_load_ps(v_acc_f.p + ((size_t) c0 * 4 + r) * 16);
+                    const uint16_t* x0 = xp[c0] + k_off;
+                    for (int k = 0; k < k32_t; ++k) {
+                        const __m512bh xc = (__m512bh) _mm512_loadu_si512(x0 + k * 32);
+                        for (int r = 0; r < nr; ++r) acc[r] = _mm512_dpbf16_ps(acc[r], wbuf[r * WBUF_STRIDE + k], xc);
+                    }
+                    for (int r = 0; r < nr; ++r) _mm512_store_ps(v_acc_f.p + ((size_t) c0 * 4 + r) * 16, acc[r]);
+                }
+            }
+        }
+        for (int c = 0; c < cnt_all; ++c) {
+            float* dst = out_col_major + (size_t) c * R + r0;
+            for (int r = 0; r < nr; ++r) {
+                const float v = _mm512_reduce_add_ps(_mm512_load_ps(v_acc_f.p + ((size_t) c * 4 + r) * 16));
+                dst[r] = apply_relu2 ? clamped_relu2(v, clamp_scale) : v;
+            }
+        }
+    }
+}
+
+// Native Zen 5 AVX-512 BF16 prefill GEMM for MXFP4 (4x(1..6) _mm512_dpbf16_ps, E2M1 exact in BF16!).
+// Uses in-register _mm512_permutexvar_ps LUT (zero memory gathers: ~6 instructions per 32 weights!).
+inline void mxfp4_dequant_rows_bf16(const uint8_t* w, size_t rb, int r0, int nr,
+                                    int b0, int nb_t, __m512bh* wbuf_base, int wbuf_stride) {
+    const __m512 lut = _mm512_setr_ps(
+        0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f);
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    for (int r = 0; r < nr; ++r) {
+        const uint8_t* row = w + (size_t) (r0 + r) * rb;
+        __m512bh* dst = wbuf_base + (size_t) r * wbuf_stride;
+        for (int bi = 0; bi < nb_t; ++bi) {
+            const uint8_t* blk = row + (size_t) (b0 + bi) * MXFP4_BLOCK_BYTES;
+            const __m512 sc = _mm512_set1_ps(e8m0_to_fp32_half(blk[0]));
+            const __m128i q = _mm_loadu_si128((const __m128i*) (blk + 1));
+            const __m512i q32 = _mm512_cvtepu8_epi32(q);
+            const __m512i lo_idx = _mm512_and_si512(q32, mask0f);
+            const __m512i hi_idx = _mm512_srli_epi32(q32, 4);
+            const __m512 f0 = _mm512_mul_ps(_mm512_permutexvar_ps(lo_idx, lut), sc);
+            const __m512 f1 = _mm512_mul_ps(_mm512_permutexvar_ps(hi_idx, lut), sc);
+            dst[bi] = _mm512_cvtne2ps_pbh(f1, f0);
+        }
+    }
+}
+
+inline void mxfp4_bf16_gemm_avx512(const uint8_t* w, int R, int nb, int cnt_all,
+                                   const uint16_t* const* xp,
+                                   float* out_col_major, bool apply_relu2, float clamp_scale) {
+    const size_t rb = (size_t) nb * MXFP4_BLOCK_BYTES;
+    const bool use_pack = (cnt_all >= 18);
+    const int xpack_stride = cnt_all * 32;
+    thread_local AlignedScratch<uint16_t> xpack;
+    if (use_pack) {
+        xpack.resize((size_t) nb * cnt_all * 32);
+        for (int c = 0; c < cnt_all; ++c) {
+            const uint16_t* src = xp[c];
+            for (int k = 0; k < nb; ++k) {
+                std::memcpy(xpack.p + ((size_t) k * cnt_all + c) * 32, src + k * 32, 64);
+            }
+        }
+    }
+
+    if (nb <= 48) {
+        // Full-K path for up projection (Nano nb=24 -> 4*24*64 = 6 KB wbuf in L1, zero v_acc traffic!).
+        constexpr int WBUF_STRIDE = 48;
+        alignas(64) __m512bh wbuf[4 * WBUF_STRIDE];
+        float tmp[6 * 4];
+        for (int r0 = 0; r0 < R; r0 += 4) {
+            const int nr = std::min(4, R - r0);
+            mxfp4_dequant_rows_bf16(w, rb, r0, nr, 0, nb, wbuf, WBUF_STRIDE);
+            if (r0 + 4 < R) {
+                for (int r = 0; r < 4 && r0 + 4 + r < R; ++r)
+                    prefetch_row(w + (size_t) (r0 + 4 + r) * rb, rb);
+            }
+            if (nr == 4) {
+                for (int c0 = 0; c0 < cnt_all; c0 += 6) {
+                    const int nc = std::min(6, cnt_all - c0);
+                    if (use_pack) {
+                        dispatch_tile4<true, false>(nc, wbuf, WBUF_STRIDE, nb,
+                                                    xpack.p + (size_t) c0 * 32, xpack_stride,
+                                                    nullptr, 0, tmp, nullptr);
+                    } else {
+                        dispatch_tile4<false, false>(nc, wbuf, WBUF_STRIDE, nb,
+                                                     nullptr, 0, xp + c0, 0, tmp, nullptr);
+                    }
+                    for (int c = 0; c < nc; ++c) {
+                        float* dst = out_col_major + (size_t) (c0 + c) * R + r0;
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const float v = tmp[c * 4 + r];
+                            dst[r] = apply_relu2 ? clamped_relu2(v, clamp_scale) : v;
+                        }
+                    }
+                }
+            } else {
+                for (int c0 = 0; c0 < cnt_all; ++c0) {
+                    __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+                    const uint16_t* x0 = xp[c0];
+                    for (int k = 0; k < nb; ++k) {
+                        const __m512bh xc = (__m512bh) _mm512_loadu_si512(x0 + k * 32);
+                        for (int r = 0; r < nr; ++r) acc[r] = _mm512_dpbf16_ps(acc[r], wbuf[r * WBUF_STRIDE + k], xc);
+                    }
+                    float* dst = out_col_major + (size_t) c0 * R + r0;
+                    for (int r = 0; r < nr; ++r) {
+                        const float v = _mm512_reduce_add_ps(acc[r]);
+                        dst[r] = apply_relu2 ? clamped_relu2(v, clamp_scale) : v;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // K-tiled path for down projection (Nano nb=128 -> B_TILE=32 -> 8 KB wbuf in L1).
+    constexpr int B_TILE = 32;
+    alignas(64) __m512bh wbuf[4 * B_TILE];
+    thread_local AlignedScratch<float> v_acc_f;
+    v_acc_f.resize((size_t) cnt_all * 4 * 16);
+
+    for (int r0 = 0; r0 < R; r0 += 4) {
+        const int nr = std::min(4, R - r0);
+        std::memset(v_acc_f.p, 0, (size_t) cnt_all * 4 * 64);
+        for (int b0 = 0; b0 < nb; b0 += B_TILE) {
+            const int nb_t = std::min(B_TILE, nb - b0);
+            mxfp4_dequant_rows_bf16(w, rb, r0, nr, b0, nb_t, wbuf, B_TILE);
+            if (r0 + 4 < R && b0 == 0) {
+                for (int r = 0; r < 4 && r0 + 4 + r < R; ++r)
+                    prefetch_row(w + (size_t) (r0 + 4 + r) * rb, rb);
+            }
+            const int k_off = b0 * 32;
+            if (nr == 4) {
+                for (int c0 = 0; c0 < cnt_all; c0 += 6) {
+                    const int nc = std::min(6, cnt_all - c0);
+                    float* va = v_acc_f.p + (size_t) c0 * 4 * 16;
+                    if (use_pack) {
+                        dispatch_tile4<true, true>(nc, wbuf, B_TILE, nb_t,
+                                                   xpack.p + ((size_t) b0 * cnt_all + c0) * 32, xpack_stride,
+                                                   nullptr, 0, nullptr, va);
+                    } else {
+                        dispatch_tile4<false, true>(nc, wbuf, B_TILE, nb_t,
+                                                    nullptr, 0, xp + c0, k_off, nullptr, va);
+                    }
+                }
+            } else {
+                for (int c0 = 0; c0 < cnt_all; ++c0) {
+                    __m512 acc[4];
+                    for (int r = 0; r < nr; ++r) acc[r] = _mm512_load_ps(v_acc_f.p + ((size_t) c0 * 4 + r) * 16);
+                    const uint16_t* x0 = xp[c0] + k_off;
+                    for (int k = 0; k < nb_t; ++k) {
+                        const __m512bh xc = (__m512bh) _mm512_loadu_si512(x0 + k * 32);
+                        for (int r = 0; r < nr; ++r) acc[r] = _mm512_dpbf16_ps(acc[r], wbuf[r * B_TILE + k], xc);
+                    }
+                    for (int r = 0; r < nr; ++r) _mm512_store_ps(v_acc_f.p + ((size_t) c0 * 4 + r) * 16, acc[r]);
+                }
+            }
+        }
+        for (int c = 0; c < cnt_all; ++c) {
+            float* dst = out_col_major + (size_t) c * R + r0;
+            for (int r = 0; r < nr; ++r) {
+                const float v = _mm512_reduce_add_ps(_mm512_load_ps(v_acc_f.p + ((size_t) c * 4 + r) * 16));
+                dst[r] = apply_relu2 ? clamped_relu2(v, clamp_scale) : v;
+            }
+        }
+    }
+}
+
+inline void f32_to_bf16_vec(const float* src, uint16_t* dst, int n) {
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 f0 = _mm512_loadu_ps(src + i);
+        const __m512 f1 = _mm512_loadu_ps(src + i + 16);
+        _mm512_storeu_si512((void*) (dst + i), (__m512i) _mm512_cvtne2ps_pbh(f1, f0));
+    }
+    for (; i < n; ++i) {
+        uint32_t u;
+        std::memcpy(&u, &src[i], 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        dst[i] = (uint16_t) (u >> 16);
+    }
+}
+#endif
+
 std::vector<int> physical_core_cpus() {
     std::vector<int> cpus;
 #if defined(__linux__)
@@ -406,16 +891,16 @@ void CpuMoePool::worker_loop(int tid) {
         }
         if (gen_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(mu_);
-            sleepers_.fetch_add(1, std::memory_order_relaxed);
-            cv_work_.wait(lk, [&] { return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != seen; });
+            sleepers_.fetch_add(1, std::memory_order_seq_cst);
+            cv_work_.wait(lk, [&] { return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_seq_cst) != seen; });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         seen = gen_.load(std::memory_order_acquire);
 
         run_range(tid);
-        if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (done_waiting_.load(std::memory_order_acquire)) {
+        if (pending_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+            if (done_waiting_.load(std::memory_order_seq_cst)) {
                 std::lock_guard<std::mutex> lk(mu_);
                 cv_done_.notify_one();
             }
@@ -435,129 +920,240 @@ void CpuMoePool::run_range(int tid) {
     const size_t down_row_bytes = J.is_iq2xxs ? ((size_t) nbk_F * IQ2XXS_BLOCK_BYTES) : ((size_t) nb_F * MXFP4_BLOCK_BYTES);
     const size_t up_exp_bytes = (size_t) F * up_row_bytes;
     const size_t down_exp_bytes = (size_t) L * down_row_bytes;
-    const int n_tasks = (int) tasks_.size();
+    const int n_groups = (int) groups_.size();
+    if (n_groups == 0) return;
 
-    if (n_tasks == 0) return;
+    float* pout = partial_out_.data() + (size_t) tid * (size_t) J.n_tokens * L;
+    std::memset(pout, 0, (size_t) J.n_tokens * L * sizeof(float));
 
-    if (phase_ == 0) {
-        // Fine-grained row-parallel for decode (few tasks, split rows of up across all 12 threads)
-        constexpr int CHUNK = 64;
-        const int blocks_per_task = (F + CHUNK - 1) / CHUNK;
-        const int total_items = n_tasks * blocks_per_task;
+    if (mode_ == 0) {
+        // Two-phase expert-grouped row-parallel for decode / verify (100% async, lock-free intra-worker barrier!):
+        // Phase 0: compute CHUNK=64 up rows for all cnt tokens in a group reading weights ONCE, then
+        //          quantize those 64 hidden values directly in L1 cache with AVX-512 (zero hidden_buf_ RAM traffic!).
+        constexpr int UP_CHUNK = 64;  // multiple of QK=32 -> 2 Q8 blocks per chunk
+        const int up_blocks_per_grp = (F + UP_CHUNK - 1) / UP_CHUNK;
+        const int total_up = n_groups * up_blocks_per_grp;
+        alignas(64) float h_tmp[8][UP_CHUNK];
         for (;;) {
             const int item = next_item_.fetch_add(1, std::memory_order_relaxed);
-            if (item >= total_items) break;
-            const int ti = item / blocks_per_task;
-            const int r0 = (item % blocks_per_task) * CHUNK;
-            const int r1 = std::min(F, r0 + CHUNK);
-            const PairTask& pt = tasks_[ti];
-            const uint8_t* w_up = J.up_exps + (size_t) pt.exp * up_exp_bytes;
-            const int8_t* xq = x_q8_.data() + (size_t) pt.tok * L;
-            const float* xd = x_d_.data() + (size_t) pt.tok * nb_L;
-            const int32_t* xsum = x_sum_.data() + (size_t) pt.tok * nb_L;
-            float* h_dst = hidden_buf_.data() + (size_t) ti * F;
-            for (int r = r0; r < r1; ++r) {
-                if (r + 2 < r1) prefetch_row(w_up + (size_t) (r + 2) * up_row_bytes, up_row_bytes);
-                const float v = J.is_iq2xxs
-                                    ? dot_iq2xxs_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, nbk_L)
-                                    : dot_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, xq, xd, xsum, nb_L);
-                h_dst[r] = clamped_relu2(v, J.clamp_scale);
-            }
-        }
-    } else if (phase_ == 1) {
-        // Fine-grained row-parallel down projection for decode
-        constexpr int CHUNK = 32;
-        const int blocks_per_task = (L + CHUNK - 1) / CHUNK;
-        const int total_items = n_tasks * blocks_per_task;
-        float* pout = partial_out_.data() + (size_t) tid * (size_t) J.n_tokens * L;
-        std::memset(pout, 0, (size_t) J.n_tokens * L * sizeof(float));
-
-        // Each task's quantized hidden sits in x_q8_ / x_d_ / x_sum_ resized to [n_tasks, F]
-        for (;;) {
-            const int item = next_item_.fetch_add(1, std::memory_order_relaxed);
-            if (item >= total_items) break;
-            const int ti = item / blocks_per_task;
-            const int r0 = (item % blocks_per_task) * CHUNK;
-            const int r1 = std::min(L, r0 + CHUNK);
-            const PairTask& pt = tasks_[ti];
-            const uint8_t* w_down = J.down_exps + (size_t) pt.exp * down_exp_bytes;
-            const int8_t* hq = x_q8_.data() + (size_t) ti * F;
-            const float* hd = x_d_.data() + (size_t) ti * nb_F;
-            const int32_t* hsum = x_sum_.data() + (size_t) ti * nb_F;
-            float* dst = pout + (size_t) pt.tok * L;
-            for (int r = r0; r < r1; ++r) {
-                if (r + 2 < r1) prefetch_row(w_down + (size_t) (r + 2) * down_row_bytes, down_row_bytes);
-                const float v = J.is_iq2xxs
-                                    ? dot_iq2xxs_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, nbk_F)
-                                    : dot_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, hq, hd, hsum, nb_F);
-                dst[r] += pt.weight * v;
-            }
-        }
-    } else {
-        // Grouped-by-expert task-parallel for prefill: reads each expert weight ONCE for up to 8 tokens!
-        float* pout = partial_out_.data() + (size_t) tid * (size_t) J.n_tokens * L;
-        std::memset(pout, 0, (size_t) J.n_tokens * L * sizeof(float));
-        thread_local std::vector<float> h_f32;
-        thread_local std::vector<int8_t> h_q8;
-        thread_local std::vector<float> h_d;
-        thread_local std::vector<int32_t> h_sum;
-        if (h_f32.size() < (size_t) (8 * F)) h_f32.resize((size_t) (8 * F));
-        if (h_q8.size() < (size_t) (8 * F)) h_q8.resize((size_t) (8 * F));
-        if (h_d.size() < (size_t) (8 * nb_F)) h_d.resize((size_t) (8 * nb_F));
-        if (h_sum.size() < (size_t) (8 * nb_F)) h_sum.resize((size_t) (8 * nb_F));
-        for (;;) {
-            // Claim next group of up to 8 tasks with the same expert id
-            int t0 = next_item_.load(std::memory_order_relaxed);
-            int cnt = 0;
-            for (;;) {
-                if (t0 >= n_tasks) break;
-                const int exp0 = tasks_[t0].exp;
-                cnt = 1;
-                while (cnt < 8 && t0 + cnt < n_tasks && tasks_[t0 + cnt].exp == exp0) ++cnt;
-                if (next_item_.compare_exchange_weak(t0, t0 + cnt, std::memory_order_relaxed)) break;
-            }
-            if (t0 >= n_tasks) break;
-
-            const int exp = tasks_[t0].exp;
-            const uint8_t* w_up = J.up_exps + (size_t) exp * up_exp_bytes;
-            const uint8_t* w_down = J.down_exps + (size_t) exp * down_exp_bytes;
+            if (item >= total_up) break;
+            const int gi = item / up_blocks_per_grp;
+            const int r0 = (item % up_blocks_per_grp) * UP_CHUNK;
+            const int r1 = std::min(F, r0 + UP_CHUNK);
+            const ExpGroup& eg = groups_[gi];
+            const int cnt = eg.cnt;
+            const uint8_t* w_up = J.up_exps + (size_t) eg.exp * up_exp_bytes;
             const int8_t* xq[8];
             const float* xd[8];
             const int32_t* xsum[8];
             for (int c = 0; c < cnt; ++c) {
-                const int tk = tasks_[t0 + c].tok;
+                const int tk = tasks_[eg.start + c].tok;
                 xq[c] = x_q8_.data() + (size_t) tk * L;
                 xd[c] = x_d_.data() + (size_t) tk * nb_L;
                 xsum[c] = x_sum_.data() + (size_t) tk * nb_L;
             }
-            for (int r = 0; r < F; ++r) {
-                if (r + 2 < F) prefetch_row(w_up + (size_t) (r + 2) * up_row_bytes, up_row_bytes);
+            for (int r = r0; r < r1; ++r) {
+                if (r + 2 < r1) prefetch_row(w_up + (size_t) (r + 2) * up_row_bytes, up_row_bytes);
                 float v[8];
                 if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, nbk_L, v);
                 else dot8_mxfp4_q8_avx512(w_up + (size_t) r * up_row_bytes, cnt, xq, xd, xsum, nb_L, v);
-                for (int c = 0; c < cnt; ++c) h_f32[(size_t) c * F + r] = clamped_relu2(v[c], J.clamp_scale);
+                for (int c = 0; c < cnt; ++c) h_tmp[c][r - r0] = clamped_relu2(v[c], J.clamp_scale);
             }
+            const int b0 = r0 / QK;
+            const int nr = r1 - r0;
+            for (int c = 0; c < cnt; ++c) {
+                const size_t ti = (size_t) (eg.start + c);
+                quantize_f32_to_q8(h_tmp[c], nr,
+                                   h_q8_.data() + ti * F + r0,
+                                   h_d_.data() + ti * nb_F + b0,
+                                   J.is_iq2xxs ? nullptr : (h_sum_.data() + ti * nb_F + b0));
+            }
+        }
+
+        // Intra-worker spin barrier (~1 us across pinned physical cores, never blocks main thread)
+        if (up_rem_.fetch_sub(1, std::memory_order_acq_rel) > 1) {
+            while (up_rem_.load(std::memory_order_acquire) > 0) ALMOND_CPU_PAUSE();
+        }
+
+        // Phase 1: expert-grouped row-parallel down projection with ReLU^2 exact zero-block skip
+        constexpr int DN_CHUNK = 32;
+        const int dn_blocks_per_grp = (L + DN_CHUNK - 1) / DN_CHUNK;
+        const int total_dn = n_groups * dn_blocks_per_grp;
+        for (;;) {
+            const int item = next_down_.fetch_add(1, std::memory_order_relaxed);
+            if (item >= total_dn) break;
+            const int gi = item / dn_blocks_per_grp;
+            const int r0 = (item % dn_blocks_per_grp) * DN_CHUNK;
+            const int r1 = std::min(L, r0 + DN_CHUNK);
+            const ExpGroup& eg = groups_[gi];
+            const int cnt = eg.cnt;
+            const uint8_t* w_down = J.down_exps + (size_t) eg.exp * down_exp_bytes;
             const int8_t* hq[8];
             const float* hd[8];
             const int32_t* hsum[8];
             for (int c = 0; c < cnt; ++c) {
-                quantize_f32_to_q8(h_f32.data() + (size_t) c * F, F, h_q8.data() + (size_t) c * F,
-                                   h_d.data() + (size_t) c * nb_F, h_sum.data() + (size_t) c * nb_F);
-                hq[c] = h_q8.data() + (size_t) c * F;
-                hd[c] = h_d.data() + (size_t) c * nb_F;
-                hsum[c] = h_sum.data() + (size_t) c * nb_F;
+                const size_t ti = (size_t) (eg.start + c);
+                hq[c] = h_q8_.data() + ti * F;
+                hd[c] = h_d_.data() + ti * nb_F;
+                hsum[c] = h_sum_.data() + ti * nb_F;
             }
-            for (int r = 0; r < L; ++r) {
-                if (r + 2 < L) prefetch_row(w_down + (size_t) (r + 2) * down_row_bytes, down_row_bytes);
+            for (int r = r0; r < r1; ++r) {
+                if (r + 2 < r1) prefetch_row(w_down + (size_t) (r + 2) * down_row_bytes, down_row_bytes);
                 float v[8];
                 if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, nbk_F, v);
                 else dot8_mxfp4_q8_avx512(w_down + (size_t) r * down_row_bytes, cnt, hq, hd, hsum, nb_F, v);
                 for (int c = 0; c < cnt; ++c) {
-                    const PairTask& pt = tasks_[t0 + c];
+                    const PairTask& pt = tasks_[eg.start + c];
                     pout[(size_t) pt.tok * L + r] += pt.weight * v[c];
                 }
             }
         }
+    } else {
+        // Grouped-by-expert task-parallel for prefill: holds ALL tokens of expert `e` in one ExpGroup
+        // so each expert's w_up and w_down row is read from DDR5 literally ONCE regardless of ubatch (256..2048)!
+#if defined(__AVX512F__) && defined(__AVX512BF16__) && defined(__AVX512BW__)
+        if (use_bf16_) {
+            thread_local std::vector<float> h_f32, dn_out;
+            thread_local std::vector<uint16_t> h_bf16;
+            thread_local std::vector<const uint16_t*> xp;
+            for (;;) {
+                const int gi = next_item_.fetch_add(1, std::memory_order_relaxed);
+                if (gi >= n_groups) break;
+                const ExpGroup& eg = groups_[gi];
+                const int cnt_all = eg.cnt;
+                if ((int) h_f32.size() < cnt_all * F) {
+                    h_f32.resize((size_t) cnt_all * F);
+                    h_bf16.resize((size_t) cnt_all * F);
+                }
+                if ((int) dn_out.size() < cnt_all * L) dn_out.resize((size_t) cnt_all * L);
+                if ((int) xp.size() < cnt_all) xp.resize((size_t) cnt_all);
+                for (int c = 0; c < cnt_all; ++c) {
+                    xp[c] = x_bf16_.data() + (size_t) tasks_[eg.start + c].tok * L;
+                }
+                const uint8_t* w_up = J.up_exps + (size_t) eg.exp * up_exp_bytes;
+                const uint8_t* w_down = J.down_exps + (size_t) eg.exp * down_exp_bytes;
+                if (J.is_iq2xxs) {
+                    iq2xxs_bf16_gemm_avx512(w_up, F, nbk_L, cnt_all, xp.data(), nullptr, h_f32.data(), true, J.clamp_scale);
+                } else {
+                    mxfp4_bf16_gemm_avx512(w_up, F, nb_L, cnt_all, xp.data(), h_f32.data(), true, J.clamp_scale);
+                }
+                f32_to_bf16_vec(h_f32.data(), h_bf16.data(), cnt_all * F);
+                for (int c = 0; c < cnt_all; ++c) xp[c] = h_bf16.data() + (size_t) c * F;
+                if (J.is_iq2xxs) {
+                    iq2xxs_bf16_gemm_avx512(w_down, L, nbk_F, cnt_all, xp.data(), nullptr, dn_out.data(), false, J.clamp_scale);
+                } else {
+                    mxfp4_bf16_gemm_avx512(w_down, L, nb_F, cnt_all, xp.data(), dn_out.data(), false, J.clamp_scale);
+                }
+                for (int c = 0; c < cnt_all; ++c) {
+                    const PairTask& pt = tasks_[eg.start + c];
+                    const float w = pt.weight;
+                    const float* src = dn_out.data() + (size_t) c * L;
+                    float* dst = pout + (size_t) pt.tok * L;
+                    for (int r = 0; r < L; ++r) dst[r] += w * src[r];
+                }
+            }
+        } else
+#endif
+        {
+        thread_local std::vector<float> h_f32;
+        thread_local std::vector<int8_t> h_q8;
+        thread_local std::vector<float> h_d;
+        thread_local std::vector<int32_t> h_sum;
+        for (;;) {
+            const int gi = next_item_.fetch_add(1, std::memory_order_relaxed);
+            if (gi >= n_groups) break;
+            const ExpGroup& eg = groups_[gi];
+            const int cnt_all = eg.cnt;
+            if ((int) h_f32.size() < cnt_all * F) {
+                h_f32.resize((size_t) cnt_all * F);
+                h_q8.resize((size_t) cnt_all * F);
+                h_d.resize((size_t) cnt_all * nb_F);
+                h_sum.resize((size_t) cnt_all * nb_F);
+            }
+            const uint8_t* w_up = J.up_exps + (size_t) eg.exp * up_exp_bytes;
+            const uint8_t* w_down = J.down_exps + (size_t) eg.exp * down_exp_bytes;
+            for (int r = 0; r < F; ++r) {
+                const uint8_t* row = w_up + (size_t) r * up_row_bytes;
+                if (r + 2 < F) prefetch_row(w_up + (size_t) (r + 2) * up_row_bytes, up_row_bytes);
+                for (int c0 = 0; c0 < cnt_all; c0 += 8) {
+                    const int cnt = std::min(8, cnt_all - c0);
+                    const int8_t* xq[8];
+                    const float* xd[8];
+                    const int32_t* xsum[8];
+                    for (int c = 0; c < cnt; ++c) {
+                        const int tk = tasks_[eg.start + c0 + c].tok;
+                        xq[c] = x_q8_.data() + (size_t) tk * L;
+                        xd[c] = x_d_.data() + (size_t) tk * nb_L;
+                        xsum[c] = x_sum_.data() + (size_t) tk * nb_L;
+                    }
+                    float v[8];
+                    if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(row, cnt, xq, xd, nbk_L, v);
+                    else dot8_mxfp4_q8_avx512(row, cnt, xq, xd, xsum, nb_L, v);
+                    for (int c = 0; c < cnt; ++c) h_f32[(size_t) (c0 + c) * F + r] = clamped_relu2(v[c], J.clamp_scale);
+                }
+            }
+            for (int c = 0; c < cnt_all; ++c) {
+                quantize_f32_to_q8(h_f32.data() + (size_t) c * F, F, h_q8.data() + (size_t) c * F,
+                                   h_d.data() + (size_t) c * nb_F,
+                                   J.is_iq2xxs ? nullptr : (h_sum.data() + (size_t) c * nb_F));
+            }
+            for (int r = 0; r < L; ++r) {
+                const uint8_t* row = w_down + (size_t) r * down_row_bytes;
+                if (r + 2 < L) prefetch_row(w_down + (size_t) (r + 2) * down_row_bytes, down_row_bytes);
+                for (int c0 = 0; c0 < cnt_all; c0 += 8) {
+                    const int cnt = std::min(8, cnt_all - c0);
+                    const int8_t* hq[8];
+                    const float* hd[8];
+                    const int32_t* hsum[8];
+                    for (int c = 0; c < cnt; ++c) {
+                        hq[c] = h_q8.data() + (size_t) (c0 + c) * F;
+                        hd[c] = h_d.data() + (size_t) (c0 + c) * nb_F;
+                        hsum[c] = h_sum.data() + (size_t) (c0 + c) * nb_F;
+                    }
+                    float v[8];
+                    if (J.is_iq2xxs) dot8_iq2xxs_q8_avx512(row, cnt, hq, hd, nbk_F, v);
+                    else dot8_mxfp4_q8_avx512(row, cnt, hq, hd, hsum, nb_F, v);
+                    for (int c = 0; c < cnt; ++c) {
+                        const PairTask& pt = tasks_[eg.start + c0 + c];
+                        pout[(size_t) pt.tok * L + r] += pt.weight * v[c];
+                    }
+                }
+            }
+        }
+        }
+
+        // Parallel AVX-512 reduction of partial_out_[0..n_threads_-1][0..n-1] -> J.out_sum[0..n-1]
+        // Eliminates the single-thread 151 MB sum bottleneck inside wait() at ubatch=2048.
+        if (up_rem_.fetch_sub(1, std::memory_order_acq_rel) > 1) {
+            while (up_rem_.load(std::memory_order_acquire) > 0) ALMOND_CPU_PAUSE();
+        }
+        const size_t n = (size_t) J.n_tokens * L;
+        const size_t n_vec = n / 16;
+        const size_t v0 = (n_vec * (size_t) tid) / (size_t) n_threads_;
+        const size_t v1 = (n_vec * (size_t) (tid + 1)) / (size_t) n_threads_;
+        const size_t i0 = v0 * 16;
+        const size_t i1 = (tid + 1 == n_threads_) ? n : (v1 * 16);
+#if defined(__AVX512F__)
+        size_t i = i0;
+        for (; i + 16 <= i1; i += 16) {
+            __m512 s = _mm512_loadu_ps(partial_out_.data() + i);
+            for (int t = 1; t < n_threads_; ++t) {
+                s = _mm512_add_ps(s, _mm512_loadu_ps(partial_out_.data() + (size_t) t * n + i));
+            }
+            _mm512_storeu_ps(J.out_sum + i, s);
+        }
+        for (; i < i1; ++i) {
+            float s = partial_out_[i];
+            for (int t = 1; t < n_threads_; ++t) s += partial_out_[(size_t) t * n + i];
+            J.out_sum[i] = s;
+        }
+#else
+        for (size_t i = i0; i < i1; ++i) {
+            float s = partial_out_[i];
+            for (int t = 1; t < n_threads_; ++t) s += partial_out_[(size_t) t * n + i];
+            J.out_sum[i] = s;
+        }
+#endif
     }
 }
 
@@ -583,65 +1179,74 @@ void CpuMoePool::launch(Job& job) {
     job.cpu_hits = (int) tasks_.size();
     if (tasks_.empty()) return;
 
-    // Sort tasks by expert id for better L2/L3 cache locality during prefill
-    if (tasks_.size() > 16) {
+    // Group tasks by expert id (up to 8 tokens per group) for BOTH decode and prefill:
+    // eliminates duplicate DDR5 weight reads whenever speculative verify tokens share a CPU expert!
+    if (tasks_.size() > 1) {
         std::sort(tasks_.begin(), tasks_.end(), [](const PairTask& a, const PairTask& b) {
             return a.exp != b.exp ? a.exp < b.exp : a.tok < b.tok;
         });
     }
-
-    x_q8_.resize((size_t) T * L);
-    x_d_.resize((size_t) T * nb_L);
-    x_sum_.resize((size_t) T * nb_L);
-    for (int t = 0; t < T; ++t) {
-        quantize_f32_to_q8(job.x_latent + (size_t) t * L, L, x_q8_.data() + (size_t) t * L,
-                           x_d_.data() + (size_t) t * nb_L, x_sum_.data() + (size_t) t * nb_L);
+    groups_.clear();
+    const int n_tasks = (int) tasks_.size();
+    for (int i = 0; i < n_tasks;) {
+        const int exp0 = tasks_[i].exp;
+        int cnt = 1;
+        while (i + cnt < n_tasks && tasks_[i + cnt].exp == exp0) ++cnt;
+        groups_.push_back({exp0, i, cnt});
+        i += cnt;
     }
 
     partial_out_.resize((size_t) n_threads_ * T * L);
-    auto dispatch_phase = [&](int ph) {
-        phase_ = ph;
-        next_item_.store(0, std::memory_order_relaxed);
-        done_waiting_.store(false, std::memory_order_relaxed);
-        pending_.store(n_threads_, std::memory_order_release);
-        gen_.fetch_add(1, std::memory_order_release);
-        if (sleepers_.load(std::memory_order_acquire) > 0) {
-            std::lock_guard<std::mutex> lk(mu_);
-            cv_work_.notify_all();
-        }
-    };
-    auto sync_phase = [&]() {
-        for (int sp = 0; sp < 80000; ++sp) {
-            if (pending_.load(std::memory_order_acquire) == 0) return;
-            ALMOND_CPU_PAUSE();
-        }
-        if (pending_.load(std::memory_order_acquire) == 0) return;
-        std::unique_lock<std::mutex> lk(mu_);
-        done_waiting_.store(true, std::memory_order_release);
-        cv_done_.wait(lk, [&] { return pending_.load(std::memory_order_acquire) == 0; });
-        done_waiting_.store(false, std::memory_order_relaxed);
-    };
-
-    // Single-phase expert-grouped (up+relu2+q8+down with dot8) for prefill / larger batches (>= 24 pairs);
-    // for small decode verify batches (< 24 pairs), fine-grained row-parallel keeps all 12 cores balanced!
-    if ((int) tasks_.size() >= 24) {
-        dispatch_phase(2);
-        async_active_ = true;
-    } else {
-        // Two-phase fine-grained row-parallel (very small T=1 decode: spread rows across all 12 cores)
-        hidden_buf_.resize(tasks_.size() * F);
-        dispatch_phase(0);
-        sync_phase();
-        x_q8_.resize(tasks_.size() * F);
-        x_d_.resize(tasks_.size() * nb_F);
-        x_sum_.resize(tasks_.size() * nb_F);
-        for (size_t ti = 0; ti < tasks_.size(); ++ti) {
-            quantize_f32_to_q8(hidden_buf_.data() + ti * F, F, x_q8_.data() + ti * F,
-                               x_d_.data() + ti * nb_F, x_sum_.data() + ti * nb_F);
-        }
-        dispatch_phase(1);
-        async_active_ = true;
+    use_bf16_ = false;
+#if defined(__AVX512F__) && defined(__AVX512BF16__) && defined(__AVX512BW__)
+    if (T >= 128 && (int) groups_.size() >= 24 &&
+        std::getenv("ALMOND_MISTRAL_CPU_NO_BF16") == nullptr) {
+        use_bf16_ = true;
+        x_bf16_.resize((size_t) T * L);
+        f32_to_bf16_vec(job.x_latent, x_bf16_.data(), T * L);
     }
+#endif
+    if (!use_bf16_) {
+        x_q8_.resize((size_t) T * L);
+        x_d_.resize((size_t) T * nb_L);
+        x_sum_.resize((size_t) T * nb_L);
+        for (int t = 0; t < T; ++t) {
+            quantize_f32_to_q8(job.x_latent + (size_t) t * L, L, x_q8_.data() + (size_t) t * L,
+                               x_d_.data() + (size_t) t * nb_L,
+                               job.is_iq2xxs ? nullptr : (x_sum_.data() + (size_t) t * nb_L));
+        }
+    }
+    if ((int) groups_.size() >= 24) {
+        mode_ = 1;
+        up_rem_.store(n_threads_, std::memory_order_relaxed);
+    } else {
+        // In mode 0 (decode, < 24 unique experts), split any group > 8 into <= 8 tiles
+        // so stack-allocated h_tmp[8][UP_CHUNK] never overflows even for unusual inputs.
+        std::vector<ExpGroup> split_grps;
+        split_grps.reserve(groups_.size());
+        for (const ExpGroup& eg : groups_) {
+            for (int c0 = 0; c0 < eg.cnt; c0 += 8) {
+                split_grps.push_back({eg.exp, eg.start + c0, std::min(8, eg.cnt - c0)});
+            }
+        }
+        groups_.swap(split_grps);
+        mode_ = 0;
+        h_q8_.resize((size_t) n_tasks * F);
+        h_d_.resize((size_t) n_tasks * nb_F);
+        if (!job.is_iq2xxs) h_sum_.resize((size_t) n_tasks * nb_F);
+        up_rem_.store(n_threads_, std::memory_order_relaxed);
+        next_down_.store(0, std::memory_order_relaxed);
+    }
+
+    next_item_.store(0, std::memory_order_relaxed);
+    done_waiting_.store(false, std::memory_order_relaxed);
+    pending_.store(n_threads_, std::memory_order_release);
+    gen_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleepers_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cv_work_.notify_all();
+    }
+    async_active_ = true;
 }
 
 void CpuMoePool::wait() {
@@ -652,11 +1257,12 @@ void CpuMoePool::wait() {
     }
     if (pending_.load(std::memory_order_acquire) != 0) {
         std::unique_lock<std::mutex> lk(mu_);
-        done_waiting_.store(true, std::memory_order_release);
-        cv_done_.wait(lk, [&] { return pending_.load(std::memory_order_acquire) == 0; });
+        done_waiting_.store(true, std::memory_order_seq_cst);
+        cv_done_.wait(lk, [&] { return pending_.load(std::memory_order_seq_cst) == 0; });
         done_waiting_.store(false, std::memory_order_relaxed);
     }
     async_active_ = false;
+    if (mode_ == 1) return;  // already reduced in parallel by worker threads
     const Job& J = *cur_job_;
     const size_t n = (size_t) J.n_tokens * J.latent;
     for (int t = 0; t < n_threads_; ++t) {

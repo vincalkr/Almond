@@ -53,6 +53,11 @@ private:
         int exp;
         float weight;
     };
+    struct ExpGroup {
+        int exp;
+        int start;
+        int cnt;
+    };
 
     void worker_loop(int tid);
     void run_range(int tid);
@@ -71,13 +76,20 @@ private:
     // Active job state
     Job* cur_job_ = nullptr;
     std::vector<PairTask> tasks_;
-    std::vector<int8_t> x_q8_;         // [n_tokens, latent] quantized activations
-    std::vector<float> x_d_;           // [n_tokens, latent/32] block scales
-    std::vector<int32_t> x_sum_;       // [n_tokens, latent/32] block int8 sums
-    std::vector<float> hidden_buf_;    // [tasks_.size(), exp_ff]
+    std::vector<ExpGroup> groups_;
+    std::vector<int8_t> x_q8_;         // [n_tokens, latent] quantized input activations
+    std::vector<float> x_d_;           // [n_tokens, latent/32] input block scales
+    std::vector<int32_t> x_sum_;       // [n_tokens, latent/32] input block int8 sums
+    std::vector<uint16_t> x_bf16_;     // [n_tokens, latent] BF16 activations (AVX-512 BF16 prefill)
+    bool use_bf16_ = false;            // true when prefill uses native _mm512_dpbf16_ps
+    std::vector<int8_t> h_q8_;         // [tasks_.size(), exp_ff] quantized hidden (2-phase mode)
+    std::vector<float> h_d_;           // [tasks_.size(), exp_ff/32] hidden block scales (2-phase mode)
+    std::vector<int32_t> h_sum_;       // [tasks_.size(), exp_ff/32] hidden block sums (2-phase mode)
     std::vector<float> partial_out_;   // [n_threads_, n_tokens * latent]
     std::atomic<int> next_item_{0};
-    int phase_ = 0;                    // 0 = single-expert-per-thread or row-parallel
+    std::atomic<int> next_down_{0};
+    std::atomic<int> up_rem_{0};
+    int mode_ = 0;                     // 0 = 2-phase row-parallel grouped, 1 = expert-grouped task-parallel
     bool async_active_ = false;
 };
 

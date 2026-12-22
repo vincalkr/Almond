@@ -48,6 +48,9 @@ void launch_hc_wide_read_norm(hipStream_t s, const float* streams, const float* 
 void launch_hc_wide_write(hipStream_t s, float* streams, const float* ret, const float* wfac, const float* update,
                           int T, int E);
 
+// wide_write_add: streams[t, st, i] += update[t, i] * wfac[st] (for split shared+routed MoE writeback)
+void launch_hc_wide_write_add(hipStream_t s, float* streams, const float* wfac, const float* update, int T, int E);
+
 // Broadcast embedding [T, E] -> streams [T, 3, E]
 void launch_embed_to_streams(hipStream_t s, const float* emb, int T, int E, float* streams);
 
@@ -113,7 +116,7 @@ void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
                                        const int32_t* d_grp_slot, const int32_t* d_grp_toks, const int32_t* d_grp_pairs,
                                        const float* d_grp_w, const int32_t* d_grp_cnt, int n_groups,
                                        const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
-                                       float* out_sum);
+                                       float* out_sum, bool zero_out = true);
 
 // Aligned SoA IQ2_XXS VRAM experts (qs: 8x uint2 per 256-val block, d: 1x __half per 256-val block).
 void launch_iq2xxs_moe_vram_soa(hipStream_t s, GpuScratch& sc,
@@ -128,8 +131,38 @@ void launch_iq2xxs_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
                                         const uint2* gpu_down_qs, const uint16_t* gpu_down_d,
                                         const int32_t* d_grp_slot, const int32_t* d_grp_toks,
                                         const int32_t* d_grp_pairs, const float* d_grp_w, const int32_t* d_grp_cnt,
-                                        int n_groups, const float* x_latent, int T, int latent, int exp_ff,
-                                        float clamp_scale, float* out_sum);
+                                        int n_groups, int n_vram_pairs, int max_c,
+                                        const float* x_latent, int T, int latent, int exp_ff,
+                                        float clamp_scale, float* out_sum, bool zero_out = true);
+
+// Prefill BF16 WMMA path for IQ2_XXS VRAM experts (reuses sc.q8_deq, 0 extra VRAM!):
+// Host supplies flat arrays of active VRAM experts (`h_slot[ne]`, `h_off[ne]`, `h_cnt[ne]`) and device
+// flat pair indices `d_tok_flat[np]` + weights `d_w_flat[np]`.
+void launch_iq2xxs_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc,
+                                     const uint2* gpu_up_qs, const uint16_t* gpu_up_d,
+                                     const uint2* gpu_down_qs, const uint16_t* gpu_down_d,
+                                     const int32_t* h_slot, const int32_t* h_off, const int32_t* h_cnt, int n_exps,
+                                     const int32_t* d_slot_flat,
+                                     const int32_t* d_tok_flat, const float* d_w_flat,
+                                     const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
+                                     float* out_sum);
+
+// Prefill BF16 WMMA batched path for MXFP4 VRAM experts (reuses sc.q8_deq, 0 extra VRAM, E2M1 exact in BF16!).
+void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc,
+                                    const uint4* gpu_up_qs, const uint8_t* gpu_up_e,
+                                    const uint4* gpu_down_qs, const uint8_t* gpu_down_e,
+                                    const int32_t* h_slot, const int32_t* h_off, const int32_t* h_cnt, int n_exps,
+                                    const int32_t* d_slot_flat,
+                                    const int32_t* d_tok_flat, const float* d_w_flat,
+                                    const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
+                                    float* out_sum);
+
+// Dequantize a quantized DevMat (Q8_0, IQ4_NL, Q6_K) once into dst_bf16 and return a BF16 DevMat view.
+// Returns `W` unchanged if already BF16 or if `dst_bytes < N * K * 2`.
+DevMat launch_dequant_to_bf16(hipStream_t s, const DevMat& W, void* dst_bf16, size_t dst_bytes);
+
+void launch_f32_to_bf16(hipStream_t s, const float* src, uint16_t* dst, int n);
+void launch_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, int n);
 
 // Concatenate two [T, E] tensors -> [T, 2*E] (for MTP eh_proj input).
 void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int E, float* out);

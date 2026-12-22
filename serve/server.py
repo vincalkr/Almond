@@ -6910,7 +6910,7 @@ def main() -> int:
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # Notepad adds a BOM
     if a.describe:
         args = cfg.get("args") or []
-        ctx = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("--ctx", "--max-context")), None)
+        ctx = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("-c", "--ctx", "--max-context")), None)
         print(json.dumps({"model": cfg.get("model_name", "qwen3.8-flash-next"),
                           "max_context": int(ctx) if ctx and str(ctx).isdigit() else None,
                           "images": bool(cfg.get("vision")), "reasoning_levels": REASONING_LEVELS,
