@@ -37,6 +37,8 @@
   },
   "loop_guard": true,
   "fit_max_tokens": true,
+  "conversation_dir": "local/mistral-nano-slots",
+  "conversation_dir_gib": 16,
   "vision": {
     "mode": "mmi1",
     "max_tokens": 3080

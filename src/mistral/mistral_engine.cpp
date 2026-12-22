@@ -2487,6 +2487,263 @@ public:
                          swaps, ms_since(ta0), (long long) stat_adapt_swaps);
         }
     }
+
+    // ---- Session SAVE / RESTORE (same wire protocol as glimmer / qwen35 / hy4)
+    static constexpr uint32_t kSessMagic = 0x5352544D;  // "MTRS"
+    struct SessHead {
+        uint32_t magic, version;
+        int32_t n_layer, n_embd, n_vocab, n_experts;
+        int32_t gdp_channels, gdp_heads, gdp_v_dim, gdp_k_dim;
+        int32_t head_dim, idx_dim;
+        int32_t n_gdp, n_attn, has_mtp, mtp_ready;
+        int32_t n_snaps, pad;
+        int64_t len, mtp_len;
+    };
+    struct SnapHead {
+        uint64_t pos;
+        int64_t mtp_len;
+        int32_t is_prompt_end;
+        int32_t pad;
+    };
+
+    std::string session(bool save, const std::string& path) {
+        const auto t0 = Clock::now();
+        char buf[512];
+        auto serr = [&](const char* kind, const std::string& why) {
+            std::snprintf(buf, sizeof buf, "SERR %s 0 %s", kind, why.c_str());
+            return std::string(buf);
+        };
+        if (path.empty()) return serr("invalid", "no path");
+
+        const HParams& hp = host.hp;
+        const size_t ch_floats = (size_t) 3 * hp.gdp_channels();
+        const size_t st_floats = (size_t) hp.gdp_heads * hp.gdp_v_dim * hp.gdp_k_dim;
+        const size_t ch_bytes = ch_floats * sizeof(float);
+        const size_t st_bytes = st_floats * sizeof(float);
+        const size_t kv_row = (size_t) (hp.head_dim / 32) * 34;
+        const size_t idx_row = (size_t) (hp.idx_dim / 32) * 34;
+        int32_t n_gdp = 0, n_attn = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (lgpu[il].mixer == MixerKind::GDP) ++n_gdp;
+            else ++n_attn;
+        }
+        const bool has_mtp_kv = host.has_mtp && lgpu.size() > (size_t) hp.n_layer &&
+                                lgpu[hp.n_layer].k_cache != nullptr;
+
+        auto sess_bytes = [&](const SessHead& h) -> uint64_t {
+            uint64_t tot = sizeof(SessHead);
+            tot += (uint64_t) h.len * (sizeof(int32_t) + sizeof(int64_t));
+            tot += (uint64_t) hp.n_embd * sizeof(float);
+            tot += (uint64_t) h.n_gdp * (ch_bytes + st_bytes);
+            tot += (uint64_t) h.n_attn * (uint64_t) h.len * (2 * kv_row + idx_row);
+            if (h.has_mtp && h.mtp_ready && h.mtp_len > 0)
+                tot += (uint64_t) h.mtp_len * (2 * kv_row + idx_row);
+            tot += (uint64_t) h.n_snaps * (sizeof(SnapHead) + (uint64_t) hp.n_embd * sizeof(float) +
+                                           (uint64_t) h.n_gdp * (ch_bytes + st_bytes));
+            return tot;
+        };
+
+        auto dev_io = [&](FILE* f, DevCtx& dc, void* dptr, size_t bytes, bool sv,
+                          uint64_t& done, uint64_t tot) -> bool {
+            static std::vector<uint8_t> stage(16u << 20);
+            HIP_CHECK(hipSetDevice(dc.hip_id));
+            for (size_t at = 0; at < bytes;) {
+                const size_t n = std::min(stage.size(), bytes - at);
+                uint8_t* dp = (uint8_t*) dptr + at;
+                if (sv) {
+                    HIP_CHECK(hipMemcpyAsync(stage.data(), dp, n, hipMemcpyDeviceToHost, dc.stream));
+                    HIP_CHECK(hipStreamSynchronize(dc.stream));
+                    if (std::fwrite(stage.data(), 1, n, f) != n) return false;
+                } else {
+                    if (std::fread(stage.data(), 1, n, f) != n) return false;
+                    HIP_CHECK(hipMemcpyAsync(dp, stage.data(), n, hipMemcpyHostToDevice, dc.stream));
+                    HIP_CHECK(hipStreamSynchronize(dc.stream));
+                }
+                at += n;
+                done += n;
+                std::printf("SESSION %llu %llu\n", (unsigned long long) std::min(done, tot), (unsigned long long) tot);
+                std::fflush(stdout);
+            }
+            return true;
+        };
+
+        SessHead me{};
+        me.magic = kSessMagic;
+        me.version = 1;
+        me.n_layer = hp.n_layer;
+        me.n_embd = hp.n_embd;
+        me.n_vocab = hp.n_vocab;
+        me.n_experts = hp.n_experts;
+        me.gdp_channels = hp.gdp_channels();
+        me.gdp_heads = hp.gdp_heads;
+        me.gdp_v_dim = hp.gdp_v_dim;
+        me.gdp_k_dim = hp.gdp_k_dim;
+        me.head_dim = hp.head_dim;
+        me.idx_dim = hp.idx_dim;
+        me.n_gdp = n_gdp;
+        me.n_attn = n_attn;
+        me.has_mtp = has_mtp_kv ? 1 : 0;
+        me.mtp_ready = (has_mtp_kv && mtp_ready) ? 1 : 0;
+        me.len = (int64_t) cache.size();
+        me.mtp_len = (has_mtp_kv && mtp_ready) ? mtp_len : 0;
+
+        if (save) {
+            if (cache.empty()) return serr("invalid", "empty conversation");
+            // Keep up to the 4 most recent snapshots (<= len) so agent <think>-strip rollbacks survive restarts
+            // without bloating the session file on disk.
+            std::vector<const GdpSnapshot*> keep;
+            for (const auto& sn : snaps) {
+                if (sn.pos > 0 && sn.pos <= cache.size()) keep.push_back(&sn);
+            }
+            if (keep.size() > 4) keep.erase(keep.begin(), keep.end() - 4);
+            me.n_snaps = (int32_t) keep.size();
+
+            for (auto& dc : devs) {
+                HIP_CHECK(hipSetDevice(dc->hip_id));
+                HIP_CHECK(hipStreamSynchronize(dc->stream));
+            }
+
+            const uint64_t tot = sess_bytes(me);
+            uint64_t done = sizeof(SessHead);
+            const std::string tmp = path + ".tmp";
+            FILE* f = std::fopen(tmp.c_str(), "wb");
+            if (!f) return serr("storage", "cannot write " + tmp);
+            auto host_w = [&](const void* p, size_t nb) -> bool {
+                if (nb == 0) return true;
+                if (std::fwrite(p, 1, nb, f) != nb) return false;
+                done += nb;
+                return true;
+            };
+            bool ok = std::fwrite(&me, sizeof me, 1, f) == 1 &&
+                      host_w(cache.data(), (size_t) me.len * sizeof(int32_t)) &&
+                      host_w(ckey.data(), (size_t) me.len * sizeof(int64_t)) &&
+                      host_w(last_h_host.data(), (size_t) hp.n_embd * sizeof(float));
+            for (int il = 0; ok && il < hp.n_layer; ++il) {
+                LayerGpu& lg = lgpu[il];
+                DevCtx& dc = *devs[lg.dev_idx];
+                if (lg.mixer == MixerKind::GDP) {
+                    ok = dev_io(f, dc, lg.gdp_conv_hist, ch_bytes, true, done, tot) &&
+                         dev_io(f, dc, lg.gdp_state, st_bytes, true, done, tot);
+                } else {
+                    ok = dev_io(f, dc, lg.k_cache, (size_t) me.len * kv_row, true, done, tot) &&
+                         dev_io(f, dc, lg.v_cache, (size_t) me.len * kv_row, true, done, tot) &&
+                         dev_io(f, dc, lg.k_idx_cache, (size_t) me.len * idx_row, true, done, tot);
+                }
+            }
+            if (ok && me.has_mtp && me.mtp_ready && me.mtp_len > 0) {
+                LayerGpu& lg = lgpu[hp.n_layer];
+                DevCtx& dc = *devs[lg.dev_idx];
+                ok = dev_io(f, dc, lg.k_cache, (size_t) me.mtp_len * kv_row, true, done, tot) &&
+                     dev_io(f, dc, lg.v_cache, (size_t) me.mtp_len * kv_row, true, done, tot) &&
+                     dev_io(f, dc, lg.k_idx_cache, (size_t) me.mtp_len * idx_row, true, done, tot);
+            }
+            for (size_t si = 0; ok && si < keep.size(); ++si) {
+                const GdpSnapshot& sn = *keep[si];
+                SnapHead sh{sn.pos, sn.mtp_len, sn.is_prompt_end ? 1 : 0, 0};
+                ok = host_w(&sh, sizeof sh) &&
+                     host_w(sn.last_h.data(), (size_t) hp.n_embd * sizeof(float)) &&
+                     host_w(sn.conv_all.data(), (size_t) n_gdp * ch_bytes) &&
+                     host_w(sn.state_all.data(), (size_t) n_gdp * st_bytes);
+                if (ok) {
+                    std::printf("SESSION %llu %llu\n", (unsigned long long) std::min(done, tot),
+                                (unsigned long long) tot);
+                    std::fflush(stdout);
+                }
+            }
+            ok = (std::fflush(f) == 0) && ok;
+            ok = (std::fclose(f) == 0) && ok;
+            if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+                std::remove(tmp.c_str());
+                return serr("io", "writing " + path + " failed");
+            }
+            std::snprintf(buf, sizeof buf, "SAVED %lld %llu %.1f", (long long) me.len, (unsigned long long) tot,
+                          ms_since(t0));
+            return buf;
+        }
+
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return serr("invalid", "cannot open " + path);
+        SessHead h{};
+        if (std::fread(&h, sizeof h, 1, f) != 1 || h.magic != kSessMagic || h.version != 1 ||
+            h.n_layer != me.n_layer || h.n_embd != me.n_embd || h.n_vocab != me.n_vocab ||
+            h.n_experts != me.n_experts || h.gdp_channels != me.gdp_channels || h.gdp_heads != me.gdp_heads ||
+            h.gdp_v_dim != me.gdp_v_dim || h.gdp_k_dim != me.gdp_k_dim || h.head_dim != me.head_dim ||
+            h.idx_dim != me.idx_dim || h.n_gdp != me.n_gdp || h.n_attn != me.n_attn || h.has_mtp != me.has_mtp) {
+            std::fclose(f);
+            return serr("invalid", path + " was saved by another model or configuration");
+        }
+        if (h.len <= 0 || h.len + 16 >= o.max_ctx || h.mtp_len < 0 || h.mtp_len + 16 >= o.max_ctx ||
+            h.n_snaps < 0 || h.n_snaps > (int32_t) MAX_GDP_SNAPS) {
+            std::fclose(f);
+            return serr("invalid", path + " exceeds current context or snapshot limits");
+        }
+        const uint64_t tot = sess_bytes(h);
+        uint64_t done = sizeof(SessHead);
+        auto host_r = [&](void* p, size_t nb) -> bool {
+            if (nb == 0) return true;
+            if (std::fread(p, 1, nb, f) != nb) return false;
+            done += nb;
+            return true;
+        };
+        cache.resize((size_t) h.len);
+        ckey.resize((size_t) h.len);
+        last_h_host.resize((size_t) hp.n_embd);
+        snaps.clear();
+        bool ok = host_r(cache.data(), (size_t) h.len * sizeof(int32_t)) &&
+                  host_r(ckey.data(), (size_t) h.len * sizeof(int64_t)) &&
+                  host_r(last_h_host.data(), (size_t) hp.n_embd * sizeof(float));
+        for (int il = 0; ok && il < hp.n_layer; ++il) {
+            LayerGpu& lg = lgpu[il];
+            DevCtx& dc = *devs[lg.dev_idx];
+            if (lg.mixer == MixerKind::GDP) {
+                ok = dev_io(f, dc, lg.gdp_conv_hist, ch_bytes, false, done, tot) &&
+                     dev_io(f, dc, lg.gdp_state, st_bytes, false, done, tot);
+            } else {
+                ok = dev_io(f, dc, lg.k_cache, (size_t) h.len * kv_row, false, done, tot) &&
+                     dev_io(f, dc, lg.v_cache, (size_t) h.len * kv_row, false, done, tot) &&
+                     dev_io(f, dc, lg.k_idx_cache, (size_t) h.len * idx_row, false, done, tot);
+            }
+        }
+        if (ok && h.has_mtp && h.mtp_ready && h.mtp_len > 0) {
+            LayerGpu& lg = lgpu[hp.n_layer];
+            DevCtx& dc = *devs[lg.dev_idx];
+            ok = dev_io(f, dc, lg.k_cache, (size_t) h.mtp_len * kv_row, false, done, tot) &&
+                 dev_io(f, dc, lg.v_cache, (size_t) h.mtp_len * kv_row, false, done, tot) &&
+                 dev_io(f, dc, lg.k_idx_cache, (size_t) h.mtp_len * idx_row, false, done, tot);
+        }
+        for (int32_t si = 0; ok && si < h.n_snaps; ++si) {
+            SnapHead sh{};
+            ok = host_r(&sh, sizeof sh) && sh.pos > 0 && sh.pos <= (uint64_t) h.len &&
+                 sh.mtp_len >= 0 && sh.mtp_len + 16 < o.max_ctx;
+            if (!ok) break;
+            GdpSnapshot sn;
+            sn.pos = (size_t) sh.pos;
+            sn.mtp_len = sh.mtp_len;
+            sn.is_prompt_end = sh.is_prompt_end != 0;
+            sn.last_h.resize((size_t) hp.n_embd);
+            sn.conv_all.resize((size_t) n_gdp * ch_floats);
+            sn.state_all.resize((size_t) n_gdp * st_floats);
+            ok = host_r(sn.last_h.data(), (size_t) hp.n_embd * sizeof(float)) &&
+                 host_r(sn.conv_all.data(), (size_t) n_gdp * ch_bytes) &&
+                 host_r(sn.state_all.data(), (size_t) n_gdp * st_bytes);
+            if (ok) {
+                snaps.push_back(std::move(sn));
+                std::printf("SESSION %llu %llu\n", (unsigned long long) std::min(done, tot),
+                            (unsigned long long) tot);
+                std::fflush(stdout);
+            }
+        }
+        std::fclose(f);
+        if (!ok) {
+            clear();
+            return serr("io", "reading " + path + " failed");
+        }
+        mtp_len = h.mtp_len;
+        mtp_ready = (h.has_mtp && h.mtp_ready);
+        std::snprintf(buf, sizeof buf, "RESTORED %lld %llu %.1f", (long long) h.len, (unsigned long long) tot,
+                      ms_since(t0));
+        return buf;
+    }
 };
 
 struct GenOut {
@@ -2780,6 +3037,13 @@ int serve(MistralEngine& E) {
         if (line.empty()) continue;
         if (line == "QUIT") break;
         if (line == "CONVCLEAR") { E.clear(); std::printf("CLEARED\n"); std::fflush(stdout); continue; }
+        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+            const bool sv = line.rfind("SAVE ", 0) == 0;
+            const std::string spath = line.substr(sv ? 5 : 8);
+            std::printf("%s\n", E.session(sv, spath).c_str());
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "VLEND") { std::printf("VLENT 0\n"); std::fflush(stdout); continue; }
         if (line == "VRECLAIM") { std::printf("VRECLAIMED\n"); std::fflush(stdout); continue; }
 

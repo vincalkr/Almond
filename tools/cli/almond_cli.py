@@ -5545,13 +5545,19 @@ def monitor_text(m: dict, model: dict | None = None) -> str:
 
 def session_dirs() -> list[tuple[str, Path]]:
     """Each model's folder of conversations kept on disk, from its configuration: DeepSeek's --conversation-disk,
-    GLM's ALMOND_GLM_SLOT_DIR, Qwen's conversation_dir."""
+    GLM's ALMOND_GLM_SLOT_DIR, and conversation_dir on the other engines."""
     out = []
     for name, cfg, get in (("DeepSeek", "ds41-local.json",
                             lambda c: (c.get("args") or [])[c["args"].index("--conversation-disk") + 1]
                             if "--conversation-disk" in (c.get("args") or []) else None),
                            ("GLM", "glm-local.json", lambda c: (c.get("env") or {}).get("ALMOND_GLM_SLOT_DIR")),
-                           ("Qwen", "qwen-local.json", lambda c: c.get("conversation_dir"))):
+                           ("Qwen", "qwen-local.json", lambda c: c.get("conversation_dir")),
+                           ("Qwen27", "qwen27-local.json", lambda c: c.get("conversation_dir")),
+                           ("Qwen4", "qwen4-q8-local.json", lambda c: c.get("conversation_dir")),
+                           ("Glimmer", "glimmer-local.json", lambda c: c.get("conversation_dir")),
+                           ("Hy4", "hy4-local.json", lambda c: c.get("conversation_dir")),
+                           ("Mistral Nano", "mistral-nano-local.json", lambda c: c.get("conversation_dir")),
+                           ("Mistral Flash", "mistral-flash-local.json", lambda c: c.get("conversation_dir"))):
         try:
             d = get(json.loads((ROOT / "local" / cfg).read_text()))
         except (OSError, ValueError):
