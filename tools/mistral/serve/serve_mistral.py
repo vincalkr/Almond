@@ -30,10 +30,13 @@ sys.path.insert(0, str(ALMOND / "tools"))
 from serve import frontend as F  # noqa: E402
 from serve import server as S  # noqa: E402
 
-EOS_ID = 2         # </s>
-IMG_ID = 10        # [IMG]
-IMG_BREAK_ID = 12  # [IMG_BREAK]
-IMG_END_ID = 13    # [IMG_END]
+EOS_ID = 2               # </s>
+INST_ID = 3              # [INST] (prompt-only user delimiter)
+TOOL_RESULTS_ID = 7      # [TOOL_RESULTS] (prompt-only tool result start)
+TOOL_RESULTS_END_ID = 8  # [/TOOL_RESULTS] (prompt-only tool result end)
+IMG_ID = 10              # [IMG]
+IMG_BREAK_ID = 12        # [IMG_BREAK]
+IMG_END_ID = 13          # [IMG_END]
 
 THINK_OPEN = "[THINK]"
 THINK_CLOSE = "[/THINK]"
@@ -47,7 +50,9 @@ _svc_init = S.Service.__init__
 
 def _svc_init_mistral(self, *a, **k):
     _svc_init(self, *a, **k)
-    self.stop_ids = {EOS_ID}
+    # Stop if the model emits EOS or any prompt-only turn/tool-result control delimiter (as server.py does for
+    # <|user|> / <|observation|>), preventing hallucinated [TOOL_RESULTS] or [INST] turns from leaking into output.
+    self.stop_ids = {EOS_ID, INST_ID, TOOL_RESULTS_ID, TOOL_RESULTS_END_ID}
     self.effort_end = False
 
 
