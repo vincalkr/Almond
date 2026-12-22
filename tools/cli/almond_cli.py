@@ -1284,6 +1284,7 @@ class Bar:
         self.phase = "thinking"                 # what the stream shows: thinking / answer
         self.extra = 0                          # 1: the row above the line holds what you type while it answers
         self.task_row = 0                       # N: dedicated rows above the line hold active jobs/tasks/TODO
+        self.gap = 0                            # 1: blank separator row between the session text and the CLI block
         self.task_drawn = 0                     # max columns the task rows took when last drawn
         self._task_stop = None
         self._task_wake = None
@@ -1338,7 +1339,7 @@ class Bar:
             self.region()
 
     def region(self):
-        """The scroll region over rows 1 .. H-1-extra-task_row (again after a resize), then the line."""
+        """The scroll region over rows 1 .. H-1-gap-extra-task_row (again after a resize), then the line."""
         with self.lock:
             self.resized = False
             h, w = self.rows()
@@ -1352,7 +1353,7 @@ class Bar:
             for k in range(1, min(4, -(-max(self.drawn, self.task_drawn) // max(1, w)))):
                 if h - k >= 1:
                     seq += f"\x1b[{h - k};1H\x1b[2K"
-            old_tot = self.extra + self.task_row
+            old_tot = self.gap + self.extra + self.task_row
             if old_tot and old and old != h:
                 for k in range(1, old_tot + 1):
                     seq += f"\x1b[{max(1, old - k)};1H\x1b[2K"
@@ -1361,15 +1362,17 @@ class Bar:
 
     def _reserve_layout(self, want_extra: int, want_task: int, h: int):
         """Reserve rows above the bottom status line: typing row at h-1 (when extra=1), active-task rows directly
-        above it (one per job / scheduled task / active TODO).  Scrolls up first when growing so nothing is covered."""
+        above it (one per job / scheduled task / active TODO), and 1 blank gap row above the whole CLI block.
+        Scrolls up first when growing so nothing is covered."""
+        want_gap = 1 if h >= 5 else 0
         if h < 4:
             want_extra = 0
             want_task = 0
         else:
-            want_task = max(0, min(want_task, h - 3 - want_extra))
-        old_tot = self.extra + self.task_row
-        new_tot = want_extra + want_task
-        if want_extra == self.extra and want_task == self.task_row:
+            want_task = max(0, min(want_task, h - 3 - want_gap - want_extra))
+        old_tot = self.gap + self.extra + self.task_row
+        new_tot = want_gap + want_extra + want_task
+        if want_gap == self.gap and want_extra == self.extra and want_task == self.task_row:
             return
         seq = ""
         if new_tot > old_tot:
@@ -1381,6 +1384,7 @@ class Bar:
             for k in range(new_tot + 1, old_tot + 1):
                 seq += f"\x1b[{max(1, h - k)};1H\x1b[2K"
             seq += f"\x1b[1;{max(1, h - 1 - new_tot)}r\x1b8"
+        self.gap = want_gap
         self.extra = want_extra
         self.task_row = want_task
         if seq:
@@ -1399,7 +1403,10 @@ class Bar:
         with self.lock:
             self.on = False
             h, _ = self.rows()
-            clear_rows = "".join(f"\x1b[{max(1, h - k)};1H\x1b[2K" for k in range(1, self.extra + self.task_row + 1))
+            clear_rows = "".join(
+                f"\x1b[{max(1, h - k)};1H\x1b[2K" for k in range(1, self.gap + self.extra + self.task_row + 1)
+            )
+            self.gap = 0
             self.extra = 0
             self.task_row = 0
             self.task_drawn = 0
@@ -1419,7 +1426,8 @@ class Bar:
                 pre_p, pre_c = TYPEAHEAD.status()
                 typed = TYPEAHEAD.typing(w - 1)
                 want_extra = 1 if typed is not None and (typed[0] or self.extra) else 0
-                task_lines = active_tasks_lines(w - 1, max_rows=max(0, min(6, h - 3 - want_extra)))
+                want_gap = 1 if h >= 5 else 0
+                task_lines = active_tasks_lines(w - 1, max_rows=max(0, min(6, h - 3 - want_gap - want_extra)))
                 want_task = len(task_lines)
                 # the typing row stays until the answer ends (no jumping per key); the task rows stay while active
                 self._reserve_layout(want_extra, want_task, h)
@@ -1428,9 +1436,10 @@ class Bar:
                 shown = task_lines[:self.task_row]
                 self.task_drawn = max((len(p) for p, _ in shown), default=0)
                 top_task = h - self.extra - self.task_row
+                gap_out = f"\x1b[{top_task - 1};1H\x1b[2K" if self.gap else ""
                 task_out = "".join(f"\x1b[{top_task + i};1H\x1b[2K{c}{RESET}" for i, (_, c) in enumerate(shown))
                 row = f"\x1b[{h - 1};1H\x1b[2K{typed[1]}" if self.extra and typed else ""
-                sys.stdout.write(f"\x1b7{task_out}{row}\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
+                sys.stdout.write(f"\x1b7{gap_out}{task_out}{row}\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
                 sys.stdout.flush()
             finally:
                 self.depth -= 1
