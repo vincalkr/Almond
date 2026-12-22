@@ -330,8 +330,9 @@ two-line chat batch answered "4" and "Roma".
 - `/diff` (shows a colored unified diff of the files the agent changed in the last turn, from the same checkpoint as
   `/revert`), `/copy [code]` (copies the last answer or its last fenced code block via `wl-copy` / `xclip` / `xsel`),
   `/verbose [on|off]` (compact output is the default: 1-line thinking header, relative paths, concise `run_command`
-  summaries, tool previews/diffs only on errors or permission prompts, timing footer on the final answer; `--verbose`
-  or `ALMOND_VERBOSE=1` turns full output back on),
+  summaries, diffs shown only in verbose mode — compact shows `(+A -R lines)` when asking for approval and `/diff`
+  shows the full diff anytime — tool previews only on errors, timing footer on the final answer; `--verbose` or
+  `ALMOND_VERBOSE=1` turns full output back on),
   `/jobs [log N [L]|stop N]` (`log N` prints the last `L` lines, default 40, even while the job runs).
 - Type while the model answers: the keys do not mix into the answer, the line being written and the messages waiting
   show on the status bar (`N queued (↑ edit · ^N now)` when the line is empty), each Enter queues a message (a block pasted in

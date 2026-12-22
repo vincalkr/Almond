@@ -3086,9 +3086,12 @@ class Agent:
     def t_write_file(self, path, content):
         p = self.path(path)
         old = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
-        if VERBOSE[0] or self._will_ask("write_file", p):
+        if VERBOSE[0]:
             say(diff_text(old or "", content, str(p)) if old is not None else
                 f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
+        elif self._will_ask("write_file", p):
+            say(f"  {DIM}({diff_summary(old, content)} · /diff){RESET}" if old is not None else
+                f"  {DIM}(new file, {len(content.splitlines())} lines){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         if not self.allow("write_file", f"write {p}{where}", p):
             return "denied by the user"
@@ -3111,8 +3114,10 @@ class Agent:
             return (f"error: `old` occurs {n} times in {p}; it must occur exactly once (or all: true)"
                     + (near_lines(text, old) if n == 0 else ""))
         after = text.replace(old, new)
-        if VERBOSE[0] or self._will_ask("edit_file", p):
+        if VERBOSE[0]:
             say(diff_text(text, after, str(p)))
+        elif self._will_ask("edit_file", p):
+            say(f"  {DIM}({diff_summary(text, after)} · /diff){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         if not self.allow("edit_file", f"edit {p}{where}", p):
             return "denied by the user"
@@ -3383,7 +3388,10 @@ class Agent:
                         "nothing written" + (near_lines(texts[p], old) if n == 0 else ""))
             texts[p] = texts[p].replace(old, new) if every else texts[p].replace(old, new, 1)
         for p, t in texts.items():
-            say(diff_text(orig[p], t, str(p)))
+            if VERBOSE[0]:
+                say(diff_text(orig[p], t, str(p)))
+            elif self._will_ask("edit_file", p):
+                say(f"  {DIM}{self._short(str(p))}: {diff_summary(orig[p], t)}{RESET}")
         out = [p for p in texts if not self.inside(p)]
         what = f"edit {len(texts)} file(s)" + (f" ({len(out)} outside {self.root})" if out else "")
         for p in out:                           # a path outside asks for itself, as edit_file does
@@ -3419,9 +3427,11 @@ class Agent:
             return f"error: {e}; nothing written"
         for p, old, new, _ in plan:
             if new is None:
-                say(f"    {RED}delete {p}{RESET}")
-            else:
+                say(f"    {RED}delete {self._short(str(p))}{RESET}")
+            elif VERBOSE[0]:
                 say(diff_text(old or "", new, str(p)))
+            elif self._will_ask("edit_file", p):
+                say(f"  {DIM}{self._short(str(p))}: {diff_summary(old or '', new)}{RESET}")
         out = [p for p, _, _, _ in plan if not self.inside(p)]
         dels = sum(1 for x in plan if x[2] is None)
         what = f"patch {len(plan)} file(s)" + (f", deleting {dels}" if dels else "") + (
@@ -3648,6 +3658,17 @@ def near_lines(text: str, old: str) -> str:
         return " (read_file shows the file as it is)"
     rows = [f"{i + 1:6}\t{x}" for i, x in enumerate(lines) if x in hits][:3]
     return ". The lines closest to its first line, exactly as the file has them (without the number and tab):\n" + "\n".join(rows)
+
+
+def diff_summary(old: str, new: str) -> str:
+    """Compact +added -removed line count for non-verbose mode."""
+    add = rem = 0
+    for x in list(difflib.unified_diff(old.splitlines(), new.splitlines(), n=0, lineterm=""))[2:]:
+        if x.startswith("+"):
+            add += 1
+        elif x.startswith("-"):
+            rem += 1
+    return f"+{add} -{rem} lines"
 
 
 def diff_text(old: str, new: str, name: str) -> str:
