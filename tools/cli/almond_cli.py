@@ -882,7 +882,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("tokens", "", "this conversation's tokens: cache hit, reused, read, written, the last request"),
     ("forget", "", "clear the engine's conversation cache"),
     ("jobs", "[stop N]", "the agent's background commands"),
-    ("queue", "[clear|drop N]", "the messages typed during an answer, sent when it ends"),
+    ("queue", "[edit [N]|clear|drop N]", "the messages typed during an answer, sent when it ends"),
     ("free", "[COMMAND]", "unload the model, run COMMAND (alone: until Enter), load it again"),
     ("schedule", "[DUR|at HH:MM|every DUR] PROMPT", "a prompt sent later (stop N|all; alone: the list)"), ("todo", "[clear]", "the agent's task list"),
     ("compact", "[NOTE]", "summarize the earlier conversation, keep the recent part"),
@@ -1170,13 +1170,95 @@ class Api:
                     yield "end", {"finish": ch["finish_reason"], "usage": ev.get("usage"), "timings": ev.get("timings")}
 
 
+TASKS_REFRESH = None                            # callback to wake Bar's task-row watcher immediately
+
+
+def _notify_tasks_changed():
+    cb = TASKS_REFRESH
+    if cb is not None:
+        try:
+            cb()
+        except Exception:
+            pass
+
+
+def active_tasks_line(width: int) -> tuple[str, str]:
+    """Single-line summary of running background jobs, scheduled tasks, and active TODO step.
+    Returns (plain, colored), or ("", "") when nothing is active."""
+    if width < 12:
+        return "", ""
+    now = time.time()
+    items: list[tuple[str, str]] = []  # (plain, colored)
+
+    with JOBS.lock:
+        running = [j for j in sorted(JOBS.jobs.values(), key=lambda x: x["id"]) if j["t1"] is None]
+    for j in running:
+        cmd = " ".join((j["cmd"].splitlines() or [""])[0].split())
+        if len(cmd) > 28:
+            cmd = cmd[:27] + "…"
+        elapsed = fmt_secs(max(0.0, now - j["t0"]))
+        plain = f"● job {j['id']}: {cmd} ({elapsed})"
+        colored = f"{GREEN}● job {j['id']}{RESET}: {DIM}{cmd} ({elapsed}){RESET}"
+        items.append((plain, colored))
+
+    with SCHEDULE.lock:
+        sched = sorted(SCHEDULE.tasks.values(), key=lambda x: x["at"])
+    for t in sched:
+        prompt = " ".join(t["prompt"].split())
+        if len(prompt) > 24:
+            prompt = prompt[:23] + "…"
+        rem = t["at"] - now
+        when = "due" if rem <= 0 else f"in {fmt_secs(rem)}"
+        plain = f"⏱ task {t['id']}: {prompt} ({when})"
+        colored = f"{YELLOW}⏱ task {t['id']}{RESET}: {DIM}{prompt} ({when}){RESET}"
+        items.append((plain, colored))
+
+    todo_snap = list(TODO)
+    active = next((x for x in todo_snap if x.get("status") == "in_progress"), None)
+    if active:
+        done = sum(1 for x in todo_snap if x.get("status") == "completed")
+        label = " ".join(str(active.get("content") or "").split())
+        if len(label) > 32:
+            label = label[:31] + "…"
+        plain = f"▸ {done}/{len(todo_snap)}: {label}"
+        colored = f"{CYAN}▸ {done}/{len(todo_snap)}{RESET}: {DIM}{label}{RESET}"
+        items.append((plain, colored))
+
+    if not items:
+        return "", ""
+
+    sep_p = "  ·  "
+    sep_c = f"  {GRAY}·{RESET}  "
+    out_p, out_c = [], []
+    used = 0
+    for idx, (p, c) in enumerate(items):
+        need = len(p) + (len(sep_p) if idx else 0)
+        if used + need <= width:
+            out_p.append(p)
+            out_c.append(c)
+            used += need
+        elif not out_p:
+            # First item alone exceeds terminal width: truncate cleanly on plain text
+            cut = p[:max(1, width - 1)] + "…"
+            return cut, f"{DIM}{cut}{RESET}"
+        else:
+            rem_n = len(items) - idx
+            more = f" (+{rem_n})"
+            if used + len(sep_p) + len(more) <= width:
+                out_p.append(more.strip())
+                out_c.append(f"{DIM}{more.strip()}{RESET}")
+            break
+    return sep_p.join(out_p), sep_c.join(out_c)
+
+
 class Bar:
     """The status line at the bottom of the terminal: a scroll region (DECSTBM) over every
     row but the last, so the conversation scrolls above it.  While a request runs a thread reads /metrics' live state
     four times a second (the prompt's reading: a bar, read / total, tok/s; the answer: tokens, tok/s, the time,
     thinking or answer); idle, the context, this conversation's cache hit and reused tokens, the thinking level and
-    the model - what one request did is /tokens, the line stays short.  Only on a terminal: -p into a pipe never
-    sees it."""
+    the model - what one request did is /tokens, the line stays short.  When background jobs, scheduled tasks, or an
+    in-progress TODO step exist, one extra row above the status line stays pinned until they finish.  Only on a
+    terminal: -p into a pipe never sees it."""
 
     def __init__(self, api: Api):
         self.api, self.on, self.text = api, False, ""
@@ -1188,18 +1270,48 @@ class Bar:
         self.drawn = 0                          # the columns the line took when it was last drawn
         self.phase = "thinking"                 # what the stream shows: thinking / answer
         self.extra = 0                          # 1: the row above the line holds what you type while it answers
+        self.task_row = 0                       # 1: a dedicated row holds active background/scheduled/TODO tasks
+        self.task_drawn = 0                     # columns the task row took when last drawn
+        self._task_stop = None
+        self._task_wake = None
 
     def rows(self):
         s = os.get_terminal_size(sys.stdout.fileno())
         return s.lines, s.columns
 
+    def refresh_tasks(self):
+        ev = self._task_wake
+        if ev is not None:
+            ev.set()
+
+    def _task_watcher(self, stop: threading.Event, wake: threading.Event):
+        while not stop.is_set():
+            woke = wake.wait(1.0)
+            wake.clear()
+            if stop.is_set() or not self.on:
+                continue
+            # While a request is running, poll() redraws every 0.25 s; still redraw right away on a state event.
+            if self.busy is not None and not woke:
+                continue
+            try:
+                has_tasks = bool(active_tasks_line(self.rows()[1] - 1)[0])
+            except OSError:
+                continue
+            if has_tasks or self.task_row or woke:
+                self.draw()
+
     def start(self):
+        global TASKS_REFRESH
         if not TTY:
             return
         self.on = True
+        self._task_stop = threading.Event()
+        self._task_wake = threading.Event()
+        TASKS_REFRESH = self.refresh_tasks
         sys.stdout.write("\n\x1b[A")        # a free row under the cursor, so the last row is not the one it is on
         signal.signal(signal.SIGWINCH, self.on_resize)
         self.region()
+        threading.Thread(target=self._task_watcher, args=(self._task_stop, self._task_wake), daemon=True).start()
 
     def on_resize(self, *_):
         rl_resize()                         # this handler replaces readline's own: tell it the new width
@@ -1213,7 +1325,7 @@ class Bar:
             self.region()
 
     def region(self):
-        """The scroll region over rows 1 .. H-1 (again after a resize), then the line."""
+        """The scroll region over rows 1 .. H-1-extra-task_row (again after a resize), then the line."""
         with self.lock:
             self.resized = False
             h, w = self.rows()
@@ -1224,35 +1336,61 @@ class Bar:
                 seq += f"\x1b[{old};1H\x1b[2K"
             # narrower (a zoom, a smaller window): the terminal wrapped the old line over several rows, the last
             # at the bottom; the rows above it hold its first part - blanked, the line is drawn again below
-            for k in range(1, min(4, -(-self.drawn // max(1, w)))):
+            for k in range(1, min(4, -(-max(self.drawn, self.task_drawn) // max(1, w)))):
                 if h - k >= 1:
                     seq += f"\x1b[{h - k};1H\x1b[2K"
-            if self.extra and old and old != h:  # the typing row moved with the bottom: blank where it was
-                seq += f"\x1b[{max(1, old - 1)};1H\x1b[2K"
-            sys.stdout.write(seq + f"\x1b[1;{max(1, h - 1 - self.extra)}r\x1b8")
+            old_tot = self.extra + self.task_row
+            if old_tot and old and old != h:
+                for k in range(1, old_tot + 1):
+                    seq += f"\x1b[{max(1, old - k)};1H\x1b[2K"
+            sys.stdout.write(seq + f"\x1b[1;{max(1, h - 1 - old_tot)}r\x1b8")
             self.draw()
 
-    def _reserve(self, want: int, h: int):
-        """Give the typing row (want 1) or take it back (0): the conversation scrolls up one row first, so the row
-        it was writing on is not covered."""
-        if want == self.extra or h < 4:
+    def _reserve_layout(self, want_extra: int, want_task: int, h: int):
+        """Reserve 0..2 rows above the bottom status line: typing row at h-1 (when extra=1), active-task row at
+        h-1-extra (when task_row=1).  Scrolls the conversation up first when growing so no output line is covered."""
+        if h < 4:
+            want_extra = 0
+            want_task = 0
+        elif h < 5 and want_extra and want_task:
+            want_task = 0
+        old_tot = self.extra + self.task_row
+        new_tot = want_extra + want_task
+        if want_extra == self.extra and want_task == self.task_row:
             return
-        if want:
-            seq = f"\x1b7\x1b[{h - 1};1H\n\x1b8\x1b[A\x1b7\x1b[1;{h - 2}r\x1b8"
-        else:
-            seq = f"\x1b7\x1b[{h - 1};1H\x1b[2K\x1b[1;{h - 1}r\x1b8"
-        self.extra = want
-        sys.stdout.write(seq)
+        seq = ""
+        if new_tot > old_tot:
+            add = new_tot - old_tot
+            seq = f"\x1b7\x1b[{max(1, h - 1 - old_tot)};1H" + ("\n" * add) + "\x1b8" + ("\x1b[A" * add)
+            seq += f"\x1b7\x1b[1;{max(1, h - 1 - new_tot)}r\x1b8"
+        elif new_tot < old_tot:
+            seq = "\x1b7"
+            for k in range(new_tot + 1, old_tot + 1):
+                seq += f"\x1b[{max(1, h - k)};1H\x1b[2K"
+            seq += f"\x1b[1;{max(1, h - 1 - new_tot)}r\x1b8"
+        self.extra = want_extra
+        self.task_row = want_task
+        if seq:
+            sys.stdout.write(seq)
 
     def stop(self):
+        global TASKS_REFRESH
         if not self.on:
             return
+        if TASKS_REFRESH == self.refresh_tasks:
+            TASKS_REFRESH = None
+        if self._task_stop is not None:
+            self._task_stop.set()
+        if self._task_wake is not None:
+            self._task_wake.set()
         with self.lock:
             self.on = False
             h, _ = self.rows()
-            typing = f"\x1b[{h - 1};1H\x1b[2K" if self.extra else ""
+            clear_rows = "".join(f"\x1b[{max(1, h - k)};1H\x1b[2K" for k in range(1, self.extra + self.task_row + 1))
             self.extra = 0
-            sys.stdout.write(f"\x1b7\x1b[r{typing}\x1b[{h};1H\x1b[2K\x1b8")
+            self.task_row = 0
+            self.task_drawn = 0
+            sys.stdout.write(f"\x1b7\x1b[r{clear_rows}\x1b[{h};1H\x1b[2K\x1b8")
             sys.stdout.flush()
         signal.signal(signal.SIGWINCH, signal.SIG_DFL)
 
@@ -1267,12 +1405,17 @@ class Bar:
                 h, w = self.rows()
                 pre_p, pre_c = TYPEAHEAD.status()
                 typed = TYPEAHEAD.typing(w - 1)
-                # the row is taken once you start typing and kept until the answer ends (no jumping per key)
-                self._reserve(1 if typed is not None and (typed[0] or self.extra) else 0, h)
+                want_extra = 1 if typed is not None and (typed[0] or self.extra) else 0
+                task_p, task_c = active_tasks_line(w - 1)
+                want_task = 1 if task_p else 0
+                # the typing row stays until the answer ends (no jumping per key); the task row stays while active
+                self._reserve_layout(want_extra, want_task, h)
                 line = self.text[:max(0, w - 1 - len(pre_p))]
                 self.drawn = len(pre_p) + len(line)
+                self.task_drawn = len(task_p) if self.task_row else 0
+                task_out = f"\x1b[{h - 1 - self.extra};1H\x1b[2K{task_c}{RESET}" if self.task_row else ""
                 row = f"\x1b[{h - 1};1H\x1b[2K{typed[1]}" if self.extra and typed else ""
-                sys.stdout.write(f"\x1b7{row}\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
+                sys.stdout.write(f"\x1b7{task_out}{row}\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
                 sys.stdout.flush()
             finally:
                 self.depth -= 1
@@ -1652,11 +1795,15 @@ class TypeAhead:
                 self.feed(dec.decode(data))
 
     def feed(self, text: str):
-        """Keys as they come: text, Backspace, Ctrl+U / Ctrl+W, Enter; escape sequences (arrows) dropped."""
+        """Keys as they come: text, Backspace, Ctrl+U / Ctrl+W, Enter, Up (recall last queued when line is empty);
+        other escape sequences dropped."""
+        # Preserve Up arrow (\x1b[A or \x1bOA) as a sentinel before stripping other escapes.
+        text = text.replace("\x1b[A", "\x1e").replace("\x1bOA", "\x1e")
         text = re.sub(r"\x1b\[[0-9;?]*[@-~]|\x1bO.|\x1b.?", "", text).replace("\r\n", "\n").replace("\r", "\n")
-        pasted = text.strip("\n").count("\n") >= 1   # several lines in one read: a paste, one message
+        pasted = text.replace("\x1e", "").strip("\n").count("\n") >= 1   # several lines in one read: a paste, one message
         with self.lock:
             if pasted:
+                text = text.replace("\x1e", "")
                 body, _, rest = text.rpartition("\n") if not text.endswith("\n") else (text.rstrip("\n"), "", "")
                 msg = (self.buf + body).strip("\n")
                 if msg.strip():
@@ -1664,7 +1811,10 @@ class TypeAhead:
                 self.buf = rest
             else:
                 for ch in text:
-                    if ch == "\n":
+                    if ch == "\x1e":                    # Up arrow: pull last queued message into the line to edit
+                        if not self.buf and self.queue:
+                            self.buf = self.queue.pop()
+                    elif ch == "\n":
                         if self.buf.strip():
                             self.queue.append(self.buf)
                         self.buf = ""
@@ -1682,13 +1832,14 @@ class TypeAhead:
     def status(self) -> tuple[str, str]:
         """(plain, colored) for the status bar's start: the messages waiting and the line being written."""
         with self.lock:
-            n, buf = len(self.queue), self.buf
-        if not n and not buf and not self.on:
+            n, buf, on = len(self.queue), self.buf, self.on
+        if not n and not buf and not on:
             return "", ""
         parts_p, parts_c = [], []
         if n:
-            parts_p.append(f"{n} queued")
-            parts_c.append(f"{YELLOW}{n} queued{RESET}")
+            hint = " (↑ edit)" if on and not buf else ""
+            parts_p.append(f"{n} queued{hint}")
+            parts_c.append(f"{YELLOW}{n} queued{RESET}{DIM}{hint}{RESET}")
         if not parts_p:
             return "", ""
         return " ".join(parts_p) + "  │ ", " ".join(parts_c) + f"  {GRAY}│{RESET} "
@@ -1698,7 +1849,7 @@ class TypeAhead:
         with self.lock:
             if not self.on:
                 return None
-            buf = self.buf
+            buf = self.buf.replace("\n", " ↵ ")
         room = max(8, width - 4)
         tail = ("…" + buf[-(room - 1):]) if len(buf) > room else buf
         return buf, f"{GREEN}❯{RESET} {tail}{CYAN}▏{RESET}"
@@ -1813,6 +1964,7 @@ class Jobs:
         with self.lock:
             self.jobs[n] = j
         threading.Thread(target=self._wait, args=(j,), daemon=True).start()
+        _notify_tasks_changed()
         return j
 
     def _wait(self, j: dict):
@@ -1824,6 +1976,7 @@ class Jobs:
         with self.lock:
             if not j["stopped"]:                # one stopped by the model or the user: it knows already
                 self.done.append(j)
+        _notify_tasks_changed()
         if self.notify and not j["stopped"]:
             self.notify()
 
@@ -1864,6 +2017,7 @@ class Jobs:
                 pass
         j["p"].wait()
         j["t1"] = j["t1"] or time.time()
+        _notify_tasks_changed()
         return j
 
     def running(self) -> list:
@@ -1964,6 +2118,7 @@ class Schedule:
             task = {"id": n, "prompt": prompt, "at": t, "every": every, "runs": 0}
             self.tasks[n] = task
         self._arm()
+        _notify_tasks_changed()
         return task
 
     def stop(self, arg: str) -> list:
@@ -1971,6 +2126,7 @@ class Schedule:
             ids = list(self.tasks) if arg in ("all", "") else [int(x) for x in arg.split() if x.isdigit()]
             gone = [self.tasks.pop(i) for i in ids if i in self.tasks]
         self._arm()
+        _notify_tasks_changed()
         return gone
 
     def due(self) -> list:
@@ -1988,6 +2144,7 @@ class Schedule:
                         del self.tasks[task["id"]]
         if out:
             self._arm()
+            _notify_tasks_changed()
         return out
 
     def has_due(self) -> bool:
@@ -2672,6 +2829,7 @@ class Agent:
             st = it.get("status") if it.get("status") in ("pending", "in_progress", "completed") else "pending"
             clean.append({"content": str(it["content"]).strip(), "status": st})
         TODO[:] = clean
+        _notify_tasks_changed()
         say("\n" + todo_text(TODO))
         done = sum(1 for x in TODO if x["status"] == "completed")
         return f"the list is updated ({done} of {len(TODO)} completed)"
@@ -4189,6 +4347,7 @@ class Chat:
             self.usage = usage_new()
             self.pending, self.images = "", []
             TODO.clear()
+            _notify_tasks_changed()
             self.date = time.strftime("%Y-%m-%d")
             self.clear_screen()
             say(f"{CYAN}{BOLD}{LOGO}{RESET}")
@@ -4472,6 +4631,19 @@ class Chat:
                 with TYPEAHEAD.lock:
                     n, TYPEAHEAD.queue[:] = len(TYPEAHEAD.queue), []
                 say(f"  {GRAY}{n} queued message{'s' if n != 1 else ''} dropped{RESET}")
+            elif arg == "edit" or arg.startswith("edit "):
+                rest = arg[4:].strip()
+                with TYPEAHEAD.lock:
+                    if not TYPEAHEAD.queue:
+                        say(f"  {GRAY}nothing queued{RESET}")
+                        return True
+                    idx = int(rest) if rest.isdigit() else len(TYPEAHEAD.queue)
+                    if not (1 <= idx <= len(TYPEAHEAD.queue)):
+                        say(f"  {RED}/queue edit [N]: 1-{len(TYPEAHEAD.queue)}{RESET}")
+                        return True
+                    picked = TYPEAHEAD.queue.pop(idx - 1)
+                self.prefill = (self.prefill + " " + picked).strip() if self.prefill else picked
+                return True
             elif arg.startswith("drop"):
                 with TYPEAHEAD.lock:
                     ids = sorted({int(x) for x in arg[4:].split() if x.isdigit()}, reverse=True)
@@ -4481,7 +4653,7 @@ class Chat:
                 q = list(TYPEAHEAD.queue)
             if not arg:
                 say("\n".join(f"  {GRAY}{i}{RESET}  {' '.join(x.split())[:term_width() - 8]}" for i, x in enumerate(q, 1))
-                    if q else f"  {GRAY}nothing queued{RESET}  {DIM}(type while the model answers: Enter queues a message){RESET}")
+                    if q else f"  {GRAY}nothing queued{RESET}  {DIM}(type while the model answers: Enter queues, ↑ edits){RESET}")
         elif cmd == "schedule":
             if not arg:
                 say(SCHEDULE.text())
@@ -4500,6 +4672,7 @@ class Chat:
         elif cmd == "todo":
             if arg == "clear":
                 TODO.clear()
+                _notify_tasks_changed()
             say(todo_text(TODO) if TODO else f"{DIM}no task list{RESET}")
         elif cmd == "jobs":
             if arg.startswith("stop"):
@@ -4651,6 +4824,7 @@ class Chat:
                 say(f"{RED}{e}; it goes on with {self.model['id']}{RESET}")
         self.messages, self.system = d.get("messages") or [], d.get("system")
         TODO[:] = todo_from(self.messages)
+        _notify_tasks_changed()
         # the day it started: kept since "date" is saved; before, the name's YYYYMMDD- (the save's own day)
         m = re.match(r"(\d{4})(\d{2})(\d{2})-", f.stem)
         self.date = d.get("date") or (f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else time.strftime("%Y-%m-%d"))
