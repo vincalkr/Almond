@@ -4031,6 +4031,23 @@ class Chat:
             msg["reasoning_content"] = "".join(reasoning)
         calls = [dict(c, id=c["id"] or f"call_{i}") for i, c in sorted(calls.items())]
         if calls:
+            # Drop exact duplicate calls emitted in the same reply (e.g. a model repeating identical tool calls
+            # back-to-back) before storing them in history so they are neither re-executed nor fed back as a loop.
+            seen_calls, uniq_calls = set(), []
+            for c in calls:
+                try:
+                    canon = json.dumps(json.loads(c["arguments"] or "{}"), sort_keys=True, ensure_ascii=False)
+                except ValueError:
+                    canon = (c["arguments"] or "").strip()
+                key = (c["name"], canon)
+                if key in seen_calls:
+                    continue
+                seen_calls.add(key)
+                uniq_calls.append(c)
+            dropped = len(calls) - len(uniq_calls)
+            if dropped:
+                say(f"{DIM}  · skipped {dropped} duplicate tool call{'s' if dropped != 1 else ''} in this reply{RESET}")
+            calls = uniq_calls
             msg["tool_calls"] = [{"id": c["id"], "type": "function",
                                   "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
             if not self.agent:

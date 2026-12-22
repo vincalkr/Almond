@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -308,6 +309,9 @@ def _param(v) -> str:
     return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
 
+_VALID_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
 def _translate_call(name: str, args_text: str) -> str:
     name = name.strip()
     args_text = args_text.strip()
@@ -329,10 +333,33 @@ class MistralRewriter:
         self.mode = "text"   # "think", "text", "call_name", "call_args"
         self.call_name = ""
         self.call_args = ""
+        self.saw_args = False
+        self._in_str = False
+        self._esc = False
         self.parser = parser
         self.reasoning = parser is not None and getattr(parser, "state", "content") == "reasoning"
         # Mistral v15 always starts output with [THINK] (or directly text if no thinking)
         self.started = False
+
+    def _reset_call(self):
+        self.call_name = ""
+        self.call_args = ""
+        self.saw_args = False
+        self._in_str = False
+        self._esc = False
+
+    def _append_args(self, text: str):
+        self.call_args += text
+        for ch in text:
+            if self._in_str:
+                if self._esc:
+                    self._esc = False
+                elif ch == "\\":
+                    self._esc = True
+                elif ch == '"':
+                    self._in_str = False
+            elif ch == '"':
+                self._in_str = True
 
     def _leave_reasoning(self, out):
         if self.reasoning:
@@ -340,10 +367,18 @@ class MistralRewriter:
             self.reasoning = False
 
     def _flush_call(self, out):
-        if self.call_name or self.call_args:
-            out.append(_translate_call(self.call_name, self.call_args))
-            self.call_name = ""
-            self.call_args = ""
+        name = self.call_name.strip()
+        if not name and not self.call_args.strip():
+            self._reset_call()
+            return
+        # Valid Mistral v15 calls always carry [ARGS]; without it, only accept clean tool identifiers so echoed
+        # tool outputs or stray "{}" after [TOOL_CALLS] are kept as text instead of becoming bogus tool calls.
+        if not self.saw_args and not _VALID_TOOL_NAME.match(name):
+            out.append(self.call_name)
+            self._reset_call()
+            return
+        out.append(_translate_call(self.call_name, self.call_args))
+        self._reset_call()
 
     def feed(self, delta: str, final: bool) -> str:
         buf = self.hold + delta
@@ -362,7 +397,7 @@ class MistralRewriter:
                 if self.mode == "call_name":
                     self.call_name += buf
                 elif self.mode == "call_args":
-                    self.call_args += buf
+                    self._append_args(buf)
                 else:
                     out.append(buf)
                 buf = ""
@@ -373,9 +408,15 @@ class MistralRewriter:
                 if self.mode == "call_name":
                     self.call_name += chunk
                 elif self.mode == "call_args":
-                    self.call_args += chunk
+                    self._append_args(chunk)
                 else:
                     out.append(chunk)
+
+            # Inside a JSON string literal in call_args, '[' sequences are literal content, never control tags.
+            if self.mode == "call_args" and self._in_str:
+                self._append_args("[")
+                buf = buf[1:]
+                continue
 
             # buf starts with '[' — check if it matches one of our known tags (or could be a prefix)
             matched = None
@@ -395,7 +436,7 @@ class MistralRewriter:
                 if self.mode == "call_name":
                     self.call_name += "["
                 elif self.mode == "call_args":
-                    self.call_args += "["
+                    self._append_args("[")
                 else:
                     out.append("[")
                 buf = buf[1:]
@@ -416,11 +457,11 @@ class MistralRewriter:
                 if self.mode in ("call_name", "call_args"):
                     self._flush_call(out)
                 self.mode = "call_name"
-                self.call_name = ""
-                self.call_args = ""
+                self._reset_call()
             elif matched == ARGS_TAG:
                 if self.mode == "call_name":
                     self.mode = "call_args"
+                    self.saw_args = True
                 else:
                     out.append(ARGS_TAG)
 
