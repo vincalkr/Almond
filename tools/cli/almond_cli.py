@@ -80,6 +80,7 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      the thinking: hidden, or shown as a window of its last N lines (3, --think-lines) or in full
   /thinking          the last answer's thinking in full
   /cmd [full|short]  the last run_command in full; full: every allowed command whole from now on
+  /verbose [on|off]  detailed tool calls, diffs, thinking excerpts and per-step timings (off by default; --verbose)
   /agent [on|off]    the agent: the model reads, writes and edits files, runs commands in the working directory and
                      searches and reads the web (--no-web: not the web); a write, an edit, a command, a search, a
                      page asks y / n / a (a: always, for that tool); a path outside the working directory asks y / n / a
@@ -229,12 +230,20 @@ class Tail:
         secs = time.time() - self.t0
         # the thinking in its own color (violet), a spinner while it runs, so it stands apart from tools and answer
         vio = "\x1b[35m" if TTY else ""
-        if final:
+        if not VERBOSE[0]:
+            if final:
+                head = f"{vio}✻ Thought{RESET} {DIM}for {secs:.0f} s{RESET}"
+            else:
+                spin = "✶✸✹✺✹✸"[int(secs * 6) % 6]
+                head = f"\x1b[1;35m{spin} Thinking…{RESET} {DIM}{secs:.0f} s{RESET}"
+            rows = [f"  {head}"]
+        elif final:
             head = (f"{vio}✻ Thought{RESET} {DIM}for {secs:.0f} s · {total} lines · /thinking{RESET}")
+            rows = [f"  {head}"] + [f"  {vio}┊{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
         else:
             spin = "✶✸✹✺✹✸"[int(secs * 6) % 6]
             head = f"\x1b[1;35m{spin} Thinking…{RESET} {DIM}{secs:.0f} s · {total} lines{RESET}"
-        rows = [f"  {head}"] + [f"  {vio}┊{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
+            rows = [f"  {head}"] + [f"  {vio}┊{RESET} \x1b[2m\x1b[3m{t}{RESET}" for t in tail]
         seq = "\x1b[?7l\r" + "\x1b[A" * max(0, self.drawn - 1)     # autowrap off: a row never spills over
         seq += "\n".join("\x1b[2K" + r for r in rows)
         if self.drawn > len(rows):              # (a narrower redraw: blank what is left below)
@@ -884,6 +893,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("cd", "DIR", "the agent's working directory"), ("hide", "", "hide the thinking"), ("show", "[full|N]", "show the thinking (its last N lines or in full)"),
     ("thinking", "", "the last answer's thinking in full"),
     ("cmd", "[full|short]", "the last run_command in full; full / short: allowed commands whole or cut"),
+    ("verbose", "[on|off]", "show full tool outputs, diffs, thinking excerpts and per-step timings"),
     ("status", "", "model, context, thinking, sampling, agent, conversation"), ("ctx", "", "the context in use"),
     ("stats", "", "the server's monitor"),
     ("tokens", "", "this conversation's tokens: cache hit, reused, read, written, the last request"),
@@ -999,6 +1009,7 @@ def shell_write(r, command: str):
 
 LAST_CMD = [""]          # the last run_command (/cmd)
 CMD_FULL = [False]       # /cmd full: allowed commands shown whole too
+VERBOSE = [os.environ.get("ALMOND_VERBOSE", "").strip().lower() in ("1", "true", "yes", "on")]  # --verbose / /verbose
 CMD_LINES = 3            # an allowed run_command's rows on the screen (the whole command when the user is asked)
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
                ".gif": "image/gif", ".bmp": "image/bmp"}
@@ -2852,6 +2863,24 @@ class Agent:
                 self.always.add("free_gpu")
                 return True
 
+    def _short(self, text: str) -> str:
+        if VERBOSE[0] or not text:
+            return text
+        try:
+            p = Path(text)
+            if p.is_absolute():
+                return str(p.relative_to(self.root))
+        except ValueError:
+            pass
+        return text
+
+    def _will_ask(self, name: str, p: Path | None = None) -> bool:
+        if p is not None and not self.inside(p):
+            return str(p) not in self.allowed_paths
+        if self.plan and name == "run_command":
+            return "plan:run_command" not in self.always
+        return not (self.yes or name in self.always)
+
     def run(self, call: dict) -> str:
         """One call: its line on the terminal, then the result the model gets."""
         name = call["name"]
@@ -2869,9 +2898,11 @@ class Agent:
                 return fn(**args)
             except (TypeError, ValueError) as e:
                 return f"error: {e}"
-        brief = str(args.get("command") or args.get("path") or args.get("query") or args.get("url") or args.get("id")
-                    or args.get("pattern") or args.get("args") or args.get("task") or args.get("code")
-                    or args.get("action") or (json.dumps(args, ensure_ascii=False) if args else ""))
+        raw_path = args.get("path")
+        brief = str(args.get("command") or (self._short(str(raw_path)) if raw_path else "") or args.get("query")
+                    or args.get("url") or args.get("id") or args.get("pattern") or args.get("args")
+                    or args.get("task") or args.get("code") or args.get("action")
+                    or (json.dumps(args, ensure_ascii=False) if args else ""))
         if name in AX.EXTRA_NAMES and name not in self.on():
             fn = None
         if fn is None and name in MCP["names"]:
@@ -2883,12 +2914,13 @@ class Agent:
             # a long command comes whole on the next lines (t_run_command): here only the tool
             line = "" if name == "run_command" else line[:max(10, room - 1)] + "…"
         if name == "run_command":
-            line = f"{DIM}· {cmd_what(str(args.get('command') or ''))}{RESET}" + (
-                "" if line == "" else f" {line}")
+            what = f"{DIM}· {cmd_what(str(args.get('command') or ''))}{RESET}"
+            line = what if (not VERBOSE[0] or line == "") else f"{what} {line}"
+        lead = "\n" if VERBOSE[0] else ""
         if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
-            say(f"\n  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
+            say(f"{lead}  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
         else:
-            say(f"\n  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
+            say(f"{lead}  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
         if fn is None:
             return f"error: no tool {name}"
         if self.plan and name in PLAN_TOOLS_REFUSED:
@@ -2907,9 +2939,12 @@ class Agent:
         first = lines[0] if lines else ""
         last = lines[-1] if len(lines) > 1 and lines[-1].startswith("[") else ""   # the exit code or the timeout
         tail = f" {last}" if last and (len(lines) <= 3 or "exit code 0" not in last) else ""
-        more = " …" if len(lines) > 1 else ""
-        first = first[:max(10, term_width() - 8 - len(more) - len(tail))]
-        say(f"    {GRAY}⎿{RESET} {DIM}{first}{more}{tail}{RESET}")
+        is_notable = (text.startswith(("error:", "denied", "free_gpu:", "started as background job"))
+                      or (name == "run_command" and bool(last) and "exit code 0" not in last))
+        if VERBOSE[0] or is_notable:
+            more = " …" if len(lines) > 1 else ""
+            first = first[:max(10, term_width() - 8 - len(more) - len(tail))]
+            say(f"    {GRAY}⎿{RESET} {DIM}{first}{more}{tail}{RESET}")
         return text
 
     def t_todo_write(self, items):
@@ -3027,8 +3062,9 @@ class Agent:
     def t_write_file(self, path, content):
         p = self.path(path)
         old = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
-        say(diff_text(old or "", content, str(p)) if old is not None else
-            f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
+        if VERBOSE[0] or self._will_ask("write_file", p):
+            say(diff_text(old or "", content, str(p)) if old is not None else
+                f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         if not self.allow("write_file", f"write {p}{where}", p):
             return "denied by the user"
@@ -3051,7 +3087,8 @@ class Agent:
             return (f"error: `old` occurs {n} times in {p}; it must occur exactly once (or all: true)"
                     + (near_lines(text, old) if n == 0 else ""))
         after = text.replace(old, new)
-        say(diff_text(text, after, str(p)))
+        if VERBOSE[0] or self._will_ask("edit_file", p):
+            say(diff_text(text, after, str(p)))
         where = "" if self.inside(p) else f" (outside {self.root})"
         if not self.allow("edit_file", f"edit {p}{where}", p):
             return "denied by the user"
@@ -3461,11 +3498,12 @@ class Agent:
     def t_run_command(self, command, timeout=None, background=False, free_gpu=False):
         LAST_CMD[0] = command
         background, free_gpu = flag(background), flag(free_gpu)    # the model writes "True" too
-        if TTY and (len(command) > term_width() - 18 or "\n" in command):    # cut on the tool's line: here
+        key = "plan:run_command" if self.plan else "run_command"
+        allowed_already = (key in self.always) or (key == "run_command" and self.yes)
+        if TTY and (len(command) > term_width() - 18 or "\n" in command) and (VERBOSE[0] or CMD_FULL[0] or not allowed_already):
             # whole when the user is asked to allow it; already allowed (--auto-approve, "a"), its first lines only
-            key = "plan:run_command" if self.plan else "run_command"
             shown, cut = command, ""
-            if not CMD_FULL[0] and (key in self.always or (key == "run_command" and self.yes)):
+            if not CMD_FULL[0] and allowed_already:
                 shown = cmd_rows(command, CMD_LINES, max(20, term_width() - 5))
                 if shown != command:
                     cut = f"… ({len(command.splitlines())} lines, {len(command)} characters · /cmd)"
@@ -4114,7 +4152,7 @@ class Chat:
             u = end["usage"]
             self.ctx_used = u.get("prompt_tokens", 0) + u.get("completion_tokens", 0)
             self.count(u, end.get("timings") or {})
-        if TTY and end:
+        if TTY and end and (VERBOSE[0] or (not calls and end.get("finish") != "tool_calls")):
             t = end.get("timings") or {}
             n = (end.get("usage") or {}).get("completion_tokens")
             speed = t.get("predicted_per_second") or (n / (time.time() - first) if n and first else None)
@@ -4943,6 +4981,9 @@ class Chat:
         elif cmd == "long":
             self.long = arg != "off" if arg in ("on", "off") else not self.long
             say(f"{DIM}long-task mode {'on: up to ' + str(LONG_STEPS) if self.long else 'off: up to ' + str(AGENT_STEPS)} agent steps per turn{RESET}")
+        elif cmd == "verbose":
+            VERBOSE[0] = arg != "off" if arg in ("on", "off") else not VERBOSE[0]
+            say(f"{DIM}verbose output {'on: full tool outputs, diffs, thinking excerpts and per-step timings' if VERBOSE[0] else 'off: compact tool calls, 1-line thinking, timing on final answer'}{RESET}")
         elif cmd == "plan":
             if not self.agent:
                 say(f"{RED}plan mode needs the agent (/agent on){RESET}")
@@ -5273,6 +5314,7 @@ class Chat:
                 opts = {"model": lambda: [m["id"] for m in self.models],
                         "think": self.values, "agent": lambda: ["on", "off"], "plan": lambda: ["on", "off"],
                         "long": lambda: ["on", "off"], "auto-approve": lambda: ["on", "off"],
+                        "verbose": lambda: ["on", "off"],
                         "yes": lambda: ["on", "off"], "goal": lambda: ["clear"], "copy": lambda: ["code"],
                         "tools": lambda: ["all", "none"] + list(AX.EXTRA_NAMES),
                         "jobs": lambda: _job_ids() if len(words) >= 2 and words[1] in ("stop", "log") else ["log", "stop"],
@@ -6330,6 +6372,9 @@ def main() -> int:
                     help="resume the last saved conversation, or NAME (from --chats or /sessions), with its own model; "
                          "with -m: that model's last, or NAME going on with that model")
     g1.add_argument("--hide-thinking", action="store_true", help="do not print the thinking")
+    g1.add_argument("--verbose", action="store_true",
+                    default=os.environ.get("ALMOND_VERBOSE", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="show detailed tool outputs, diffs, thinking excerpts and per-step timings (/verbose on|off; env ALMOND_VERBOSE=1)")
     g1.add_argument("--think-lines", type=int, default=3,
                     help="on a terminal, the thinking as a window of its last N lines (0: all of it; /show full)")
     g5.add_argument("--no-start", action="store_true", help="never start the router")
@@ -6346,6 +6391,7 @@ def main() -> int:
         ap.print_help()
         return 0
     a = ap.parse_args()
+    VERBOSE[0] = bool(a.verbose)
     try:
         tools_arg(a.tools)
     except ValueError as e:
