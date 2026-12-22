@@ -207,9 +207,10 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 
 | `min_p` | `bfcl` | `humaneval+` | `ifeval` | Total | Tokens | Truncated | `bad_json` / `loops` | Time |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`0.005`** (kept) | 11/12 (`91.7%`) | 11/12 (`91.7%`) | **9/12** (`75.0%`) | **31/36** (`86.1%`) | `13,027` | `2` | `0 / 0` | `503.8 s` |
+| `0.005` | 11/12 (`91.7%`) | 11/12 (`91.7%`) | **9/12** (`75.0%`) | **31/36** (`86.1%`) | `13,027` | `2` | `0 / 0` | `503.8 s` |
 | `0.02` | 11/12 (`91.7%`) | 11/12 (`91.7%`) | **9/12** (`75.0%`) | **31/36** (`86.1%`) | `12,952` | `1` | `0 / 0` | `459.8 s` |
-| `0.05` | 11/12 (`91.7%`) | 11/12 (`91.7%`) | 8/12 (`66.7%`) | 30/36 (`83.3%`) | `13,637` | `3` | `0 / 0` | `482.3 s` |
+| **`0.05`** (default) | 11/12 (`91.7%`) | 11/12 (`91.7%`) | 8/12 (`66.7%`) | 30/36 (`83.3%`) | `13,637` | `3` | `0 / 0` | `482.3 s` |
 
-  - `0.005` (official NemoChonk value) and `0.02` tie at `31/36` (`86.1%`); `0.05` dropped 1 `ifeval` task with more tokens and truncations (`3`), so the official default **`min_p: 0.005`** is kept unchanged.
+  - `0.005` (official NemoChonk value) and `0.02` tie at `31/36` (`86.1%`); `0.05` dropped 1 `ifeval` task with more tokens and truncations (`3`).
   - Zero malformed tool calls and zero loops on all three values at short context, confirming the earlier loops/echoes came from very long `IQ2_XXS` context (`159K–227K`) + the fixed `MistralRewriter` / missing `[TOOL_RESULTS]` stop IDs.
+  - **Switched default to `min_p: 0.05` on both Nano and Flash (2026-12-22)**: at long context (`111,737` tokens on `mistral-5-nano`), `0.005` let a cross-lingual synonym leak into Italian (`"Non ho执行ato il push."`). This matches `antirez/ds4` (`DS4_DEFAULT_MIN_P 0.05f`, `docs/MODELS.md`: *"cuts down on stray words in other languages, especially in long replies"*). Override per session with `/set min_p 0.005` if needed.

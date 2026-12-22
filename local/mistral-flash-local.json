@@ -35,7 +35,7 @@
   "sampling": {
     "temperature": 1.0,
     "top_p": 1.0,
-    "min_p": 0.005
+    "min_p": 0.05
   },
   "loop_guard": true,
   "fit_max_tokens": true,
