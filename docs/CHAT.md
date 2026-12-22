@@ -291,7 +291,8 @@ two-line chat batch answered "4" and "Roma".
 - `/revert`: the files the agent wrote or edited in the last turn put back as they were (the last 20 turns kept, in
   memory; a file it created is removed); the model is told.
 - Conversations: `/new` (the screen cleared, the current one saved first; `/clear` clears only the screen and the
-  conversation goes on), `/save [NAME]`, `/sessions`, `/load N|NAME`, `/rename`,
+  conversation goes on), `/save [NAME]`, `/sessions`, `/load N|NAME [full]` (shows the last 5 turns by default,
+  summarizing tool calls; `full` prints every turn), `/rename`,
   `/delete` (to the trash); they live in `local/chats/`, leaving saves too, `./almond -c` resumes the last one
   (`./almond -m qwen27 -c` that model's last, `./almond -c NAME` a given one); `./almond --chats [-m MODEL]` lists
   them from the shell without starting anything. A saved conversation is text, so it goes on with another model:

@@ -52,7 +52,7 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      model, else the server's /v1/audio/transcriptions), the text sent with the next message
   /new               clear the screen and start a new conversation (the current one is saved first)
   /clear             clear the screen only: the conversation and its context go on
-  /save [NAME]  /sessions  /load N|NAME  /rename NAME  /delete N|NAME
+  /save [NAME]  /sessions  /load N|NAME [full]  /rename NAME  /delete N|NAME
                      the conversations saved in local/chats/ (on /new and on leaving too); ./almond -c resumes the
                      last one, and a conversation the engine still keeps is not read again; /delete and /rename
                      take its /compact copies along
@@ -856,7 +856,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("new", "", "clear the screen, a new conversation (the current one is saved)"),
     ("clear", "", "clear the screen (the conversation goes on)"),
     ("save", "[NAME]", "save the conversation"), ("sessions", "", "the saved conversations"),
-    ("load", "N|NAME", "resume a saved conversation"), ("rename", "NAME", "rename this conversation"),
+    ("load", "N|NAME [full]", "resume a saved conversation (full: show all turns)"), ("rename", "NAME", "rename this conversation"),
     ("delete", "N|NAME", "a saved conversation to the trash"),
     ("retry", "", "the last answer again"), ("undo", "", "drop the last exchange"),
     ("edit", "", "drop the last exchange, edit your message again"),
@@ -4421,9 +4421,12 @@ class Chat:
                 when = time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))
                 say(f" {mark}{i:>3}  {f.stem:<40} {d.get('model', '?'):<26} {n:>3} turns  {d.get('ctx_used', 0):>7} tokens  {when}")
         elif cmd == "load":
-            f = self.saved_one(arg)
+            words = arg.split()
+            full = len(words) >= 2 and words[-1] == "full"
+            target = " ".join(words[:-1]) if full else arg
+            f = self.saved_one(target)
             if f:
-                self.load(f)
+                self.load(f, full=full)
         elif cmd == "rename":
             if not arg:
                 say(f"{RED}/rename NAME{RESET}")
@@ -4943,7 +4946,7 @@ class Chat:
         say(f"{RED}{'which one? ' + ', '.join(f.stem for f in hits) if hits else 'no saved conversation ' + repr(arg) + ' (/sessions)'}{RESET}")
         return None
 
-    def load(self, f: Path, keep_model: bool = False):
+    def load(self, f: Path, keep_model: bool = False, full: bool = False):
         """keep_model: the model in use stays (./almond -m MODEL -c: the conversation goes on with MODEL)."""
         d = json.loads(f.read_text(encoding="utf-8"))
         if self.messages and self.name != f.stem:
@@ -4978,30 +4981,76 @@ class Chat:
         if self.agent and d.get("cwd") and Path(d["cwd"]).is_dir():
             os.chdir(d["cwd"])
             self.agent.root = Path(d["cwd"])
-        # its summary and last turn: now in a chat, after the logo and the banner when the chat starts (./almond -c)
+        # its summary and last turns: now in a chat, after the logo and the banner when the chat starts (./almond -c)
         if getattr(self, "in_chat", False):
-            self.last_turn()
+            self.last_turn(full=full)
         else:
             self.replay = True
+            self.replay_full = full
 
-    def last_turn(self):
-        """A loaded conversation's summary, then its last turn as the chat showed it: the question after the prompt
-        and the answer whole, drawn as it was (the turns before it are not printed again)."""
-        n = sum(1 for m in self.messages if m.get("role") == "user")
-        say(f"{DIM}{self.name}: {n} turns, {self.ctx_used} tokens, {self.model['id']}, thinking {self.level_text()}{RESET}")
-        # where it was left: the last turn as the chat showed it, the question after the prompt and the answer whole
-        ask = next((m for m in reversed(self.messages) if m.get("role") == "user"), None)
-        last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"
-                     and isinstance(m.get("content"), str) and m["content"].strip()), None)
-        if ask:
-            n = len(images_of(ask["content"]))
-            say("\n" + PROMPT.replace("\001", "").replace("\002", "") + text_of(ask["content"]).strip()
-                + (f" {DIM}({n} image{'s' if n > 1 else ''}){RESET}" if n else ""))
-        if last:
-            r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), first=f"{GREEN}●{RESET} ")
-            r.write(last["content"].strip())
-            r.end()
-            say("")
+    def last_turn(self, full: bool = False, limit: int = 5):
+        """A loaded conversation's summary, then its last `limit` turns (or all with full=True), each user message
+        strictly paired with its own assistant replies and a short count of any tool calls in that turn."""
+        turns = history_turns(self.messages)
+        user_pos = [idx for idx, (num, _) in enumerate(turns) if num]
+        n_total = len(user_pos)
+        say(f"{DIM}{self.name}: {n_total} turn{'s' if n_total != 1 else ''}, {self.ctx_used} tokens, "
+            f"{self.model['id']}, thinking {self.level_text()}{RESET}")
+        if not turns:
+            return
+        if full or n_total <= limit:
+            shown = turns
+            hidden = 0
+        else:
+            start = user_pos[-limit]
+            hidden = sum(1 for num, _ in turns[:start] if num)
+            shown = turns[start:]
+        if hidden:
+            say(f"{DIM}… {hidden} earlier turn{'s' if hidden != 1 else ''} (/history to view all){RESET}")
+        prompt_plain = PROMPT.replace("\001", "").replace("\002", "")
+        for _num, msgs in shown:
+            tool_names = []
+
+            def _flush_tools():
+                if not tool_names:
+                    return
+                k = len(tool_names)
+                hint = f" ({tool_names[0]})" if k == 1 else ""
+                say(f"{DIM}  · {k} tool call{'s' if k != 1 else ''}{hint}{RESET}")
+                tool_names.clear()
+
+            for m in msgs:
+                r = m.get("role")
+                if r == "_compacted":
+                    _flush_tools()
+                    when = f" {m['when']}" if m.get("when") else ""
+                    say(f"\n{MAGENTA}── compacted{when}{RESET}")
+                elif r == "user" and is_compact_notes(m):
+                    _flush_tools()
+                    say(f"{MAGENTA}── summary kept in context{RESET}")
+                    if full:
+                        rd = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin=f"{MAGENTA}┃{RESET} ")
+                        rd.write(text_of(m["content"])[len(COMPACT_HEAD):].strip())
+                        rd.end()
+                elif r == "user":
+                    if is_almond_note(m):
+                        continue
+                    _flush_tools()
+                    n_img = len(images_of(m.get("content")))
+                    img_note = f" {DIM}({n_img} image{'s' if n_img > 1 else ''}){RESET}" if n_img else ""
+                    say("\n" + prompt_plain + text_of(m.get("content")).strip() + img_note)
+                elif r == "assistant":
+                    tcs = m.get("tool_calls") or []
+                    body = m.get("content") if isinstance(m.get("content"), str) else ""
+                    if body.strip():
+                        _flush_tools()
+                        rd = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), first=f"{GREEN}●{RESET} ")
+                        rd.write(body.strip())
+                        rd.end()
+                    if tcs:
+                        tool_names.extend(str(c.get("function", {}).get("name") or "tool") for c in tcs)
+            _flush_tools()
+        say("")
 
     def history(self, arg: str = ""):
         """/history: the turns formatted as in the chat, in a full-screen viewer on a terminal (printed otherwise);
@@ -5153,7 +5202,7 @@ class Chat:
                         "schedule": lambda: _sched_ids() + ["all"] if len(words) >= 2 and words[1] == "stop" else ["stop"],
                         "set": lambda: ["temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty",
                                         "seed", "max_tokens"],
-                        "load": lambda: [f.stem for f, _ in self.saved()],
+                        "load": lambda: ["full"] if len(words) >= 2 else [f.stem for f, _ in self.saved()],
                         "delete": lambda: [f.stem for f, _ in self.saved()]}.get(cmd)
                 self.matches = [o for o in (opts() if opts else []) if o.startswith(text)]
                 if not opts and cmd in ("read", "cd", "export", "image", "audio", "index"):
@@ -5221,7 +5270,9 @@ class Chat:
         self.in_chat = True
         if getattr(self, "replay", False):
             self.replay = False
-            self.last_turn()
+            replay_full = getattr(self, "replay_full", False)
+            self.replay_full = False
+            self.last_turn(full=replay_full)
         signal.signal(signal.SIGUSR1, wake_handler)     # a job's end wakes the prompt
         JOBS.notify = lambda: WAKE["armed"] and os.kill(os.getpid(), signal.SIGUSR1)
         JOBS.enabled = True
