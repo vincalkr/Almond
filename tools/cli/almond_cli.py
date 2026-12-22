@@ -3789,12 +3789,16 @@ class Chat:
             self.agent.plan = True
             text = PLAN_NOTE + text
             ok = self.ask_goal(text, out, images)
-            while ok and self.plan and TTY:
+            while ok and self.plan and TTY and not self.stopped:
                 try:
-                    a = input(f"{BOLD}carry out the plan?{RESET} [y: yes / n: keep planning / o: leave plan mode] ").strip().lower()
-                except EOFError:
+                    raw = input(f"{BOLD}carry out the plan?{RESET} [y: yes / n: notes / o: off / or reply] ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    say("")
                     return ok
-                if a in ("y", "yes", "s", "si"):
+                a = raw.lower()
+                if not a:
+                    return ok
+                if a in ("y", "yes", "s", "si", "sì"):
                     self.set_plan(False)
                     return self.ask_goal(PLAN_GO, out)
                 if a in ("o", "off"):
@@ -3803,11 +3807,17 @@ class Chat:
                 if a in ("n", "no"):
                     try:
                         note = input(f"{BOLD}your notes:{RESET} ").strip()
-                    except EOFError:
+                    except (EOFError, KeyboardInterrupt):
+                        say("")
                         return ok
-                    if note:
-                        ok = self.ask_goal(PLAN_MORE + note, out)
+                    if not note:
+                        return ok
+                    ok = self.ask_goal(PLAN_MORE + note, out)
                     continue
+                if len(raw) >= 2:
+                    ok = self.ask_goal(PLAN_MORE + raw, out)
+                    continue
+                say(f"{DIM}  y: carry out · n: notes · o: leave plan · type a reply · Enter: back to prompt{RESET}")
             return ok
         if self.agent:
             self.agent.plan = False
