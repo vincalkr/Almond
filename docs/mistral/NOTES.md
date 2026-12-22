@@ -144,7 +144,7 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 
 ## Prefill Overhaul (`ubatch=8192`, Zen 5 AVX-512 BF16, Batched GPU WMMA, Page-Cache Tuning)
 
-- **Page-cache tuning** (`src/mistral/mistral_engine.cpp`, models `>= 80 GiB`): drops inner pages of VRAM-resident experts via `madvise(MADV_DONTNEED)` (`30.9–32.0 GiB` freed so remaining `~84 GiB` fits in RAM with zero thrashing) and issues coalesced parallel `madvise(MADV_WILLNEED)` across CPU-resident expert ranges (`71.0–72.1 GiB`, ~`7,950–8,050` runs, async `0.3 s`).
+- **Page-cache tuning** (`src/mistral/mistral_engine.cpp`, models `>= 80 GiB`): drops inner pages of VRAM-resident experts via `madvise(MADV_DONTNEED)` (`30.9–32.0 GiB` freed so remaining `~84 GiB` fits in RAM with zero thrashing) and warms CPU-resident expert ranges synchronously in 8 threads via buffered `pread()` (`4 MiB` bounce buffers, opt-out `ALMOND_MISTRAL_ASYNC_PREFETCH=1`): `72.10 GiB` (`7,948` runs) warmed in `3.8 s` (`20.4 GB/s`, `24.8 s` total load; eliminates the `85.4 s` / `48 tok/s` cold first-prompt stall).
 - **Dynamic `MAX_UBATCH=8192` (`WORK_UBATCH=256`)** (`src/mistral/mistral_engine.cpp`): non-MoE GPU scratch stays at `256` tokens; MoE / GDP-BF16 / pinned buffers scale strictly to `--ubatch` (zero extra VRAM for Mistral 5 Nano at `--ubatch 256`). Cuts DDR5 expert reads and CPU/GDP dequant by `4x` vs `2048` and `32x` vs `256`.
 - **GDP dequant-once-per-ubatch** (`wgate`, `wqkv`, `wo` dequantized once to BF16 per ubatch instead of `T/256` times).
 - **Zen 5 AVX-512 BF16 CPU `IQ2_XXS` GEMM** (`src/mistral/mistral_cpu_moe.cpp`, auto-detected `-mavx512bf16`, opt-out `ALMOND_MISTRAL_CPU_NO_BF16=1`): `kGridF32` LUT dequant, templated `4x(1..6)` `_mm512_dpbf16_ps` register tile (full-`K` register accumulation for `up`, `xpack` for `cnt_all >= 18`), plus parallel AVX-512 `partial_out_` reduction in `run_range()`.
@@ -178,6 +178,7 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 | `16,384` tok | `ubatch=4096` (`ADAPT=0`) | `44,218.3 ms` / `370.5` | `33.77` | `8/8` greedy parity with `8192` |
 | `16,384` tok | `ubatch=8192` (`ADAPT=0`) | `33,579.4 ms` / `487.9` | `34.89` | `-10.64 s` (`+31.7%`) vs `4096` |
 | `16,384` tok | `ubatch=8192` (`ADAPT=1`) | **`33,290.8 ms` / `492.1`** | **`39.31`** | `drafts 7/10` |
+| `4,096` tok | `ubatch=8192` + sync `pread` (`ADAPT=1`, rep 1 / 2) | **`9,770 / 7,536 ms` (`419.2 / 543.5`)** | `30.42 / 22.73` | warmed `72.10 GiB` in `3.8 s` (`20.4 GB/s`), 32/32 `ids:` parity |
 | `32,768` tok | `ubatch=8192` (`ADAPT=1`) | **`64,740.7 ms` / `506.1`** | **`43.66`** | `drafts 47/80`, `78.0%` VRAM hits (`2.88x` vs live warm `176 tok/s`) |
 
 ## Mistral 5 Nano Prefill Overhaul (`MXFP4` GPU WMMA + CPU AVX-512 BF16 + `ubatch=4096`)
