@@ -250,7 +250,7 @@ def _mistral_engine_args(cfg: dict) -> list[str]:
 
 S.engine_args = _mistral_engine_args
 
-_last_mmi1_vision = [None]
+_mmi1_tl = threading.local()
 
 
 def mistral_expand_image_tokens(self, ids, encoded):
@@ -271,8 +271,8 @@ def mistral_expand_image_tokens(self, ids, encoded):
                 out.append(t)
         if k != len(encoded):
             raise ValueError("the prompt and its images do not match")
-        self.vision._starts = starts
-        _last_mmi1_vision[0] = self.vision
+        _mmi1_tl.starts = starts
+        _mmi1_tl.vision = self.vision
         return out
     out, k = [], 0
     for t in ids:
@@ -295,9 +295,9 @@ _orig_write_temporary = S.write_temporary
 
 
 def _mistral_write_temporary(combined, paths):
-    v = _last_mmi1_vision[0]
-    if v is not None and paths and str(paths[0]).endswith(".mmi1raw"):
-        starts = v._starts
+    v = getattr(_mmi1_tl, "vision", None)
+    starts = getattr(_mmi1_tl, "starts", None)
+    if v is not None and starts is not None and paths and str(paths[0]).endswith(".mmi1raw"):
         with open(combined, "wb") as f:
             f.write(struct.pack("<4si", b"MMI1", len(paths)))
             for p, st in zip(paths, starts):
@@ -509,14 +509,20 @@ S.OutputParser = F.OutputParser
 # ---- conversations on disk ("conversation_dir" in the configuration): same SAVE / RESTORE pattern as serve_glimmer.py
 # and serve_hy4.py, plus an LCP fallback so agent turns whose previous <think> block was stripped still restore the
 # saved session (MistralEngine saves its recent GDP snapshots inside the session file for lossless rollback).
+def _key_list(val) -> list[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val if x]
+    return [x for x in str(val or "").split(",") if x]
+
+
 class Disk:
-    """Conversations kept in `folder`: <hash>.bin (engine session file) and <hash>.json (prompt ids + timestamp)."""
+    """Conversations kept in `folder`: <hash>.bin (engine session file) and <hash>.json (prompt ids, img_keys, time)."""
 
     def __init__(self, folder: Path, budget: int):
         self.folder, self.budget = folder, budget
         self.folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
-        self.pid, self.current = None, []
+        self.pid, self.current, self.current_keys = None, [], []
 
     def entries(self):
         out = []
@@ -524,7 +530,8 @@ class Disk:
             try:
                 meta = json.loads(f.read_text())
                 b = f.with_suffix(".bin")
-                out.append((meta.get("at", 0), list(meta["prompt"]), b, f, b.stat().st_size))
+                out.append((meta.get("at", 0), list(meta["prompt"]), b, f, b.stat().st_size,
+                            _key_list(meta.get("img_keys"))))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return out
@@ -534,6 +541,10 @@ class Disk:
         return len(prefix) <= len(ids) and ids[:len(prefix)] == prefix
 
     @staticmethod
+    def keys_prefix(new_keys, old_keys):
+        return len(old_keys) <= len(new_keys) and new_keys[:len(old_keys)] == old_keys
+
+    @staticmethod
     def lcp(a, b):
         n = min(len(a), len(b))
         i = 0
@@ -541,11 +552,14 @@ class Disk:
             i += 1
         return i
 
-    def engine_lcp(self, ids):
-        return self.lcp(ids, self.current) if self.current else 0
+    def engine_lcp(self, ids, img_keys=()):
+        if not self.current or not self.keys_prefix(list(img_keys), self.current_keys):
+            return 0
+        return self.lcp(ids, self.current)
 
-    def best(self, ids):
-        es = self.entries()
+    def best(self, ids, img_keys=()):
+        ik = list(img_keys)
+        es = [e for e in self.entries() if self.keys_prefix(ik, e[5])]
         exact = [e for e in es if len(e[1]) and self.starts(ids, e[1])]
         if exact:
             e = max(exact, key=lambda x: len(x[1]))
@@ -568,10 +582,11 @@ class Disk:
             except OSError:
                 pass
 
-    def note_saved(self, prompt):
+    def note_saved(self, prompt, img_keys=()):
+        ik = list(img_keys)
         es = self.entries()
         for e in es:
-            if len(e[1]) < len(prompt) and self.starts(prompt, e[1]):
+            if len(e[1]) < len(prompt) and self.starts(prompt, e[1]) and self.keys_prefix(ik, e[5]):
                 self.drop(e)
         es = sorted(self.entries(), key=lambda e: e[0])
         total = sum(e[4] for e in es)
@@ -602,40 +617,42 @@ _run_disk_inner = S.Service.run
 
 def _run_disk(self, ids, thinking, tools, max_new, sampling, cancel, force=None):
     disk = getattr(self, "mistral_disk", None)
-    if disk is None or getattr(self.engine, "batch", 0) or getattr(self.embeddings, "path", None):
+    if disk is None or getattr(self.engine, "batch", 0):
         yield from _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force)
         return
     ids = list(ids)
+    # Capture image identities BEFORE _run_disk_inner consumes self.embeddings.keys (so vision chats persist too).
+    img_keys = _key_list(getattr(self.embeddings, "keys", None))
     with self.fifo:
         self.ensure_loaded()
     with disk.lock:
         if _engine_pid(self) != disk.pid:
-            disk.pid, disk.current = _engine_pid(self), []
-        e, match_n = disk.best(ids)
-        if e is not None and match_n > disk.engine_lcp(ids):
+            disk.pid, disk.current, disk.current_keys = _engine_pid(self), [], []
+        e, match_n = disk.best(ids, img_keys)
+        if e is not None and match_n > disk.engine_lcp(ids, img_keys):
             t0 = time.perf_counter()
             r = _session(self, "restore", e[2])
             if r is not None:
                 print(f"[almond] conversation disk: resumed {r['tokens']} tokens ({match_n} matched) from "
                       f"{e[2].name} in {(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
-                disk.current = e[1]
+                disk.current, disk.current_keys = e[1], e[5]
     done = False
     for item in _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force):
         if item[0] == "done":
             done = True
         yield item
     with disk.lock:
-        disk.current = ids
+        disk.current, disk.current_keys = ids, img_keys
         if not done or not ids:
             return
-        name = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:24]
+        name = hashlib.sha256(json.dumps([img_keys, ids]).encode()).hexdigest()[:24]
         b = disk.folder / f"{name}.bin"
         t0 = time.perf_counter()
         r = _session(self, "save", b)
         if r is None:
             return
-        (disk.folder / f"{name}.json").write_text(json.dumps({"prompt": ids, "at": time.time()}))
-        disk.note_saved(ids)
+        (disk.folder / f"{name}.json").write_text(json.dumps({"prompt": ids, "img_keys": img_keys, "at": time.time()}))
+        disk.note_saved(ids, img_keys)
         print(f"[almond] conversation disk: saved {r['tokens']} tokens, {r['bytes'] / 2**20:.0f} MiB in "
               f"{(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
 

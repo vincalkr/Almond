@@ -4013,8 +4013,10 @@ class Chat:
             try:
                 for c in calls:                 # the bar says what runs, not the answer that asked for it
                     self.bar.draw(f"{self.model['id']}  " + (
-                        "computer use: " + gui_what(c["name"], c.get("arguments")) if c["name"] in GUI_NAMES
-                        else f"tool {c['name']}") + ": running (or waiting for your y / n / a)")
+                        "computer use: " + gui_what(c["name"], c.get("arguments")) + ": running (or waiting for your y / n / a)"
+                        if c["name"] in GUI_NAMES
+                        else "tool ask_user: waiting for your answer" if c["name"] == "ask_user"
+                        else f"tool {c['name']}: running (or waiting for your y / n / a)"))
                     results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
             except KeyboardInterrupt:
                 say(f"{RESET}\n{DIM}[stopped]{RESET}")

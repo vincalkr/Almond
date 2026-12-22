@@ -229,7 +229,7 @@ class Disk:
         self.folder, self.budget = folder, budget
         self.folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
-        self.pid, self.seen = None, []          # the engine process and the prompts it has read since it started
+        self.pid, self.current = None, []          # the engine process and the prompts it has read since it started
 
     def entries(self):
         out = []
@@ -247,8 +247,8 @@ class Disk:
         return len(prefix) <= len(ids) and ids[:len(prefix)] == prefix
 
     def engine_has(self, ids, n):
-        """The engine read a prompt sharing at least n tokens with ids since it started: its RAM cache has it."""
-        return any(self.starts(ids, p[:n]) for p in self.seen if len(p) >= n)
+        """The engine's active RAM cache shares at least n tokens with ids."""
+        return len(self.current) >= n and self.starts(ids, self.current[:n])
 
     def best(self, ids):
         """The longest saved prompt ids starts with (and is longer than nothing the engine holds)."""
@@ -306,7 +306,7 @@ def _run_disk(self, ids, thinking, tools, max_new, sampling, cancel, force=None)
         self.ensure_loaded()
     with disk.lock:
         if _engine_pid(self) != disk.pid:
-            disk.pid, disk.seen = _engine_pid(self), []
+            disk.pid, disk.current = _engine_pid(self), []
         e = disk.best(ids)
         if e is not None and not disk.engine_has(ids, len(e[1])):
             t0 = time.perf_counter()
@@ -314,14 +314,14 @@ def _run_disk(self, ids, thinking, tools, max_new, sampling, cancel, force=None)
             if r is not None:
                 print(f"[almond] conversation disk: resumed {r['tokens']} tokens from {e[2].name} in "
                       f"{(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
-                disk.seen.append(e[1])
+                disk.current = e[1]
     done = False
     for item in _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force):
         if item[0] == "done":
             done = True
         yield item
     with disk.lock:
-        disk.seen.append(ids)
+        disk.current = ids
         if not done:
             return
         name = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:24]

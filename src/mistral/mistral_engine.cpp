@@ -1523,7 +1523,7 @@ public:
         ckey.resize(sn.pos);
         mtp_len = sn.mtp_len;
         last_h_host = sn.last_h;
-        mtp_ready = do_mtp;
+        mtp_ready = do_mtp && (sn.mtp_len > 0 || sn.is_prompt_end);
         // Drop any snapshots strictly past the restored position
         while (!snaps.empty() && snaps.back().pos > sn.pos) snaps.pop_back();
     }
