@@ -330,12 +330,13 @@ two-line chat batch answered "4" and "Roma".
   `/revert`), `/copy [code]` (copies the last answer or its last fenced code block via `wl-copy` / `xclip` / `xsel`),
   `/jobs [log N [L]|stop N]` (`log N` prints the last `L` lines, default 40, even while the job runs).
 - Type while the model answers: the keys do not mix into the answer, the line being written and the messages waiting
-  show on the status bar (`N queued (↑ edit)` when the line is empty), each Enter queues a message (a block pasted in
+  show on the status bar (`N queued (↑ edit · ^N now)` when the line is empty), each Enter queues a message (a block pasted in
   one go is one), and they go in order when the turn ends, a `/` command too; `↑` pulls the last queued message back
   into the line to edit (multiline messages show `↵`, `←`/`→` move the cursor inside the line, and pressing `↑` while
-  typing does not overwrite it); a line left unfinished comes back on the prompt. `/queue` lists them, `/queue edit [N]`
-  loads one into the prompt, `/queue clear` or `/queue drop N` drops them. Tab completes arguments for `model`,
-  `think`, `set`, `load`, `delete`, `jobs` (`log`/`stop` + ids), `queue` (`edit`/`drop`/`clear` + ids), `schedule`
+  typing does not overwrite it); `Ctrl+N` (or typing `/queue now` + `Enter` while streaming) stops the current reply
+  and sends the queued message immediately; a line left unfinished comes back on the prompt. `/queue` lists them,
+  `/queue edit [N]` loads one into the prompt, `/queue clear` or `/queue drop N` drops them. Tab completes arguments for `model`,
+  `think`, `set`, `load`, `delete`, `jobs` (`log`/`stop` + ids), `queue` (`now`/`edit`/`drop`/`clear` + ids), `schedule`
   (`stop` + ids), `tools`, `copy`, `read`, `cd`, `export`, `image`, `audio` and `index`. Only while an answer streams:
   a tool's y / n / a reads the terminal as before.
   Checked in a pty against a stub server: two messages typed during an answer went in order, the third half-written

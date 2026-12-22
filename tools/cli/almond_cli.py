@@ -118,10 +118,11 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      the last L lines (default 40) even while running; stop N stops one.  When one ends its exit code
                      and last lines go to the model: with the next tool result while it works, as a new turn while
                      the prompt waits (what you were typing stays)
-  /queue [edit [N]|clear|drop N]
+  /queue [now|edit [N]|clear|drop N]
                      what you type while the model answers does not mix into the answer: it shows on the status bar,
                      and each Enter queues a message (a pasted block is one), sent in order when the turn ends
                      (a / command too); ↑ recalls the last queued message to edit (←/→ move inside the line);
+                     Ctrl+N (or /queue now while streaming) interrupts the current reply and sends it immediately;
                      a line left unfinished comes back on the prompt
   /free [COMMAND]    unload the model (its GPUs and RAM free), run COMMAND in the working directory on this terminal
                      (alone: until Enter, for work in another terminal), load the same model again; through the
@@ -888,7 +889,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("tokens", "", "this conversation's tokens: cache hit, reused, read, written, the last request"),
     ("forget", "", "clear the engine's conversation cache"),
     ("jobs", "[log N [L]|stop N]", "the agent's background commands"),
-    ("queue", "[edit [N]|clear|drop N]", "the messages typed during an answer, sent when it ends"),
+    ("queue", "[now|edit [N]|clear|drop N]", "the messages typed during an answer (Ctrl+N sends now)"),
     ("free", "[COMMAND]", "unload the model, run COMMAND (alone: until Enter), load it again"),
     ("schedule", "[DUR|at HH:MM|every DUR] PROMPT", "a prompt sent later (stop N|all; alone: the list)"), ("todo", "[clear]", "the agent's task list"),
     ("compact", "[NOTE]", "summarize the earlier conversation, keep the recent part"),
@@ -1769,8 +1770,9 @@ class TypeAhead:
     def __init__(self):
         self.lock, self.queue, self.buf, self.cur = threading.Lock(), [], "", 0
         self.on, self.stop_ev, self.thread, self.saved, self.redraw = False, None, None, None, None
+        self.send_now, self.on_now = False, None
 
-    def start(self, redraw=None):
+    def start(self, redraw=None, on_now=None):
         if not (TTY and termios and sys.stdin.isatty()):
             return
         fd = sys.stdin.fileno()
@@ -1783,7 +1785,9 @@ class TypeAhead:
         except termios.error:
             self.saved = None
             return
-        self.on, self.redraw, self.stop_ev = True, redraw, threading.Event()
+        self.on, self.redraw, self.on_now, self.stop_ev = True, redraw, on_now, threading.Event()
+        with self.lock:
+            self.send_now = False
         self.thread = threading.Thread(target=self._loop, args=(fd, self.stop_ev), daemon=True)
         self.thread.start()
 
@@ -1794,6 +1798,7 @@ class TypeAhead:
         self.thread.join(1)
         with self.lock:
             self.on = False
+            self.on_now = None
         if self.redraw:                         # give the typing row back
             self.redraw()
         try:
@@ -1801,6 +1806,11 @@ class TypeAhead:
         except termios.error:
             pass
         self.on = False
+
+    def take_now(self) -> bool:
+        with self.lock:
+            v, self.send_now = self.send_now, False
+            return v
 
     def _loop(self, fd, ev):
         dec = codecs.getincrementaldecoder("utf-8")("replace")
@@ -1816,8 +1826,8 @@ class TypeAhead:
                 self.feed(dec.decode(data))
 
     def feed(self, text: str):
-        """Keys as they come: text, Backspace, Left/Right, Ctrl+U / Ctrl+W, Enter, Up (recall last queued when line
-        is empty); other escape sequences dropped."""
+        """Keys as they come: text, Backspace, Left/Right, Ctrl+U / Ctrl+W, Ctrl+N (send queued now), Enter, Up
+        (recall last queued when line is empty); other escape sequences dropped."""
         # Preserve Up/Left/Right arrows as sentinels before stripping other escapes.
         text = (text.replace("\x1b[A", "\x1e").replace("\x1bOA", "\x1e")
                     .replace("\x1b[D", "\x1c").replace("\x1bOD", "\x1c")
@@ -1825,6 +1835,7 @@ class TypeAhead:
         text = re.sub(r"\x1b\[[0-9;?]*[@-~]|\x1bO.|\x1b.?", "", text).replace("\r\n", "\n").replace("\r", "\n")
         clean_nl = text.replace("\x1e", "").replace("\x1c", "").replace("\x1d", "")
         pasted = clean_nl.strip("\n").count("\n") >= 1   # several lines in one read: a paste, one message
+        fire_now = None
         with self.lock:
             if pasted:
                 text = clean_nl
@@ -1845,7 +1856,21 @@ class TypeAhead:
                         self.cur = max(0, self.cur - 1)
                     elif ch == "\x1d":                  # Right arrow
                         self.cur = min(len(self.buf), self.cur + 1)
+                    elif ch == "\x0e":                  # Ctrl+N: interrupt current reply and send queued message now
+                        if not self.queue and self.buf.strip():
+                            self.queue.append(self.buf)
+                            self.buf = ""
+                            self.cur = 0
+                        if self.queue and self.on_now is not None:
+                            self.send_now = True
+                            fire_now = self.on_now
                     elif ch == "\n":
+                        if self.buf.strip() == "/queue now" and self.queue and self.on_now is not None:
+                            self.buf = ""
+                            self.cur = 0
+                            self.send_now = True
+                            fire_now = self.on_now
+                            continue
                         if self.buf.strip():
                             self.queue.append(self.buf)
                         self.buf = ""
@@ -1866,6 +1891,8 @@ class TypeAhead:
                         self.cur += 1
         if self.redraw:
             self.redraw()
+        if fire_now is not None:
+            fire_now()
 
     def status(self) -> tuple[str, str]:
         """(plain, colored) for the status bar's start: the messages waiting and the line being written."""
@@ -1875,7 +1902,7 @@ class TypeAhead:
             return "", ""
         parts_p, parts_c = [], []
         if n:
-            hint = " (↑ edit)" if on and not buf else ""
+            hint = " (↑ edit · ^N now)" if on and not buf else (" (^N now)" if on else "")
             parts_p.append(f"{n} queued{hint}")
             parts_c.append(f"{YELLOW}{n} queued{RESET}{DIM}{hint}{RESET}")
         if not parts_p:
@@ -3966,7 +3993,7 @@ class Chat:
         bar.run(self.model["id"], self.ctx_used)
         if pretty:
             out.write("\n")
-            TYPEAHEAD.start(bar.draw)
+            TYPEAHEAD.start(bar.draw, on_now=lambda: os.kill(os.getpid(), signal.SIGINT))
         try:
             for kind, v in self.api.stream(body):
                 if kind in ("reasoning", "content") and first is None:
@@ -4016,7 +4043,8 @@ class Chat:
             except Exception:
                 pass
             if TTY:
-                out.write(f"{RESET}\n{DIM}[stopped]{RESET}\n")
+                note = "stopping to send queued message" if TYPEAHEAD.take_now() else "stopped"
+                out.write(f"{RESET}\n{DIM}[{note}]{RESET}\n")
             end, self.stopped, calls = {"finish": "stopped"}, True, {}
         except (RuntimeError, OSError, http.client.HTTPException) as e:
             TYPEAHEAD.stop()
@@ -4774,6 +4802,12 @@ class Chat:
             if arg:
                 say(f"{DIM}exit code {rc}{RESET}")
         elif cmd == "queue":
+            if arg == "now":
+                with TYPEAHEAD.lock:
+                    n = len(TYPEAHEAD.queue)
+                say(f"  {GRAY}" + (f"sending {n} queued message{'s' if n != 1 else ''} next" if n else "nothing queued")
+                    + RESET)
+                return True
             if arg == "clear":
                 with TYPEAHEAD.lock:
                     n, TYPEAHEAD.queue[:] = len(TYPEAHEAD.queue), []
@@ -5225,7 +5259,7 @@ class Chat:
                         "yes": lambda: ["on", "off"], "goal": lambda: ["clear"], "copy": lambda: ["code"],
                         "tools": lambda: ["all", "none"] + list(AX.EXTRA_NAMES),
                         "jobs": lambda: _job_ids() if len(words) >= 2 and words[1] in ("stop", "log") else ["log", "stop"],
-                        "queue": lambda: _queue_ids() if len(words) >= 2 and words[1] in ("edit", "drop") else ["edit", "drop", "clear"],
+                        "queue": lambda: _queue_ids() if len(words) >= 2 and words[1] in ("edit", "drop") else ["now", "edit", "drop", "clear"],
                         "schedule": lambda: _sched_ids() + ["all"] if len(words) >= 2 and words[1] == "stop" else ["stop"],
                         "set": lambda: ["temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty",
                                         "seed", "max_tokens"],
