@@ -2963,7 +2963,31 @@ class Agent:
         return f"the list is updated ({done} of {len(TODO)} completed)"
 
     def t_ask_user(self, question, options=None):
-        opts = [str(o) for o in (options or []) if str(o).strip()][:9]
+        if isinstance(options, str):
+            try:
+                options = json.loads(options)
+            except ValueError:
+                options = [options]
+        opts, values = [], []
+        for o in (options or []):
+            if isinstance(o, dict):
+                label = str(o.get("label") or o.get("title") or o.get("text") or o.get("name")
+                            or o.get("value") or "").strip()
+                desc = str(o.get("description") or "").strip()
+                val = str(o.get("value") or "").strip()
+                if desc and desc != label:
+                    label = f"{label} — {desc}" if label else desc
+                if not label:
+                    continue
+                opts.append(label)
+                values.append(f"{label} ({val})" if val and val != label else label)
+            else:
+                s = str(o).strip()
+                if s:
+                    opts.append(s)
+                    values.append(s)
+            if len(opts) >= 9:
+                break
         r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", first=f"  {MAGENTA}?{RESET} ",
                    base="\x1b[1m", md=False) if TTY else None
         if r:
@@ -2977,7 +3001,7 @@ class Agent:
             if got is None:
                 return "the user gave no answer"
             if isinstance(got, int):
-                return f"the user answered: {opts[got]}"
+                return f"the user answered: {values[got]}"
             prefill = got                       # "your own answer", or a key typed that starts it
         else:
             prefill = None
@@ -3002,7 +3026,7 @@ class Agent:
         except EOFError:
             return "the user gave no answer"
         if a.isdigit() and 1 <= int(a) <= len(opts):
-            a = opts[int(a) - 1]
+            a = values[int(a) - 1]
         return f"the user answered: {a}" if a else "the user gave no answer"
 
     def t_job_output(self, id, lines=50):
