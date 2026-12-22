@@ -396,6 +396,21 @@ public:
 
     std::unique_ptr<CpuMoePool> cpu_pool;
     VisionEncoder vision;
+    struct VisCacheEntry {
+        uint64_t hash = 0;
+        std::string key;
+        int32_t width = 0, height = 0;
+        size_t rgb_bytes = 0;
+        VisionEncoded enc;
+    };
+    std::vector<VisCacheEntry> vis_cache;
+    size_t vis_cache_max = []() -> size_t {
+        if (const char* s = std::getenv("ALMOND_VISION_CACHE")) {
+            const int v = std::atoi(s);
+            return v > 0 ? (size_t) v : 0;
+        }
+        return 8;
+    }();
 
     Sampler smp;
     GrammarVocab gvoc;
@@ -2990,22 +3005,66 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
             why = "image " + std::to_string(pi) + " start offset out of bounds";
             return false;
         }
-        VisionEncoded enc;
-        if (!E.vision.encode(pics[pi], enc, why)) return false;
+        const Mmi1Picture& pic = pics[pi];
+        const std::string key = (pi < keys.size()) ? keys[pi] : std::string();
+        uint64_t hsh = 1469598103934665603ull;
+        auto mix_u64 = [&](uint64_t v) {
+            for (int b = 0; b < 8; ++b) hsh = (hsh ^ ((v >> (b * 8)) & 0xffu)) * 1099511628211ull;
+        };
+        mix_u64((uint64_t) (uint32_t) pic.width);
+        mix_u64((uint64_t) (uint32_t) pic.height);
+        mix_u64((uint64_t) pic.rgb.size());
+        if (!key.empty()) {
+            for (char ch : key) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
+        } else {
+            const size_t nb = pic.rgb.size();
+            size_t i = 0;
+            for (; i + 8 <= nb; i += 8) {
+                uint64_t w;
+                std::memcpy(&w, pic.rgb.data() + i, 8);
+                hsh = (hsh ^ w) * 1099511628211ull;
+            }
+            for (; i < nb; ++i) hsh = (hsh ^ pic.rgb[i]) * 1099511628211ull;
+        }
+
+        const VisionEncoded* enc_ptr = nullptr;
+        VisionEncoded enc_new;
+        if (E.vis_cache_max > 0) {
+            for (size_t ci = 0; ci < E.vis_cache.size(); ++ci) {
+                const auto& ce = E.vis_cache[ci];
+                if (ce.hash == hsh && ce.width == pic.width && ce.height == pic.height &&
+                    ce.rgb_bytes == pic.rgb.size() && ce.key == key) {
+                    if (ci + 1 < E.vis_cache.size()) {
+                        auto hit = std::move(E.vis_cache[ci]);
+                        E.vis_cache.erase(E.vis_cache.begin() + (ptrdiff_t) ci);
+                        E.vis_cache.push_back(std::move(hit));
+                    }
+                    enc_ptr = &E.vis_cache.back().enc;
+                    std::fprintf(stderr, "mistral-vision: cache hit %dx%d (%d tokens)\n",
+                                 pic.width, pic.height, enc_ptr->nx * enc_ptr->ny);
+                    break;
+                }
+            }
+        }
+        if (enc_ptr == nullptr) {
+            if (!E.vision.encode(pic, enc_new, why)) return false;
+            if (E.vis_cache_max > 0) {
+                while (E.vis_cache.size() >= E.vis_cache_max) E.vis_cache.erase(E.vis_cache.begin());
+                E.vis_cache.push_back({hsh, key, pic.width, pic.height, pic.rgb.size(), std::move(enc_new)});
+                enc_ptr = &E.vis_cache.back().enc;
+            } else {
+                enc_ptr = &enc_new;
+            }
+        }
+
+        const VisionEncoded& enc = *enc_ptr;
         const size_t row0 = E.img_buf.size() / E_;
         E.img_buf.insert(E.img_buf.end(), enc.embd.begin(), enc.embd.end());
 
-        uint64_t hsh = 1469598103934665603ull;
-        if (pi < keys.size()) {
-            for (char ch : keys[pi]) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
-        } else {
-            for (size_t i = 0; i < pics[pi].rgb.size(); i += 61) hsh = (hsh ^ pics[pi].rgb[i]) * 1099511628211ull;
-        }
-
-        // Map encoded rows onto [IMG] (10) tokens starting at pics[pi].start
+        // Map encoded rows onto [IMG] (10) tokens starting at pic.start
         const int total_patches = enc.nx * enc.ny;
         int placed = 0;
-        for (size_t i = (size_t) pics[pi].start; i < rq.ids.size() && placed < total_patches; ++i) {
+        for (size_t i = (size_t) pic.start; i < rq.ids.size() && placed < total_patches; ++i) {
             if (rq.ids[i] == kImgToken) {
                 rq.img_row[i] = (int32_t) (row0 + placed);
                 rq.key[i] = (int64_t) (((hsh ^ ((uint64_t) placed * 0x9E3779B97F4A7C15ull)) | (1ull << 62)) & ~(1ull << 63));
