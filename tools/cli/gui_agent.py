@@ -367,13 +367,13 @@ def data_url_to_bytes(url: str) -> bytes:
     return base64.b64decode(url)
 
 
-def bytes_to_jpeg_url(raw: bytes, max_px: int, quality: int = 90) -> tuple[str, tuple[int, int]]:
+def bytes_to_jpeg_url(raw: bytes, max_px: int, quality: int = 85) -> tuple[str, tuple[int, int]]:
     from PIL import Image
     im = Image.open(io.BytesIO(raw)).convert("RGB")
     if max(im.size) > max_px:
-        im.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+        im.thumbnail((max_px, max_px), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=quality, optimize=True)
+    im.save(buf, format="JPEG", quality=quality, optimize=False)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"), im.size
 
 
@@ -384,9 +384,9 @@ def crop_data_url(raw: bytes, x_1000: float, y_1000: float, max_px: int = 960, f
     box = zoom_crop_box(x_1000, y_1000, w, h, frac=frac)
     crop = im.crop(box)
     if max(crop.size) > max_px:
-        crop.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+        crop.thumbnail((max_px, max_px), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
-    crop.save(buf, format="JPEG", quality=92, optimize=True)
+    crop.save(buf, format="JPEG", quality=85, optimize=False)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"), box, (w, h)
 
 
@@ -618,10 +618,52 @@ class GuiAgent:
             self._start_watchdog()
             return want_dev, port
 
-    def _chat(self, system: str, text: str, image_url: str, max_tokens: int = 96, cache_prompt: bool = False) -> tuple[str, dict]:
+    def prewarm_async(self):
+        """Start llama-server on GPU in the background and warm HIP kernels so the first locate hits ~324 ms."""
+        cfg = load_config()
+        ok, _ = self.available()
+        if not ok:
+            return
+        dev, _ = pick_device(cfg)
+        if dev == "cpu":
+            return
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                return
+
+        def _warm():
+            try:
+                self.ensure_started()
+                # Tiny 1-token text warmup eliminates first-call HIP kernel compilation jitter (~168 ms)
+                _, port = self.ensure_started()
+                body = json.dumps({
+                    "model": "gui-agent",
+                    "messages": [
+                        {"role": "system", "content": GROUNDING_SYS_FAST},
+                        {"role": "user", "content": "warmup"},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 1,
+                    "cache_prompt": True,
+                })
+                with self.lock:
+                    if self.conn is None:
+                        self.conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                    self.conn.request("POST", "/v1/chat/completions", body=body,
+                                      headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+                    r = self.conn.getresponse()
+                    r.read()
+                    self.last_used = time.monotonic()
+            except (OSError, RuntimeError, http.client.HTTPException):
+                pass
+
+        threading.Thread(target=_warm, daemon=True, name="gui-agent-prewarm").start()
+
+    def _chat(self, system: str, text: str, image_url: str, max_tokens: int = 96, cache_prompt: bool = False,
+              stop: list[str] | None = None) -> tuple[str, dict]:
         """Send one compact single-image request over a reused loopback HTTP connection."""
         dev, port = self.ensure_started()
-        payload = json.dumps({
+        req_obj = {
             "model": "gui-agent",
             "messages": [
                 {"role": "system", "content": system},
@@ -633,7 +675,10 @@ class GuiAgent:
             "temperature": 0.0,
             "max_tokens": max_tokens,
             "cache_prompt": cache_prompt,
-        })
+        }
+        if stop:
+            req_obj["stop"] = stop
+        payload = json.dumps(req_obj)
         last_err = None
         for attempt in range(2):
             try:
@@ -669,24 +714,36 @@ class GuiAgent:
         dev = self.active_device or pick_device(self.cfg)[0]
         return int(self.cfg.get("cpu_max_px", 1280) if dev == "cpu" else self.cfg.get("max_px", 1280))
 
-    def locate(self, target: str, image_url: str, zoom: bool = False) -> dict:
+    def locate(self, target: str, image_url: str, zoom: bool = False,
+               native_crop_fn: Callable[[float, float, float, int], tuple[str, tuple[int, int, int, int], tuple[int, int]]] | None = None) -> dict:
         """Locate a UI element -> {x, y, device, elapsed_ms, zoomed, raw} with coords in [0, 1000]."""
         t0 = time.monotonic()
-        raw_bytes = data_url_to_bytes(image_url)
         use_px = self._effective_max_px()
-        send_url, _ = bytes_to_jpeg_url(raw_bytes, max_px=use_px)
+        # Avoid redundant PNG decode + JPEG re-encode when the caller already sent a fast JPEG from gui_portal.
+        raw_bytes = None
+        if image_url.startswith("data:image/jpeg;base64,"):
+            send_url = image_url
+        else:
+            raw_bytes = data_url_to_bytes(image_url)
+            send_url, _ = bytes_to_jpeg_url(raw_bytes, max_px=use_px)
         think = bool(self.cfg.get("think", False))
         sys_p = GROUNDING_SYS_THINK if think else GROUNDING_SYS_FAST
-        max_tok = 192 if think else 64
-        reply, meta = self._chat(sys_p, str(target), send_url, max_tokens=max_tok, cache_prompt=True)
+        max_tok = 192 if think else 48
+        stop = ["</answer>"] if think else ["}"]
+        reply, meta = self._chat(sys_p, str(target), send_url, max_tokens=max_tok, cache_prompt=True, stop=stop)
         xy = parse_grounding(reply)
         zoomed = False
         if xy is None:
             return {"ok": False, "error": f"could not parse coordinate from: {reply.strip()[:120]}",
                     "device": meta.get("device"), "elapsed_ms": int((time.monotonic() - t0) * 1000)}
         if zoom:
-            crop_url, box, (w, h) = crop_data_url(raw_bytes, xy[0], xy[1], max_px=min(960, use_px), frac=0.4)
-            reply2, meta2 = self._chat(sys_p, str(target), crop_url, max_tokens=max_tok, cache_prompt=False)
+            if native_crop_fn is not None:
+                crop_url, box, (w, h) = native_crop_fn(xy[0], xy[1], 0.40, min(960, use_px))
+            else:
+                if raw_bytes is None:
+                    raw_bytes = data_url_to_bytes(image_url)
+                crop_url, box, (w, h) = crop_data_url(raw_bytes, xy[0], xy[1], max_px=min(960, use_px), frac=0.40)
+            reply2, meta2 = self._chat(sys_p, str(target), crop_url, max_tokens=max_tok, cache_prompt=False, stop=stop)
             xy2 = parse_grounding(reply2)
             if xy2 is not None:
                 xy = map_crop_to_full(xy2[0], xy2[1], box, w, h)
@@ -745,7 +802,8 @@ class GuiAgent:
                         stuck = 0
                 hist_txt = "\n".join(history[-5:]) if history else "(none yet)"
                 prompt = f"Task: {task}\nRecent actions:\n{hist_txt}\nNext action:"
-                reply, _ = self._chat(sys_p, prompt, url, max_tokens=max_tok, cache_prompt=(step > 1))
+                reply, _ = self._chat(sys_p, prompt, url, max_tokens=max_tok, cache_prompt=(step > 1),
+                                      stop=["</tool_call>"])
                 act = parse_action(reply)
                 if act is None:
                     note = f"step {step}: unparseable action: {reply.strip()[:120]}"

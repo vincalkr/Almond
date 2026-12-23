@@ -103,15 +103,40 @@ class TestTaskLoop(unittest.TestCase):
     def test_locate_with_zoom(self):
         agent = G.GuiAgent({"device": "cpu", "max_px": 640, "cpu_max_px": 640, "think": False})
         replies = [
-            ('<answer>{"coordinate": [500, 500]}</answer>', {"device": "cpu"}),
-            ('<answer>{"coordinate": [500, 500]}</answer>', {"device": "cpu"}),
+            ('<answer>{"coordinate": [500, 500]}', {"device": "cpu"}),
+            ('<answer>{"coordinate": [500, 500]}', {"device": "cpu"}),
         ]
         with mock.patch.object(agent, "_chat", side_effect=replies) as m_chat:
             res = agent.locate("button", _make_png_url(), zoom=True)
         self.assertTrue(res["ok"])
         self.assertTrue(res["zoomed"])
         self.assertEqual(m_chat.call_count, 2)
+        self.assertEqual(m_chat.call_args_list[0].kwargs.get("stop"), ["}"])
         self.assertEqual((res["x"], res["y"]), (502, 500))
+
+    def test_locate_skips_reencode_for_jpeg_and_uses_native_crop(self):
+        agent = G.GuiAgent({"device": "cpu", "max_px": 1280, "cpu_max_px": 1280, "think": False})
+        jpg_url = "data:image/jpeg;base64,/9j/FAKE"
+        crop_calls = []
+
+        def fake_crop(x, y, frac, max_px):
+            crop_calls.append((x, y, frac, max_px))
+            return "data:image/jpeg;base64,/9j/CROP", (600, 300, 1400, 700), (2000, 1000)
+
+        replies = [
+            ('<answer>{"coordinate": [500, 500]}', {"device": "gpu1"}),
+            ('<answer>{"coordinate": [500, 500]}', {"device": "gpu1"}),
+        ]
+        with mock.patch.object(agent, "_chat", side_effect=replies) as m_chat:
+            res = agent.locate("icon", jpg_url, zoom=True, native_crop_fn=fake_crop)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["zoomed"])
+        # Passed JPEG directly without decoding/re-encoding
+        self.assertEqual(m_chat.call_args_list[0].args[2], jpg_url)
+        # Used native full-res crop callback with measured frac=0.40
+        self.assertEqual(len(crop_calls), 1)
+        self.assertAlmostEqual(crop_calls[0][2], 0.40)
+        self.assertEqual((res["x"], res["y"]), (500, 500))
 
     def test_run_task_terminates_cleanly(self):
         agent = G.GuiAgent({"device": "cpu", "max_px": 640, "cpu_max_px": 640, "max_steps": 5})

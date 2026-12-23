@@ -11,8 +11,9 @@ a brief summary plus one final screenshot.
 
 Tool priority given to the orchestrator (`AGENT_GUI_PROMPT` in `tools/cli/almond_cli.py`):
 1. AT-SPI accessibility tools (`gui_windows`, `gui_focus`, `gui_find`, `gui_read`, `gui_act`): exact text, zero pixels.
-2. Specialized GUI sub-agent: `gui_locate(target, zoom=true)` for exact coordinates on forms, custom dropdowns and
-   multi-step flows controlled by the orchestrator; `gui_do(task)` only for simple, atomic 1–3 step actions.
+2. Specialized GUI sub-agent: `gui_click(target="...", zoom=true)` to locate and click in one fast turn (saves a full
+   orchestrator round-trip), `gui_locate(target, zoom=true)` for coordinates only, and `gui_do(task)` only for simple,
+   atomic 1–3 step actions.
 3. Manual portal tools (`gui_screenshot`, `gui_click`, `gui_drag`, `gui_type`, `gui_key`, `gui_scroll`, `gui_wait`).
 
 ## Installation (reproducible)
@@ -107,12 +108,34 @@ prefix cache (`MAI-UI-2B`, Qwen3-VL standard attention, reused it in `11 ms` on 
 | **12** (physical cores) | **2,258 ms** | **1,859 ms** | **390 ms (42.2 t/s)** |
 | 16 (SMT) | 2,426 ms | 2,010 ms | 408 ms (43.2 t/s) |
 
-### End-to-end `GuiAgent` smoke check (GPU 1)
+### Performance optimizations (measured 2026-12-23, `MAI-UI-2B.Q4_K_M` on GPU 1)
 
-- `locate("the close X button on the middle terminal tab")`: `(665, 91)` (`1,615 ms` including server start).
-- `locate(..., zoom=True)`: `(659, 91)` (`375 ms` total; refines onto the target center `(657, 85)`).
-- `run_task("Click the VS Code blue ribbon icon on the bottom dock", max_steps=1)`: `click at (597, 971)` (`0.93 s`,
-  target center `(598, 973)`).
+- **Background prewarm (`prewarm_async`):** `/gui on` and `--gui-use` start `llama-server` on GPU 1 and run a 1-token
+  warmup in the background, cutting the first call from `491.9 ms` (`+1.2 s` cold load) to **`323.9 ms`** warm.
+- **Direct fast JPEG + `BILINEAR` in `gui_portal.py`:** replaces `PNG (optimize=True)` + decode + `JPEG (optimize=True)`
+  (`47.25 ms` roundtrip on top of PNG encode, `534 KiB`) with direct `BILINEAR` (`8.29 ms`) + `JPEG q=85 opt=False`
+  (`1.34 ms`, `167 KiB`) = **`9.6 ms` total**; `gui_agent.locate()` skips re-encoding when given a JPEG URL.
+- **Native full-res `crop` op in `gui_portal.py`:** zoom crops straight from the cached full-resolution PipeWire frame
+  instead of zooming a downscaled `1280x720` thumbnail:
+  - `frac=0.40` (`800x450`): **`185.3 ms`**, **`7.5 px`** error *(default)*.
+  - `frac=0.30` (`600x337`): `138.1 ms`, `11.2 px` error.
+  - `frac=0.25` (`500x281`): `120.5 ms`, `32.7 px` error (too tight).
+- **Stop strings:** `stop=["}"]` in fast grounding cuts generation from `18 tok / 73.0 ms` to **`14 tok / 55.7 ms`**;
+  `stop=["</tool_call>"]` in `gui_do`.
+- **Single-turn `gui_click(target="...", zoom=true)`:** locates and clicks inside Python without returning coordinates
+  to the orchestrator first, removing an entire 2–4 s LLM turn per visual click.
+- **Adaptive settle (`_gui_after`):** polls after `0.15 s` and returns once the screen updated (`+0.10 s` = `0.25 s`
+  instead of always sleeping `0.60 s`), while still waiting up to `GUI_SETTLE` if the UI has not changed yet.
+
+### End-to-end `GuiAgent` smoke check (GPU 1, direct JPEG + native crop)
+
+- `locate("the Firefox icon on the bottom dock")` (warmup): `(321, 967)` (`485 ms`).
+- `locate("the close X button on the middle terminal tab")` (cached image, `stop=["}"]`): `(667, 91)` (**`75 ms`**).
+- `locate("the close X button on the middle terminal tab", zoom=True, native_crop_fn=...)`: `(661, 89)` (**`262 ms`**,
+  down from `375 ms`; target `(657, 85)`).
+- `locate("the VS Code blue ribbon icon on the bottom dock", zoom=True, native_crop_fn=...)`: `(600, 972)`
+  (**`304 ms`**; target `(598, 973)`).
+- `run_task("Click the VS Code blue ribbon icon on the bottom dock", max_steps=1)`: `click at (597, 971)` (`0.93 s`).
 
 ## Safety and implementation details
 
@@ -123,4 +146,4 @@ prefix cache (`MAI-UI-2B`, Qwen3-VL standard attention, reused it in `11 ms` on 
 - Mobile `swipe` directions are inverted to desktop wheel scrolling (`swipe "up"` scrolls content down, `dy > 0`).
 - Stuck-loop detection hashes each screenshot (SHA-1) and stops immediately on a repeated near-identical action
   (`±12 px` tolerance for click/drag jitter) when the screen did not change, or after 3 consecutive unchanged steps.
-- Unit tests: `.venv/bin/python -m unittest discover -s tools/cli -p "test_gui_*.py"` (24 tests, no GPU needed).
+- Unit tests: `.venv/bin/python -m unittest discover -s tools/cli -p "test_gui_*.py"` (25 tests, no GPU needed).

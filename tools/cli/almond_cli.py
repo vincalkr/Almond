@@ -2409,10 +2409,16 @@ GUI_XY = ("on a 0-1000 scale of the latest screenshot (0,0 top left, 1000,1000 b
 GUI_TOOLS = [
     _tool("gui_screenshot", "Look at the user's screen (one monitor) now. x and y in the other gui_ tools are "
           + GUI_XY + "."),
-    _tool("gui_click", "Click at x,y of the latest screenshot; a new screenshot comes after.",
-          x={"type": "integer"}, y={"type": "integer"},
+    _tool("gui_click", "Click at x,y of the latest screenshot, OR pass target (e.g. 'the Save button') to locate "
+          "via the fast MAI-UI-2B sub-agent and click in ONE turn (recommended for visual elements: saves a full "
+          "model round-trip). A new screenshot comes after.",
+          x={"type": "integer", "optional": True}, y={"type": "integer", "optional": True},
           button={"type": "string", "description": "left, right or middle (left)", "optional": True},
-          count={"type": "integer", "description": "2 for a double click (1)", "optional": True}),
+          count={"type": "integer", "description": "2 for a double click (1)", "optional": True},
+          target={"type": "string", "description": "element description for direct fast visual locate+click "
+                                                   "(replaces x,y)", "optional": True},
+          zoom={"type": "boolean", "description": "with target: run native-res zoom crop pass (true)",
+                "optional": True}),
     _tool("gui_drag", "Press the left button at x1,y1, move to x2,y2, release; a new screenshot comes after.",
           x1={"type": "integer"}, y1={"type": "integer"}, x2={"type": "integer"}, y2={"type": "integer"}),
     _tool("gui_type", "Type text into the focused window (click into the field first); a new screenshot comes after. "
@@ -2492,6 +2498,8 @@ def gui_what(name: str, args) -> str:
         return "screenshot"
     if name == "gui_click":
         c = int(a.get("count") or 1)
+        if a.get("target"):
+            return f"{'double ' if c == 2 else ''}{a.get('button') or 'left'} click on {q(a['target'], 50)}"
         return f"{'double ' if c == 2 else ''}{a.get('button') or 'left'} click at {a.get('x')},{a.get('y')}"
     if name == "gui_drag":
         return f"drag {a.get('x1')},{a.get('y1')} -> {a.get('x2')},{a.get('y2')}"
@@ -2636,14 +2644,22 @@ class Gui:
             return False
         return sum(abs(a - b) for a, b in zip(before, self.thumb)) / len(before) < 1.0
 
-    def shot(self, max_px: int | None = None) -> tuple:
+    def shot(self, max_px: int | None = None, fmt: str = "png", quality: int = 85) -> tuple:
         """-> (data URL, its size as text) of the screen now."""
-        r = self.do(op="screenshot", max=int(max_px or GUI_MAX))
-        self.thumb = self._thumb(r["png"])
+        r = self.do(op="screenshot", max=int(max_px or GUI_MAX), fmt=fmt, quality=int(quality))
+        mime = r.get("mime") or ("image/jpeg" if fmt in ("jpg", "jpeg") else "image/png")
+        if mime == "image/png":
+            self.thumb = self._thumb(r["png"])
         sw, sh = r["screen"]
         self.scale = (sw / r["width"], sh / r["height"])
         self.img = (r["width"], r["height"])
-        return "data:image/png;base64," + r["png"], f"{r['width']}x{r['height']}"
+        return f"data:{mime};base64," + r["png"], f"{r['width']}x{r['height']}"
+
+    def crop(self, x_1000: float, y_1000: float, frac: float = 0.40, max_px: int = 960) -> tuple:
+        """Crop directly from the portal's cached native full-res frame -> (jpeg_url, box, (w, h))."""
+        r = self.do(op="crop", x=float(x_1000), y=float(y_1000), frac=float(frac), max=int(max_px), quality=85)
+        w, h = r["screen"]
+        return "data:image/jpeg;base64," + r["data"], tuple(r["box"]), (int(w), int(h))
 
     def close(self):
         if self.proc is not None:
@@ -2665,10 +2681,10 @@ windows that expose accessibility (also those behind others); an app missing fro
 app to the front use gui_focus with its name, not dock icons, the overview or run_command. In apps that \
 expose their elements (GTK, GNOME, Qt), gui_read and gui_find give exact text and ids, and gui_act presses a button or \
 sets a field's text without focus or coordinates: prefer them there. When visual interaction is needed and the \
-specialized GUI sub-agent (MAI-UI-2B) is available, keep control of multi-field forms, custom dropdowns, or complex \
-workflows yourself and call gui_locate(target, zoom=true) to get exact coordinates before clicking (do not estimate \
-pixels by eye). Reserve gui_do(task) for simple, atomic 1-3 step actions (e.g. clicking one button or dismissing a \
-dialog). Otherwise gui_screenshot; \
+specialized GUI sub-agent (MAI-UI-2B) is available, prefer gui_click(target="...", zoom=true) to locate and click in \
+one fast turn (do not estimate pixels by eye), or gui_locate(target, zoom=true) when you only need the coordinates. \
+Reserve gui_do(task) for simple, atomic 1-3 step actions (e.g. clicking one button or dismissing a dialog). \
+Otherwise gui_screenshot; \
 x and y are """ + GUI_XY + """, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
 Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
 target window focused, click into it again before gui_type or gui_key. \
@@ -3201,10 +3217,29 @@ class Agent:
         if not self.gui:
             raise ValueError("the gui tools are off (--gui-use)")
         self.gui_actions += acted
-        time.sleep(GUI_SETTLE)
         before = GUI.thumb
-        url, size = GUI.shot()
-        self.gui_repeat = self.gui_repeat + 1 if before is not None and GUI.same(before) else 0
+        # Adaptive settle: poll fast so snappy clicks return in ~0.25 s instead of always sleeping GUI_SETTLE (0.6 s).
+        waited = 0.0
+        changed = False
+        if before is not None and GUI_SETTLE > 0.25:
+            time.sleep(0.15)
+            waited = 0.15
+            url, size = GUI.shot()
+            if not GUI.same(before):
+                changed = True
+                time.sleep(0.10)
+                url, size = GUI.shot()
+            else:
+                remain = max(0.0, GUI_SETTLE - waited)
+                if remain:
+                    time.sleep(remain)
+                url, size = GUI.shot()
+                changed = not GUI.same(before)
+        else:
+            time.sleep(GUI_SETTLE)
+            url, size = GUI.shot()
+            changed = before is None or not GUI.same(before)
+        self.gui_repeat = 0 if changed else self.gui_repeat + 1
         self.images.append(("screen", url))
         return f"{did}; the screenshot ({size}) comes in the next message" + (
             "; the screen did not change" if self.gui_repeat else "")
@@ -3255,24 +3290,46 @@ class Agent:
         self.images.append(("screen", url))
         return f"the screenshot ({size}) comes in the next message"
 
-    def t_gui_click(self, x, y=None, button="left", count=1):
-        if isinstance(x, (list, tuple)) and len(x) == 2 and y is None:   # a model wrote x: [x, y] (measured)
-            x, y = x
-        if y is None:
-            raise ValueError("gui_click needs x and y")
+    def t_gui_click(self, x=None, y=None, button="left", count=1, target=None, zoom=True):
         button = str(button or "left").lower()
         if button not in ("left", "right", "middle"):
             raise ValueError("button: left, right or middle")
         count = max(1, min(int(count or 1), 3))
+        if target:
+            self._gui_on()
+            url, _ = GUI.shot(max_px=GUI_MAX, fmt="jpeg")
+            res = GUI_AGENT.locate(str(target), url, zoom=bool(zoom), native_crop_fn=GUI.crop)
+            if not res["ok"]:
+                return f"locate failed ({res.get('device')}): {res.get('error')}"
+            x, y = res["x"], res["y"]
+            what = f"{'double ' if count == 2 else ''}{button} click on {str(target)[:50]!r} at {x},{y}"
+            if not self._gui_allow(what, looks=False):
+                return "denied by the user"
+            sx, sy = self._gui_norm_at(x, y)
+            GUI.do(op="move", x=sx, y=sy)
+            time.sleep(0.03)
+            for _ in range(count):
+                GUI.do(op="button", button=button, state=1)
+                GUI.do(op="button", button=button, state=0)
+                time.sleep(0.03)
+            meta = f"[{res['device']}, {res['elapsed_ms']} ms{', native zoom' if res['zoomed'] else ''}]"
+            return self._gui_after(
+                f"clicked {button} on {str(target)[:50]!r} at {x},{y}"
+                + (f" x{count}" if count > 1 else "") + f" {meta}"
+            )
+        if isinstance(x, (list, tuple)) and len(x) == 2 and y is None:   # a model wrote x: [x, y] (measured)
+            x, y = x
+        if x is None or y is None:
+            raise ValueError("gui_click needs x and y (or target)")
         if not self._gui_allow(f"{'double ' if count == 2 else ''}{button} click at {x},{y}"):
             return "denied by the user"
         sx, sy = GUI.at(x, y)
         GUI.do(op="move", x=sx, y=sy)
-        time.sleep(0.05)
+        time.sleep(0.03)
         for _ in range(count):
             GUI.do(op="button", button=button, state=1)
             GUI.do(op="button", button=button, state=0)
-            time.sleep(0.05)
+            time.sleep(0.03)
         return self._gui_after(f"clicked {button} at {x},{y}" + (f" x{count}" if count > 1 else ""))
 
     def t_gui_drag(self, x1, y1, x2, y2):
@@ -3522,8 +3579,8 @@ class Agent:
 
     def t_gui_locate(self, target, zoom=False):
         self._gui_on()
-        url, size = GUI.shot(max_px=GUI_MAX)
-        res = GUI_AGENT.locate(str(target), url, zoom=bool(zoom))
+        url, size = GUI.shot(max_px=GUI_MAX, fmt="jpeg")
+        res = GUI_AGENT.locate(str(target), url, zoom=bool(zoom), native_crop_fn=GUI.crop)
         if not res["ok"]:
             return f"locate failed ({res.get('device')}): {res.get('error')}"
         if not GUI_REL:
@@ -3531,15 +3588,15 @@ class Agent:
             px = int(round(res["x"] / 1000.0 * w))
             py = int(round(res["y"] / 1000.0 * h))
             return (f"found at ({px}, {py}) px on {size} "
-                    f"[{res['device']}, {res['elapsed_ms']} ms{', zoom' if res['zoomed'] else ''}]")
+                    f"[{res['device']}, {res['elapsed_ms']} ms{', native zoom' if res['zoomed'] else ''}]")
         return (f"found at ({res['x']}, {res['y']}) [0-1000 scale] "
-                f"[{res['device']}, {res['elapsed_ms']} ms{', zoom' if res['zoomed'] else ''}]")
+                f"[{res['device']}, {res['elapsed_ms']} ms{', native zoom' if res['zoomed'] else ''}]")
 
     def t_gui_do(self, task, max_steps=15):
         self._gui_on()
         res = GUI_AGENT.run_task(
             str(task),
-            shot_fn=lambda px: GUI.shot(max_px=px),
+            shot_fn=lambda px: GUI.shot(max_px=px, fmt="jpeg"),
             exec_fn=self._gui_exec_action,
             max_steps=int(max_steps or 15),
         )
@@ -3897,6 +3954,8 @@ class Chat:
         self.bar = Bar(api)
         self.web = not a.no_web
         self.gui = getattr(a, "gui_use", False)  # --gui-use: the gui_ tools
+        if self.gui:
+            GUI_AGENT.prewarm_async()
         # the agent prompt's date: the day the conversation started, kept with it - today's date in a resumed
         # conversation changed its first lines, and the engine read the whole conversation again (143K tokens)
         self.date = time.strftime("%Y-%m-%d")
@@ -5199,6 +5258,8 @@ class Chat:
                 if not self.gui:
                     GUI.close()                 # the screen cast ends: the desktop's sharing icon goes away
                     GUI_AGENT.close()
+                elif changed:
+                    GUI_AGENT.prewarm_async()
             gui_names = ", ".join(t["function"]["name"] for t in GUI_TOOLS)
             say(f"{DIM}gui use {'on: ' + gui_names if self.gui else 'off'}"
                 + ("" if not self.gui or self.takes_images() else

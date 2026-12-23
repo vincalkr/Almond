@@ -129,9 +129,12 @@ class Portal:
         return {"ok": True, "size": list(self.size) if self.size else None}
 
     # -------------------------------------------------------------------------------- screen
-    def screenshot(self, most: int, _retried: bool = False) -> dict:
+    def _latest_image(self, _retried: bool = False):
         from PIL import Image
         ctx = GLib.MainContext.default()
+        # Drain queued PipeWire samples so we capture the freshest frame instead of a stale one.
+        while ctx.iteration(False):
+            pass
         deadline = GLib.get_monotonic_time() + 5_000_000
         while self.sample is None and GLib.get_monotonic_time() < deadline:   # the first frame
             ctx.iteration(False)
@@ -143,25 +146,63 @@ class Portal:
         if self.frame and self.frame != (vi.width, vi.height) and not _retried:
             # the frames changed size (the resolution changed): a new session (the restore token: no dialog)
             self.restart()
-            return self.screenshot(most, _retried=True)
+            return self._latest_image(_retried=True)
         self.frame = (vi.width, vi.height)
         buf = sample.get_buffer()
         ok, m = buf.map(Gst.MapFlags.READ)
         try:
-            img = Image.frombuffer("RGB", (vi.width, vi.height), bytes(m.data), "raw", "RGB", vi.stride[0], 1)
+            raw = bytes(m.data)
+            img = Image.frombuffer("RGB", (vi.width, vi.height), raw, "raw", "RGB", vi.stride[0], 1)
         finally:
             buf.unmap(m)
+        self._last_native = (raw, vi.width, vi.height, vi.stride[0])
+        return img, [vi.width, vi.height]
+
+    def screenshot(self, most: int, _retried: bool = False, fmt: str = "png", quality: int = 85) -> dict:
+        from PIL import Image
+        img, size = self._latest_image(_retried=_retried)
+        use_jpeg = str(fmt or "png").lower() in ("jpg", "jpeg")
         if max(img.size) > most:
             k = most / max(img.size)
-            img = img.resize((round(img.width * k), round(img.height * k)), Image.LANCZOS)
+            resample = Image.BILINEAR if use_jpeg else Image.LANCZOS
+            img = img.resize((round(img.width * k), round(img.height * k)), resample)
         out = io.BytesIO()
-        img.save(out, "PNG", optimize=True)
+        if use_jpeg:
+            img.save(out, "JPEG", quality=int(quality), optimize=False)
+            mime = "image/jpeg"
+        else:
+            img.save(out, "PNG", optimize=True)
+            mime = "image/png"
         # the pointer's absolute coordinates are the stream's buffer pixels: on GNOME with fractional scaling the
         # stream's "size" is the logical one (2048x1152 for a 2560x1440 monitor at 125%), and a move to its pixels
         # landed at 0.8x (measured 2026-12-17, GNOME 51)
-        size = [vi.width, vi.height]
-        return {"ok": True, "png": base64.b64encode(out.getvalue()).decode(), "width": img.width,
-                "height": img.height, "screen": size}
+        return {"ok": True, "png": base64.b64encode(out.getvalue()).decode(), "mime": mime,
+                "width": img.width, "height": img.height, "screen": size}
+
+    def crop(self, x_1000: float, y_1000: float, frac: float = 0.40, most: int = 960, quality: int = 85) -> dict:
+        """Crop directly from the latest full-resolution native frame (true extra sharpness for zoom grounding)."""
+        from PIL import Image
+        cached = getattr(self, "_last_native", None)
+        if cached is not None:
+            raw, w, h, stride = cached
+            img = Image.frombuffer("RGB", (w, h), raw, "raw", "RGB", stride, 1)
+        else:
+            img, (w, h) = self._latest_image()
+        cw = max(64, int(round(w * float(frac))))
+        ch = max(64, int(round(h * float(frac))))
+        cx = int(round(max(0.0, min(1000.0, float(x_1000))) / 1000.0 * w))
+        cy = int(round(max(0.0, min(1000.0, float(y_1000))) / 1000.0 * h))
+        x0 = max(0, min(w - cw, cx - cw // 2))
+        y0 = max(0, min(h - ch, cy - ch // 2))
+        box = [x0, y0, min(w, x0 + cw), min(h, y0 + ch)]
+        sub = img.crop(tuple(box))
+        if max(sub.size) > most:
+            k = most / max(sub.size)
+            sub = sub.resize((round(sub.width * k), round(sub.height * k)), Image.BILINEAR)
+        out = io.BytesIO()
+        sub.save(out, "JPEG", quality=int(quality), optimize=False)
+        return {"ok": True, "data": base64.b64encode(out.getvalue()).decode(), "mime": "image/jpeg",
+                "box": box, "screen": [w, h], "width": sub.width, "height": sub.height}
 
     # -------------------------------------------------------------------------------- input
     def move(self, x: float, y: float):
@@ -526,7 +567,11 @@ def main():
             elif not p.session:
                 raise RuntimeError("not started")
             elif op == "screenshot":
-                a = p.screenshot(int(q.get("max", 1280)))
+                a = p.screenshot(int(q.get("max", 1280)), fmt=str(q.get("fmt", "png")),
+                                 quality=int(q.get("quality", 85)))
+            elif op == "crop":
+                a = p.crop(float(q["x"]), float(q["y"]), frac=float(q.get("frac", 0.40)),
+                           most=int(q.get("max", 960)), quality=int(q.get("quality", 85)))
             elif op == "move":
                 p.move(q["x"], q["y"])
                 a = {"ok": True}
