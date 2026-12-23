@@ -189,11 +189,11 @@ two-line chat batch answered "4" and "Roma".
   100% -> 133% -> 166% -> 100% -> 200% -> 125% within 40 s: on the spot at 133%, 166%, 200% and in all six steps at 125%
   once the changes ended; the steps off the spot were those while the user moved the mouse in Settings, which moves
   the same pointer between the move and the screenshot, so they say nothing either way.
-  Fast specialized sub-agent (`gui_do`, `gui_locate`): delegates visual desktop loops and grounding to `MAI-UI-2B`
-  (`Q4_K_M` + `mmproj-Q8_0`, `1.5 GB`, `./local/fetch.sh gui-agent`) on free GPU 1 (`504 ms` cold / `94 ms` warm at
-  `1280x720`, 5/5 hits, `9.9 px` avg error) or CPU (`4,140 ms` cold at 12 physical cores, 5/5 hits, `10.6 px`),
-  keeping intermediate screenshots out of the main model's context; configured in `local/gui-agent.json`, details and
-  benchmarks in `docs/GUI_AGENT.md`.
+  Fast specialized sub-agent (`gui_click(target=...)`, `gui_locate`, `gui_do`): dual-model `MAI-UI-8B` on free
+  GPU 1 (`11/12` dead-center ≤12 px, `4.2 px` median w/ native zoom) and `MAI-UI-2B` on CPU (`4,140 ms` cold at
+  12 physical cores) when both GPUs are occupied (`./local/fetch.sh gui-agent`, `7.3 GB`); the router automatically
+  releases GPU 1 before loading a new main model. Configured in `local/gui-agent.json`; details and benchmarks in
+  `docs/GUI_AGENT.md`.
   A model stuck on one action: at 125% the dock's icons had moved and Qwen3.8-27B clicked an empty spot of it more
   than ten times in a row, each screenshot unchanged, the prompt's rule ignored. So a third identical action in a row
   that leaves the screen as it was (a 64x36 grey thumbnail of the screenshots before and after, mean difference under

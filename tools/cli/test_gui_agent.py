@@ -98,6 +98,44 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(c["device"], "cpu")
             self.assertEqual(c["threads"], 12)
 
+    def test_dual_model_selection_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            m8, mm8 = d / "8b.gguf", d / "8b-mm.gguf"
+            m2, mm2 = d / "2b.gguf", d / "2b-mm.gguf"
+            m2.write_bytes(b"x"); mm2.write_bytes(b"x")
+            cfg = {"model": str(m8), "mmproj": str(mm8), "cpu_model": str(m2), "cpu_mmproj": str(mm2)}
+            # 8B missing -> falls back to 2B even on GPU 1
+            self.assertEqual(G.select_model_files(cfg, "gpu1"), (m2, mm2))
+            self.assertEqual(G.select_model_files(cfg, "cpu"), (m2, mm2))
+            # 8B present -> 8B on GPU 1, 2B on CPU
+            m8.write_bytes(b"x"); mm8.write_bytes(b"x")
+            self.assertEqual(G.select_model_files(cfg, "gpu1"), (m8, mm8))
+            self.assertEqual(G.select_model_files(cfg, "cpu"), (m2, mm2))
+
+    def test_router_release_gui_agent_gpu_guards_pid(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "almond_router", Path(__file__).resolve().parents[1] / "router/almond_router.py"
+        )
+        router = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(router)
+        m = router.Models.__new__(router.Models)
+        with tempfile.TemporaryDirectory() as td:
+            st_dir = Path(td) / "almond"
+            st_dir.mkdir(parents=True)
+            st_file = st_dir / "gui-agent.json"
+            with mock.patch.dict("os.environ", {"XDG_STATE_HOME": td}):
+                # CPU device -> never kills
+                st_file.write_text(json.dumps({"pid": 999999, "device": "cpu"}))
+                with mock.patch("os.kill") as mk:
+                    m._release_gui_agent_gpu()
+                    mk.assert_not_called()
+                # Non-existent GPU pid -> cleans stale state file safely
+                st_file.write_text(json.dumps({"pid": 999999, "device": "gpu1"}))
+                m._release_gui_agent_gpu()
+                self.assertFalse(st_file.exists())
+
 
 class TestTaskLoop(unittest.TestCase):
     def test_locate_with_zoom(self):

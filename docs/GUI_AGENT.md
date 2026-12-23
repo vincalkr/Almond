@@ -1,8 +1,15 @@
 # Fast GUI Sub-Agent (`gui_do` / `gui_locate`)
 
-With `--gui-use` (or `/gui on`), the main model (orchestrator) can delegate visual desktop interaction to a small,
-specialized vision-language model (`MAI-UI-2B.Q4_K_M`, `1.5 GB` total with `mmproj-Q8_0`) served on demand by
-`build-llama-latest/build/bin/llama-server` (`tools/cli/gui_agent.py`).
+With `--gui-use` (or `/gui on`), the main model (orchestrator) can delegate visual desktop interaction to a
+specialized vision-language model served on demand by `build-llama-latest/build/bin/llama-server`
+(`tools/cli/gui_agent.py`):
+- **`MAI-UI-8B.Q4_K_M` + `mmproj-Q8_0`** (`5.78 GB`) on **GPU 1** when free (`glimmer`, `qwen27`, `qwen4` 256K).
+- **`MAI-UI-2B.Q4_K_M` + `mmproj-Q8_0`** (`1.53 GB`) on **CPU** (12 physical cores) when both GPUs are occupied
+  (`qwen4-1m`, `glm`, `ds41`, `mistral-*`, `hy4`), or as a fallback when the 8B file is not downloaded.
+
+When the router (`tools/router/almond_router.py`) loads a new main model, it automatically releases any idle
+`llama-server` holding a GPU (`~/.local/state/almond/gui-agent.json`, verifying `/proc/<pid>/cmdline`); the next
+`gui_click(target=...)` / `gui_locate` / `gui_do` call transparently restarts on CPU (2B) or GPU 1 (8B).
 
 Why: sending every intermediate screenshot through a 30B–422B orchestrator is slow and fills its context window with
 image tokens (e.g. 41 screenshots reaching 143K tokens).  The sub-agent runs a compact sliding-window loop outside the
@@ -19,7 +26,7 @@ Tool priority given to the orchestrator (`AGENT_GUI_PROMPT` in `tools/cli/almond
 ## Installation (reproducible)
 
 ```bash
-./local/fetch.sh gui-agent    # downloads MAI-UI-2B.Q4_K_M.gguf + mmproj-Q8_0.gguf (1.5 GB) and writes local/gui-agent.json
+./local/fetch.sh gui-agent    # downloads MAI-UI-8B (GPU 1, 5.8 GB) + MAI-UI-2B (CPU, 1.5 GB) and writes local/gui-agent.json
 ./build.sh                    # builds build-llama-latest/build/bin/llama-server automatically when models/gui-agent exists
 ./setup.sh --check            # verifies llama-server and models
 ```
@@ -30,11 +37,13 @@ If `llama-server` is missing on an existing build without re-downloading models:
 
 ```json
 {
-  "model": "models/gui-agent/MAI-UI-2B.Q4_K_M.gguf",
-  "mmproj": "models/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf",
+  "model": "models/gui-agent/MAI-UI-8B.Q4_K_M.gguf",
+  "mmproj": "models/gui-agent/MAI-UI-8B.mmproj-Q8_0.gguf",
+  "cpu_model": "models/gui-agent/MAI-UI-2B.Q4_K_M.gguf",
+  "cpu_mmproj": "models/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf",
   "device": "auto",
   "gpu_index": 1,
-  "min_vram_mb": 4096,
+  "min_vram_mb": 7168,
   "max_px": 1280,
   "cpu_max_px": 1280,
   "threads": 0,
@@ -127,23 +136,27 @@ prefix cache (`MAI-UI-2B`, Qwen3-VL standard attention, reused it in `11 ms` on 
 - **Adaptive settle (`_gui_after`):** polls after `0.15 s` and returns once the screen updated (`+0.10 s` = `0.25 s`
   instead of always sleeping `0.60 s`), while still waiting up to `GUI_SETTLE` if the UI has not changed yet.
 
-### End-to-end `GuiAgent` smoke check (GPU 1, direct JPEG + native crop)
+### Strict 12-target precision benchmark (GPU 1, `2000x1125`, exact pixel centers)
 
-- `locate("the Firefox icon on the bottom dock")` (warmup): `(321, 967)` (`485 ms`).
-- `locate("the close X button on the middle terminal tab")` (cached image, `stop=["}"]`): `(667, 91)` (**`75 ms`**).
-- `locate("the close X button on the middle terminal tab", zoom=True, native_crop_fn=...)`: `(661, 89)` (**`262 ms`**,
-  down from `375 ms`; target `(657, 85)`).
-- `locate("the VS Code blue ribbon icon on the bottom dock", zoom=True, native_crop_fn=...)`: `(600, 972)`
-  (**`304 ms`**; target `(598, 973)`).
-- `run_task("Click the VS Code blue ribbon icon on the bottom dock", max_steps=1)`: `click at (597, 971)` (`0.93 s`).
+Includes tight adjacent window buttons (`–`, `□`, `×`, 36 px apart), 7 adjacent dock icons (~26 px wide), the middle
+tab `×` and top-bar clock text.  Without zoom, all models miss adjacent icons; native-res zoom (`frac=0.40`) is on
+by default for both `gui_locate` and `gui_click(target=...)`.
 
-## Safety and implementation details
+| Model | Mode | ≤12 px (dead-center) | ≤18 px (inside target) | Median error | Avg latency |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`MAI-UI-8B.Q4_K_M`** | **`fast + native zoom`** | **11/12** | **11/12** | **4.2 px** | **1,138 ms** |
+| `Holo2-8B.Q4_K_M` | official + native zoom* | 9/12 | 10/12 | 4.9 px | 1,205 ms |
+| `MAI-UI-2B.Q4_K_M` | `fast + native zoom` | 9/12 | 11/12 | 5.2 px | 555 ms |
+| `Holo2-8B.Q4_K_M` | official (no zoom)* | 7/12 | 7/12 | 8.3 px | 705 ms |
+| `MAI-UI-2B.Q4_K_M` | think (no zoom) | 6/12 | 9/12 | 13.2 px | 209 ms |
+| `MAI-UI-2B.Q4_K_M` | fast (no zoom) | 5/12 | 9/12 | 12.8 px | 77 ms |
+| `MAI-UI-8B.Q4_K_M` | fast (no zoom) | 5/12 | 7/12 | 17.2 px | 148 ms |
+| `MAI-UI-8B.Q4_K_M` | think (no zoom) | 5/12 | 5/12 | 22.1 px | 672 ms |
 
-- Every action executed by `gui_do` still goes through `_gui_allow` (desktop notification / terminal approval; Always
-  lets the micro-task run at full speed without interrupting focus).
-- `MAI-UI-2B`'s trained coordinate grid is `[0, 999]` (`SCALE_FACTOR = 999` in upstream `mai_grounding_agent.py`),
-  normalized to Almond's `[0, 1000]` scale (and converted to pixels when `ALMOND_GUI_COORDS=pixels`).
-- Mobile `swipe` directions are inverted to desktop wheel scrolling (`swipe "up"` scrolls content down, `dy > 0`).
-- Stuck-loop detection hashes each screenshot (SHA-1) and stops immediately on a repeated near-identical action
-  (`±12 px` tolerance for click/drag jitter) when the screen did not change, or after 3 consecutive unchanged steps.
-- Unit tests: `.venv/bin/python -m unittest discover -s tools/cli -p "test_gui_*.py"` (25 tests, no GPU needed).
+*`Holo2-8B` uses its official `ClickCoordinates` JSON schema with `<think>\n</think>\n` assistant prefill (`enable_thinking:
+false` alone left the answer inside `reasoning_content`).  `MAI-UI-8B.Q4_K_M` won cleanly on strict `<= 12 px`
+accuracy (`11/12`, `4.2 px` median) while sharing the exact `MAI-UI` format and prefix cache with `MAI-UI-2B`.
+
+### Unit tests
+
+- `.venv/bin/python -m unittest discover -s tools/cli -p "test_gui_*.py"` (27 tests, no GPU needed).

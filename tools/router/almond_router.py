@@ -129,12 +129,47 @@ class Models:
             self.proc.wait()
         self.proc, self.current = None, None
 
+    def _release_gui_agent_gpu(self):
+        """Stop an idle GUI sub-agent occupying a GPU before loading a new main model (it restarts on CPU/GPU on demand)."""
+        state_file = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "almond/gui-agent.json"
+        if not state_file.is_file():
+            return
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            pid = int(st.get("pid") or 0)
+            dev = str(st.get("device") or "")
+        except (OSError, ValueError, TypeError):
+            return
+        if pid <= 0 or not dev.startswith("gpu"):
+            return
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+        except OSError:
+            state_file.unlink(missing_ok=True)
+            return
+        if "llama-server" not in cmd:
+            return
+        print(f"router: releasing GUI agent on {dev} (pid {pid}) before loading main model", flush=True)
+        try:
+            os.kill(pid, signal.SIGTERM)
+            deadline = time.time() + 2.5
+            while time.time() < deadline:
+                if not Path(f"/proc/{pid}").exists():
+                    break
+                time.sleep(0.1)
+            if Path(f"/proc/{pid}").exists():
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        state_file.unlink(missing_ok=True)
+
     def ensure(self, mid: str) -> str | None:
         """Load `mid` (stopping the other); None when it runs, else why it could not start."""
         with self.lock:
             if mid == self.current and self.alive():
                 return None
             self._stop()
+            self._release_gui_agent_gpu()
             d = self.models[mid]
             cmd = [sys.executable, str(LAUNCH), *d["run"], "--port", str(self.child_port), "--host", "127.0.0.1"]
             if self.api_key:

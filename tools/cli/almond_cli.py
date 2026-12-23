@@ -2410,8 +2410,8 @@ GUI_TOOLS = [
     _tool("gui_screenshot", "Look at the user's screen (one monitor) now. x and y in the other gui_ tools are "
           + GUI_XY + "."),
     _tool("gui_click", "Click at x,y of the latest screenshot, OR pass target (e.g. 'the Save button') to locate "
-          "via the fast MAI-UI-2B sub-agent and click in ONE turn (recommended for visual elements: saves a full "
-          "model round-trip). A new screenshot comes after.",
+          "via the specialized MAI-UI sub-agent (8B on GPU 1 / 2B on CPU) and click in ONE turn (recommended for "
+          "visual elements: saves a full model round-trip). A new screenshot comes after.",
           x={"type": "integer", "optional": True}, y={"type": "integer", "optional": True},
           button={"type": "string", "description": "left, right or middle (left)", "optional": True},
           count={"type": "integer", "description": "2 for a double click (1)", "optional": True},
@@ -2453,11 +2453,11 @@ GUI_TOOLS = [
           action={"type": "string", "description": "one of the element's actions (its first: click, ...)",
                   "optional": True},
           text={"type": "string", "description": "for a text field: its new contents", "optional": True}),
-    _tool("gui_locate", "Fast specialized visual grounding (MAI-UI-2B sub-agent on free GPU 1 or CPU): finds exact "
+    _tool("gui_locate", "Specialized visual grounding (MAI-UI-8B on free GPU 1 / MAI-UI-2B on CPU): finds exact "
           "x,y coordinates for a UI element on the current screen without guessing pixels or bloating the main "
-          "conversation. Use zoom=true for tiny icons, dropdown chevrons, or dense toolbars.",
+          "conversation. zoom defaults to true (native full-res crop pass: 11/12 dead-center <=12 px).",
           target={"type": "string", "description": "what to find on screen, e.g. 'the Save button'"},
-          zoom={"type": "boolean", "description": "run a second zoomed-in crop pass (false)", "optional": True}),
+          zoom={"type": "boolean", "description": "run a second native-res zoomed-in crop pass (true)", "optional": True}),
     _tool("gui_do", "Delegate a SIMPLE, atomic visual micro-task (1-3 steps, e.g. click one button or close a "
           "dialog) to the small 2B GUI sub-agent (MAI-UI-2B). Do NOT delegate whole multi-field forms, custom "
           "dropdowns, or time-pickers: keep control of complex flows yourself and use gui_locate(zoom=true) "
@@ -3577,7 +3577,7 @@ class Agent:
             return "waited 1 s"
         return f"error: unsupported action {kind!r}"
 
-    def t_gui_locate(self, target, zoom=False):
+    def t_gui_locate(self, target, zoom=True):
         self._gui_on()
         url, size = GUI.shot(max_px=GUI_MAX, fmt="jpeg")
         res = GUI_AGENT.locate(str(target), url, zoom=bool(zoom), native_crop_fn=GUI.crop)

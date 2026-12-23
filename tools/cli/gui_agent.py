@@ -35,14 +35,17 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "local/gui-agent.json"
 LLAMA_SERVER = ROOT / "build-llama-latest/build/bin/llama-server"
 LOG_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "almond/gui-agent.log"
+STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "almond/gui-agent.json"
 SCALE_FACTOR = 999.0  # MAI-UI's trained coordinate grid [0, 999] (Tongyi-MAI/MAI-UI/src/mai_grounding_agent.py)
 
 DEFAULT_CONFIG = {
-    "model": "models/gui-agent/MAI-UI-2B.Q4_K_M.gguf",
-    "mmproj": "models/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf",
+    "model": "models/gui-agent/MAI-UI-8B.Q4_K_M.gguf",
+    "mmproj": "models/gui-agent/MAI-UI-8B.mmproj-Q8_0.gguf",
+    "cpu_model": "models/gui-agent/MAI-UI-2B.Q4_K_M.gguf",
+    "cpu_mmproj": "models/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf",
     "device": "auto",
     "gpu_index": 1,
-    "min_vram_mb": 4096,
+    "min_vram_mb": 7168,
     "max_px": 1280,
     "cpu_max_px": 1280,
     "threads": 0,
@@ -436,6 +439,21 @@ def action_desc(act: dict) -> str:
     return a
 
 
+def select_model_files(cfg: dict, device: str) -> tuple[Path, Path]:
+    """Pick the GPU model (e.g. MAI-UI-8B) on GPU or the fast CPU model (e.g. MAI-UI-2B) on CPU, with fallback."""
+    gpu_m = resolve_path(cfg.get("model", DEFAULT_CONFIG["model"]))
+    gpu_mm = resolve_path(cfg.get("mmproj", DEFAULT_CONFIG["mmproj"]))
+    cpu_m = resolve_path(cfg.get("cpu_model") or cfg.get("model", DEFAULT_CONFIG["model"]))
+    cpu_mm = resolve_path(cfg.get("cpu_mmproj") or cfg.get("mmproj", DEFAULT_CONFIG["mmproj"]))
+    if device == "cpu":
+        if cpu_m.is_file() and cpu_mm.is_file():
+            return cpu_m, cpu_mm
+        return gpu_m, gpu_mm
+    if gpu_m.is_file() and gpu_mm.is_file():
+        return gpu_m, gpu_mm
+    return cpu_m, cpu_mm
+
+
 class GuiAgent:
     """Manages an on-demand llama-server for fast GUI grounding and micro-task execution."""
 
@@ -445,6 +463,7 @@ class GuiAgent:
         self.proc: subprocess.Popen | None = None
         self.active_device: str | None = None
         self.active_rocm: str | None = None
+        self.active_model: str | None = None
         self.conn: http.client.HTTPConnection | None = None
         self.last_used: float = 0.0
         self._stop_wd = threading.Event()
@@ -452,8 +471,8 @@ class GuiAgent:
 
     def available(self) -> tuple[bool, str]:
         cfg = load_config()
-        model = resolve_path(cfg["model"])
-        mmproj = resolve_path(cfg["mmproj"])
+        dev, _ = pick_device(cfg)
+        model, mmproj = select_model_files(cfg, dev)
         if not LLAMA_SERVER.is_file():
             return False, f"llama-server missing ({LLAMA_SERVER}); run LLAMA_TOOLS=1 ./build.sh"
         if not model.is_file():
@@ -466,6 +485,7 @@ class GuiAgent:
         ok, why = self.available()
         cfg = load_config()
         dev, rocm = pick_device(cfg)
+        model, _ = select_model_files(cfg, dev)
         running = self.proc is not None and self.proc.poll() is None
         return {
             "available": ok,
@@ -474,7 +494,7 @@ class GuiAgent:
             "active_device": self.active_device if running else None,
             "next_device": dev,
             "next_rocm": rocm,
-            "model": Path(cfg["model"]).name,
+            "model": self.active_model if running and self.active_model else model.name,
             "port": int(cfg["port"]),
             "max_px": int(cfg["max_px"]),
             "cpu_max_px": int(cfg["cpu_max_px"]),
@@ -507,6 +527,25 @@ class GuiAgent:
         self._wd_thread = threading.Thread(target=loop, daemon=True, name="gui-agent-idle")
         self._wd_thread.start()
 
+    def _write_state(self, pid: int, device: str, port: int, model_name: str):
+        try:
+            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            STATE_FILE.write_text(
+                json.dumps({"pid": pid, "device": device, "port": port, "model": model_name}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _clear_state(self):
+        try:
+            if STATE_FILE.is_file():
+                d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if self.proc is None or d.get("pid") == self.proc.pid:
+                    STATE_FILE.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
     def _close_locked(self):
         if self.conn is not None:
             try:
@@ -524,9 +563,11 @@ class GuiAgent:
                     self.proc.wait(timeout=2)
                 except OSError:
                     pass
+            self._clear_state()
             self.proc = None
         self.active_device = None
         self.active_rocm = None
+        self.active_model = None
 
     def close(self):
         self._stop_wd.set()
@@ -560,10 +601,11 @@ class GuiAgent:
                     return self.active_device or "cpu", port
 
             threads = int(self.cfg.get("threads") or 0) or physical_cores()
+            model_p, mmproj_p = select_model_files(self.cfg, want_dev)
             cmd = [
                 str(LLAMA_SERVER),
-                "-m", str(resolve_path(self.cfg["model"])),
-                "--mmproj", str(resolve_path(self.cfg["mmproj"])),
+                "-m", str(model_p),
+                "--mmproj", str(mmproj_p),
                 "--host", "127.0.0.1",
                 "--port", str(port),
                 "-c", "4096",
@@ -614,6 +656,8 @@ class GuiAgent:
                 raise RuntimeError(f"gui agent llama-server failed to start on {want_dev}: {err or 'timeout'}")
             self.active_device = want_dev
             self.active_rocm = want_rocm
+            self.active_model = model_p.name
+            self._write_state(self.proc.pid, want_dev, port, model_p.name)
             self.last_used = time.monotonic()
             self._start_watchdog()
             return want_dev, port
