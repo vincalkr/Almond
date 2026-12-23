@@ -95,9 +95,22 @@ class MonitorErrors(unittest.TestCase):
         err["gpu_od"]["card1"]["vddgfx_offset_mv"] = 0
         txt_ok = monitor_tui.errors_text(err, [{"drafts_offered": 400, "drafts_accepted": 49}])
         self.assertIn("NaN / inf  [green]0[/]", txt_ok)
+        self.assertIn("Disk / SSD", txt_ok)
         self.assertIn("0 mV", txt_ok)
         self.assertNotIn("(UV)", txt_ok)
         self.assertNotIn("drafter", txt_ok)
+
+    def test_bytes_and_rate_units(self):
+        self.assertEqual(monitor_tui._bytes(None), "-")
+        self.assertEqual(monitor_tui._bytes(0), "0 B")
+        self.assertEqual(monitor_tui._bytes(512), "512 B")
+        self.assertEqual(monitor_tui._bytes(84200), "84.2 KB")
+        self.assertEqual(monitor_tui._bytes(123.4e6), "123 MB")
+        self.assertEqual(monitor_tui._bytes(1400e6), "1.4 GB")
+        self.assertEqual(monitor_tui._rate(0), "0 B/s")
+        self.assertEqual(monitor_tui._rate(0.5), "500 KB/s")
+        self.assertEqual(monitor_tui._rate(29.8), "29.8 MB/s")
+        self.assertEqual(monitor_tui._rate(1400), "1.4 GB/s")
 
 
 if __name__ == "__main__":

@@ -5764,6 +5764,15 @@ def models_text(color: bool = True) -> str:
     return "\n".join(rows)
 
 
+def _fmt_bytes(b: float) -> str:
+    if b < 1e3:
+        return f"{b:.0f} B"
+    for div, suf in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
+        if b >= div:
+            return f"{b / div:.2f} {suf}"
+    return f"{b:.0f} B"
+
+
 def sessions_text() -> str:
     """The conversations kept on disk: per model, the files and their size."""
     lines = []
@@ -5771,7 +5780,7 @@ def sessions_text() -> str:
         files = [f for f in d.rglob("*") if f.is_file()] if d.is_dir() else []
         n = sum(1 for f in files if f.suffix in (".meta", ".rec", ".json")) or len(files)
         size = sum(f.stat().st_size for f in files)
-        lines.append(f"sessions   {name:<9} {n} on disk, {size / 1e9:.2f} GB  ({d})")
+        lines.append(f"sessions   {name:<9} {n} on disk, {_fmt_bytes(size)}  ({d})")
     return "\n".join(lines)
 
 

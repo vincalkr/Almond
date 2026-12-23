@@ -20,6 +20,28 @@ def _f(x, nd=0):
     return f"{x:.{0 if abs(x) >= 1000 else nd}f}"   # 7303 not 7303.4, no thousands comma: "." is only ever a decimal point
 
 
+def _bytes(b, unit: str = "", nd: int = 1) -> str:
+    if b is None:
+        return "-"
+    v = float(b)
+    if v < 0:
+        return "-" + _bytes(-v, unit, nd)
+    if v < 1e3:
+        return f"{v:.0f} B{unit}"
+    for div, suf in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
+        if v >= div:
+            x = v / div
+            dec = 0 if x >= 100 else nd
+            return f"{x:.{dec}f} {suf}{unit}"
+    return f"{v:.0f} B{unit}"
+
+
+def _rate(mb, compact: bool = False) -> str:
+    if mb is None:
+        return "-"
+    return _bytes(float(mb) * 1e6, "" if compact else "/s", nd=0 if compact else 1)
+
+
 def _gb(b):
     return "-" if b is None else f"{b / 1e9:.1f}"
 
@@ -97,18 +119,18 @@ def hardware_text(m: dict) -> str:
         lines.append(f"GPU {g.get('index')}  {_f(g.get('util')):>3}%  VRAM {_gb(g.get('mem_used')):>5} GB  "
                      f"{_f(g.get('temp')):>3} °C" + (f"  {_f(g.get('power')):>3} W" if g.get("power") is not None else "")
                      + (f"  {pcie_text(g.get('pcie'))}" if g.get("pcie") else "")
-                     + (f"  H2D {_f(h2d[i], 1):>5} MB/s" if i < len(h2d) else ""))
+                     + (f"  H2D {_rate(h2d[i])}" if i < len(h2d) else ""))
     if not hw.get("gpus") and hw.get("gpu_pcie"):
         lines.append(f"GPU    {pcie_text(hw.get('gpu_pcie'))}")
     lines.append(f"GPUs   {_f(hw.get('gpu_util'))}%  VRAM {_gb(hw.get('gpu_mem_used'))} / {_gb(hw.get('gpu_mem_total'))} GB"
                  f"  {_f(hw.get('gpu_power'))} W" + (f" of {_f(hw.get('gpu_power_limit'))}" if hw.get("gpu_power_limit") else ""))
     if hw.get("gpu_pcie_width"):
         lines.append(f"PCIe   Gen{hw.get('gpu_pcie_gen_max') or hw.get('gpu_pcie_gen')} x{hw.get('gpu_pcie_width')}"
-                     f"  {_f(hw.get('gpu_pcie_rx_mb'))} MB/s to the GPU"
+                     f"  {_rate(hw.get('gpu_pcie_rx_mb'))} to the GPU"
                      + (f" ({hw['pcie_source']})" if hw.get("pcie_source") else ""))
     lines.append(f"CPU    {_f(hw.get('cpu'))}%" + (f" of {st.get('threads')} threads" if st.get("threads") else ""))
     lines.append(f"RAM    {_gb(hw.get('ram_used'))} / {_gb(hw.get('ram_total'))} GB")
-    lines.append(f"disk   read {_f(hw.get('disk_read_mb'))} MB/s, write {_f(hw.get('disk_write_mb'), 1)} MB/s")
+    lines.append(f"Disk   read {_rate(hw.get('disk_read_mb'))}, write {_rate(hw.get('disk_write_mb'))}")
     return "\n".join(lines)
 
 
@@ -117,7 +139,7 @@ def errors_text(e: dict | None, reqs: list | None = None) -> str:
     if not e:
         return "[dim]not reported by this server[/]"
     k, lines = e.get("kernel") or {}, []
-    names = {"gpu": "GPU / VRAM", "cpu": "CPU", "ram": "RAM", "disk": "disk / SSD"}
+    names = {"gpu": "GPU / VRAM", "cpu": "CPU", "ram": "RAM", "disk": "Disk / SSD"}
     for kind in ("gpu", "cpu", "ram", "disk"):
         n = k.get(kind)
         lines.append(f"{names[kind]:<11}" + ("[dim]-[/]" if n is None else f"[b red]{n}[/]" if n else "[green]0[/]"))
@@ -169,7 +191,7 @@ def _sub(a: list, b: list | None) -> list:
 
 COLORS = {"vram": (40, 200, 90), "peer": (60, 170, 220), "ram": (235, 150, 40), "file": (220, 50, 60),
           "disk": (220, 50, 60), "cpu": (190, 80, 220)}
-NAMES = {"vram": "VRAM", "peer": "other card's VRAM", "ram": "RAM", "file": "file / SSD", "disk": "disk / SSD",
+NAMES = {"vram": "VRAM", "peer": "other card's VRAM", "ram": "RAM", "file": "file / SSD", "disk": "Disk / SSD",
          "cpu": "CPU"}
 ON_CARD = ("vram", "peer")
 
@@ -240,8 +262,8 @@ def expert_map_text(mp: dict | None, prev: dict | None, width: int) -> Text:
     return out
 
 
-SERIES = (("prefill_tok_s_mean", "prefill tok/s"), ("tok_s", "decode tok/s"), ("gpu_util", "GPU %"), ("gpu_pcie_rx_mb", "PCIe MB/s to the GPU"),
-          ("disk_read_mb", "disk read MB/s"), ("cpu", "CPU %"))
+SERIES = (("prefill_tok_s_mean", "prefill tok/s"), ("tok_s", "decode tok/s"), ("gpu_util", "GPU %"), ("gpu_pcie_rx_mb", "PCIe to GPU"),
+          ("disk_read_mb", "Disk read"), ("cpu", "CPU %"))
 
 
 class MonitorApp(App):
@@ -291,7 +313,7 @@ class MonitorApp(App):
                     yield Sparkline([0.0], id=f"s_{key}", summary_function=max)
         t = DataTable(id="reqs", zebra_stripes=True, cursor_type="row")
         t.add_columns("time", "end", "prompt", "reused", "output", "prefill tok/s", "tok/s", "drafts ok", "VRAM hit",
-                      "VRAM exp", "RAM exp", "file exp", "file MB", "secs")
+                      "VRAM exp", "RAM exp", "file exp", "file", "secs")
         t.border_title = "requests"
         yield t
         with VerticalScroll(id="experts"):
@@ -379,13 +401,17 @@ class MonitorApp(App):
             self.query_one(f"#s_{key}", Sparkline).data = data
             now = (m.get("live") or {}).get(key) if key in ("tok_s", "prefill_tok_s_mean") else hw.get(key)
             if key == "gpu_pcie_rx_mb" and hw.get("pcie_source"):
-                label = "H2D MB/s"         # the engine's own count (pcie_source); short, or "max" is cut off
+                label = "H2D"              # the engine's own count (pcie_source); auto-scaled B/KB/MB/GB/s
                 per = hw.get("gpu_h2d_mb") or []
                 if len(per) > 1:           # each card's share after the total
                     now = hw.get(key)
                     self.query_one(f"#l_{key}", Static).update(
-                        f"{label} [b]{_f(now, 1)}[/] [dim]" + " ".join(f"{j}:{_f(x, 0)}" for j, x in enumerate(per)) + "[/]")
+                        f"{label} [b]{_rate(now)}[/] [dim]" + " ".join(f"{j}:{_rate(x, compact=True)}" for j, x in enumerate(per)) + "[/]")
                     continue
+            if key in ("gpu_pcie_rx_mb", "disk_read_mb"):
+                self.query_one(f"#l_{key}", Static).update(
+                    f"{label} [b]{_rate(now)}[/] [dim]max {_rate(max(data))}[/]")
+                continue
             self.query_one(f"#l_{key}", Static).update(
                 f"{label} [b]{_f(now, 1)}[/] [dim]max {_f(max(data), 1)}[/]")
         t = self.query_one("#reqs", DataTable)
@@ -402,7 +428,7 @@ class MonitorApp(App):
             t.add_row(time.strftime("%H:%M:%S", time.localtime(r.get("time") or 0)), str(r.get("finish") or "-"),
                       _f(r.get("prompt_tokens")), _f(r.get("reused")), _f(r.get("output_tokens")), _f(pf, 0),
                       _f(r.get("decode_tok_s"), 1), dr, hit, _f(r.get("vram_hits")), _f(r.get("ram_blobs")), _f(r.get("file_blobs")),
-                      _f(r.get("file_mb")), _f(r.get("duration_s"), 1))
+                      _bytes(r["file_mb"] * 1e6) if r.get("file_mb") is not None else "-", _f(r.get("duration_s"), 1))
         if t.row_count:
             t.move_cursor(row=min(row, t.row_count - 1))
         mp = m.get("expert_map")
