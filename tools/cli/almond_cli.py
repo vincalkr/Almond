@@ -159,6 +159,7 @@ import sys
 import threading
 import time
 import codecs
+import contextlib
 import unicodedata
 import select
 try:
@@ -1935,7 +1936,8 @@ class TypeAhead:
     """What you type while the model answers: the terminal stops echoing it into the answer (no canonical mode, no
     echo; Ctrl+C still stops), a thread reads the keys, the line you are writing and the messages waiting show on the
     status bar, and each Enter queues a message; the chat sends them in order when the turn ends (/queue).  A block
-    pasted in one go is one message.  Only while an answer streams: a tool's y / n / a reads the terminal as before."""
+    pasted in one go is one message.  Active while an answer streams and while tools run; paused() restores the
+    terminal for blocking prompts (y / n / a, ask_user)."""
 
     def __init__(self):
         self.lock, self.queue, self.buf, self.cur = threading.Lock(), [], "", 0
@@ -1976,6 +1978,21 @@ class TypeAhead:
         except termios.error:
             pass
         self.on = False
+
+    @contextlib.contextmanager
+    def paused(self):
+        """Temporarily restore canonical/echo mode so blocking prompts (y/n/a, ask_user) work cleanly."""
+        if not self.on:
+            yield
+            return
+        redraw, on_now = self.redraw, self.on_now
+        self.stop()
+        try:
+            yield
+        finally:
+            self.start(redraw, on_now)
+            if redraw:
+                redraw()
 
     def take_now(self) -> bool:
         with self.lock:
@@ -2027,13 +2044,14 @@ class TypeAhead:
                     elif ch == "\x1d":                  # Right arrow
                         self.cur = min(len(self.buf), self.cur + 1)
                     elif ch == "\x0e":                  # Ctrl+N: interrupt current reply and send queued message now
-                        if not self.queue and self.buf.strip():
-                            self.queue.append(self.buf)
-                            self.buf = ""
-                            self.cur = 0
-                        if self.queue and self.on_now is not None:
-                            self.send_now = True
-                            fire_now = self.on_now
+                        if self.on_now is not None:
+                            if not self.queue and self.buf.strip():
+                                self.queue.append(self.buf)
+                                self.buf = ""
+                                self.cur = 0
+                            if self.queue:
+                                self.send_now = True
+                                fire_now = self.on_now
                     elif ch == "\n":
                         if self.buf.strip() == "/queue now" and self.queue and self.on_now is not None:
                             self.buf = ""
@@ -2067,12 +2085,17 @@ class TypeAhead:
     def status(self) -> tuple[str, str]:
         """(plain, colored) for the status bar's start: the messages waiting and the line being written."""
         with self.lock:
-            n, buf, on = len(self.queue), self.buf, self.on
+            n, buf, on, can_now = len(self.queue), self.buf, self.on, self.on_now is not None
         if not n and not buf and not on:
             return "", ""
         parts_p, parts_c = [], []
         if n:
-            hint = " (↑ edit · ^N now)" if on and not buf else (" (^N now)" if on else "")
+            if on and not buf:
+                hint = " (↑ edit · ^N now)" if can_now else " (↑ edit)"
+            elif on and can_now:
+                hint = " (^N now)"
+            else:
+                hint = ""
             parts_p.append(f"{n} queued{hint}")
             parts_c.append(f"{YELLOW}{n} queued{RESET}{DIM}{hint}{RESET}")
         if not parts_p:
@@ -3028,7 +3051,8 @@ class Agent:
                     if outside else "[y/n/a] (a: every computer-use action, this session)" if name == "gui"
                     else "[y/n/a] (a: always, for this tool, this session)")
             try:
-                a = input(f"{BOLD}{what}{RESET} - allow? {opts} " if TTY else f"{what} - allow? {opts} ").strip().lower()
+                with TYPEAHEAD.paused():
+                    a = input(f"{BOLD}{what}{RESET} - allow? {opts} " if TTY else f"{what} - allow? {opts} ").strip().lower()
             except EOFError:
                 return False
             if a in ("y", "yes", "s", "si"):
@@ -3049,7 +3073,8 @@ class Agent:
             return True
         while True:
             try:
-                a = input(f"{BOLD}unload the model while it runs, reload it after{RESET} - allow? [y/n/a] ").strip().lower()
+                with TYPEAHEAD.paused():
+                    a = input(f"{BOLD}unload the model while it runs, reload it after{RESET} - allow? [y/n/a] ").strip().lower()
             except EOFError:
                 return False
             if a in ("y", "yes", "s", "si"):
@@ -3197,35 +3222,36 @@ class Agent:
             r.end()
         else:
             say(f"? {question}")
-        if opts and TTY and termios and sys.stdin.isatty():
-            got = pick_menu(opts)
-            if got is None:
-                return "the user gave no answer"
-            if isinstance(got, int):
-                return f"the user answered: {values[got]}"
-            prefill = got                       # "your own answer", or a key typed that starts it
-        else:
-            prefill = None
-            for i, o in enumerate(opts, 1):
-                say(f"    {CYAN}{i}{RESET}. {o}")
-        hint = f"1-{len(opts)} or your own answer" if opts and prefill is None else "your answer"
-        try:
-            if prefill:
-                try:
-                    import readline
-                    readline.set_startup_hook(lambda: readline.insert_text(prefill))
-                except ImportError:
-                    pass
+        with TYPEAHEAD.paused():
+            if opts and TTY and termios and sys.stdin.isatty():
+                got = pick_menu(opts)
+                if got is None:
+                    return "the user gave no answer"
+                if isinstance(got, int):
+                    return f"the user answered: {values[got]}"
+                prefill = got                       # "your own answer", or a key typed that starts it
+            else:
+                prefill = None
+                for i, o in enumerate(opts, 1):
+                    say(f"    {CYAN}{i}{RESET}. {o}")
+            hint = f"1-{len(opts)} or your own answer" if opts and prefill is None else "your answer"
             try:
-                a = input(f"    ({hint}) ").strip()
-            finally:
                 if prefill:
                     try:
-                        readline.set_startup_hook(None)
-                    except NameError:
+                        import readline
+                        readline.set_startup_hook(lambda: readline.insert_text(prefill))
+                    except ImportError:
                         pass
-        except EOFError:
-            return "the user gave no answer"
+                try:
+                    a = input(f"    ({hint}) ").strip()
+                finally:
+                    if prefill:
+                        try:
+                            readline.set_startup_hook(None)
+                        except NameError:
+                            pass
+            except EOFError:
+                return "the user gave no answer"
         if a.isdigit() and 1 <= int(a) <= len(opts):
             a = values[int(a) - 1]
         return f"the user answered: {a}" if a else "the user gave no answer"
@@ -4414,20 +4440,25 @@ class Chat:
                 return True
             results = []
             try:
+                if self.bar.on:
+                    TYPEAHEAD.start(self.bar.draw, on_now=None)
                 for c in calls:                 # the bar says what runs, not the answer that asked for it
                     self.bar.draw(f"{self.model['id']}  " + (
-                        "computer use: " + gui_what(c["name"], c.get("arguments")) + ": running (or waiting for your y / n / a)"
+                        "computer use: " + gui_what(c["name"], c.get("arguments")) + ": running"
                         if c["name"] in GUI_NAMES
                         else "tool ask_user: waiting for your answer" if c["name"] == "ask_user"
-                        else f"tool {c['name']}: running (or waiting for your y / n / a)"))
+                        else f"tool {c['name']}: running"))
                     results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
             except KeyboardInterrupt:
+                TYPEAHEAD.stop()
                 say(f"{RESET}\n{DIM}[stopped]{RESET}")
                 self.stopped = True             # the /goal loop stops too
                 done = {r["tool_call_id"] for r in results}   # every call answered: a history the model accepts
                 self.messages += results + [{"role": "tool", "tool_call_id": c["id"], "content": "stopped by the user"}
                                             for c in calls if c["id"] not in done]
                 return True
+            finally:
+                TYPEAHEAD.stop()
             # the hard trigger: results that would leave no room for the answer: compact first, up to the
             # call (kept in the tail), then add them to the rebuilt conversation
             notes = JOBS.notes()                # background jobs ended meanwhile: with this step's results
