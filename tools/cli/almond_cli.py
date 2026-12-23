@@ -4185,6 +4185,8 @@ class Chat:
                 seen_calls.add(key)
                 uniq_calls.append(c)
             dropped = len(calls) - len(uniq_calls)
+            if pretty and "".join(content).strip():
+                say("")                         # keep one blank line between assistant prose and tool calls
             if dropped:
                 say(f"{DIM}  · skipped {dropped} duplicate tool call{'s' if dropped != 1 else ''} in this reply{RESET}")
             calls = uniq_calls
