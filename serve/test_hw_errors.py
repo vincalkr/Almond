@@ -1,7 +1,10 @@
+import os
 import subprocess
+import tempfile
 import unittest
 
 from serve import hw_errors as he
+from tools.cli import monitor_tui
 
 
 class Classify(unittest.TestCase):
@@ -44,6 +47,50 @@ class Reading(unittest.TestCase):
         s = e.snapshot()
         self.assertIsNone(s["kernel"]["gpu"])
         self.assertIn("insufficient", s["journal_error"])
+
+    def test_amdgpu_od_skips_igpu(self):
+        with tempfile.TemporaryDirectory() as td:
+            d1 = os.path.join(td, "card1", "device")
+            d3 = os.path.join(td, "card3", "device")
+            os.makedirs(d1)
+            os.makedirs(d3)
+            with open(os.path.join(d1, "pp_od_clk_voltage"), "w") as fh:
+                fh.write(
+                    "OD_SCLK:\n0: 500Mhz\n1: 3000Mhz\nOD_MCLK:\n0: 97Mhz\n1: 1300MHz\n"
+                    "OD_RANGE:\nSCLK: 500Mhz 5000Mhz\nOD_VDDGFX_OFFSET:\n-150mV\n"
+                )
+            with open(os.path.join(d3, "pp_od_clk_voltage"), "w") as fh:
+                fh.write(
+                    "OD_SCLK:\n0: 600Mhz\n1: 2200Mhz\nOD_RANGE:\nSCLK: 600Mhz 2200Mhz\n"
+                )
+            od = he.amdgpu_od(td)
+            self.assertEqual(od, {"card1": {"sclk_max_mhz": 3000, "mclk_max_mhz": 1300, "vddgfx_offset_mv": -150}})
+
+
+class MonitorErrors(unittest.TestCase):
+    def test_errors_text_shows_uv_and_drafter_collapse(self):
+        err = {
+            "kernel": {"gpu": 0, "cpu": 0, "ram": 0, "disk": 0},
+            "ecc_ram": None,
+            "ecc_vram": None,
+            "gpu_od": {"card1": {"sclk_max_mhz": 3000, "mclk_max_mhz": 1300, "vddgfx_offset_mv": -150}},
+        }
+        reqs = [
+            {"drafts_offered": 945, "drafts_accepted": 0},
+            {"drafts_offered": 600, "drafts_accepted": 0},
+            {"drafts_offered": 400, "drafts_accepted": 49},
+        ]
+        txt = monitor_tui.errors_text(err, reqs)
+        self.assertIn("-150 mV", txt)
+        self.assertIn("(UV)", txt)
+        self.assertIn("0 / 945 accepted (2 reqs)", txt)
+        self.assertIn("NaN", txt)
+
+        err["gpu_od"]["card1"]["vddgfx_offset_mv"] = 0
+        txt_ok = monitor_tui.errors_text(err, [{"drafts_offered": 400, "drafts_accepted": 49}])
+        self.assertIn("0 mV", txt_ok)
+        self.assertNotIn("(UV)", txt_ok)
+        self.assertNotIn("drafter", txt_ok)
 
 
 if __name__ == "__main__":

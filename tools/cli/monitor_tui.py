@@ -112,8 +112,8 @@ def hardware_text(m: dict) -> str:
     return "\n".join(lines)
 
 
-def errors_text(e: dict | None) -> str:
-    """The hardware errors since the server started (serve/hw_errors.py): red when any."""
+def errors_text(e: dict | None, reqs: list | None = None) -> str:
+    """The hardware errors since the server started (serve/hw_errors.py), GPU OC/UV offsets, and drafter collapse."""
     if not e:
         return "[dim]not reported by this server[/]"
     k, lines = e.get("kernel") or {}, []
@@ -127,6 +127,42 @@ def errors_text(e: dict | None) -> str:
                                   + (f"[b red]{ram['uncorrected']}[/]" if ram["uncorrected"] else "0")))
     lines.append("ECC VRAM   " + ("[dim]no RAS counters on these cards[/]" if not vram else
                                   ", ".join(f"{c}: {v['corrected']} / [b]{v['uncorrected']}[/]" for c, v in vram.items())))
+    od = e.get("gpu_od") or {}
+    if od:
+        parts = []
+        has_uv = False
+        for c, v in sorted(od.items()):
+            voff = v.get("vddgfx_offset_mv")
+            sclk, mclk = v.get("sclk_max_mhz"), v.get("mclk_max_mhz")
+            bits = []
+            if voff is not None:
+                bits.append(f"{voff:+d} mV" if voff else "0 mV")
+                if voff != 0:
+                    has_uv = True
+            if sclk:
+                bits.append(f"SCLK {sclk}")
+            if mclk:
+                bits.append(f"MCLK {mclk}")
+            parts.append(f"{c}: " + " ".join(bits))
+        tag = "yellow" if has_uv else "dim"
+        note = " (UV)" if has_uv else ""
+        lines.append(f"GPU OC/UV  [{tag}]{escape(', '.join(parts))}{note}[/]")
+    # Detect collapsed speculative drafter (0/N accepted across recent requests, e.g. NaN poisoning DFlash2 ring).
+    streak, last_off = 0, 0
+    for r in reqs or []:
+        off, acc = r.get("drafts_offered"), r.get("drafts_accepted")
+        if off is None or acc is None or off < 100:
+            continue
+        if acc == 0:
+            if streak == 0:
+                last_off = int(off)
+            streak += 1
+        else:
+            break
+    if streak:
+        hint = " (possible NaN in draft ring / OC-UV)" if streak >= 2 else ""
+        lines.append(f"drafter    [b red]0 / {last_off} accepted ({streak} req{'s' if streak != 1 else ''})[/]"
+                     + (f"[yellow]{hint}[/]" if hint else ""))
     if e.get("journal_error"):
         lines.append(f"[yellow]kernel log not readable: {e['journal_error']}[/]")
     for x in (e.get("last") or [])[-3:]:
@@ -343,7 +379,7 @@ class MonitorApp(App):
         self.query_one("#ctxlabel", Static).update(f"context {_f(used)} / {_f(ctx)}" if ctx else "context -")
         self.query_one("#engine", Static).update(engine_text(m))
         self.query_one("#hardware", Static).update(hardware_text(m))
-        self.query_one("#errors", Static).update(errors_text(m.get("errors")))
+        self.query_one("#errors", Static).update(errors_text(m.get("errors"), m.get("requests")))
         hist, hw = m.get("history") or {}, m.get("hardware") or {}
         for key, label in SERIES:
             data = _hist(hist, key)

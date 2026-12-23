@@ -60,7 +60,8 @@ def amdgpu_ras(root="/sys/class/drm") -> dict | None:
     for f in glob.glob(os.path.join(root, "card[0-9]*", "device", "ras", "*_err_count")):
         card = f.split(os.sep)[-4]
         try:
-            txt = open(f).read()
+            with open(f) as fh:
+                txt = fh.read()
         except OSError:
             continue
         ue = sum(int(x) for x in re.findall(r"ue:\s*(\d+)", txt))
@@ -68,6 +69,39 @@ def amdgpu_ras(root="/sys/class/drm") -> dict | None:
         c = out.setdefault(card, {"corrected": 0, "uncorrected": 0})
         c["corrected"] += ce
         c["uncorrected"] += ue
+    return out or None
+
+
+def amdgpu_od(root="/sys/class/drm") -> dict | None:
+    """amdgpu's pp_od_clk_voltage settings per discrete card (max SCLK/MCLK and VDDGFX voltage offset in mV)."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(root, "card[0-9]*", "device", "pp_od_clk_voltage"))):
+        card = f.split(os.sep)[-3]
+        try:
+            with open(f) as fh:
+                txt = fh.read()
+        except OSError:
+            continue
+        sec, sclk, mclk, voff = None, None, None, None
+        for line in txt.splitlines():
+            s = line.strip()
+            if s.endswith(":"):
+                sec = s[:-1]
+                continue
+            if sec == "OD_SCLK":
+                m = re.match(r"1:\s*(\d+)\s*mhz", s, re.I)
+                if m:
+                    sclk = int(m.group(1))
+            elif sec == "OD_MCLK":
+                m = re.match(r"1:\s*(\d+)\s*mhz", s, re.I)
+                if m:
+                    mclk = int(m.group(1))
+            elif sec == "OD_VDDGFX_OFFSET":
+                m = re.match(r"([+-]?\d+)\s*mv", s, re.I)
+                if m:
+                    voff = int(m.group(1))
+        if voff is not None or mclk is not None:
+            out[card] = {"sclk_max_mhz": sclk, "mclk_max_mhz": mclk, "vddgfx_offset_mv": voff}
     return out or None
 
 
@@ -133,4 +167,5 @@ class HwErrors:
             out = {"since": self.since, "kernel": counts, "last": list(self.last), "journal_error": self.journal_error}
         out["ecc_ram"] = delta(edac, self.edac0)
         out["ecc_vram"] = {c: delta(v, (self.ras0 or {}).get(c)) for c, v in ras.items()} if ras else None
+        out["gpu_od"] = amdgpu_od()
         return out
