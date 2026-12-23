@@ -101,17 +101,24 @@ class Portal:
         self.size = props.get("size")
         if r.get("restore_token"):
             TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-            TOKEN_FILE.write_text(r["restore_token"])
-            TOKEN_FILE.chmod(0o600)
+            fd_tok = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd_tok, "w") as fh:
+                fh.write(r["restore_token"])
+            os.chmod(TOKEN_FILE, 0o600)
         fds = self.bus.call_with_unix_fd_list_sync(BUS, PATH, SC, "OpenPipeWireRemote",
                                                    GLib.Variant("(oa{sv})", (self.session, {})), None,
                                                    Gio.DBusCallFlags.NONE, -1, None, None)
         fd = fds[1].get(fds[0].unpack()[0])
-        self.pipe = Gst.parse_launch(
-            f"pipewiresrc fd={fd} path={self.node} always-copy=true ! videoconvert ! video/x-raw,format=RGB ! "
-            "appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
-        self.pipe.get_by_name("sink").connect("new-sample", self.on_sample)
-        self.pipe.set_state(Gst.State.PLAYING)
+        try:
+            pipe = Gst.parse_launch(
+                f"pipewiresrc fd={fd} path={self.node} always-copy=true ! videoconvert ! video/x-raw,format=RGB ! "
+                "appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
+            pipe.get_by_name("sink").connect("new-sample", self.on_sample)
+            pipe.set_state(Gst.State.PLAYING)
+        except Exception:
+            os.close(fd)
+            raise
+        self.pipe = pipe
         return self.info()
 
     def on_sample(self, sink):
@@ -122,7 +129,7 @@ class Portal:
         return {"ok": True, "size": list(self.size) if self.size else None}
 
     # -------------------------------------------------------------------------------- screen
-    def screenshot(self, most: int) -> dict:
+    def screenshot(self, most: int, _retried: bool = False) -> dict:
         from PIL import Image
         ctx = GLib.MainContext.default()
         deadline = GLib.get_monotonic_time() + 5_000_000
@@ -133,10 +140,10 @@ class Portal:
         if sample is None:
             raise RuntimeError("no frame from the screen cast in 5 s")
         vi = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
-        if self.frame and self.frame != (vi.width, vi.height):
+        if self.frame and self.frame != (vi.width, vi.height) and not _retried:
             # the frames changed size (the resolution changed): a new session (the restore token: no dialog)
             self.restart()
-            return self.screenshot(most)
+            return self.screenshot(most, _retried=True)
         self.frame = (vi.width, vi.height)
         buf = sample.get_buffer()
         ok, m = buf.map(Gst.MapFlags.READ)
@@ -164,7 +171,7 @@ class Portal:
         pointer 248 x 244 frame pixels) and is not limited.  So: absolute to the nearest allowed point, then relative
         for the rest (measured 2026-12-17)."""
         lw, lh = self.logical()
-        if self.size and abs(lw - self.size[0]) > 1:
+        if self.size and (abs(lw - self.size[0]) > 1 or abs(lh - self.size[1]) > 1):
             # the scale changed since the session started: its stream keeps the old mapping (measured 2026-12-17:
             # the new scale read right, the pointer off the spot from then on), a new session maps right.  Not while
             # GNOME is still applying the change (the step right after each change was off): the scale read twice,
@@ -172,17 +179,18 @@ class Portal:
             for _ in range(10):
                 GLib.usleep(500_000)
                 again = self.logical()
-                if abs(again[0] - lw) <= 1:
+                if abs(again[0] - lw) <= 1 and abs(again[1] - lh) <= 1:
                     break
                 lw, lh = again
             self.restart()
             self.screenshot(64)             # its first frame, for the frame's size
             lw, lh = self.logical()
         fw, fh = self.frame or self.size
-        ax, ay = min(float(x), lw - 1), min(float(y), lh - 1)
+        fx, fy = max(0.0, float(x)), max(0.0, float(y))
+        ax, ay = min(fx, lw - 1), min(fy, lh - 1)
         self.call(RD, "NotifyPointerMotionAbsolute", "(oa{sv}udd)", self.session, {}, self.node, ax, ay)
-        if (ax, ay) != (float(x), float(y)):
-            self.rel((float(x) - ax) * lw / fw, (float(y) - ay) * lh / fh)
+        if (ax, ay) != (fx, fy):
+            self.rel((fx - ax) * lw / fw, (fy - ay) * lh / fh)
 
     def logical(self) -> tuple:
         """The shared monitor's size in logical pixels now.  The display's scale can change while the session is open
@@ -538,7 +546,7 @@ def main():
                 a = {"ok": True}
             else:
                 raise ValueError(f"unknown op {op!r}")
-        except (RuntimeError, ValueError, KeyError, TypeError, GLib.Error) as e:
+        except (RuntimeError, ValueError, KeyError, TypeError, ImportError, GLib.Error) as e:
             if isinstance(e, GLib.Error) and "restore" in str(e).lower() and TOKEN_FILE.is_file():
                 TOKEN_FILE.unlink()
             a = {"ok": False, "error": str(e)}

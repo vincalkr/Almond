@@ -2518,7 +2518,7 @@ def gui_keysym(name: str) -> int:
 
 def gui_char_keysym(ch: str) -> int:
     o = ord(ch)
-    if ch == "\n":
+    if ch in ("\n", "\r"):
         return 0xff0d
     if ch == "\t":
         return 0xff09
@@ -2576,7 +2576,12 @@ class Gui:
     def _send(self, q: dict) -> dict:
         self.proc.stdin.write(json.dumps(q) + "\n")
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
+        try:
+            line = self.proc.stdout.readline()
+        except KeyboardInterrupt:
+            # Close the helper on Ctrl+C so a blocked request (e.g. notify_ask) cannot leave a stale answer queued.
+            self.close()
+            raise
         if not line:
             self.proc = None
             raise OSError("gui: the helper ended (tools/cli/gui_portal.py: python3 with PyGObject, GStreamer's "
@@ -3252,15 +3257,23 @@ class Agent:
             return "denied by the user"
         a, b = GUI.at(x1, y1), GUI.at(x2, y2)
         GUI.do(op="move", x=a[0], y=a[1])
-        GUI.do(op="button", button="left", state=1)
-        for i in range(1, 11):                   # in steps: a drag needs motion events between press and release
-            time.sleep(0.02)
-            GUI.do(op="move", x=a[0] + (b[0] - a[0]) * i / 10, y=a[1] + (b[1] - a[1]) * i / 10)
-        GUI.do(op="button", button="left", state=0)
+        down = False
+        try:
+            GUI.do(op="button", button="left", state=1)
+            down = True
+            for i in range(1, 11):               # in steps: a drag needs motion events between press and release
+                time.sleep(0.02)
+                GUI.do(op="move", x=a[0] + (b[0] - a[0]) * i / 10, y=a[1] + (b[1] - a[1]) * i / 10)
+        finally:
+            if down and GUI.proc is not None and GUI.proc.poll() is None:
+                try:
+                    GUI.do(op="button", button="left", state=0)
+                except (OSError, KeyboardInterrupt):
+                    pass
         return self._gui_after(f"dragged {x1},{y1} -> {x2},{y2}")
 
     def t_gui_type(self, text):
-        text = str(text)
+        text = str(text).replace("\r\n", "\n").replace("\r", "\n")
         if not self._gui_allow(f"type {json.dumps(text[:120], ensure_ascii=False)}"
                                + (f" (+{len(text) - 120} characters)" if len(text) > 120 else "")):
             return "denied by the user"
@@ -3278,10 +3291,18 @@ class Agent:
             raise ValueError("keys: e.g. Return or ctrl+l")
         if not self._gui_allow(f"press {keys}"):
             return "denied by the user"
-        for k in syms:
-            GUI.do(op="keysym", keysym=k, state=1)
-        for k in reversed(syms):
-            GUI.do(op="keysym", keysym=k, state=0)
+        pressed = []
+        try:
+            for k in syms:
+                GUI.do(op="keysym", keysym=k, state=1)
+                pressed.append(k)
+        finally:
+            if pressed and GUI.proc is not None and GUI.proc.poll() is None:
+                for k in reversed(pressed):
+                    try:
+                        GUI.do(op="keysym", keysym=k, state=0)
+                    except (OSError, KeyboardInterrupt):
+                        break
         return self._gui_after(f"pressed {keys}")
 
     def t_gui_scroll(self, x, y, dy, dx=0):
