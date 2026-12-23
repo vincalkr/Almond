@@ -54,7 +54,7 @@ MISTRAL_FLASH_D=$M/mistral-5-flash-iq2
 ITEMS=(deepseek deepseek-vision glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
        qwen4-q8 qwen4-mtp qwen4-vision qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
        glimmer glimmer-q8 glimmer-vision mistral mistral-mtp mistral-vision mistral-flash
-       whisper tts voxtral embedding)
+       gui-agent whisper tts voxtral embedding)
 desc() {
     case $1 in
         deepseek)            echo "DeepSeek-V4.1-Flash-1214, UD-IQ2_XXS + Engram Q5_K (Unsloth)                    301 GB";;
@@ -80,6 +80,7 @@ desc() {
         mistral-mtp)         echo "Mistral 5 Nano MTP draft block (Q8_0, Unsloth)                                   3.5 GB";;
         mistral-vision)      echo "Mistral 5 Nano image encoder (mmproj BF16, Unsloth; runs on CPU)                 3.4 GB";;
         mistral-flash)       echo "Mistral 5 Flash 422B-A24B IQ2_XXS + MTP + mmproj (antirez), two cards + RAM     126 GB";;
+        gui-agent)           echo "Fast computer-use sub-agent: MAI-UI-2B Q4_K_M + mmproj-Q8_0 (GPU 1 or CPU)      1.5 GB";;
         whisper)             echo "Speech to text: whisper.cpp v1.9.6 (built for the CPU) + large-v3-turbo F16       1.6 GB";;
         embedding)           echo "Search by meaning: EmbeddingGemma 2 Q8_0 + its picture/sound encoder, on the CPU  0.9 GB";;
         tts)                 echo "Text to speech: Piper (piper-tts 1.8.0, own venv) + voices it paola, en alba       0.3 GB";;
@@ -111,6 +112,7 @@ files() {   # the files that make the item present
         mistral-mtp)         echo "$MISTRAL_D/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf";;
         mistral-vision)      echo "$MISTRAL_D/mmproj-BF16.gguf";;
         mistral-flash)       echo "$MISTRAL_FLASH_D/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf"; echo "$MISTRAL_FLASH_D/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"; echo "$MISTRAL_FLASH_D/tokenizer";;
+        gui-agent)           echo "$M/gui-agent/MAI-UI-2B.Q4_K_M.gguf"; echo "$M/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf";;
         whisper)             echo "$M/whisper/ggml-large-v3-turbo.bin"; echo "$R/third_party/whisper.cpp/build/bin/whisper-cli";;
         embedding)           echo "$M/embedding/embeddinggemma-2-Q8_0.gguf"; echo "$M/embedding/mmproj-embeddinggemma-2-Q8_0.gguf";;
         tts)                 echo "$M/piper/it_IT-paola-medium.onnx"; echo "$M/piper/en_GB-alba-medium.onnx"; echo "$R/third_party/piper-venv/bin/python";;
@@ -253,6 +255,31 @@ with open(sys.argv[1], "wb") as f:
                                  PYTHONPATH="$R/third_party/llama.cpp/gguf-py" "$PY" "$R/tools/hy4/dfly_convert.py" \
                                      "$M/hy4-dfly2/model-00148-of-00148.safetensors" "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" &&
                                      gio trash "$M/hy4-dfly2/model-00148-of-00148.safetensors"; };;
+        gui-agent)           get mradermacher/MAI-UI-2B-GGUF MAI-UI-2B.Q4_K_M.gguf "$M/gui-agent/MAI-UI-2B.Q4_K_M.gguf"
+                             get mradermacher/MAI-UI-2B-GGUF MAI-UI-2B.mmproj-Q8_0.gguf "$M/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf"
+                             if [ "$DRY_RUN" != 1 ] && [ ! -f "$R/local/gui-agent.json" ]; then
+                                 cat > "$R/local/gui-agent.json" <<'EOF'
+{
+  "model": "models/gui-agent/MAI-UI-2B.Q4_K_M.gguf",
+  "mmproj": "models/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf",
+  "device": "auto",
+  "gpu_index": 1,
+  "min_vram_mb": 4096,
+  "max_px": 1280,
+  "cpu_max_px": 1280,
+  "threads": 0,
+  "port": 8155,
+  "idle_s": 300,
+  "max_steps": 15,
+  "zoom_on_retry": true,
+  "think": false
+}
+EOF
+                                 echo "wrote local/gui-agent.json (device: auto -> GPU 1 if free, else CPU)"
+                             fi
+                             # served by upstream llama.cpp's llama-server (build-llama-latest, ./build.sh)
+                             [ -x "$R/build-llama-latest/build/bin/llama-server" ] ||
+                                 echo "gui-agent: build-llama-latest/build/bin/llama-server is missing: LLAMA_TOOLS=1 ./build.sh";;
         whisper)             get ggerganov/whisper.cpp ggml-large-v3-turbo.bin "$M/whisper/ggml-large-v3-turbo.bin"
                              W=$R/third_party/whisper.cpp
                              [ "$DRY_RUN" = 1 ] || [ -x "$W/build/bin/whisper-cli" ] || {

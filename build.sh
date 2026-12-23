@@ -71,8 +71,8 @@ echo "=== done: build-hip-fused/almond-engine, build-vision/build/bin/almond-vis
 mkdir -p build-gpu
 "$CXX_HIP" -O2 -std=c++17 -ffp-contract=off --offload-arch="$GFX" tools/gpu/gpu_stress.hip -o build-gpu/gpu_stress
 echo "=== done: build-gpu/gpu_stress"
-# Optional upstream llama.cpp tools (llama-quantize, llama-imatrix, llama-server for almond-quant and embeddings)
-if [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -n "${LLAMA_TOOLS:-}" ]; then
+# Optional upstream llama.cpp tools (llama-quantize, llama-imatrix, llama-server for almond-quant, embeddings, gui-agent)
+if [ -f models/embedding/embeddinggemma-2-Q8_0.gguf ] || [ -f models/gui-agent/MAI-UI-2B.Q4_K_M.gguf ] || [ -n "${LLAMA_TOOLS:-}" ]; then
     L=build-llama-latest
     if [ ! -d "$L/llama.cpp" ]; then
         mkdir -p "$L/llama.cpp" && git -C "$L/llama.cpp" init -q && git -C "$L/llama.cpp" remote add origin https://github.com/ggml-org/llama.cpp &&

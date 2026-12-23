@@ -1,0 +1,15 @@
+{
+  "model": "models/gui-agent/MAI-UI-2B.Q4_K_M.gguf",
+  "mmproj": "models/gui-agent/MAI-UI-2B.mmproj-Q8_0.gguf",
+  "device": "auto",
+  "gpu_index": 1,
+  "min_vram_mb": 4096,
+  "max_px": 1280,
+  "cpu_max_px": 1280,
+  "threads": 0,
+  "port": 8155,
+  "idle_s": 300,
+  "max_steps": 15,
+  "zoom_on_retry": true,
+  "think": false
+}

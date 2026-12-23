@@ -88,7 +88,9 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   the desktop portals (`tools/cli/gui_portal.py`, run under the system python3: PyGObject, GStreamer's pipewiresrc,
   Pillow; the desktop asks once which monitor, then a token in `~/.local/state/almond/gui-restore-token`); needs a
   model that reads images; `gui_windows` / `gui_find` / `gui_read` / `gui_act` read and act through the
-  accessibility tree (AT-SPI: no coordinates, works in windows behind others); docs/CHAT.md.
+  accessibility tree (AT-SPI: no coordinates, works in windows behind others); `gui_do` / `gui_locate` delegate
+  visual loops and grounding to `MAI-UI-2B` (`tools/cli/gui_agent.py`, `local/fetch.sh gui-agent`,
+  `local/gui-agent.json`, auto GPU 1 or CPU via `llama-server`); docs/CHAT.md, docs/GUI_AGENT.md.
 - `./almond --monitor`: the running server's state, hardware, a minute of history, the last requests, the kernel's
   hardware errors since the start and (opt-in, `ALMOND_EXPERT_MAP` in a configuration's `env`) the map of where each
   layer's experts were served from (VRAM, the other card, RAM, file, CPU) and (`ALMOND_H2D_COUNTER`) the host -> card

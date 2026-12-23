@@ -2447,6 +2447,18 @@ GUI_TOOLS = [
           action={"type": "string", "description": "one of the element's actions (its first: click, ...)",
                   "optional": True},
           text={"type": "string", "description": "for a text field: its new contents", "optional": True}),
+    _tool("gui_locate", "Fast specialized visual grounding (MAI-UI-2B sub-agent on free GPU 1 or CPU): finds exact "
+          "x,y coordinates for a UI element on the current screen without bloating the main conversation. "
+          "Set zoom=true for tiny icons or dense toolbars.",
+          target={"type": "string", "description": "what to find on screen, e.g. 'the Save button'"},
+          zoom={"type": "boolean", "description": "run a second zoomed-in crop pass (false)", "optional": True}),
+    _tool("gui_do", "Delegate a visual desktop micro-task to the fast specialized GUI sub-agent (MAI-UI-2B): it runs "
+          "a compact screenshot->action loop outside your context and returns a short summary plus the final "
+          "screenshot. Prefer this over many manual gui_screenshot/gui_click turns.",
+          task={"type": "string", "description": "clear step-by-step UI goal, e.g. 'Click the Settings icon and "
+                                                 "select Dark mode'"},
+          max_steps={"type": "integer", "description": "step limit, 1-40 (default from local/gui-agent.json: 15)",
+                     "optional": True}),
 ]
 GUI_NAMES = {t["function"]["name"] for t in GUI_TOOLS}
 GUI_MAX = int(os.environ.get("ALMOND_GUI_MAX", "1280"))  # the screenshot's longest side sent to the model
@@ -2503,6 +2515,10 @@ def gui_what(name: str, args) -> str:
     if name == "gui_act":
         return f"element {a.get('id')}: " + (f"set text {q(a['text'])}" if a.get("text") is not None
                                              else (a.get("action") or "its default action"))
+    if name == "gui_locate":
+        return f"locate {q(a.get('target', ''), 60)}" + (" (zoom)" if a.get("zoom") else "")
+    if name == "gui_do":
+        return f"delegate {q(a.get('task', ''), 70)}"
     return name
 
 
@@ -2620,9 +2636,9 @@ class Gui:
             return False
         return sum(abs(a - b) for a, b in zip(before, self.thumb)) / len(before) < 1.0
 
-    def shot(self) -> tuple:
+    def shot(self, max_px: int | None = None) -> tuple:
         """-> (data URL, its size as text) of the screen now."""
-        r = self.do(op="screenshot", max=GUI_MAX)
+        r = self.do(op="screenshot", max=int(max_px or GUI_MAX))
         self.thumb = self._thumb(r["png"])
         sw, sh = r["screen"]
         self.scale = (sw / r["width"], sh / r["height"])
@@ -2648,7 +2664,9 @@ You can also see the user's screen and use the mouse and keyboard with the gui_ 
 windows that expose accessibility (also those behind others); an app missing from it may still be open. To bring an \
 app to the front use gui_focus with its name, not dock icons, the overview or run_command. In apps that \
 expose their elements (GTK, GNOME, Qt), gui_read and gui_find give exact text and ids, and gui_act presses a button or \
-sets a field's text without focus or coordinates: prefer them there. Otherwise gui_screenshot; \
+sets a field's text without focus or coordinates: prefer them there. When visual interaction is needed and the fast \
+specialized GUI sub-agent is available, prefer gui_do(task) for multi-step UI micro-tasks (or gui_locate(target) for a \
+single fast coordinate lookup) so intermediate screenshots stay out of your context. Otherwise gui_screenshot; \
 x and y are """ + GUI_XY + """, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
 Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
 target window focused, click into it again before gui_type or gui_key. \
@@ -2660,6 +2678,9 @@ workspace or run_command). The same when a step did not do what you expected twi
 not mean to."""
 GUI = Gui()
 atexit.register(GUI.close)
+import gui_agent as _gui_agent_mod  # noqa: E402
+GUI_AGENT = _gui_agent_mod.GuiAgent()
+atexit.register(GUI_AGENT.close)
 
 
 def web_get(url: str, data: bytes | None = None, headers: dict | None = None, limit: int = 4 << 20) -> tuple:
@@ -3390,6 +3411,145 @@ class Agent:
         self.gui_actions += 1
         time.sleep(GUI_SETTLE)
         return f"done ({r['did']}); gui_read or gui_screenshot to see the result"
+
+    def _gui_norm_at(self, x, y) -> tuple:
+        """Map [0, 1000] normalized coordinates from the sub-agent to the portal's screen coordinates."""
+        if GUI_REL:
+            return GUI.at(x, y)
+        if GUI.img is None:
+            raise ValueError("take a gui_screenshot first: never act on the screen before seeing it")
+        w, h = GUI.img
+        return GUI.at(x / 1000.0 * w, y / 1000.0 * h)
+
+    def _gui_exec_action(self, act: dict) -> str:
+        """Execute one parsed action dict from the specialized GUI sub-agent through the portal + approvals."""
+        kind = act.get("action", "")
+        if kind in ("click", "double_click", "long_press"):
+            x, y = act.get("x"), act.get("y")
+            if x is None or y is None:
+                return "error: missing coordinates"
+            btn = "right" if kind == "long_press" else "left"
+            cnt = 2 if kind == "double_click" else 1
+            if not self._gui_allow(f"{'double ' if cnt == 2 else ''}{btn} click at {x},{y}", looks=False):
+                return "denied by the user"
+            sx, sy = self._gui_norm_at(x, y)
+            GUI.do(op="move", x=sx, y=sy)
+            time.sleep(0.05)
+            for _ in range(cnt):
+                GUI.do(op="button", button=btn, state=1)
+                GUI.do(op="button", button=btn, state=0)
+                time.sleep(0.05)
+            self.gui_actions += 1
+            time.sleep(GUI_SETTLE)
+            return f"clicked {btn} at {x},{y}" + (f" x{cnt}" if cnt > 1 else "")
+        if kind == "type":
+            text = str(act.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
+            if not self._gui_allow(f"type {json.dumps(text[:100], ensure_ascii=False)}", looks=False):
+                return "denied by the user"
+            for ch in text:
+                k = gui_char_keysym(ch)
+                GUI.do(op="keysym", keysym=k, state=1)
+                GUI.do(op="keysym", keysym=k, state=0)
+                time.sleep(0.008)
+            self.gui_actions += 1
+            time.sleep(GUI_SETTLE)
+            return f"typed {len(text)} chars"
+        if kind == "swipe":
+            dx, dy = _gui_agent_mod.swipe_to_scroll(act.get("direction", "up"), steps=5)
+            x, y = act.get("x", 500), act.get("y", 500)
+            if not self._gui_allow(f"scroll dx={dx} dy={dy} at {x},{y}", looks=False):
+                return "denied by the user"
+            sx, sy = self._gui_norm_at(x, y)
+            GUI.do(op="move", x=sx, y=sy)
+            GUI.do(op="scroll", dy=dy, dx=dx)
+            self.gui_actions += 1
+            time.sleep(GUI_SETTLE)
+            return f"scrolled dx={dx} dy={dy}"
+        if kind == "drag":
+            x1, y1, x2, y2 = act.get("x1"), act.get("y1"), act.get("x2"), act.get("y2")
+            if None in (x1, y1, x2, y2):
+                return "error: missing drag coordinates"
+            if not self._gui_allow(f"drag {x1},{y1} -> {x2},{y2}", looks=False):
+                return "denied by the user"
+            a, b = self._gui_norm_at(x1, y1), self._gui_norm_at(x2, y2)
+            GUI.do(op="move", x=a[0], y=a[1])
+            down = False
+            try:
+                GUI.do(op="button", button="left", state=1)
+                down = True
+                for i in range(1, 11):
+                    time.sleep(0.02)
+                    GUI.do(op="move", x=a[0] + (b[0] - a[0]) * i / 10, y=a[1] + (b[1] - a[1]) * i / 10)
+            finally:
+                if down and GUI.proc is not None and GUI.proc.poll() is None:
+                    try:
+                        GUI.do(op="button", button="left", state=0)
+                    except (OSError, KeyboardInterrupt):
+                        pass
+            self.gui_actions += 1
+            time.sleep(GUI_SETTLE)
+            return f"dragged {x1},{y1}->{x2},{y2}"
+        if kind in ("system_button", "key"):
+            keys = _gui_agent_mod.SYS_BUTTON_KEYS.get(act.get("button", "").lower(), "") if kind == "system_button" \
+                else str(act.get("keys", ""))
+            if not keys:
+                return f"error: unknown {kind}"
+            parts = [p for p in re.split(r"\s*\+\s*", keys.strip()) if p] if keys.strip() != "+" else ["+"]
+            syms = [gui_keysym(p) for p in parts]
+            if not self._gui_allow(f"press {keys}", looks=False):
+                return "denied by the user"
+            pressed = []
+            try:
+                for k in syms:
+                    GUI.do(op="keysym", keysym=k, state=1)
+                    pressed.append(k)
+            finally:
+                if pressed and GUI.proc is not None and GUI.proc.poll() is None:
+                    for k in reversed(pressed):
+                        try:
+                            GUI.do(op="keysym", keysym=k, state=0)
+                        except (OSError, KeyboardInterrupt):
+                            break
+            self.gui_actions += 1
+            time.sleep(GUI_SETTLE)
+            return f"pressed {keys}"
+        if kind == "wait":
+            time.sleep(1.0)
+            return "waited 1 s"
+        return f"error: unsupported action {kind!r}"
+
+    def t_gui_locate(self, target, zoom=False):
+        self._gui_on()
+        url, size = GUI.shot(max_px=GUI_MAX)
+        res = GUI_AGENT.locate(str(target), url, zoom=bool(zoom))
+        if not res["ok"]:
+            return f"locate failed ({res.get('device')}): {res.get('error')}"
+        if not GUI_REL:
+            w, h = (GUI.img or (1280, 720))
+            px = int(round(res["x"] / 1000.0 * w))
+            py = int(round(res["y"] / 1000.0 * h))
+            return (f"found at ({px}, {py}) px on {size} "
+                    f"[{res['device']}, {res['elapsed_ms']} ms{', zoom' if res['zoomed'] else ''}]")
+        return (f"found at ({res['x']}, {res['y']}) [0-1000 scale] "
+                f"[{res['device']}, {res['elapsed_ms']} ms{', zoom' if res['zoomed'] else ''}]")
+
+    def t_gui_do(self, task, max_steps=15):
+        self._gui_on()
+        res = GUI_AGENT.run_task(
+            str(task),
+            shot_fn=lambda px: GUI.shot(max_px=px),
+            exec_fn=self._gui_exec_action,
+            max_steps=int(max_steps or 15),
+        )
+        if res.get("final_image_url"):
+            self.images.append(("screen", res["final_image_url"]))
+        lines = [f"gui_do {res['status']} ({res['steps']} steps, {res['elapsed_s']} s, {res['device']})"]
+        if res.get("note"):
+            lines.append(f"note: {res['note']}")
+        if res.get("actions"):
+            lines.extend(res["actions"][-10:])
+        lines.append("the final screenshot comes in the next message")
+        return "\n".join(lines)
 
     def t_edit_files(self, edits):
         if not isinstance(edits, list) or not edits:
@@ -5036,11 +5196,14 @@ class Chat:
                     self.agent.gui = self.gui
                 if not self.gui:
                     GUI.close()                 # the screen cast ends: the desktop's sharing icon goes away
+                    GUI_AGENT.close()
             gui_names = ", ".join(t["function"]["name"] for t in GUI_TOOLS)
             say(f"{DIM}gui use {'on: ' + gui_names if self.gui else 'off'}"
                 + ("" if not self.gui or self.takes_images() else
                    f" - {(self.model or {}).get('id', 'this model')} takes no images: use a vision model (/model)")
                 + f"{RESET}")
+            if self.gui:
+                say(f"{DIM}  {GUI_AGENT.status_line()}{RESET}")
             if self.messages and changed:
                 say(f"{DIM}  (note: toggling /gui changes the system prompt and tool list; the next turn will re-read "
                     f"the prompt cache){RESET}")

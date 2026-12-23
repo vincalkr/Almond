@@ -47,6 +47,8 @@ built=1
 for b in build-hip-fused/almond-engine build-vision/build/bin/almond-vision; do
     if [ -x "$b" ]; then ok "$b"; else miss "$b"; built=0; fi
 done
+if [ -x build-llama-latest/build/bin/llama-server ]; then ok "build-llama-latest/build/bin/llama-server (embedding, gui-agent, almond-quant)"
+else miss "build-llama-latest/build/bin/llama-server (optional: LLAMA_TOOLS=1 ./build.sh)"; fi
 if [ $built = 0 ] || [ "$CHECK" = 0 ]; then
     if ask "  run ./build.sh now (the first time ~30-60 minutes)?"; then ./build.sh; fi
 fi
