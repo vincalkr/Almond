@@ -5026,7 +5026,9 @@ class Chat:
                    + f" in {os.getcwd()}" if self.agent else "")
                 + RESET)
         elif cmd == "gui":
+            changed = False
             if arg in ("on", "off"):
+                changed = (arg == "on") != self.gui
                 self.gui = arg == "on"
                 if self.gui and not self.agent:
                     self.agent = self.new_agent()
@@ -5034,10 +5036,14 @@ class Chat:
                     self.agent.gui = self.gui
                 if not self.gui:
                     GUI.close()                 # the screen cast ends: the desktop's sharing icon goes away
-            say(f"{DIM}gui use {'on: gui_screenshot, gui_click, gui_drag, gui_type, gui_key, gui_scroll, gui_wait' if self.gui else 'off'}"
+            gui_names = ", ".join(t["function"]["name"] for t in GUI_TOOLS)
+            say(f"{DIM}gui use {'on: ' + gui_names if self.gui else 'off'}"
                 + ("" if not self.gui or self.takes_images() else
                    f" - {(self.model or {}).get('id', 'this model')} takes no images: use a vision model (/model)")
                 + f"{RESET}")
+            if self.messages and changed:
+                say(f"{DIM}  (note: toggling /gui changes the system prompt and tool list; the next turn will re-read "
+                    f"the prompt cache){RESET}")
         elif cmd == "goal":
             if not arg:
                 say(f"{DIM}goal: {self.goal or 'none'}{RESET}")

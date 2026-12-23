@@ -132,11 +132,23 @@ class Disk:
                 pass
 
     def note_saved(self, prompt):
-        """After a SAVE of this prompt's conversation: its earlier turns go, then the oldest past the budget."""
+        """After a SAVE of this prompt: keep up to UNDO_KEEP spaced prefix checkpoints (>= UNDO_GAP tokens apart,
+        each >= UNDO_GAP tokens long) so /undo and rewinds restore from disk instead of re-prefilling."""
+        undo_keep = int(os.environ.get("ALMOND_DISK_UNDO_KEEP", "3"))
+        undo_gap = int(os.environ.get("ALMOND_DISK_UNDO_GAP", "4096"))
         es = self.entries()
-        for e in es:
-            if len(e[1]) < len(prompt) and self.starts(prompt, e[1]):
+        prefixes = sorted((e for e in es if len(e[1]) < len(prompt) and self.starts(prompt, e[1])),
+                          key=lambda e: len(e[1]))
+        kept = []
+        for e in prefixes:
+            if undo_keep <= 0 or len(e[1]) < undo_gap:
                 self.drop(e)
+            elif kept and len(e[1]) - len(kept[-1][1]) < undo_gap:
+                self.drop(e)
+            else:
+                kept.append(e)
+        while len(kept) > max(0, undo_keep):
+            self.drop(kept.pop(0))
         es = sorted(self.entries(), key=lambda e: e[0])
         total = sum(e[4] for e in es)
         while es and total > self.budget:
