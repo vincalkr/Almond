@@ -1081,6 +1081,28 @@ The configurations (`local/ds41-local*.json`) run the UD-IQ2_XXS with `ALMOND_MM
 through the server with text and an image (the pack carries `exp_probs_b_vl`). The other packs were deleted; their
 Lucebox runs stay in `local/eval-lucebox/`.
 
+### Official ISTA-DASLab 1214 GSQ-RCO packs (2026-12-23)
+
+Two builds from `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (shards 1-5 only, reusing Unsloth's `Q5_K` Engram
+table in shard 6; all 51 `deepseek41.*` metadata keys matched Unsloth's overlay; `IQ1_S` uses 52 `Q1_0` tensors, which
+the engine does not implement) measured on Lucebox (one card, teacher 1214 ppl 8.73, 8,184 tokens) and through the
+server (`local/ds41-local.json`'s flags, current engine build, two cards at `-200 mV` / `2500 MHz` SCLK / `1300 MHz`
+MCLK, `local/bench-v41/serve-ab.py`, 300 tokens at temperature 0, thinking off):
+
+| pack | weights | RAM / file tier | load | ppl | KL top-256 | same top-1 | short dec | 18K pp / dec | 64K pp / dec |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unsloth `UD-IQ2_XXS` (default) | 165.3 GB | 8,552 / 4,935 | 23.0 s | **9.5353** | **0.1578** | **83.00%** | 22.3 | 576.0 / 20.4 | 865.7 / 21.7 |
+| ISTA-DASLab `GSQ-RCO IQ2_XXS` | 138.8 GB | 9,969 / 3,176 | 17.3 s | 9.9302 | 0.2199 | 80.38% | 23.5-25.2 | 565.6-570.1 / **25.1-25.7** | 731.9-742.2 / **23.7-25.0** |
+| ISTA-DASLab `GSQ-RCO IQ1_M` | 121.0 GB | 11,465 / 1,325 | 18.5 s | 10.6507 | 0.3036 | 76.55% | 23.3-24.0 | **644.0-702.1** / 24.7-25.3 | **912.3-926.8** / 23.3-24.7 |
+
+The official ISTA-DASLab search beats AtomicChat's October-layout pack per byte (`IQ1_M` at 121.0 GB matches AtomicChat
+`IQ2_XXS` at 138.4 GB: KL 0.3036 vs 0.2889; ISTA-DASLab `IQ2_XXS` at 138.8 GB cuts KL from 0.2889 to 0.2199, tying
+Unsloth `UD-IQ1_M`'s 0.2197 at 139.8 GB). Against Unsloth `UD-IQ2_XXS` (165.3 GB), both remain behind on quality
+(`+0.39` / `+1.12` ppl, `+39%` / `+92%` KL). ISTA-DASLab `IQ2_XXS`'s 64K prefill drops to 732-742 tok/s because 4
+`IQ1_M` layers (0, 6, 16, 32) stay on MMVQ; decode rises to 23.5-25.7 tok/s (+9-26% over Unsloth's 20.4-22.3).
+Unsloth `UD-IQ2_XXS` stays the default (`local/fetch-ista-1214.sh` fetches either variant); `IQ1_M` was removed after
+its runs.
+
 ### Decode sync, VRAM pool flush and zero-loss stack (2026-12-18)
 
 All changes below are opt-in in the engine (except the RDNA3 DPP warp butterfly, which runs the same reduction order
