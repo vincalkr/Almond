@@ -444,7 +444,7 @@ struct VisionInput {
     ggml_backend_t be = nullptr;          // resident: the encoder's own backend on its card (own stream and pools);
                                           // on the main card the dense half's backend (main_be), not owned
     ggml_backend_t main_be = nullptr;
-    size_t cap = 8;
+    size_t cap = 256;
     std::list<std::pair<uint64_t, std::vector<float>>> cache;   // most recently used first
 
     static uint64_t fnv(const void * p, size_t n) {

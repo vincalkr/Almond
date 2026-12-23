@@ -409,7 +409,7 @@ public:
             const int v = std::atoi(s);
             return v > 0 ? (size_t) v : 0;
         }
-        return 8;
+        return 256;
     }();
 
     Sampler smp;
@@ -3000,6 +3000,10 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
         return false;
     }
     E.img_buf.clear();
+    // Pre-compute image hashes and map keys so images already inside the reusable KV prefix skip ViT encoding.
+    struct PicMeta { uint64_t hsh; std::string key; std::vector<size_t> pos; };
+    std::vector<PicMeta> pmetas;
+    pmetas.reserve(pics.size());
     for (size_t pi = 0; pi < pics.size(); ++pi) {
         if (pics[pi].start < 0 || (size_t) pics[pi].start >= rq.ids.size()) {
             why = "image " + std::to_string(pi) + " start offset out of bounds";
@@ -3026,6 +3030,40 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
             }
             for (; i < nb; ++i) hsh = (hsh ^ pic.rgb[i]) * 1099511628211ull;
         }
+        std::vector<size_t> pos;
+        for (size_t i = (size_t) pic.start; i < rq.ids.size(); ++i) {
+            if (rq.ids[i] == kImgToken) {
+                rq.key[i] = (int64_t) (((hsh ^ ((uint64_t) pos.size() * 0x9E3779B97F4A7C15ull)) | (1ull << 62)) & ~(1ull << 63));
+                pos.push_back(i);
+                if (pi + 1 < pics.size() && i + 1 >= (size_t) pics[pi + 1].start) break;
+            }
+        }
+        pmetas.push_back({hsh, key, std::move(pos)});
+    }
+    size_t lcp = 0;
+    const size_t max_lcp = rq.ids.size() > 1 ? std::min(E.cache.size(), rq.ids.size() - 1) : 0;
+    while (lcp < max_lcp && E.ckey[lcp] == rq.key[lcp]) ++lcp;
+    size_t common = 0;
+    if (!E.cache.empty() && lcp == E.cache.size() && E.cache.size() < rq.ids.size()) {
+        common = E.cache.size();
+    } else if (lcp > 0 && !E.snaps.empty()) {
+        for (size_t i = 0; i < E.snaps.size(); ++i) {
+            if (E.snaps[i].pos > 0 && E.snaps[i].pos <= lcp && E.snaps[i].pos > common) {
+                common = E.snaps[i].pos;
+            }
+        }
+    }
+
+    size_t skipped = 0;
+    for (size_t pi = 0; pi < pics.size(); ++pi) {
+        const Mmi1Picture& pic = pics[pi];
+        const PicMeta& pm = pmetas[pi];
+        if (!pm.pos.empty() && pm.pos.back() < common) {
+            ++skipped;
+            continue;
+        }
+        const uint64_t hsh = pm.hsh;
+        const std::string& key = pm.key;
 
         const VisionEncoded* enc_ptr = nullptr;
         VisionEncoded enc_new;
@@ -3076,6 +3114,10 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
                   std::to_string(total_patches) + ")";
             return false;
         }
+    }
+    if (skipped > 0) {
+        std::fprintf(stderr, "mistral-vision: skipped %zu image(s) already in KV prefix (common=%zu)\n",
+                     skipped, common);
     }
     return true;
 }

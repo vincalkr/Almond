@@ -979,7 +979,7 @@ struct Engine {
             const int v = std::atoi(s);
             return v > 0 ? (size_t) v : 0;
         }
-        return 64;
+        return 256;
     }();
     std::atomic<bool>* stop = nullptr;
     int64_t drafts_offered = 0, drafts_accepted = 0;
@@ -1536,37 +1536,63 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
     FILE* fp = std::fopen(file.c_str(), "rb");
     if (!fp) { why = "cannot open image file " + file; return false; }
 
-    struct Rec { int32_t n; size_t row0; uint64_t h; };
-    std::vector<Rec> recs;
-    E.img_buf.clear();
+    // Pre-scan <|patch|> spans so we can compute exact KV-prefix reuse before invoking the ViT encoder.
+    struct Span { size_t start, len; };
+    std::vector<Span> spans;
+    for (size_t i = 0; i < rq.ids.size();) {
+        if (rq.ids[i] != kImagePatch) { rq.key[i] = rq.ids[i]; ++i; continue; }
+        size_t j = i;
+        while (j < rq.ids.size() && rq.ids[j] == kImagePatch) ++j;
+        spans.push_back({i, j - i});
+        i = j;
+    }
+
+    struct RecMeta {
+        bool is_mmi1 = false;
+        int w = 0, h = 0;
+        size_t rgb_bytes = 0;
+        int32_t n = 0;
+        long data_off = 0;
+        std::string key;
+        uint64_t hsh = 0;
+    };
+    std::vector<RecMeta> metas;
+    auto mix_u64 = [](uint64_t& hsh, uint64_t v) {
+        for (int b = 0; b < 8; ++b) hsh = (hsh ^ ((v >> (b * 8)) & 0xffu)) * 1099511628211ull;
+    };
+    auto make_patch_key = [](uint64_t hsh, int32_t t) -> int64_t {
+        return (int64_t) (((hsh ^ ((uint64_t) t * 0x9E3779B97F4A7C15ull)) | (1ull << 62)) & ~(1ull << 63));
+    };
 
     for (;;) {
         char magic[4];
         if (std::fread(magic, 1, 4, fp) != 4) break;
+        const size_t k = metas.size();
         if (std::memcmp(magic, "MMI1", 4) == 0) {
             uint32_t wh[2];
             if (std::fread(wh, 4, 2, fp) != 2) { std::fclose(fp); why = "truncated MMI1 header"; return false; }
             const int w = (int) wh[0], h = (int) wh[1];
             const size_t rgb_bytes = (size_t) w * h * 3;
-            std::vector<uint8_t> rgb(rgb_bytes);
-            if (std::fread(rgb.data(), 1, rgb_bytes, fp) != rgb_bytes) {
-                std::fclose(fp);
-                why = "truncated MMI1 pixel payload";
-                return false;
-            }
-            const size_t row0 = E.img_buf.size() / E_;
-            const size_t k = recs.size();
+            const long data_off = std::ftell(fp);
             const std::string key = (k < keys.size()) ? keys[k] : std::string();
             uint64_t hsh = 1469598103934665603ull;
-            auto mix_u64 = [&](uint64_t v) {
-                for (int b = 0; b < 8; ++b) hsh = (hsh ^ ((v >> (b * 8)) & 0xffu)) * 1099511628211ull;
-            };
-            mix_u64((uint64_t) (uint32_t) w);
-            mix_u64((uint64_t) (uint32_t) h);
-            mix_u64((uint64_t) rgb_bytes);
+            mix_u64(hsh, (uint64_t) (uint32_t) w);
+            mix_u64(hsh, (uint64_t) (uint32_t) h);
+            mix_u64(hsh, (uint64_t) rgb_bytes);
             if (!key.empty()) {
                 for (char ch : key) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
+                if (std::fseek(fp, (long) rgb_bytes, SEEK_CUR) != 0) {
+                    std::fclose(fp);
+                    why = "truncated MMI1 pixel payload";
+                    return false;
+                }
             } else {
+                std::vector<uint8_t> rgb(rgb_bytes);
+                if (std::fread(rgb.data(), 1, rgb_bytes, fp) != rgb_bytes) {
+                    std::fclose(fp);
+                    why = "truncated MMI1 pixel payload";
+                    return false;
+                }
                 size_t i = 0;
                 for (; i + 8 <= rgb_bytes; i += 8) {
                     uint64_t word;
@@ -1575,14 +1601,103 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
                 }
                 for (; i < rgb_bytes; ++i) hsh = (hsh ^ rgb[i]) * 1099511628211ull;
             }
+            const int32_t n_est = (k < spans.size()) ? (int32_t) spans[k].len : 0;
+            metas.push_back({true, w, h, rgb_bytes, n_est, data_off, key, hsh});
+        } else if (std::memcmp(magic, "SVE1", 4) == 0) {
+            int32_t hd[4];
+            if (std::fread(hd, 4, 4, fp) != 4 || hd[3] != E_ || hd[0] <= 0) {
+                std::fclose(fp);
+                why = "bad SVE1 record";
+                return false;
+            }
+            const long data_off = std::ftell(fp);
+            const size_t nbytes = (size_t) hd[0] * E_ * 4;
+            const std::string key = (k < keys.size()) ? keys[k] : std::string();
+            uint64_t hsh = 1469598103934665603ull;
+            if (!key.empty()) {
+                for (char ch : key) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
+                if (std::fseek(fp, (long) nbytes, SEEK_CUR) != 0) {
+                    std::fclose(fp);
+                    why = "truncated SVE1 payload";
+                    return false;
+                }
+            } else {
+                std::vector<uint8_t> raw(nbytes);
+                if (std::fread(raw.data(), 1, nbytes, fp) != nbytes) {
+                    std::fclose(fp);
+                    why = "truncated SVE1 payload";
+                    return false;
+                }
+                for (size_t i = 0; i < nbytes; i += 61) hsh = (hsh ^ raw[i]) * 1099511628211ull;
+            }
+            metas.push_back({false, 0, 0, nbytes, hd[0], data_off, key, hsh});
+        } else {
+            std::fclose(fp);
+            why = "unknown GENI image magic (expected MMI1 or SVE1)";
+            return false;
+        }
+    }
 
-            int n_out = 0;
+    if (metas.size() != spans.size()) {
+        std::fclose(fp);
+        why = "image count mismatch (" + std::to_string(metas.size()) + " encoded vs " +
+              std::to_string(spans.size()) + " runs)";
+        return false;
+    }
+
+    // Fill rq.key for every image span so we can compute the exact same reusable prefix `common` as Engine::run().
+    for (size_t k = 0; k < metas.size(); ++k) {
+        if ((size_t) metas[k].n != spans[k].len) {
+            std::fclose(fp);
+            why = "prompt image " + std::to_string(k + 1) + " has " + std::to_string(spans[k].len) +
+                  " <|patch|> tokens, encoded has " + std::to_string(metas[k].n);
+            return false;
+        }
+        for (size_t t = 0; t < spans[k].len; ++t) {
+            rq.key[spans[k].start + t] = make_patch_key(metas[k].hsh, (int32_t) t);
+        }
+    }
+
+    size_t common = 0;
+    const size_t lim = std::min(E.ckey.size(), rq.ids.size() > 0 ? rq.ids.size() - 1 : 0);
+    while (common < lim && E.ckey[common] == rq.key[common]) ++common;
+    if (common > 0) {
+        bool swa_ok = true;
+        const int64_t w0 = std::max<int64_t>(0, (int64_t) common - E.m.hp.swa);
+        for (int64_t p = w0; p < (int64_t) common; ++p)
+            if (E.m.swa_pos[p % E.m.swa_ring] != p) { swa_ok = false; break; }
+        if (swa_ok && E.m.df) {
+            const int64_t dw0 = std::max<int64_t>(0, (int64_t) common - E.m.df->swa);
+            for (int64_t p = dw0; p < (int64_t) common; ++p)
+                if (E.m.df->ring_pos[p % E.m.df->ring] != p) { swa_ok = false; break; }
+        }
+        if (!swa_ok) common = 0;
+    }
+
+    E.img_buf.clear();
+    size_t skipped = 0;
+    for (size_t k = 0; k < metas.size(); ++k) {
+        const RecMeta& rm = metas[k];
+        const Span& sp = spans[k];
+        if (sp.start + sp.len <= common) {
+            // Already resident in the live KV prefix: never read by trunk(), so skip RGB I/O, ViT encode & LRU churn.
+            ++skipped;
+            continue;
+        }
+        if (std::fseek(fp, rm.data_off, SEEK_SET) != 0) {
+            std::fclose(fp);
+            why = "seek failed on image record " + std::to_string(k);
+            return false;
+        }
+        const size_t row0 = E.img_buf.size() / E_;
+        int32_t n_out = 0;
+        if (rm.is_mmi1) {
             bool hit = false;
             if (E.vis_cache_max > 0) {
                 for (size_t ci = 0; ci < E.vis_cache.size(); ++ci) {
                     const auto& ce = E.vis_cache[ci];
-                    if (ce.hash == hsh && ce.width == w && ce.height == h &&
-                        ce.rgb_bytes == rgb_bytes && ce.key == key) {
+                    if (ce.hash == rm.hsh && ce.width == rm.w && ce.height == rm.h &&
+                        ce.rgb_bytes == rm.rgb_bytes && ce.key == rm.key) {
                         if (ci + 1 < E.vis_cache.size()) {
                             auto entry = std::move(E.vis_cache[ci]);
                             E.vis_cache.erase(E.vis_cache.begin() + (ptrdiff_t) ci);
@@ -1592,76 +1707,51 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
                         E.img_buf.insert(E.img_buf.end(), cached.embd.begin(), cached.embd.end());
                         n_out = cached.n_out;
                         hit = true;
-                        std::fprintf(stderr, "glimmer-vision: cache hit %dx%d (%d tokens)\n", w, h, n_out);
+                        std::fprintf(stderr, "glimmer-vision: cache hit %dx%d (%d tokens)\n", rm.w, rm.h, n_out);
                         break;
                     }
                 }
             }
             if (!hit) {
+                std::vector<uint8_t> rgb(rm.rgb_bytes);
+                if (std::fread(rgb.data(), 1, rm.rgb_bytes, fp) != rm.rgb_bytes) {
+                    std::fclose(fp);
+                    why = "truncated MMI1 pixel payload";
+                    return false;
+                }
                 std::string verr;
                 std::vector<float> enc_new;
-                n_out = E.m.vision.encode_rgb(rgb.data(), w, h, enc_new, verr);
+                n_out = E.m.vision.encode_rgb(rgb.data(), rm.w, rm.h, enc_new, verr);
                 if (n_out <= 0) { std::fclose(fp); why = "vision encode failed: " + verr; return false; }
                 E.img_buf.insert(E.img_buf.end(), enc_new.begin(), enc_new.end());
                 if (E.vis_cache_max > 0) {
                     while (E.vis_cache.size() >= E.vis_cache_max) E.vis_cache.erase(E.vis_cache.begin());
-                    E.vis_cache.push_back({hsh, key, w, h, rgb_bytes, n_out, std::move(enc_new)});
+                    E.vis_cache.push_back({rm.hsh, rm.key, rm.w, rm.h, rm.rgb_bytes, n_out, std::move(enc_new)});
                 }
             }
-            recs.push_back({n_out, row0, hsh});
-        } else if (std::memcmp(magic, "SVE1", 4) == 0) {
-            int32_t hd[4];
-            if (std::fread(hd, 4, 4, fp) != 4 || hd[3] != E_ || hd[0] <= 0) {
-                std::fclose(fp);
-                why = "bad SVE1 record";
-                return false;
-            }
-            const size_t row0 = E.img_buf.size() / E_;
-            E.img_buf.resize(E.img_buf.size() + (size_t) hd[0] * E_);
-            if (std::fread(E.img_buf.data() + row0 * E_, 4, (size_t) hd[0] * E_, fp) != (size_t) hd[0] * E_) {
+        } else {
+            E.img_buf.resize(E.img_buf.size() + (size_t) rm.n * E_);
+            if (std::fread(E.img_buf.data() + row0 * E_, 4, (size_t) rm.n * E_, fp) != (size_t) rm.n * E_) {
                 std::fclose(fp);
                 why = "truncated SVE1 payload";
                 return false;
             }
-            uint64_t hsh = 1469598103934665603ull;
-            const size_t k = recs.size();
-            if (k < keys.size()) {
-                for (char ch : keys[k]) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
-            } else {
-                const uint8_t* b = (const uint8_t*) (E.img_buf.data() + row0 * E_);
-                for (size_t i = 0; i < (size_t) hd[0] * E_ * 4; i += 61) hsh = (hsh ^ b[i]) * 1099511628211ull;
-            }
-            recs.push_back({hd[0], row0, hsh});
-        } else {
+            n_out = rm.n;
+        }
+        if ((size_t) n_out != sp.len) {
             std::fclose(fp);
-            why = "unknown GENI image magic (expected MMI1 or SVE1)";
+            why = "prompt image " + std::to_string(k + 1) + " has " + std::to_string(sp.len) +
+                  " <|patch|> tokens, encoded has " + std::to_string(n_out);
             return false;
+        }
+        for (int32_t t = 0; t < n_out; ++t) {
+            rq.img_row[sp.start + t] = (int32_t) (row0 + t);
         }
     }
     std::fclose(fp);
-
-    size_t k = 0;
-    for (size_t i = 0; i < rq.ids.size();) {
-        if (rq.ids[i] != kImagePatch) { rq.key[i] = rq.ids[i]; ++i; continue; }
-        size_t j = i;
-        while (j < rq.ids.size() && rq.ids[j] == kImagePatch) ++j;
-        if (k >= recs.size() || (size_t) recs[k].n != j - i) {
-            why = "prompt image " + std::to_string(k + 1) + " has " + std::to_string(j - i) + " <|patch|> tokens, " +
-                  "encoded has " + (k < recs.size() ? std::to_string(recs[k].n) : "none");
-            return false;
-        }
-        const Rec& r = recs[k];
-        for (int32_t t = 0; t < r.n; ++t) {
-            const size_t q = i + t;
-            rq.img_row[q] = (int32_t) (r.row0 + t);
-            rq.key[q] = (int64_t) (((r.h ^ ((uint64_t) t * 0x9E3779B97F4A7C15ull)) | (1ull << 62)) & ~(1ull << 63));
-        }
-        ++k;
-        i = j;
-    }
-    if (k != recs.size()) {
-        why = "image count mismatch (" + std::to_string(recs.size()) + " encoded vs " + std::to_string(k) + " runs)";
-        return false;
+    if (skipped > 0) {
+        std::fprintf(stderr, "glimmer-vision: skipped %zu image(s) already in KV prefix (common=%zu)\n",
+                     skipped, common);
     }
     return true;
 }

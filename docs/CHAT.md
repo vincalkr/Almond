@@ -487,8 +487,9 @@ checkpoint's vision tower, `tools/v41/vision/make_vision_gguf.py --checkpoint 12
 
 The encoder (0.9 GiB) is loaded on card 0 only for a request with images, in the VRAM the expert cache gives up for
 the prompt, and freed before the cache re-opens; text requests never load it. A 22x70-patch image is loaded in 0.6 s
-and encoded in 0.2 s; encoded images are kept (8 by default, `ALMOND_VISION_CACHE`), so a conversation re-sends them
-free. After any batch prompt (an image's, or text over ~128 new tokens) the next request opens the expert cache again
+and encoded in 0.2 s; encoded images are kept (256 by default, `ALMOND_VISION_CACHE`), and Glimmer/Mistral skip
+encoding images already inside the live KV prefix, so long screenshot conversations never re-encode them.
+After any batch prompt (an image's, or text over ~128 new tokens) the next request opens the expert cache again
 once into the VRAM ggml gave back meanwhile: free VRAM 0.59-0.60 GiB after it as before, decode 20.7-21.9 tok/s
 (`ALMOND_VRAM_REGROW=0` turns it off).
 
