@@ -393,7 +393,8 @@ def history_text(messages: list, model: str, arg: str = "", picks: dict | None =
                     block(str(m["content"]), A_)
                 for c in m.get("tool_calls") or []:
                     a = c["function"]["arguments"]
-                    out(f"{A_}{GRAY}⚙ {c['function']['name']} {a[:200] + ('…' if len(a) > 200 else '')}{RESET}\n")
+                    lbl, det = format_tool_call(c["function"]["name"], a)
+                    out(f"{A_}{GRAY}● {lbl} {det[:200] + ('…' if len(det) > 200 else '')}{RESET}\n")
             elif r == "_compacted":             # where /compact cut: the model no longer sees what is above
                 bar(f" /COMPACT{(' ' + m['when']) if m.get('when') else ''}   the model no longer sees the turns above, "
                     "only this summary", "\x1b[48;5;90m")
@@ -948,38 +949,175 @@ def cmd_rows(command: str, rows: int, width: int) -> str:
     return "\n".join(out)
 
 
-def cmd_what(command: str) -> str:
-    """What a shell command does, in a few words, for the tool line (cd and variables in front are skipped)."""
-    text = command.strip()
-    funcs = dict(re.findall(r"(\w+)\s*\(\)\s*\{(.*?)\}", text, re.S))   # Q(){ docker ... }: Q is docker's
-    text = re.sub(r"(?:function\s+)?\w+\s*\(\)\s*\{.*?\}\s*;?", ";", text, flags=re.S)
-    found = []                                       # (program, what): echo and the like only when alone
-    for part in re.split(r"\s*(?:&&|;|\|\||\n)\s*", text):
-        words = part.split()
-        while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]) or words[0] in ("sudo", "env", "nohup",
-                                                                                        "time", "exec", "(")):
-            words = words[1:]
+TOOL_LABELS = {
+    "read_file": "Read", "write_file": "Write", "edit_file": "Edit", "edit_files": "Edit",
+    "apply_patch": "Patch", "list_dir": "List", "grep": "Search", "glob": "Find",
+    "run_command": "Bash", "web_search": "WebSearch", "web_fetch": "Fetch",
+    "view_image": "View", "read_document": "ReadDoc", "python": "Python",
+    "subagent": "Agent", "git": "Git", "symbols": "Symbols", "search_docs": "SearchDocs",
+    "memory": "Memory", "recall": "Recall", "schedule": "Schedule", "schedule_stop": "Schedule",
+    "job_output": "Job", "job_stop": "Job", "jobs": "Jobs",
+}
+
+
+def _short_arg_val(s: str, limit: int = 80) -> str:
+    s = " ".join(s.strip().split())
+    return s if len(s) <= limit else s[:max(10, limit - 1)].rstrip() + "…"
+
+
+def _strip_shell_prefix(part: str) -> list[str]:
+    words = part.split()
+    while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])
+                     or words[0] in ("sudo", "env", "nohup", "time", "exec", "(")):
+        words = words[1:]
+    return words
+
+
+def cmd_summary(command: str) -> tuple[str, str]:
+    """Classify a shell command into a modern CLI (Verb, detail) pair (Claude Code / agy / dsh style).
+
+    Handles `sed -n 50,60p file` as Read (not Edit!), `grep`/`rg` as Search, `find`/`fd` as Find,
+    `pytest`/`manage.py test` as Test, `git`/`docker` directly, etc.
+    """
+    text = (command or "").strip()
+    if not text:
+        return "Bash", ""
+    funcs = dict(re.findall(r"(\w+)\s*\(\)\s*\{(.*?)\}", text, re.S))
+    cleaned = re.sub(r"(?:function\s+)?\w+\s*\(\)\s*\{.*?\}\s*;?", ";", text, flags=re.S)
+    parts = [p.strip() for p in re.split(r"\s*(?:&&|;|\|\||\n)\s*", cleaned) if p.strip()]
+    best: tuple[str, str] | None = None
+    fallback: tuple[str, str] | None = None
+    for part in parts:
+        head_part = re.split(r"\s*\|\s*", part, maxsplit=1)[0].strip()
+        words = _strip_shell_prefix(head_part)
         if not words or words[0] in ("cd", "pushd", "set", "export", "source", "."):
             continue
         prog = words[0].rsplit("/", 1)[-1]
         if prog in funcs:
-            found.append((prog, cmd_what(funcs[prog])))
-            continue
-        if prog == "cat" and re.search(r"cat\s*>+\s*(\S+)\s*<<", part):
-            found.append((prog, "writing " + re.search(r"cat\s*>+\s*(\S+)", part).group(1).rsplit("/", 1)[-1]))
-            continue
-        if prog in ("docker", "podman") and "psql" in part:
-            found.append((prog, "querying a database (" + prog + ")"))
-            continue
-        if prog in ("python", "python3") and len(words) > 1 and words[1].endswith(".py"):
-            found.append((prog, "running " + words[1].rsplit("/", 1)[-1]))
-            continue
-        what = CMD_WHAT.get(prog) or CMD_WHAT.get(re.sub(r"[0-9.]+$", "", prog))
-        found.append((prog, f"{what} ({prog})" if what and what.lower() != prog else what or "running " + prog))
-    for prog, what in found:
+            cand = cmd_summary(funcs[prog])
+        elif prog == "cat" and re.search(r"cat\s*>+\s*(\S+)\s*<<", part):
+            tgt = re.search(r"cat\s*>+\s*(\S+)", part).group(1).rsplit("/", 1)[-1]
+            cand = ("Write", tgt)
+        elif prog == "sed":
+            flags = [w for w in words[1:] if w.startswith("-")]
+            is_inplace = any(w == "--in-place" or w.startswith("-i") or ("i" in w[1:] and not w.startswith("--"))
+                             for w in flags)
+            non_flags = [w for w in words[1:] if not w.startswith("-")]
+            rng = ""
+            file_arg = ""
+            for w in non_flags:
+                m = re.fullmatch(r"(\d+)(?:,(\d+))?p", w.strip("'\""))
+                if m and not rng:
+                    rng = f"{m.group(1)}-{m.group(2)}" if m.group(2) else m.group(1)
+                elif "/" in w or "." in w:
+                    file_arg = w.strip("'\"").rsplit("/", 1)[-1]
+            if is_inplace:
+                cand = ("Edit", file_arg or _short_arg_val(" ".join(words[1:]), 60))
+            elif rng or (any(w == "-n" or w.startswith("-n") for w in flags) and file_arg):
+                cand = ("Read", f"{file_arg}:{rng}" if (file_arg and rng) else (file_arg or _short_arg_val(head_part, 60)))
+            else:
+                cand = ("Read", file_arg) if file_arg and not any("s/" in w for w in non_flags) else ("Bash", _short_arg_val(head_part, 64))
+        elif prog in ("grep", "rg", "ag"):
+            args_ = words[1:]
+            pat, target, skip = "", "", False
+            for a_ in args_:
+                if skip:
+                    skip = False
+                    continue
+                if a_ in ("-e", "-f", "--include", "--exclude", "--glob", "-g", "-t", "-A", "-B", "-C", "-m"):
+                    if a_ == "-e" and not pat:
+                        continue
+                    skip = True
+                    continue
+                if a_.startswith("-"):
+                    continue
+                if not pat:
+                    pat = a_.strip("'\"")
+                elif not target:
+                    target = a_.strip("'\"")
+            if pat and target:
+                cand = ("Search", f'"{pat}" in {target}')
+            elif pat:
+                cand = ("Search", f'"{pat}"')
+            else:
+                cand = ("Search", _short_arg_val(" ".join(args_), 60))
+        elif prog in ("find", "fd"):
+            cand = ("Find", _short_arg_val(" ".join(words[1:]), 64))
+        elif prog in ("cat", "head", "tail", "less"):
+            non_flags = [w for w in words[1:] if not w.startswith("-") and not w.isdigit()]
+            tgt = non_flags[-1].strip("'\"").rsplit("/", 1)[-1] if non_flags else ""
+            cand = ("Read", tgt or _short_arg_val(" ".join(words[1:]), 60))
+        elif prog in ("ls", "tree"):
+            non_flags = [w for w in words[1:] if not w.startswith("-")]
+            cand = ("List", non_flags[-1] if non_flags else ".")
+        elif prog == "rm":
+            cand = ("Delete", _short_arg_val(" ".join(w for w in words[1:] if not w.startswith("-")), 60))
+        elif prog == "git":
+            cand = ("Git", _short_arg_val(" ".join(words[1:]), 64))
+        elif prog in ("pytest", "ctest") or ("manage.py" in part and " test" in part) or ("unittest" in part):
+            cand = ("Test", _short_arg_val(head_part, 64))
+        elif prog in ("docker", "podman"):
+            cand = ("Docker", "querying db (psql)" if "psql" in part else _short_arg_val(" ".join(words[1:]), 64))
+        elif prog in ("curl", "wget"):
+            cand = ("Fetch", _short_arg_val(" ".join(words[1:]), 64))
+        elif prog in ("python", "python3"):
+            cand = ("Run", _short_arg_val(" ".join(words), 64))
+        elif prog in ("make", "cmake", "ninja", "cargo", "go"):
+            cand = ("Build", _short_arg_val(" ".join(words), 64))
+        else:
+            cand = ("Bash", _short_arg_val(head_part, 64))
         if prog not in ("echo", "printf", "true", ":", "sleep", "printenv", "date"):
-            return what
-    return found[0][1] if found else "shell"
+            best = cand
+            break
+        if fallback is None:
+            fallback = cand
+    return best or fallback or ("Bash", _short_arg_val(text, 64))
+
+
+def format_tool_call(name: str, args) -> tuple[str, str]:
+    """Return a clean modern CLI (Verb, detail) tuple for any tool call."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            return TOOL_LABELS.get(name, name), _short_arg_val(args, 72)
+    a = args if isinstance(args, dict) else {}
+    if name == "run_command":
+        return cmd_summary(str(a.get("command") or ""))
+    label = TOOL_LABELS.get(name, name)
+    if name in ("read_file", "write_file", "edit_file", "view_image", "read_document", "list_dir"):
+        p = str(a.get("path") or "")
+        return label, p
+    if name == "edit_files":
+        edits = a.get("edits") or []
+        if isinstance(edits, list) and edits:
+            first = str(edits[0].get("path") or "")
+            return label, f"{first} (+{len(edits) - 1} more)" if len(edits) > 1 else first
+    if name == "grep":
+        pat, p = str(a.get("pattern") or ""), str(a.get("path") or "")
+        return label, f'"{pat}" in {p}' if (pat and p) else (f'"{pat}"' if pat else p)
+    if name == "glob":
+        return label, str(a.get("pattern") or a.get("path") or "")
+    if name == "web_search":
+        return label, f'"{a.get("query", "")}"'
+    if name == "web_fetch":
+        return label, _short_arg_val(str(a.get("url") or ""), 72)
+    if name == "subagent":
+        return label, _short_arg_val(str(a.get("task") or ""), 72)
+    if name == "git":
+        return label, _short_arg_val(str(a.get("args") or ""), 72)
+    if name == "symbols":
+        return label, _short_arg_val(str(a.get("name") or a.get("path") or a.get("action") or ""), 72)
+    for k in ("query", "url", "id", "pattern", "args", "task", "code", "action", "path"):
+        if a.get(k) not in (None, ""):
+            return label, _short_arg_val(str(a[k]), 72)
+    return label, ""
+
+
+def cmd_what(command: str) -> str:
+    """What a shell command does, in a few words (kept for compatibility)."""
+    verb, det = cmd_summary(command)
+    return f"{verb} {det}".strip() if det else verb
 
 
 SHELL_TOKEN = re.compile(r"""(?P<str>'[^']*'?|"(?:\\.|[^"\\])*"?)|(?P<var>\$\{[^}]*\}?|\$\(|\$[A-Za-z_0-9?#@*!]+)"""
@@ -2966,21 +3104,22 @@ class Agent:
             fn = None
         if fn is None and name in MCP["names"]:
             fn = lambda **kw: self.t_mcp(name, kw)  # noqa: E731
-        head = f"  ⚙ {name} "
-        line = brief.splitlines()[0] if brief else ""
-        room = term_width() - len(head)
-        if len(line) > room or len(brief.splitlines()) > 1:
-            # a long command comes whole on the next lines (t_run_command): here only the tool
-            line = "" if name == "run_command" else line[:max(10, room - 1)] + "…"
-        if name == "run_command":
-            what = f"{DIM}· {cmd_what(str(args.get('command') or ''))}{RESET}"
-            line = what if (not VERBOSE[0] or line == "") else f"{what} {line}"
         if VERBOSE[0]:
             gap()
         if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
             say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
         else:
-            say(f"  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
+            label, detail = format_tool_call(name, args)
+            if name in ("read_file", "write_file", "edit_file", "view_image", "read_document", "list_dir") and detail:
+                detail = self._short(detail)
+            room = max(12, term_width() - len(label) - 6)
+            detail_line = detail.splitlines()[0] if detail else ""
+            if len(detail_line) > room:
+                detail_line = detail_line[:max(8, room - 1)].rstrip() + "…"
+            if detail_line:
+                say(f"  {CYAN}{BOLD}● {label}{RESET} {DIM}{detail_line}{RESET}")
+            else:
+                say(f"  {CYAN}{BOLD}● {label}{RESET}")
         if fn is None:
             return f"error: no tool {name}"
         if self.plan and name in PLAN_TOOLS_REFUSED:
