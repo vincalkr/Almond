@@ -876,7 +876,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("model", "NAME", "another model"), ("models", "", "the models and their state"),
     ("think", "[LEVEL]", "the thinking level"), ("nothink", "", "the lowest thinking level"),
     ("set", "[KEY VALUE]", "sampling"), ("system", "TEXT", "the system prompt"),
-    ("read", "FILE", "a file sent with your next message"),
+    ("read", "FILE [PAGES]", "a text file or document (PDF, DOCX, XLSX, ...) sent with your next message"),
     ("index", "[DIR|drop DIR|files [DIR]|forget FILE]", "the document search: add or drop a folder, list or forget files"),
     ("search", "QUESTION", "what the document search finds for QUESTION"),
     ("memory", "[rm N|clear]", "the agent's notes for this directory (its memory tool)"),
@@ -5200,8 +5200,26 @@ class Chat:
             except (OSError, RuntimeError) as e:
                 say(f"{RED}{e}{RESET}")
         elif cmd == "read":
+            p, pages = _parse_read_arg(arg)
+            if p is None:
+                say(f"{RED}/read FILE [PAGES]{RESET}")
+                return True
+            if not p.is_file():
+                say(f"{RED}file not found: {p}{RESET}")
+                return True
+            if p.suffix.lower() in AX.DOC_EXT:
+                text = AX.read_document(p, pages, max_chars=200_000)
+                if text.startswith("error:"):
+                    say(f"{RED}{text}{RESET}")
+                    return True
+                self.pending = f"{p.name}:\n{text}\n"
+                note = f"{p.name}: {len(text)} characters extracted"
+                if p.suffix.lower() == ".pdf" and "(no text: a scanned page?" in text and "=== page" in text:
+                    note += " (some pages look scanned: pdftoppm + /image reads them visually)"
+                say(f"{DIM}{note}, sent with your next message{RESET}")
+                return True
             try:
-                text = Path(os.path.expanduser(arg)).read_text(encoding="utf-8", errors="replace")
+                text = p.read_text(encoding="utf-8", errors="replace")
             except OSError as e:
                 say(f"{RED}{e}{RESET}")
                 return True
@@ -6501,6 +6519,44 @@ def _add_image(url: str) -> str:
     return tag
 
 
+def _parse_read_arg(arg: str) -> tuple[Path | None, str | None]:
+    """Parse `/read FILE [PAGES]` supporting unquoted paths with spaces or quoted paths."""
+    s = (arg or "").strip()
+    if not s:
+        return None, None
+    cand = Path(os.path.expanduser(s))
+    if cand.exists():
+        return cand, None
+    # Trailing page selector: e.g. `my report.pdf 1-3` or `my report.pdf 2,5`
+    m = re.match(r"^(.+?)\s+(all|\d[\d,\-\s]*)$", s)
+    if m:
+        p = Path(os.path.expanduser(m.group(1).strip().strip("'\"")))
+        if p.exists():
+            return p, m.group(2).strip()
+    p = Path(os.path.expanduser(s.strip("'\"")))
+    return p, None
+
+
+def _attach_file(p: Path) -> tuple[str | None, str]:
+    """Read a copied file for Ctrl+V: documents (PDF/DOCX/XLSX/...) via AX.read_document, else UTF-8 text."""
+    if p.suffix.lower() in AX.DOC_EXT:
+        text = AX.read_document(p, max_chars=min(FILE_CHARS, 200_000))
+        if text.startswith("error:"):
+            return None, f"{p.name}: {text}"
+        tag = f"[File {p.name}]"
+        PASTES[tag] = f"[document {p}]\n{text}\n[end of {p.name}]"
+        first = text.splitlines()[0] if text else p.name
+        return tag, f"{first}, {len(text)} chars"
+    data = p.read_bytes()
+    if b"\0" in data[:8192]:
+        return None, f"{p.name}: not a text file, left out"
+    text = data[:FILE_CHARS].decode("utf-8", "replace")
+    cut = " (cut)" if len(data) > FILE_CHARS else ""
+    tag = f"[File {p.name}]"
+    PASTES[tag] = f"[file {p}{cut}]\n{text}\n[end of {p.name}]"
+    return tag, f"{p.name}, {len(data) // 1024} KB{cut}"
+
+
 def _clip_paste() -> tuple[str, str]:
     """Ctrl+V: (what goes in the line, a note to show). Copied files first (a file manager's copy), then an
     image, then text."""
@@ -6516,16 +6572,10 @@ def _clip_paste() -> tuple[str, str]:
                     parts.append(_add_image(url))
                     notes.append(what)
                 elif p.is_file():
-                    data = p.read_bytes()
-                    if b"\0" in data[:8192]:
-                        notes.append(f"{p.name}: not a text file, left out")
-                        continue
-                    text = data[:FILE_CHARS].decode("utf-8", "replace")
-                    cut = " (cut)" if len(data) > FILE_CHARS else ""
-                    tag = f"[File {p.name}]"
-                    PASTES[tag] = f"[file {p}{cut}]\n{text}\n[end of {p.name}]"
-                    parts.append(tag)
-                    notes.append(f"{p.name}, {len(data) // 1024} KB{cut}")
+                    tag, note = _attach_file(p)
+                    if tag:
+                        parts.append(tag)
+                    notes.append(note)
                 else:
                     notes.append(f"{p}: not a file, left out")
             except OSError as e:

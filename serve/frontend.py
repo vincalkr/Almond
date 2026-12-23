@@ -15,10 +15,15 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -139,11 +144,111 @@ def _text_of(content) -> str:
         return ""
     if isinstance(content, str):
         return content
-    return "".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") in
-                   ("text", "input_text", None))
+    out = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind in ("text", "input_text", None):
+            out.append(part.get("text", ""))
+        elif kind in DOC_PARTS:
+            out.append(extract_document_text(part))
+    return "".join(out)
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+DOC_PARTS = ("document", "file")
+PDF_MAX_BYTES = 50 * 1024 * 1024
+PDF_MAX_CHARS = 200_000
+
+
+def _decode_b64_limited(data: str, label: str) -> bytes:
+    clean = re.sub(r"\s+", "", data or "")
+    # Rough pre-check before allocating decoded buffer
+    if len(clean) * 3 // 4 > PDF_MAX_BYTES + 3:
+        raise ValueError(f"{label}: file exceeds {PDF_MAX_BYTES // (1024 * 1024)} MiB limit")
+    try:
+        raw = base64.b64decode(clean, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError(f"{label}: invalid base64 data ({e})")
+    if len(raw) > PDF_MAX_BYTES:
+        raise ValueError(f"{label}: file exceeds {PDF_MAX_BYTES // (1024 * 1024)} MiB limit")
+    return raw
+
+
+def _pdf_bytes_to_text(raw: bytes, label: str) -> str:
+    if not shutil.which("pdftotext"):
+        raise ValueError(f"{label}: pdftotext is not installed (poppler-utils)")
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as tf:
+        tf.write(raw)
+        tf.flush()
+        try:
+            r = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", tf.name, "-"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"{label}: pdftotext timed out")
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"{label}: pdftotext failed ({err or f'exit {r.returncode}'})")
+    pages = r.stdout.decode("utf-8", errors="replace").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()
+    if not pages:
+        return f"[{label}: empty PDF]"
+    head = f"[{label}: {len(pages)} page{'s' if len(pages) != 1 else ''}]"
+    out, size = [head], len(head)
+    for i, pg in enumerate(pages, 1):
+        body = re.sub(r"[ \t]+\n", "\n", pg).strip("\n") or "(no text: scanned page?)"
+        block = f"\n=== page {i} ===\n{body}"
+        if size + len(block) > PDF_MAX_CHARS:
+            room = PDF_MAX_CHARS - size
+            if room > 200:
+                out.append(block[:room] + " [...]")
+            out.append(f"\n[cut at {PDF_MAX_CHARS} characters: page {i} onwards not shown]")
+            break
+        out.append(block)
+        size += len(block)
+    return "\n".join(out)
+
+
+def extract_document_text(part: dict) -> str:
+    """Inline Anthropic `document` or OpenAI `file` content block -> plain text (never reads server paths)."""
+    kind = part.get("type")
+    if kind == "document":
+        label = str(part.get("title") or "document.pdf").strip() or "document.pdf"
+        src = part.get("source")
+        if not isinstance(src, dict):
+            raise ValueError(f"{label}: document source must be an object")
+        stype = src.get("type")
+        if stype == "text":
+            txt = str(src.get("data") or "")
+            if len(txt) > PDF_MAX_CHARS:
+                txt = txt[:PDF_MAX_CHARS] + f"\n[cut at {PDF_MAX_CHARS} characters]"
+            return f"[{label}]\n{txt}" if txt else ""
+        if stype == "base64":
+            mt = str(src.get("media_type") or "").split(";")[0].strip().lower()
+            raw = _decode_b64_limited(str(src.get("data") or ""), label)
+            if mt == "application/pdf":
+                return _pdf_bytes_to_text(raw, label)
+            if mt.startswith("text/"):
+                txt = raw.decode("utf-8", errors="replace")[:PDF_MAX_CHARS]
+                return f"[{label}]\n{txt}"
+            raise ValueError(f"{label}: unsupported document media_type {mt!r} (expected application/pdf or text/*)")
+        raise ValueError(f"{label}: unsupported document source type {stype!r} (use base64 or text)")
+    # OpenAI: {"type": "file", "file": {"filename": ..., "file_data": "data:application/pdf;base64,..."}}
+    fobj = part.get("file") if isinstance(part.get("file"), dict) else {}
+    label = str(fobj.get("filename") or "document.pdf").strip() or "document.pdf"
+    fdata = str(fobj.get("file_data") or "")
+    if not fdata.startswith("data:") or ";base64," not in fdata:
+        raise ValueError(f"{label}: file part must provide inline base64 file_data (data:application/pdf;base64,...)")
+    meta, payload = fdata.split(";base64,", 1)
+    mt = meta[5:].split(";")[0].strip().lower()
+    raw = _decode_b64_limited(payload, label)
+    if mt == "application/pdf" or (not mt and label.lower().endswith(".pdf")):
+        return _pdf_bytes_to_text(raw, label)
+    if mt.startswith("text/"):
+        return f"[{label}]\n{raw.decode('utf-8', errors='replace')[:PDF_MAX_CHARS]}"
+    raise ValueError(f"{label}: unsupported file media_type {mt!r} (expected application/pdf or text/*)")
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
@@ -204,6 +309,8 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in DOC_PARTS:
+            items.append({"type": "text", "text": extract_document_text(part)})
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
@@ -470,6 +577,10 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if kind == "text":
                 text.append(block.get("text", ""))
                 parts.append(block)
+            elif kind in DOC_PARTS:
+                doc_text = extract_document_text(block)
+                text.append(doc_text)
+                parts.append({"type": "text", "text": doc_text})
             elif kind in IMAGE_PARTS:
                 parts.append(block)
             elif kind == "thinking":
