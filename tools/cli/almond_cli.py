@@ -1463,6 +1463,8 @@ class Bar:
             try:
                 out.write(text)
                 out.flush()
+                if out is sys.stdout:
+                    _note_out(text)
             finally:
                 self.depth -= 1
             self._after()
@@ -2916,11 +2918,12 @@ class Agent:
         if name == "run_command":
             what = f"{DIM}· {cmd_what(str(args.get('command') or ''))}{RESET}"
             line = what if (not VERBOSE[0] or line == "") else f"{what} {line}"
-        lead = "\n" if VERBOSE[0] else ""
+        if VERBOSE[0]:
+            gap()
         if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
-            say(f"{lead}  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
+            say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
         else:
-            say(f"{lead}  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
+            say(f"  {CYAN}{BOLD}⚙ {name}{RESET} {line}")
         if fn is None:
             return f"error: no tool {name}"
         if self.plan and name in PLAN_TOOLS_REFUSED:
@@ -2958,7 +2961,9 @@ class Agent:
             clean.append({"content": str(it["content"]).strip(), "status": st})
         TODO[:] = clean
         _notify_tasks_changed()
-        say("\n" + todo_text(TODO) + "\n")
+        gap()
+        say(todo_text(TODO))
+        gap()
         done = sum(1 for x in TODO if x["status"] == "completed")
         return f"the list is updated ({done} of {len(TODO)} completed)"
 
@@ -4001,6 +4006,8 @@ class Chat:
             self.compact("the conversation fills the context, before a new user turn")
         self.messages.append({"role": "user", "content": content, "time": time.strftime("%Y-%m-%d %H:%M")})
         steps = (LONG_STEPS if self.long else AGENT_STEPS) if self.agent else 1
+        if TTY:
+            _OUT_NL[0] = 1                      # the user's submitted prompt line ended with a single newline
         for step in range(steps):
             calls = self.reply(out)
             if calls is None:
@@ -4094,7 +4101,7 @@ class Chat:
                 blocks.pop(k).end()
         bar.run(self.model["id"], self.ctx_used)
         if pretty:
-            out.write("\n")
+            gap(out)
             TYPEAHEAD.start(bar.draw, on_now=lambda: os.kill(os.getpid(), signal.SIGINT))
         try:
             for kind, v in self.api.stream(body):
@@ -4186,7 +4193,7 @@ class Chat:
                 uniq_calls.append(c)
             dropped = len(calls) - len(uniq_calls)
             if pretty and "".join(content).strip():
-                say("")                         # keep one blank line between assistant prose and tool calls
+                gap(out)                        # keep exactly one blank line between assistant prose and tool calls
             if dropped:
                 say(f"{DIM}  · skipped {dropped} duplicate tool call{'s' if dropped != 1 else ''} in this reply{RESET}")
             calls = uniq_calls
@@ -6297,8 +6304,36 @@ def _input(prompt: str, readline) -> str:
         prefix = before + add
 
 
+_OUT_NL = [1]                                   # trailing '\n' count on stdout (2 => already at a blank line)
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _note_out(text: str):
+    if not text:
+        return
+    clean = _ANSI_SGR.sub("", text)
+    if not clean:
+        return
+    stripped = clean.rstrip("\n")
+    tail = len(clean) - len(stripped)
+    _OUT_NL[0] = min(2, (_OUT_NL[0] + tail) if not stripped else tail)
+
+
+def gap(out=None):
+    """Emit one blank line only if the terminal output does not already end with one."""
+    if _OUT_NL[0] < 2:
+        if out is not None and out is not sys.stdout:
+            out.write("\n")
+            out.flush()
+            _note_out("\n")
+        else:
+            say("")
+
+
 def say(text: str):
     print(text, file=sys.stderr if not TTY else sys.stdout, flush=True)
+    if TTY:
+        _note_out(text + "\n")
 
 
 def start_router(api: Api, port: int, ctx: int | None = None, session_log: str | None = None) -> subprocess.Popen:
