@@ -474,15 +474,21 @@ import threading  # noqa: E402
 import time  # noqa: E402
 
 
+def _key_list(val) -> list[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val if x]
+    return [x for x in str(val or "").split(",") if x]
+
+
 class Disk:
     """The conversations kept in `folder`: <hash>.bin (the engine's session file) and <hash>.json (the prompt's ids,
-    which a later prompt must start with, and when it was written)."""
+    img_keys, and when it was written)."""
 
     def __init__(self, folder: Path, budget: int):
         self.folder, self.budget = folder, budget
         self.folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
-        self.pid, self.current = None, []          # the engine process and the prompt currently in its RAM cache
+        self.pid, self.current, self.current_keys = None, [], []  # engine process and prompt/img_keys in its RAM cache
 
     def entries(self):
         out = []
@@ -490,7 +496,8 @@ class Disk:
             try:
                 meta = json.loads(f.read_text())
                 b = f.with_suffix(".bin")
-                out.append((meta.get("at", 0), list(meta["prompt"]), b, f, b.stat().st_size))
+                out.append((meta.get("at", 0), list(meta["prompt"]), b, f, b.stat().st_size,
+                            _key_list(meta.get("img_keys"))))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return out
@@ -499,16 +506,22 @@ class Disk:
     def starts(ids, prefix):
         return len(prefix) <= len(ids) and ids[:len(prefix)] == prefix
 
-    def engine_has(self, ids, n):
+    @staticmethod
+    def keys_prefix(new_keys, old_keys):
+        return len(old_keys) <= len(new_keys) and new_keys[:len(old_keys)] == old_keys
+
+    def engine_has(self, ids, n, img_keys=()):
         """The engine's active RAM cache still holds [n - swa, n) and shares at least n tokens with ids.
         Glimmer's SWA/DFlash2 rings (8192/4096, window 2048) overwrite older positions, so rewinding past
         2048 tokens behind `current` must restore the checkpoint from disk instead of trusting RAM."""
         return (len(self.current) >= n and len(self.current) - n <= 2048
+                and self.keys_prefix(list(img_keys), self.current_keys)
                 and self.starts(ids, self.current[:n]))
 
-    def best(self, ids):
-        """The longest saved prompt ids starts with (and is longer than nothing the engine holds)."""
-        hits = [e for e in self.entries() if len(e[1]) and self.starts(ids, e[1])]
+    def best(self, ids, img_keys=()):
+        """The longest saved prompt ids starts with whose image keys match."""
+        ik = list(img_keys)
+        hits = [e for e in self.entries() if len(e[1]) and self.starts(ids, e[1]) and self.keys_prefix(ik, e[5])]
         return max(hits, key=lambda e: len(e[1]), default=None)
 
     def drop(self, e):
@@ -518,14 +531,15 @@ class Disk:
             except OSError:
                 pass
 
-    def note_saved(self, prompt):
+    def note_saved(self, prompt, img_keys=()):
         """After a SAVE of this prompt: keep up to UNDO_KEEP spaced prefix checkpoints (>= UNDO_GAP tokens apart,
-        each >= UNDO_GAP tokens long) so /undo and rewinds restore from disk instead of re-prefilling."""
+        each >= UNDO_GAP tokens long) matching img_keys so /undo and rewinds restore from disk instead of re-prefilling."""
         undo_keep = int(os.environ.get("ALMOND_DISK_UNDO_KEEP", "3"))
         undo_gap = int(os.environ.get("ALMOND_DISK_UNDO_GAP", "4096"))
+        ik = list(img_keys)
         es = self.entries()
-        prefixes = sorted((e for e in es if len(e[1]) < len(prompt) and self.starts(prompt, e[1])),
-                          key=lambda e: len(e[1]))
+        prefixes = sorted((e for e in es if len(e[1]) < len(prompt) and self.starts(prompt, e[1])
+                           and self.keys_prefix(ik, e[5])), key=lambda e: len(e[1]))
         kept = []
         for e in prefixes:
             if undo_keep <= 0 or len(e[1]) < undo_gap:
@@ -566,40 +580,42 @@ _run_disk_inner = S.Service.run
 
 def _run_disk(self, ids, thinking, tools, max_new, sampling, cancel, force=None):
     disk = getattr(self, "glimmer_disk", None)
-    if disk is None or getattr(self.engine, "batch", 0) or getattr(self.embeddings, "path", None):
+    if disk is None or getattr(self.engine, "batch", 0):
         yield from _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force)
         return
     ids = list(ids)
+    # Capture image identities BEFORE _run_disk_inner consumes self.embeddings.keys (so vision chats persist too).
+    img_keys = _key_list(getattr(self.embeddings, "keys", None))
     with self.fifo:
         self.ensure_loaded()
     with disk.lock:
         if _engine_pid(self) != disk.pid:
-            disk.pid, disk.current = _engine_pid(self), []
-        e = disk.best(ids)
-        if e is not None and not disk.engine_has(ids, len(e[1])):
+            disk.pid, disk.current, disk.current_keys = _engine_pid(self), [], []
+        e = disk.best(ids, img_keys)
+        if e is not None and not disk.engine_has(ids, len(e[1]), img_keys):
             t0 = time.perf_counter()
             r = _session(self, "restore", e[2])
             if r is not None:
                 print(f"[almond] conversation disk: resumed {r['tokens']} tokens from {e[2].name} in "
                       f"{(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
-                disk.current = e[1]
+                disk.current, disk.current_keys = e[1], e[5]
     done = False
     for item in _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force):
         if item[0] == "done":
             done = True
         yield item
     with disk.lock:
-        disk.current = ids
+        disk.current, disk.current_keys = ids, img_keys
         if not done:
             return
-        name = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:24]
+        name = hashlib.sha256(json.dumps([img_keys, ids]).encode()).hexdigest()[:24]
         b = disk.folder / f"{name}.bin"
         t0 = time.perf_counter()
         r = _session(self, "save", b)
         if r is None:
             return
-        (disk.folder / f"{name}.json").write_text(json.dumps({"prompt": ids, "at": time.time()}))
-        disk.note_saved(ids)
+        (disk.folder / f"{name}.json").write_text(json.dumps({"prompt": ids, "img_keys": img_keys, "at": time.time()}))
+        disk.note_saved(ids, img_keys)
         print(f"[almond] conversation disk: saved {r['tokens']} tokens, {r['bytes'] / 2**20:.0f} MiB in "
               f"{(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
 

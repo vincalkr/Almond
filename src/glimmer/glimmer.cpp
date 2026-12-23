@@ -965,6 +965,22 @@ struct Engine {
     std::vector<int32_t> cache;
     std::vector<int64_t> ckey;
     std::vector<float> img_buf;
+    struct VisCacheEntry {
+        uint64_t hash = 0;
+        std::string key;
+        int32_t width = 0, height = 0;
+        size_t rgb_bytes = 0;
+        int32_t n_out = 0;
+        std::vector<float> embd;
+    };
+    std::vector<VisCacheEntry> vis_cache;
+    size_t vis_cache_max = []() -> size_t {
+        if (const char* s = std::getenv("ALMOND_VISION_CACHE")) {
+            const int v = std::atoi(s);
+            return v > 0 ? (size_t) v : 0;
+        }
+        return 64;
+    }();
     std::atomic<bool>* stop = nullptr;
     int64_t drafts_offered = 0, drafts_accepted = 0;
     int64_t nan_events = 0;
@@ -1539,15 +1555,58 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
                 return false;
             }
             const size_t row0 = E.img_buf.size() / E_;
-            std::string verr;
-            const int n_out = E.m.vision.encode_rgb(rgb.data(), w, h, E.img_buf, verr);
-            if (n_out <= 0) { std::fclose(fp); why = "vision encode failed: " + verr; return false; }
-            uint64_t hsh = 1469598103934665603ull;
             const size_t k = recs.size();
-            if (k < keys.size()) {
-                for (char ch : keys[k]) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
+            const std::string key = (k < keys.size()) ? keys[k] : std::string();
+            uint64_t hsh = 1469598103934665603ull;
+            auto mix_u64 = [&](uint64_t v) {
+                for (int b = 0; b < 8; ++b) hsh = (hsh ^ ((v >> (b * 8)) & 0xffu)) * 1099511628211ull;
+            };
+            mix_u64((uint64_t) (uint32_t) w);
+            mix_u64((uint64_t) (uint32_t) h);
+            mix_u64((uint64_t) rgb_bytes);
+            if (!key.empty()) {
+                for (char ch : key) hsh = (hsh ^ (uint8_t) ch) * 1099511628211ull;
             } else {
-                for (size_t i = 0; i < rgb_bytes; i += 61) hsh = (hsh ^ rgb[i]) * 1099511628211ull;
+                size_t i = 0;
+                for (; i + 8 <= rgb_bytes; i += 8) {
+                    uint64_t word;
+                    std::memcpy(&word, rgb.data() + i, 8);
+                    hsh = (hsh ^ word) * 1099511628211ull;
+                }
+                for (; i < rgb_bytes; ++i) hsh = (hsh ^ rgb[i]) * 1099511628211ull;
+            }
+
+            int n_out = 0;
+            bool hit = false;
+            if (E.vis_cache_max > 0) {
+                for (size_t ci = 0; ci < E.vis_cache.size(); ++ci) {
+                    const auto& ce = E.vis_cache[ci];
+                    if (ce.hash == hsh && ce.width == w && ce.height == h &&
+                        ce.rgb_bytes == rgb_bytes && ce.key == key) {
+                        if (ci + 1 < E.vis_cache.size()) {
+                            auto entry = std::move(E.vis_cache[ci]);
+                            E.vis_cache.erase(E.vis_cache.begin() + (ptrdiff_t) ci);
+                            E.vis_cache.push_back(std::move(entry));
+                        }
+                        const auto& cached = E.vis_cache.back();
+                        E.img_buf.insert(E.img_buf.end(), cached.embd.begin(), cached.embd.end());
+                        n_out = cached.n_out;
+                        hit = true;
+                        std::fprintf(stderr, "glimmer-vision: cache hit %dx%d (%d tokens)\n", w, h, n_out);
+                        break;
+                    }
+                }
+            }
+            if (!hit) {
+                std::string verr;
+                std::vector<float> enc_new;
+                n_out = E.m.vision.encode_rgb(rgb.data(), w, h, enc_new, verr);
+                if (n_out <= 0) { std::fclose(fp); why = "vision encode failed: " + verr; return false; }
+                E.img_buf.insert(E.img_buf.end(), enc_new.begin(), enc_new.end());
+                if (E.vis_cache_max > 0) {
+                    while (E.vis_cache.size() >= E.vis_cache_max) E.vis_cache.erase(E.vis_cache.begin());
+                    E.vis_cache.push_back({hsh, key, w, h, rgb_bytes, n_out, std::move(enc_new)});
+                }
             }
             recs.push_back({n_out, row0, hsh});
         } else if (std::memcmp(magic, "SVE1", 4) == 0) {
