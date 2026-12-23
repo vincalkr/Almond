@@ -123,6 +123,7 @@ struct Drafter {
     ggml_tensor *sel_hidden = nullptr, *sel_prev = nullptr, *sel_next = nullptr;
     std::vector<DfLayer> L;
     std::vector<int64_t> ring_pos;
+    ggml_backend_buffer_t ring_buf = nullptr;  // owned by Model::bufs; cleared on Engine::clear() to prevent stale NaN
     int kv_dim() const { return head_dim * n_head_kv; }
 };
 
@@ -530,6 +531,7 @@ void load_drafter(Model& m) {
     ggml_backend_buffer_t rb = ggml_backend_alloc_ctx_tensors(sc, m.gpu[dev]);
     if (!rb) die("cannot allocate drafter KV ring");
     ggml_backend_buffer_clear(rb, 0);
+    d->ring_buf = rb;
     m.bufs.push_back(rb);
     d->ring_pos.assign(d->ring, -1);
 
@@ -987,7 +989,10 @@ struct Engine {
         cache.clear();
         ckey.clear();
         std::fill(m.swa_pos.begin(), m.swa_pos.end(), -1);
-        if (m.df) std::fill(m.df->ring_pos.begin(), m.df->ring_pos.end(), -1);
+        if (m.df) {
+            std::fill(m.df->ring_pos.begin(), m.df->ring_pos.end(), -1);
+            if (m.df->ring_buf) ggml_backend_buffer_clear(m.df->ring_buf, 0);
+        }
     }
 
     void set_trunk_inputs(const Inputs& in, const int32_t* tok, int n, int64_t pos0, int m_rows) {
