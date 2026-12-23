@@ -71,9 +71,13 @@ class MonitorErrors(unittest.TestCase):
     def test_errors_text_shows_uv_and_drafter_collapse(self):
         err = {
             "kernel": {"gpu": 0, "cpu": 0, "ram": 0, "disk": 0},
+            "nan": 3,
             "ecc_ram": None,
             "ecc_vram": None,
-            "gpu_od": {"card1": {"sclk_max_mhz": 3000, "mclk_max_mhz": 1300, "vddgfx_offset_mv": -150}},
+            "gpu_od": {
+                "card1": {"sclk_max_mhz": 3000, "mclk_max_mhz": 1300, "vddgfx_offset_mv": -150},
+                "card2": {"sclk_max_mhz": 3000, "mclk_max_mhz": 1300, "vddgfx_offset_mv": 0},
+            },
         }
         reqs = [
             {"drafts_offered": 945, "drafts_accepted": 0},
@@ -81,13 +85,16 @@ class MonitorErrors(unittest.TestCase):
             {"drafts_offered": 400, "drafts_accepted": 49},
         ]
         txt = monitor_tui.errors_text(err, reqs)
-        self.assertIn("-150 mV", txt)
-        self.assertIn("(UV)", txt)
-        self.assertIn("0 / 945 accepted (2 reqs)", txt)
+        self.assertIn("NaN / inf  [b red]3[/]", txt)
+        self.assertIn("card1: -150 mV 3000/1300 (UV)", txt)
+        self.assertIn("\n           [dim]card2:    0 mV 3000/1300[/]", txt)
+        self.assertIn("0/945 (2 reqs)", txt)
         self.assertIn("NaN", txt)
 
+        err["nan"] = 0
         err["gpu_od"]["card1"]["vddgfx_offset_mv"] = 0
         txt_ok = monitor_tui.errors_text(err, [{"drafts_offered": 400, "drafts_accepted": 49}])
+        self.assertIn("NaN / inf  [green]0[/]", txt_ok)
         self.assertIn("0 mV", txt_ok)
         self.assertNotIn("(UV)", txt_ok)
         self.assertNotIn("drafter", txt_ok)

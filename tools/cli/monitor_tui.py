@@ -113,7 +113,7 @@ def hardware_text(m: dict) -> str:
 
 
 def errors_text(e: dict | None, reqs: list | None = None) -> str:
-    """The hardware errors since the server started (serve/hw_errors.py), GPU OC/UV offsets, and drafter collapse."""
+    """The hardware errors since the server started (serve/hw_errors.py), NaN counter, GPU OC/UV, and drafter status."""
     if not e:
         return "[dim]not reported by this server[/]"
     k, lines = e.get("kernel") or {}, []
@@ -121,6 +121,8 @@ def errors_text(e: dict | None, reqs: list | None = None) -> str:
     for kind in ("gpu", "cpu", "ram", "disk"):
         n = k.get(kind)
         lines.append(f"{names[kind]:<11}" + ("[dim]-[/]" if n is None else f"[b red]{n}[/]" if n else "[green]0[/]"))
+    nan_n = e.get("nan")
+    lines.append("NaN / inf  " + ("[dim]-[/]" if nan_n is None else f"[b red]{nan_n}[/]" if nan_n else "[green]0[/]"))
     ram, vram = e.get("ecc_ram"), e.get("ecc_vram")
     lines.append("ECC RAM    " + ("[dim]no EDAC (non-ECC RAM)[/]" if ram is None else
                                   f"corrected {ram['corrected']}, uncorrected "
@@ -128,25 +130,16 @@ def errors_text(e: dict | None, reqs: list | None = None) -> str:
     lines.append("ECC VRAM   " + ("[dim]no RAS counters on these cards[/]" if not vram else
                                   ", ".join(f"{c}: {v['corrected']} / [b]{v['uncorrected']}[/]" for c, v in vram.items())))
     od = e.get("gpu_od") or {}
-    if od:
-        parts = []
-        has_uv = False
-        for c, v in sorted(od.items()):
-            voff = v.get("vddgfx_offset_mv")
-            sclk, mclk = v.get("sclk_max_mhz"), v.get("mclk_max_mhz")
-            bits = []
-            if voff is not None:
-                bits.append(f"{voff:+d} mV" if voff else "0 mV")
-                if voff != 0:
-                    has_uv = True
-            if sclk:
-                bits.append(f"SCLK {sclk}")
-            if mclk:
-                bits.append(f"MCLK {mclk}")
-            parts.append(f"{c}: " + " ".join(bits))
+    for i, (c, v) in enumerate(sorted(od.items())):
+        voff = v.get("vddgfx_offset_mv")
+        sclk, mclk = v.get("sclk_max_mhz"), v.get("mclk_max_mhz")
+        label = "GPU OC/UV  " if i == 0 else "           "
+        vtxt = f"{voff:+4d} mV" if voff else "   0 mV"
+        clk = f"{sclk}/{mclk}" if sclk and mclk else (f"SCLK {sclk}" if sclk else f"MCLK {mclk}" if mclk else "")
+        has_uv = voff is not None and voff != 0
         tag = "yellow" if has_uv else "dim"
         note = " (UV)" if has_uv else ""
-        lines.append(f"GPU OC/UV  [{tag}]{escape(', '.join(parts))}{note}[/]")
+        lines.append(f"{label}[{tag}]{escape(f'{c}: {vtxt} {clk}{note}'.rstrip())}[/]")
     # Detect collapsed speculative drafter (0/N accepted across recent requests, e.g. NaN poisoning DFlash2 ring).
     streak, last_off = 0, 0
     for r in reqs or []:
@@ -160,8 +153,8 @@ def errors_text(e: dict | None, reqs: list | None = None) -> str:
         else:
             break
     if streak:
-        hint = " (possible NaN in draft ring / OC-UV)" if streak >= 2 else ""
-        lines.append(f"drafter    [b red]0 / {last_off} accepted ({streak} req{'s' if streak != 1 else ''})[/]"
+        hint = " (possible NaN / OC-UV)" if streak >= 2 else ""
+        lines.append(f"drafter    [b red]0/{last_off} ({streak} req{'s' if streak != 1 else ''})[/]"
                      + (f"[yellow]{hint}[/]" if hint else ""))
     if e.get("journal_error"):
         lines.append(f"[yellow]kernel log not readable: {e['journal_error']}[/]")

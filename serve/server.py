@@ -818,6 +818,7 @@ class AlmondEngine:
         self.spec = None                 # SPEC lines (qwen35 --spec auto): the drafter drafting now (a console line at a switch)
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
+        self.nan_events = 0              # NAN lines reported by the engine since it started
         self.silent_note = None
         self.last_err = None
         try:                            # a ready-made engine's BUILD.json says its version
@@ -1289,6 +1290,12 @@ class AlmondEngine:
                     self._send("STOP")
                     stopped = True
                 yield None
+            elif line.startswith("NAN "):
+                f = line.split()
+                if len(f) >= 2 and f[1].isdigit():
+                    self.nan_events = max(self.nan_events, int(f[1]))
+                else:
+                    self.nan_events += 1
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
@@ -1813,6 +1820,12 @@ class AlmondEngine:
                         read_to = self.reused = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
+                elif line.startswith("NAN "):
+                    f = line.split()
+                    if len(f) >= 2 and f[1].isdigit():
+                        self.nan_events = max(self.nan_events, int(f[1]))
+                    else:
+                        self.nan_events += 1
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     self.spec = None                      # the next request's first SPEC is its start, not a switch
@@ -2071,6 +2084,7 @@ class AlmondEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                self.nan_events = 0
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -3676,7 +3690,8 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now,
-                "errors": self.hw_errors.snapshot() if getattr(self, "hw_errors", None) else None,
+                "errors": ({**self.hw_errors.snapshot(), "nan": int(getattr(self.engine, "nan_events", 0) or 0)}
+                           if getattr(self, "hw_errors", None) else None),
                 "expert_map": read_expert_map(os.environ.get("ALMOND_EXPERT_MAP"))}
 
     def _fill_from_map(self, entry: dict):

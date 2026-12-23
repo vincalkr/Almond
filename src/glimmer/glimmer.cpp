@@ -967,6 +967,7 @@ struct Engine {
     std::vector<float> img_buf;
     std::atomic<bool>* stop = nullptr;
     int64_t drafts_offered = 0, drafts_accepted = 0;
+    int64_t nan_events = 0;
 
     int32_t grammar_fix(int32_t y, const float* clean, int V, bool greedy, const Sampling& s,
                         const std::vector<int32_t>& hist) {
@@ -1143,6 +1144,19 @@ struct Engine {
         std::vector<float> score((size_t) K * K * (B - 1));
         ggml_backend_tensor_get(b.argmax, cand.data(), 0, cand.size() * 4);
         ggml_backend_tensor_get(b.probs, score.data(), 0, score.size() * 4);
+        bool bad = false;
+        for (float v : score) {
+            if (!std::isfinite(v)) { bad = true; break; }
+        }
+        if (bad) {
+            ++nan_events;
+            std::fprintf(stderr, "glimmer: non-finite DFlash2 draft score (pos %lld, total %lld)\n",
+                         (long long) L, (long long) nan_events);
+            if (nan_events == 1 || (nan_events % 64) == 0) {
+                std::printf("NAN %lld dflash_score pos=%lld\n", (long long) nan_events, (long long) L);
+                std::fflush(stdout);
+            }
+        }
         out.clear();
         int pred = 0;
         for (int i = 1; i < B; ++i) {
