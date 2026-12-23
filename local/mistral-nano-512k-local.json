@@ -1,0 +1,51 @@
+{
+  "exe": "build-hip-fused/almond-engine",
+  "args": [
+    "--mistral",
+    "-m",
+    "models/mistral-5-nano-q4/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+    "--mtp",
+    "models/mistral-5-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    "--mmproj",
+    "models/mistral-5-nano/mmproj-BF16.gguf",
+    "--gpus",
+    "0,1",
+    "--layer-split",
+    "22,18",
+    "--reserve-gb",
+    "0.25",
+    "--ctx",
+    "524288",
+    "--ubatch",
+    "4096",
+    "--threads",
+    "12",
+    "--spec-steps",
+    "2"
+  ],
+  "cwd": ".",
+  "tokenizer": "models/mistral-5-nano/tokenizer",
+  "model_name": "mistral-5-nano-512k",
+  "log": "local/serve-mistral-nano-512k-engine.log",
+  "port": 8150,
+  "backend": "hip",
+  "gpu": "0,1",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.05
+  },
+  "loop_guard": true,
+  "fit_max_tokens": true,
+  "conversation_dir": "local/mistral-nano-512k-slots",
+  "conversation_dir_gib": 16,
+  "vision": {
+    "mode": "mmi1",
+    "max_tokens": 3080
+  },
+  "env": {
+    "HIP_VISIBLE_DEVICES": "0,1",
+    "ALMOND_MISTRAL_MTP_TAIL": "1",
+    "ALMOND_H2D_COUNTER": "local/h2d-mistral-512k.bin"
+  }
+}

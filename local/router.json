@@ -13,6 +13,7 @@
     {"model": "glimmer"},
     {"model": "glimmer", "config": "local/glimmer-q8-local.json"},
     {"model": "mistral"},
+    {"model": "mistral", "config": "local/mistral-nano-512k-local.json"},
     {"model": "mistral", "config": "local/mistral-flash-local.json"}
   ],
   "default": "glm"
