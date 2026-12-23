@@ -101,7 +101,8 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
   /revert            put back the files the agent wrote or edited in the last turn (each turn's are kept, the last 20)
   /copy [code]       copy the last answer (or its last fenced code block) to the clipboard
   /auto-approve [on|off]
-                     writes, edits and commands without asking (alias /yes; paths outside and plan mode still ask)
+                     writes, edits, commands and /tmp without asking (alias /yes; other paths outside and plan mode still ask)
+  /allow [DIR|clear] allow paths inside DIR for this session (always outside the workspace; /allow clear drops them)
   /long [on|off]     long-task mode: up to 1000 agent steps per turn instead of 50
   /plan [on|off|TASK]
                      plan mode: the agent only reads (files, listings, the web; a command asks every time, even with
@@ -883,7 +884,8 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("image", "[FILE]", "an image sent with your next message (no FILE: the clipboard's)"), ("agent", "[on|off]", "the agent's tools"),
     ("gui", "[on|off]", "gui use: the agent sees the screen and drives the mouse and keyboard"),
     ("long", "[on|off]", "long-task mode: up to 1000 agent steps per turn instead of 50"),
-    ("auto-approve", "[on|off]", "as --auto-approve (alias /yes): writes, edits and commands without asking (paths outside and plan mode still ask)"),
+    ("auto-approve", "[on|off]", "as --auto-approve (alias /yes): writes, edits, commands and /tmp without asking (other paths outside and plan mode still ask)"),
+    ("allow", "[DIR|clear]", "allow reads/writes inside DIR for this session (other paths outside still ask)"),
     ("goal", "[CONDITION|clear]", "work until CONDITION holds"),
     ("plan", "[on|off|TASK]", "plan mode: read only, then a plan to approve"),
     ("tools", "[all|none|NAMES]", "the agent's optional tools (grep, glob, edit_files, git, symbols, ...)"),
@@ -2814,14 +2816,20 @@ def _unescape(s: str) -> str:
     return html.unescape(s)
 
 
+TMP_DIR = Path("/tmp").resolve()
+
+
 class Agent:
     """The tools the model may call, and the asking: reads and listings inside the working directory go ahead;
     a write, an edit or a command inside it asks y (yes) / n (no) / a (always, for that tool, until the end of the
     session); a path outside the working directory asks y / n / a, and "a" allows only that one path, this session
-    (never the whole tool: it would open the whole disk); --auto-approve asks only for a path outside, which always asks."""
+    (never the whole tool: it would open the whole disk); --auto-approve also covers /tmp, and /allow DIR adds a
+    trusted directory for the session. Other paths outside always ask."""
 
-    def __init__(self, yes: bool = False, web: bool = False, extra=()):
+    def __init__(self, yes: bool = False, web: bool = False, extra=(), allow_tmp: bool = False, allowed_dirs=()):
         self.root, self.yes, self.always, self.allowed_paths, self.web = Path.cwd().resolve(), yes, set(), set(), web
+        self.allow_tmp = bool(allow_tmp)
+        self.allowed_dirs: set[Path] = {Path(d).expanduser().resolve() for d in allowed_dirs}
         self.plan = False                       # plan mode (Chat sets it): read only
         self.extra = set(extra)                 # the optional tools (--tools; agent_extra.py)
         self.ckpt = AX.Checkpoints()            # what the files were before this turn's writes (/revert)
@@ -2861,9 +2869,14 @@ class Agent:
     def inside(self, p: Path) -> bool:
         return p == self.root or self.root in p.parents
 
+    def in_allowed_dir(self, p: Path) -> bool:
+        if (self.allow_tmp or self.yes) and (p == TMP_DIR or TMP_DIR in p.parents):
+            return True
+        return any(p == d or d in p.parents for d in self.allowed_dirs)
+
     def allow(self, name: str, what: str, path: Path | None = None) -> bool:
         outside = path is not None and not self.inside(path)
-        if outside and path in self.allowed_paths:
+        if outside and (path in self.allowed_paths or self.in_allowed_dir(path)):
             return True
         # plan mode: run_command asks even with --auto-approve or an "always" given outside it; an "a" answered in plan mode
         # is kept apart ("plan:run_command") and then holds for the rest of the session's plan mode
@@ -2922,7 +2935,7 @@ class Agent:
 
     def _will_ask(self, name: str, p: Path | None = None) -> bool:
         if p is not None and not self.inside(p):
-            return str(p) not in self.allowed_paths
+            return p not in self.allowed_paths and not self.in_allowed_dir(p)
         if self.plan and name == "run_command":
             return "plan:run_command" not in self.always
         return not (self.yes or name in self.always)
@@ -3176,7 +3189,7 @@ class Agent:
 
     # ---- the optional tools (--tools; agent_extra.py)
     def _readable(self, p: Path, name: str, what: str) -> bool:
-        return self.inside(p) or self.allow(name, f"{what} {p} (outside {self.root})", p)
+        return self.inside(p) or self.in_allowed_dir(p) or self.allow(name, f"{what} {p} (outside {self.root})", p)
 
     def t_grep(self, pattern, path=".", glob=None, ignore_case=False, context=0, max=100):
         p = self.path(path)
@@ -3722,7 +3735,7 @@ class Agent:
         sub.__dict__.update({k: v for k, v in chat.__dict__.items()})
         sub.messages, sub.system, sub.name, sub.goal, sub.prefill = [], None, None, None, ""
         sub.usage, sub.ctx_used = usage_new(), 0
-        a = Agent(self.yes, self.web, self.on() - {"subagent"})
+        a = Agent(self.yes, self.web, self.on() - {"subagent"}, self.allow_tmp, self.allowed_dirs)
         a.root, a.always, a.allowed_paths, a.plan, a.ckpt = self.root, self.always, self.allowed_paths, self.plan, self.ckpt
         a.chat = sub
         sub.agent = a
@@ -3964,6 +3977,8 @@ class Chat:
         self.agents_md = getattr(a, "agents_md", False)       # --agents-md: the project's instructions in the prompt
         self.instr = None                       # (the instruction files read for this conversation, once)
         self.yes, self.stopped = a.yes, False
+        self.allow_tmp = bool(getattr(a, "allow_tmp", False))
+        self.allowed_dirs: set[Path] = set()
         self.agent = self.new_agent() if a.agent or self.gui else None
         self.name = None                        # the conversation's name in local/chats/ once saved
         self.prefill = ""                       # /edit: the text the next prompt starts with
@@ -3972,7 +3987,7 @@ class Chat:
         self.goal = None                        # /goal: the condition the model works toward
 
     def new_agent(self, web=None):
-        ag = Agent(self.yes, self.web if web is None else web, self.extra)
+        ag = Agent(self.yes, self.web if web is None else web, self.extra, self.allow_tmp, self.allowed_dirs)
         ag.chat = self
         ag.gui = getattr(self, "gui", False)
         return ag
@@ -5286,7 +5301,26 @@ class Chat:
             self.yes = arg != "off" if arg in ("on", "off") else not self.yes
             if self.agent:
                 self.agent.yes = self.yes
-            say(f"{DIM}auto-approve {'on: writes, edits and commands go ahead (a path outside the directory, plan mode and free_gpu still ask)' if self.yes else 'off: each write, edit and command asks'}{RESET}")
+            say(f"{DIM}auto-approve {'on: writes, edits, commands and /tmp go ahead (other paths outside, plan mode and free_gpu still ask)' if self.yes else 'off: each write, edit and command asks'}{RESET}")
+        elif cmd == "allow":
+            if not arg:
+                dirs = sorted(str(d) for d in self.allowed_dirs)
+                tmp_st = "on" if (self.allow_tmp or self.yes) else "off"
+                say(f"{DIM}allowed outside dirs: {', '.join(dirs) if dirs else '(none)'}; /tmp auto-allow: {tmp_st}{RESET}")
+            elif arg == "clear":
+                self.allowed_dirs.clear()
+                self.allow_tmp = False
+                if self.agent:
+                    self.agent.allowed_dirs.clear()
+                    self.agent.allow_tmp = False
+                say(f"{DIM}cleared extra allowed directories (note: /tmp remains allowed while /auto-approve is on){RESET}")
+            else:
+                d = Path(os.path.expanduser(arg))
+                d = (self.agent.root / d if self.agent and not d.is_absolute() else d).resolve()
+                self.allowed_dirs.add(d)
+                if self.agent:
+                    self.agent.allowed_dirs.add(d)
+                say(f"{DIM}allowed for this session: {d}{RESET}")
         elif cmd == "long":
             self.long = arg != "off" if arg in ("on", "off") else not self.long
             say(f"{DIM}long-task mode {'on: up to ' + str(LONG_STEPS) if self.long else 'off: up to ' + str(AGENT_STEPS)} agent steps per turn{RESET}")
@@ -6713,7 +6747,8 @@ def main() -> int:
     g3.add_argument("--long-task", action="store_true", default=os.environ.get("ALMOND_LONG_TASK") == "1",
                     help=f"with --agent: up to {LONG_STEPS} steps per turn instead of {AGENT_STEPS} (/long switches it; "
                          "env ALMOND_LONG_TASK=1)")
-    g3.add_argument("--auto-approve", "--yes", dest="yes", action="store_true", help="with --agent (--yes: the old name): do not ask before a write, an edit or a command (a path outside the directory still asks)")
+    g3.add_argument("--auto-approve", "--yes", dest="yes", action="store_true", help="with --agent (--yes: the old name): do not ask before a write, an edit, a command or /tmp (other paths outside still ask)")
+    g3.add_argument("--allow-tmp", dest="allow_tmp", action="store_true", help="with --agent: allow reads/writes inside /tmp without asking even without --auto-approve")
     g0.add_argument("-c", "--resume", nargs="?", const="", default=None, metavar="NAME",
                     help="resume the last saved conversation, or NAME (from --chats or /sessions), with its own model; "
                          "with -m: that model's last, or NAME going on with that model")

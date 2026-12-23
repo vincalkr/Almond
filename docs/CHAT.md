@@ -46,7 +46,9 @@ two-line chat batch answered "4" and "Roma".
 ```
 
 - `--agent` gives the model tools to read, write and edit files and run commands in the working directory (each
-  write, edit and command asks first; `--auto-approve` does not), and `web_search` and `web_fetch` (each asks before it runs
+  write, edit and command asks first; `--auto-approve` does not, and also allows `/tmp` for temporary scripts such as
+  Playwright checks while still protecting other paths outside the working directory; `--allow-tmp` enables `/tmp`
+  without `--auto-approve`, and `/allow DIR` allows one trusted directory for the session), and `web_search` and `web_fetch` (each asks before it runs
   too; `--no-web` leaves them out). The search goes to a SearXNG instance when `ALMOND_SEARXNG_URL` is set (its JSON API on;
   private, no key), to the Brave Search API with `BRAVE_API_KEY`, else to DuckDuckGo's HTML page (no key; it can slow
   down or refuse a client that searches a lot); `web_fetch` reads a page as text. Pages are given to the model as
