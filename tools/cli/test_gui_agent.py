@@ -145,7 +145,41 @@ class TestTaskLoop(unittest.TestCase):
             res = agent.run_task("stuck", shot_fn=lambda px: (same, "640x360"), exec_fn=lambda a: "clicked")
         self.assertFalse(res["ok"])
         self.assertEqual(res["status"], "stuck")
-        self.assertLessEqual(res["steps"], 2)
+        self.assertLessEqual(res["steps"], 1)
+
+    def test_run_task_detects_jittered_click_loop(self):
+        """Reproduces the 2026-12-23 session loop: (291, 980) -> (291, 981) -> (291, 982) on unchanged screen."""
+        agent = G.GuiAgent({"device": "cpu", "max_px": 640, "cpu_max_px": 640, "max_steps": 15})
+        same = _make_png_url((10, 20, 30))
+        replies = [
+            (f'<tool_call>{{"name":"mobile_use","arguments":{{"action":"click","coordinate":[291,{980 + i}]}}}}</tool_call>',
+             {"device": "cpu"})
+            for i in range(10)
+        ]
+        with mock.patch.object(agent, "ensure_started", return_value=("cpu", 8155)), \
+                mock.patch.object(agent, "_chat", side_effect=replies):
+            res = agent.run_task("fill form", shot_fn=lambda px: (same, "640x360"), exec_fn=lambda a: "clicked")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "stuck")
+        self.assertEqual(res["steps"], 1)
+        self.assertIn("near-identical", res["note"])
+
+    def test_run_task_detects_unchanged_screen_streak(self):
+        agent = G.GuiAgent({"device": "cpu", "max_px": 640, "cpu_max_px": 640, "max_steps": 10})
+        same = _make_png_url((10, 20, 30))
+        replies = [
+            ('<tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[100,100]}}</tool_call>', {"device": "cpu"}),
+            ('<tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[400,400]}}</tool_call>', {"device": "cpu"}),
+            ('<tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[800,800]}}</tool_call>', {"device": "cpu"}),
+            ('<tool_call>{"name":"mobile_use","arguments":{"action":"click","coordinate":[200,700]}}</tool_call>', {"device": "cpu"}),
+        ]
+        with mock.patch.object(agent, "ensure_started", return_value=("cpu", 8155)), \
+                mock.patch.object(agent, "_chat", side_effect=replies):
+            res = agent.run_task("stuck far", shot_fn=lambda px: (same, "640x360"), exec_fn=lambda a: "clicked")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "stuck")
+        self.assertEqual(res["steps"], 3)
+        self.assertIn("3 consecutive steps", res["note"])
 
 
 if __name__ == "__main__":

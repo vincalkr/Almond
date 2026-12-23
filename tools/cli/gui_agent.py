@@ -394,6 +394,25 @@ def action_sig(act: dict) -> str:
     return json.dumps({k: v for k, v in sorted(act.items())}, ensure_ascii=False)
 
 
+def same_action_spatial(a: dict, b: dict, tol: int = 12) -> bool:
+    """True when two actions are effectively identical, allowing +/-tol px jitter on coordinates."""
+    if not a or not b or a.get("action") != b.get("action"):
+        return False
+    kind = a.get("action", "")
+    if kind in ("click", "double_click", "long_press"):
+        ax, ay, bx, by = a.get("x"), a.get("y"), b.get("x"), b.get("y")
+        if None in (ax, ay, bx, by):
+            return action_sig(a) == action_sig(b)
+        return abs(int(ax) - int(bx)) <= tol and abs(int(ay) - int(by)) <= tol
+    if kind == "drag":
+        coords_a = (a.get("x1"), a.get("y1"), a.get("x2"), a.get("y2"))
+        coords_b = (b.get("x1"), b.get("y1"), b.get("x2"), b.get("y2"))
+        if None in coords_a or None in coords_b:
+            return action_sig(a) == action_sig(b)
+        return all(abs(int(x) - int(y)) <= tol for x, y in zip(coords_a, coords_b))
+    return action_sig(a) == action_sig(b)
+
+
 def action_desc(act: dict) -> str:
     a = act.get("action", "")
     if a in ("click", "double_click", "long_press"):
@@ -707,8 +726,9 @@ class GuiAgent:
         history: list[str] = []
         actions_done: list[str] = []
         last_hash = ""
-        last_sig = ""
+        last_act: dict | None = None
         stuck = 0
+        unchanged_streak = 0
         final_url = ""
         status = "max_steps"
         note = ""
@@ -717,6 +737,12 @@ class GuiAgent:
                 url, _ = shot_fn(use_px)
                 final_url = url
                 img_hash = hashlib.sha1(data_url_to_bytes(url)).hexdigest()[:16]
+                if last_act is not None:
+                    if img_hash == last_hash:
+                        unchanged_streak += 1
+                    else:
+                        unchanged_streak = 0
+                        stuck = 0
                 hist_txt = "\n".join(history[-5:]) if history else "(none yet)"
                 prompt = f"Task: {task}\nRecent actions:\n{hist_txt}\nNext action:"
                 reply, _ = self._chat(sys_p, prompt, url, max_tokens=max_tok, cache_prompt=(step > 1))
@@ -738,15 +764,16 @@ class GuiAgent:
                     status = "success"
                     note = act.get("text", "")
                     break
-                sig = action_sig(act)
-                if sig == last_sig and img_hash == last_hash:
+                if last_act is not None and img_hash == last_hash and same_action_spatial(act, last_act, tol=12):
                     stuck += 1
-                    if stuck >= 2:
+                    if stuck >= 1:
                         status = "stuck"
-                        note = f"screen unchanged after repeating {action_desc(act)}"
+                        note = f"screen unchanged after repeating near-identical {action_desc(act)}"
                         break
-                else:
-                    stuck = 0
+                if unchanged_streak >= 3:
+                    status = "stuck"
+                    note = f"screen unchanged for {unchanged_streak} consecutive steps"
+                    break
                 res = exec_fn(act)
                 desc = action_desc(act)
                 actions_done.append(f"{step}. {desc} -> {res}")
@@ -755,7 +782,7 @@ class GuiAgent:
                     status = "denied"
                     note = f"user denied {desc}"
                     break
-                last_sig = sig
+                last_act = act
                 last_hash = img_hash
         except KeyboardInterrupt:
             status = "interrupted"

@@ -2448,15 +2448,15 @@ GUI_TOOLS = [
                   "optional": True},
           text={"type": "string", "description": "for a text field: its new contents", "optional": True}),
     _tool("gui_locate", "Fast specialized visual grounding (MAI-UI-2B sub-agent on free GPU 1 or CPU): finds exact "
-          "x,y coordinates for a UI element on the current screen without bloating the main conversation. "
-          "Set zoom=true for tiny icons or dense toolbars.",
+          "x,y coordinates for a UI element on the current screen without guessing pixels or bloating the main "
+          "conversation. Use zoom=true for tiny icons, dropdown chevrons, or dense toolbars.",
           target={"type": "string", "description": "what to find on screen, e.g. 'the Save button'"},
           zoom={"type": "boolean", "description": "run a second zoomed-in crop pass (false)", "optional": True}),
-    _tool("gui_do", "Delegate a visual desktop micro-task to the fast specialized GUI sub-agent (MAI-UI-2B): it runs "
-          "a compact screenshot->action loop outside your context and returns a short summary plus the final "
-          "screenshot. Prefer this over many manual gui_screenshot/gui_click turns.",
-          task={"type": "string", "description": "clear step-by-step UI goal, e.g. 'Click the Settings icon and "
-                                                 "select Dark mode'"},
+    _tool("gui_do", "Delegate a SIMPLE, atomic visual micro-task (1-3 steps, e.g. click one button or close a "
+          "dialog) to the small 2B GUI sub-agent (MAI-UI-2B). Do NOT delegate whole multi-field forms, custom "
+          "dropdowns, or time-pickers: keep control of complex flows yourself and use gui_locate(zoom=true) "
+          "before each click.",
+          task={"type": "string", "description": "short atomic UI goal (1-3 steps), e.g. 'Click the Save button'"},
           max_steps={"type": "integer", "description": "step limit, 1-40 (default from local/gui-agent.json: 15)",
                      "optional": True}),
 ]
@@ -2664,9 +2664,11 @@ You can also see the user's screen and use the mouse and keyboard with the gui_ 
 windows that expose accessibility (also those behind others); an app missing from it may still be open. To bring an \
 app to the front use gui_focus with its name, not dock icons, the overview or run_command. In apps that \
 expose their elements (GTK, GNOME, Qt), gui_read and gui_find give exact text and ids, and gui_act presses a button or \
-sets a field's text without focus or coordinates: prefer them there. When visual interaction is needed and the fast \
-specialized GUI sub-agent is available, prefer gui_do(task) for multi-step UI micro-tasks (or gui_locate(target) for a \
-single fast coordinate lookup) so intermediate screenshots stay out of your context. Otherwise gui_screenshot; \
+sets a field's text without focus or coordinates: prefer them there. When visual interaction is needed and the \
+specialized GUI sub-agent (MAI-UI-2B) is available, keep control of multi-field forms, custom dropdowns, or complex \
+workflows yourself and call gui_locate(target, zoom=true) to get exact coordinates before clicking (do not estimate \
+pixels by eye). Reserve gui_do(task) for simple, atomic 1-3 step actions (e.g. clicking one button or dismissing a \
+dialog). Otherwise gui_screenshot; \
 x and y are """ + GUI_XY + """, and never click or type before a screenshot has shown what is there. Each action returns a new screenshot: check it before the next step. \
 Answering an approval in the terminal can move the keyboard focus there: when the screenshot does not show the \
 target window focused, click into it again before gui_type or gui_key. \

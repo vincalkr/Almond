@@ -11,7 +11,8 @@ a brief summary plus one final screenshot.
 
 Tool priority given to the orchestrator (`AGENT_GUI_PROMPT` in `tools/cli/almond_cli.py`):
 1. AT-SPI accessibility tools (`gui_windows`, `gui_focus`, `gui_find`, `gui_read`, `gui_act`): exact text, zero pixels.
-2. Specialized GUI sub-agent (`gui_do` for multi-step micro-tasks, `gui_locate` for a single coordinate lookup).
+2. Specialized GUI sub-agent: `gui_locate(target, zoom=true)` for exact coordinates on forms, custom dropdowns and
+   multi-step flows controlled by the orchestrator; `gui_do(task)` only for simple, atomic 1–3 step actions.
 3. Manual portal tools (`gui_screenshot`, `gui_click`, `gui_drag`, `gui_type`, `gui_key`, `gui_scroll`, `gui_wait`).
 
 ## Installation (reproducible)
@@ -120,5 +121,6 @@ prefix cache (`MAI-UI-2B`, Qwen3-VL standard attention, reused it in `11 ms` on 
 - `MAI-UI-2B`'s trained coordinate grid is `[0, 999]` (`SCALE_FACTOR = 999` in upstream `mai_grounding_agent.py`),
   normalized to Almond's `[0, 1000]` scale (and converted to pixels when `ALMOND_GUI_COORDS=pixels`).
 - Mobile `swipe` directions are inverted to desktop wheel scrolling (`swipe "up"` scrolls content down, `dy > 0`).
-- Stuck-loop detection hashes each screenshot (SHA-1) and stops after 2 repeated identical actions with no visual change.
-- Unit tests: `.venv/bin/python -m unittest discover -s tools/cli -p "test_gui_*.py"` (22 tests, no GPU needed).
+- Stuck-loop detection hashes each screenshot (SHA-1) and stops immediately on a repeated near-identical action
+  (`±12 px` tolerance for click/drag jitter) when the screen did not change, or after 3 consecutive unchanged steps.
+- Unit tests: `.venv/bin/python -m unittest discover -s tools/cli -p "test_gui_*.py"` (24 tests, no GPU needed).
