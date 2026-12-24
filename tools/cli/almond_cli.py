@@ -6565,13 +6565,8 @@ def main() -> int:
         if a.no_start or api.host not in ("127.0.0.1", "localhost"):
             raise SystemExit(f"almond: nothing answers at {a.url}")
         started = start_router(api, api.port, a.ctx, a.session_log)
-    # power-tune for as long as the chat runs too (launch.py switches it with each server): on now, off on leaving
-    # unless a server still runs.  Only on this machine, only when installed; DS41_POWER_TUNE=0 leaves it alone.
-    tuned = api.host in ("127.0.0.1", "localhost") and os.environ.get("DS41_POWER_TUNE", "1") != "0" and \
-        os.access(launch.PT, os.X_OK) and \
-        subprocess.run(["sudo", "-n", launch.PT, "on"], capture_output=True).returncode == 0
-    if tuned:
-        say(f"{DIM}power-tune on (off again when the chat ends and no server is left){RESET}")
+    # power-tune is managed automatically per loaded model by launch.py (full / cpu / off), so the chat does not
+    # force NVMe APST off here.
     if a.mcp_config:
         try:
             say(f"{DIM}{mcp_start(a.mcp_config)}{RESET}")
@@ -6635,7 +6630,7 @@ def main() -> int:
                 started.wait(timeout=180)
             except subprocess.TimeoutExpired:
                 os.killpg(started.pid, signal.SIGKILL)
-        if tuned and not launch.others_running() and \
+        if api.host in ("127.0.0.1", "localhost") and not launch.others_running() and os.access(launch.PT, os.X_OK) and \
                 subprocess.run(["sudo", "-n", launch.PT, "off"], capture_output=True).returncode == 0:
             say(f"{DIM}power-tune off{RESET}")
 
