@@ -24,9 +24,12 @@ Commands:
 
 Saved chats and engine sessions (nothing is started):
   ./almond chats [-m MODEL]          the saved conversations (local/chats/), newest first (alias: --chats)
-  ./almond clear-chats [-m MODEL]    the saved conversations to the trash (with their /compact copies; alias: --clear-chats)
-  ./almond sessions                  the engines' conversation caches on disk, per model (alias: --sessions)
-  ./almond clear-sessions [-m MODEL] the engines' caches to the trash (no engine running; alias: --clear-sessions):
+  ./almond chats rm N|NAME ...       selected saved conversations to the trash (with /compact copies; accepts -m)
+  ./almond clear-chats [-m MODEL]    all saved conversations to the trash (with /compact copies; alias: --clear-chats)
+  ./almond sessions [-m MODEL]       the engines' caches on disk (with -m: individual entries; alias: --sessions)
+  ./almond sessions rm -m MODEL N|ID ...
+                                     selected engine caches to the trash (no engine running)
+  ./almond clear-sessions [-m MODEL] all engines' caches to the trash (no engine running; alias: --clear-sessions):
                                      a chat whose cache is gone is kept, only its prompt is read again
 
 Models (-m, a name from /models or its start): glm, deepseek, qwen, qwen4, qwen4-1m, qwen27, qwen27-q8,
@@ -5755,15 +5758,104 @@ def _fmt_bytes(b: float) -> str:
     return f"{b:.0f} B"
 
 
-def sessions_text() -> str:
-    """The conversations kept on disk: per model, the files and their size."""
-    lines = []
-    for name, d in session_dirs():
-        files = [f for f in d.rglob("*") if f.is_file()] if d.is_dir() else []
-        n = sum(1 for f in files if f.suffix in (".meta", ".rec", ".json")) or len(files)
-        size = sum(f.stat().st_size for f in files)
-        lines.append(f"sessions   {name:<9} {n} on disk, {_fmt_bytes(size)}  ({d})")
-    return "\n".join(lines)
+def session_entries(d: Path) -> list[tuple[str, list[Path], int, float]]:
+    """Logical session entries in a model's slot directory, newest first.
+    Hash pairs (e.g. X.bin + X.json) are grouped as one entry; subdirectories (rec-*, cfg-*) are one entry each."""
+    if not d.is_dir():
+        return []
+    groups: dict[str, list[Path]] = {}
+    for child in d.iterdir():
+        if child.is_dir():
+            groups[child.name] = [child]
+        elif child.is_file():
+            groups.setdefault(child.stem, []).append(child)
+    out = []
+    for eid, paths in groups.items():
+        size = 0
+        mtime = 0.0
+        for p in paths:
+            if p.is_dir():
+                files = [f for f in p.rglob("*") if f.is_file()]
+                size += sum(f.stat().st_size for f in files)
+                mtime = max([mtime, p.stat().st_mtime, *(f.stat().st_mtime for f in files)])
+            else:
+                st = p.stat()
+                size += st.st_size
+                mtime = max(mtime, st.st_mtime)
+        out.append((eid, sorted(paths), size, mtime))
+    out.sort(key=lambda r: r[3], reverse=True)
+    return out
+
+
+def session_dirs_for(model: str | None) -> list[tuple[str, Path]]:
+    dirs = session_dirs()
+    if not model:
+        return dirs
+    q = model.lower().strip()
+    want = CHAT_ALIASES.get(q, q)
+    exact = [(n, d) for n, d in dirs if n.lower() in (q, want) or n.lower().replace(" ", "") in (q.replace("-", ""), want.replace("-", ""))]
+    if exact:
+        return exact
+    def _match(name: str) -> bool:
+        nl = name.lower()
+        ns = nl.replace(" ", "")
+        return nl.startswith(q) or ns.startswith(want.replace("-", "")) or nl.startswith(want.replace("-", " "))
+    matched = [(n, d) for n, d in dirs if _match(n)]
+    if not matched:
+        names = ", ".join(n for n, _ in dirs)
+        raise SystemExit(f"almond: no kept sessions for model '{model}' (available: {names})")
+    return matched
+
+
+def _resolve_targets(items: list, key_fn, targets: list[str], kind: str) -> list:
+    """Resolve 1-based numeric indices or exact/prefix IDs against `items` without duplicates."""
+    picked, seen = [], set()
+    for raw in targets:
+        t = raw.strip()
+        hit = None
+        if t.isdigit():
+            idx = int(t)
+            if 1 <= idx <= len(items):
+                hit = items[idx - 1]
+        if hit is None:
+            tl = t.lower()
+            exact = [x for x in items if key_fn(x).lower() == tl]
+            hits = exact or [x for x in items if key_fn(x).lower().startswith(tl)]
+            if len(hits) > 1:
+                raise SystemExit(f"almond: '{t}' matches multiple {kind}: " + ", ".join(key_fn(x) for x in hits[:6]))
+            if hits:
+                hit = hits[0]
+        if hit is None:
+            raise SystemExit(f"almond: no {kind} matching '{t}'")
+        k = key_fn(hit)
+        if k not in seen:
+            seen.add(k)
+            picked.append(hit)
+    return picked
+
+
+def sessions_text(model: str | None = None) -> str:
+    """The conversations kept on disk: per-model summary, or individual entries when `model` is given."""
+    if not model:
+        lines = []
+        for name, d in session_dirs():
+            entries = session_entries(d)
+            size = sum(sz for _, _, sz, _ in entries)
+            lines.append(f"sessions   {name:<18} {len(entries)} on disk, {_fmt_bytes(size)}  ({d})")
+        return "\n".join(lines) + "\n\n./almond sessions -m MODEL lists individual entries; ./almond sessions rm -m MODEL N|ID ... trashes selected"
+    out = []
+    for name, d in session_dirs_for(model):
+        entries = session_entries(d)
+        if not entries:
+            out.append(f"{name}: nothing on disk ({d})")
+            continue
+        w = max(len(eid) for eid, _, _, _ in entries)
+        out.append(f"{name} ({d}):")
+        for i, (eid, paths, sz, mt) in enumerate(entries, 1):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(mt))
+            kind = "dir " if paths[0].is_dir() else f"{len(paths)}f  "
+            out.append(f" {i:>3}  {eid:<{w}}  {kind} {_fmt_bytes(sz):>9}  {when}")
+    return "\n".join(out) + "\n\n./almond sessions rm -m MODEL N|ID ... moves selected entries to the trash (stop the engine first)"
 
 
 # the model ids before a single quantization stopped being named in them (2026-12-15): saved chats still carry them
@@ -5783,16 +5875,21 @@ def chat_model_match(model_id: str, name: str | None, ids: set) -> bool:
     return model_id.lower() in {x.lower() for x in exact} if exact else model_id.lower().startswith(want)
 
 
-def chats_text(model: str | None = None) -> str:
-    """--chats: the conversations in local/chats/, newest first (as /sessions shows them)."""
+def saved_chat_rows(model: str | None = None) -> list[tuple[Path, dict]]:
+    """Saved conversations in local/chats/, newest first, optionally filtered by `-m`."""
     rows = []
     for f in sorted(CHATS.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if CHATS.is_dir() else []:
         try:
             rows.append((f, json.loads(f.read_text(encoding="utf-8"))))
         except (OSError, ValueError):
-            pass
+            rows.append((f, {}))
     ids = {d.get("model", "") for _, d in rows}
-    rows = [(f, d) for f, d in rows if chat_model_match(d.get("model", ""), model, ids)]
+    return [(f, d) for f, d in rows if chat_model_match(d.get("model", ""), model, ids)]
+
+
+def chats_text(model: str | None = None) -> str:
+    """--chats: the conversations in local/chats/, newest first (as /sessions shows them)."""
+    rows = saved_chat_rows(model)
     if not rows:
         return f"no saved conversations{' of ' + model if model else ''} ({CHATS})"
     out, w = [], max(len(f.stem) for f, _ in rows)
@@ -5800,7 +5897,7 @@ def chats_text(model: str | None = None) -> str:
         n = sum(1 for m in d.get("messages", []) if m.get("role") == "user")
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime))
         out.append(f" {i:>3}  {f.stem:<{w}}  {d.get('model', '?'):<24} {n:>3} turns  {d.get('ctx_used', 0):>7} tokens  {when}")
-    return "\n".join(out) + "\n\n./almond -c NAME (or the start of it) resumes one; ./almond -m MODEL -c that model's last"
+    return "\n".join(out) + "\n\n./almond -c NAME resumes one; ./almond chats rm N|NAME ... moves selected to the trash"
 
 
 def compacted_of(name: str) -> list:
@@ -5812,14 +5909,7 @@ def compacted_of(name: str) -> list:
 def clear_chats(model: str | None = None) -> int:
     """--clear-chats: the conversations in local/chats/ (with -m only that model's, matched as --chats does) to the
     trash (gio trash), with their copies in local/chats/compacted/; the engines' sessions stay."""
-    rows = []
-    for f in sorted(CHATS.glob("*.json")) if CHATS.is_dir() else []:
-        try:
-            rows.append((f, json.loads(f.read_text(encoding="utf-8")).get("model", "")))
-        except (OSError, ValueError):
-            rows.append((f, ""))
-    ids = {m for _, m in rows}
-    files = [f for f, m in rows if not model or chat_model_match(m, model, ids)]
+    files = [f for f, _ in saved_chat_rows(model)]
     if not files:
         print(f"no saved conversations{' of ' + model if model else ''} ({CHATS})")
         return 0
@@ -5830,14 +5920,45 @@ def clear_chats(model: str | None = None) -> int:
     return 0
 
 
+def delete_chats(targets: list[str], model: str | None = None) -> int:
+    """Move selected saved conversations (by index from `chats`, name, or prefix) to the trash."""
+    rows = saved_chat_rows(model)
+    if not rows:
+        print(f"no saved conversations{' of ' + model if model else ''} ({CHATS})")
+        return 0
+    picked = _resolve_targets(rows, lambda r: r[0].stem, targets, "chat")
+    files = [f for f, _ in picked]
+    kept = [k for f in files for k in compacted_of(f.stem)]
+    subprocess.run(["gio", "trash", *map(str, files + kept)], check=True)
+    print(f"{len(files)} conversation(s) moved to the trash: " + ", ".join(f.stem for f in files)
+          + (f" (+{len(kept)} compacted cop{'ies' if len(kept) != 1 else 'y'})" if kept else ""))
+    return 0
+
+
+def delete_sessions(model: str, targets: list[str]) -> int:
+    """Move selected on-disk session entries of one model to the trash (no engine may be running)."""
+    dirs = session_dirs_for(model)
+    if len(dirs) > 1:
+        raise SystemExit(f"almond: '-m {model}' matches multiple session dirs: " + ", ".join(n for n, _ in dirs))
+    name, d = dirs[0]
+    busy = subprocess.run(["pgrep", "-f", "almond-engine"], capture_output=True).returncode == 0
+    if busy:
+        raise SystemExit("almond: an engine is running and holds its sessions: ./stop.sh first")
+    entries = session_entries(d)
+    if not entries:
+        print(f"{name}: nothing on disk ({d})")
+        return 0
+    picked = _resolve_targets(entries, lambda r: r[0], targets, "session")
+    paths = [p for _, ps, _, _ in picked for p in ps]
+    subprocess.run(["gio", "trash", *map(str, paths)], check=True)
+    print(f"{name}: {len(picked)} session(s) moved to the trash: " + ", ".join(e for e, _, _, _ in picked))
+    return 0
+
+
 def clear_sessions(model: str | None = None) -> int:
-    """Move every model's kept conversations to the trash (gio trash), with -m only that model's (deepseek, glm,
-    qwen or the start of one); only with no engine running, which holds them."""
-    dirs = session_dirs()
-    if model:
-        dirs = [(n, d) for n, d in dirs if n.lower().startswith(model.lower())]
-        if not dirs:
-            raise SystemExit(f"almond: no kept sessions for model '{model}' (deepseek, glm, qwen)")
+    """Move every model's kept conversations to the trash (gio trash), with -m only that model's;
+    only with no engine running, which holds them."""
+    dirs = session_dirs_for(model)
     busy = subprocess.run(["pgrep", "-f", "almond-engine"], capture_output=True).returncode == 0
     if busy:
         raise SystemExit("almond: an engine is running and holds its sessions: ./stop.sh first")
@@ -6422,6 +6543,18 @@ def main() -> int:
         os.execv(str(ROOT / "tests" / "run_all.sh"), [str(ROOT / "tests" / "run_all.sh"), *sys.argv[2:]])
     if sys.argv[1:2] == ["stop"]:
         os.execv(str(ROOT / "stop.sh"), [str(ROOT / "stop.sh"), *sys.argv[2:]])
+    if sys.argv[1:3] == ["chats", "rm"]:
+        sp = argparse.ArgumentParser(prog="./almond chats rm", description="Move selected saved chats to the trash")
+        sp.add_argument("-m", "--model", help="filter chats by model before resolving N|NAME")
+        sp.add_argument("targets", nargs="+", metavar="N|NAME", help="1-based index from `./almond chats`, name, or prefix")
+        sa = sp.parse_args(sys.argv[3:])
+        return delete_chats(sa.targets, sa.model)
+    if sys.argv[1:3] == ["sessions", "rm"]:
+        sp = argparse.ArgumentParser(prog="./almond sessions rm", description="Move selected engine sessions to the trash")
+        sp.add_argument("-m", "--model", required=True, help="model whose session dir to edit (see `./almond sessions`)")
+        sp.add_argument("targets", nargs="+", metavar="N|ID", help="1-based index from `./almond sessions -m MODEL`, id, or prefix")
+        sa = sp.parse_args(sys.argv[3:])
+        return delete_sessions(sa.model, sa.targets)
     if sys.argv[1:2] in (["monitor"], ["chats"], ["clear-chats"], ["sessions"], ["clear-sessions"]):
         sys.argv[1] = "--" + sys.argv[1]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -6538,7 +6671,7 @@ def main() -> int:
         os.chdir(wd)
 
     if a.sessions:
-        print(sessions_text())
+        print(sessions_text(a.model))
         return 0
     if a.clear_chats:
         return clear_chats(a.model)
