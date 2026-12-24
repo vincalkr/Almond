@@ -5,7 +5,7 @@ Order: calibration routing count per BYTE (a VRAM slot or arena slot costs the e
 Q2_0 one), hottest first.  Counts = stats/LNN.json experts[e].n (tokens routed to e over the 256K-token agentic-first
 calibration corpus); bytes from the tier map (alloc_full.json) or, without one, all Q2_0.
 
-    python3 tools/v41/v41_rank.py --stats /media/Crucial1TB/v41-calib/stats [--map alloc_full.json] --out rank.bin
+    python3 tools/models/ds41/v41_rank.py --stats /media/Crucial1TB/v41-calib/stats [--map alloc_full.json] --out rank.bin
 writes int32 (layer, expert) pairs, and prints the cumulative routed share covered by the first N GiB.
 """
 import argparse

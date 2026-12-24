@@ -122,7 +122,7 @@ def _ds41():
     return Engine("ds41", "src/ds41 (shared src/kernels)", {
         "gate_up": names((macro_ids(src, "ALMOND_GU_FMTS") | macro_ids(fork, "ALMOND_GU_FMTS_FORK")) & iq),
         "down": names((macro_ids(src, "ALMOND_D_FMTS") | macro_ids(fork, "ALMOND_D_FMTS_FORK")) & iq),
-    }, note="its pack is built for the GSQ-RCO GGUF (tools/v41/ds41_pack_meta.py); no prepare step for other GGUFs")
+    }, note="its pack is built for the GSQ-RCO GGUF (tools/models/ds41/ds41_pack_meta.py); no prepare step for other GGUFs")
 
 
 def _glm():

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Almond's API server (serve/server.py) in front of Hy4-flash on the engine (`almond-engine --hy4 --serve`, src/hy4).
 The server is generic and the tokenizer directory carries the model's own Jinja chat template (extracted from the GGUF
-by tools/almond_tokenizer.py); this shim swaps in Hy4's differences:
+by tools/common/almond_tokenizer.py); this shim swaps in Hy4's differences:
 
 - tokenizer: the GGUF's BPE with llama.cpp's `hy_v4` pre-split (the same three regexes as `joyai-llm`)
 - end of turn: <｜hy_end:6124c78e｜> (id 120025, the GGUF's eos)
@@ -10,10 +10,10 @@ by tools/almond_tokenizer.py); this shim swaps in Hy4's differences:
 - tags: the model writes `<think:6124c78e>` ... `</think:6124c78e>` and its calls as
   `<tool_calls:6124c78e><tool_call:6124c78e>NAME<arg_key:6124c78e>K</arg_key:6124c78e><arg_value:6124c78e>V
   </arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>`.  The stream is rewritten to the server's
-  `<think>` and `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`, as serve_glm.py does
+  `<think>` and `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`, as serve/adapters/glm.py does
   for GLM's calls (the same key/value shape), so every heuristic of the server's parser keeps working.
 
-  serve_hy4.py --engine almond --config local/hy4-local.json --port 8150   (./almond serve --model hy4 does this)
+  serve/adapters/hy4.py --engine almond --config local/hy4-local.json --port 8150   (./almond serve --model hy4 does this)
 """
 import os
 import re
@@ -213,9 +213,9 @@ F.OutputParser.feed = _op_feed_hy4
 F.OutputParser.finish = _op_finish_hy4
 S.OutputParser = F.OutputParser
 
-# ---- conversations on disk ("conversation_dir" in the configuration): the same as serve_qwen.py's (the engine's
+# ---- conversations on disk ("conversation_dir" in the configuration): the same as serve/adapters/qwen.py's (the engine's
 # SAVE / RESTORE after each reply and for a prompt that continues a saved conversation the engine no longer holds),
-# copied here because importing serve_qwen.py would also bring Qwen's sampling.
+# copied here because importing serve/adapters/qwen.py would also bring Qwen's sampling.
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import threading  # noqa: E402

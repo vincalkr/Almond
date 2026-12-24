@@ -1,4 +1,4 @@
-// tools/v41/cmake/ggml_prebuilt_stubs.cpp - see ggml_prebuilt.cmake.
+// tools/ggml/cmake/ggml_prebuilt_stubs.cpp - see ggml_prebuilt.cmake.
 //
 // A prebuilt libggml.a carries a backend registry compiled with every backend that llama.cpp build was configured
 // for, and that registry references each backend's registration function whether or not this engine links it.  This

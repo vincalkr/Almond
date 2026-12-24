@@ -1,4 +1,4 @@
-"""serve/test_qwen_disk.py - Qwen's conversations on disk (tools/qwen/serve/serve_qwen.py, "conversation_dir"):
+"""serve/test_qwen_disk.py - Qwen's conversations on disk (serve/adapters/qwen.py, "conversation_dir"):
 a reply is saved, a prompt that continues it is resumed after the engine restarted, not while it holds it in RAM."""
 import importlib.util
 import sys
@@ -15,7 +15,7 @@ def load_shim():
     m = importlib.util.module_from_spec(spec)
     from serve import server as S
     saved = (S.Service.run, S.Service.__init__, S.REASONING_LEVELS, S.REASONING_DEFAULT)
-    argv, sys.argv = sys.argv, ["serve_qwen.py"]
+    argv, sys.argv = sys.argv, ["qwen.py"]
     try:
         spec.loader.exec_module(m)
     finally:                                    # the shim patches the shared server module: the other tests need it as it was

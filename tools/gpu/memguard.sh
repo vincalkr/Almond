@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # memguard.sh - run one big ds4 process so it can never freeze the desktop.
 #
-#   bash tools/ds4/memguard.sh <max_gib> <need_avail_gib> -- <cmd...>
+#   bash tools/gpu/memguard.sh <max_gib> <need_avail_gib> -- <cmd...>
 #
 # Why: on 2026-10-06 a CPU-only full-model oracle (~81 GB anonymous RAM) plus ComfyUI starting up pushed the box
 # into swap thrash and a hard freeze (journal: minutes of "Under memory pressure", no OOM kill). So every big run:

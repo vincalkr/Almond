@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""serve_hy4.py's stream rewrite: Hy4's tags -> the server's, whole and split across pieces (no GPU or model needed).
+"""serve/adapters/hy4.py's stream rewrite: Hy4's tags -> the server's, whole and split across pieces (no GPU or model needed).
 
-  .venv/bin/python tools/hy4/serve/test_serve_hy4.py
+  .venv/bin/python tests/serve/test_serve_hy4.py
 """
 import sys
 import unittest

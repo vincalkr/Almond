@@ -409,26 +409,74 @@ def run_bench(run, suites, opts, limit=None, on_result=None, stop=lambda: False)
 
 
 def _default_url() -> str:
-    u = (os.environ.get("ALMOND_URL") or "http://127.0.0.1:8150").rstrip("/")
-    return u if u.endswith("/v1") else u + "/v1"
+    common = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common")
+    if common not in sys.path:
+        sys.path.insert(0, common)
+    from client import default_url
+    return default_url(v1=True)
+
+
+def _default_api_key() -> str | None:
+    common = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common")
+    if common not in sys.path:
+        sys.path.insert(0, common)
+    from client import default_api_key
+    return default_api_key() or None
+
+
+def summary_text(runs=None) -> str:
+    runs = load_runs() if runs is None else runs
+    if not runs:
+        return "no saved benchmark runs (local/bench/runs/)"
+    suites = sorted(s for d in runs for s in (d.get("summary") or {}) if s != "overall")
+    suites = list(dict.fromkeys(suites))
+    w_m = max(len("MODEL"), max(len(str(d.get("model", "?"))) for d in runs))
+    w_s = [max(len(s), 6) for s in suites]
+    head = f"  {'MODEL':<{w_m}}  {'PRESET':<6}  {'REASON':<6}  " + "  ".join(
+        f"{s:>{w}}" for s, w in zip(suites, w_s)
+    ) + ("  AVG" if suites else "")
+    lines = [head, "  " + "─" * (len(head) - 2)]
+    for d in runs:
+        sm = d.get("summary") or {}
+        vals = []
+        cells = []
+        for s, w in zip(suites, w_s):
+            if s in sm and sm[s].get("score") is not None:
+                v = float(sm[s]["score"]) * 100
+                vals.append(v)
+                cells.append(f"{v:>{w}.1f}")
+            else:
+                cells.append(f"{'-':>{w}}")
+        avg = f"  {sum(vals) / len(vals):5.1f}" if vals else ""
+        lines.append(
+            f"  {str(d.get('model', '?')):<{w_m}}  {str(d.get('preset', '?')):<6}  "
+            f"{str(d.get('reasoning') or '-'):<6}  " + "  ".join(cells) + avg
+        )
+    return "\n".join(lines)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--summary", action="store_true", help="print a compact table of saved runs and exit")
     ap.add_argument("--url", default=_default_url(), help="OpenAI base URL (default: $ALMOND_URL or http://127.0.0.1:8150/v1)")
-    ap.add_argument("-m", "--model", required=True)
+    ap.add_argument("-m", "--model")
     ap.add_argument("--suites", default="", help="comma-separated; default every downloaded suite but arena-hard")
     ap.add_argument("--preset", choices=["quick", "full"], default="quick")
     ap.add_argument("--limit", type=int, help="tasks per suite, overriding the preset")
     ap.add_argument("--judge-model")
     ap.add_argument("--judge-url")
-    ap.add_argument("--api-key", default=os.environ.get("ALMOND_API_KEY") or None, help="env ALMOND_API_KEY")
+    ap.add_argument("--api-key", default=_default_api_key(), help="env ALMOND_API_KEY")
     ap.add_argument("--max-tokens", type=int, help="override every suite's own limit")
     ap.add_argument("--reasoning", "--think-level", dest="reasoning",
                     choices=["none", "off", "low", "medium", "high", "xhigh", "max"],
                     help="the thinking level sent as reasoning_effort ('off' = 'none'; default: the server's)")
     ap.add_argument("--resume", help="a run file to continue")
     a = ap.parse_args()
+    if a.summary:
+        print(summary_text())
+        return
+    if not a.model:
+        ap.error("-m/--model is required")
     if a.reasoning == "off":
         a.reasoning = "none"
     have = available_suites()

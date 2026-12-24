@@ -9,7 +9,7 @@ keys (`local/rco-iq2xxs-meta/geometry-keys.json`, or any GGUF of the same checkp
 and the Engram token map/primes/multipliers are read out of the pack's own small global tensors.  The table row counts
 come from the separate Engram IQ4_NL GGUF and must tile exactly under those primes.
 
-    python3 tools/v41/ds41_pack_meta.py --pack SHARD1 --ref-keys local/rco-iq2xxs-meta/geometry-keys.json \
+    python3 tools/models/ds41/ds41_pack_meta.py --pack SHARD1 --ref-keys local/rco-iq2xxs-meta/geometry-keys.json \
         [--engram ENGRAM.gguf] --out local/unsloth-1214-ud-iq2xxs-meta/meta.gguf
 
 Then run the engine with DS41_META=<that file>; no tensor data is touched or copied.
@@ -216,7 +216,7 @@ def main():
                  "--dump-ref-keys OUT.json --ref REF.gguf writes the reference keys")
     if not a.ref_keys and not (a.ref and os.path.exists(a.ref)):
         sys.exit(f"{a.ref} is not there: use --ref-keys <geometry-keys.json> "
-                 f"(tools/v41/ds41_pack_meta.py --dump-ref-keys REF.gguf keys.json builds one from any reference pack)")
+                 f"(tools/models/ds41/ds41_pack_meta.py --dump-ref-keys REF.gguf keys.json builds one from any reference pack)")
     ref = KeyRef(a.ref_keys) if a.ref_keys else Header(a.ref)
     d = os.path.dirname(os.path.abspath(a.pack))
     base = os.path.basename(a.pack)

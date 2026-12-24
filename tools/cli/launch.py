@@ -7,6 +7,7 @@
   ./almond serve --router        the same (explicit)
   ./almond serve --host 0.0.0.0 --api-key KEY
                                  expose the router to other PCs on the network (required: --api-key or ALMOND_API_KEY)
+  ./almond serve --lan           same as --host 0.0.0.0, reusing or creating local/api-key.txt (chmod 600) if no key is set
   ./almond serve -m ds41         DeepSeek-V4.1-Flash-1214 on cards 0 and 1 (alias: --model deepseek);
                                  --gpu 1 for one card, --gpu 0,1 for two
   ./almond serve -m glm          GLM-5.3-Flash (GSQ-RCO 3.5bit): local/glm-local.json (-vision with its encoder)
@@ -103,11 +104,26 @@ def _resolve_path(p: str) -> Path:
     return Path(p) if os.path.isabs(p) else ROOT / p
 
 
+def _ensure_lan_key() -> str:
+    p = ROOT / "local" / "api-key.txt"
+    if p.is_file():
+        key = p.read_text(encoding="utf-8").strip()
+        if key:
+            return key
+    import secrets
+    key = secrets.token_urlsafe(24)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(key + "\n")
+    return key
+
+
 def parse(argv: list) -> tuple:
-    """-m/--model, --gpu, --config, --ctx, --port, --session-log and --router are taken out; the rest go to the server.
-    When none of --model, --config, --gpu or --router is given, the router starts by default."""
+    """-m/--model, --gpu, --config, --ctx, --port, --session-log, --lan and --router are taken out; the rest go to
+    the server. When none of --model, --config, --gpu or --router is given, the router starts by default."""
     o = {"gpu": "", "config": "", "model": "ds41", "router": False, "ctx": os.environ.get("ALMOND_CTX", ""),
-         "port": ""}
+         "port": "", "lan": False}
     has_model = has_config = has_gpu = False
     rest, i = [], 0
     while i < len(argv):
@@ -139,6 +155,8 @@ def parse(argv: list) -> tuple:
             os.environ["ALMOND_SESSION_LOG"] = log_dir
         elif a == "--router":
             o["router"] = True
+        elif a == "--lan":
+            o["lan"] = True
         elif a == "--embed":        # /v1/embeddings (serve/embed.py): EmbeddingGemma 2 on the CPU
             os.environ["ALMOND_EMBED_MODEL"] = str(ROOT / "models" / "embedding" / "embeddinggemma-2-Q8_0.gguf")
         elif a == "--voice-replies":  # --whisper and --tts, and a chat request that brings audio is answered aloud
@@ -155,6 +173,16 @@ def parse(argv: list) -> tuple:
         else:
             rest.append(a)
         i += 1
+    if o["lan"]:
+        if not any(a == "--host" or a.startswith("--host=") for a in rest):
+            rest += ["--host", "0.0.0.0"]
+        has_key = bool(os.environ.get("ALMOND_API_KEY", "").strip()) or any(
+            a == "--api-key" or a.startswith("--api-key=") for a in rest
+        )
+        if not has_key:
+            key = _ensure_lan_key()
+            os.environ["ALMOND_API_KEY"] = key
+            say("LAN mode: API key loaded from local/api-key.txt")
     if not o["router"] and not has_model and not has_config and not has_gpu:
         o["router"] = True
     if o["gpu"] and not all(c.isdigit() for c in o["gpu"].split(",")):

@@ -126,10 +126,8 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 - `./build.sh`: ggml from the vendored `third_party/llama.cpp/ggml` (its changes also kept as patches in
   `tools/ggml/`) into `third_party/llama.cpp/build-hip`, the engine into `build-hip-fused`, the image encoder (`tools/vision/`)
   into `build-vision`. HIP only.
-- Server tests: `.venv/bin/python -m unittest discover -s tests/serve -p "test_*.py" -t .` (no GPU or model needed;
-  all tests: `-s tests`). Faster, one process per test file:
-  `ls tests/serve/test_*.py | xargs -P 16 -I{} sh -c 'f=$(basename {} .py); .venv/bin/python -m unittest tests.serve.$f >/dev/null 2>&1 && echo "OK $f" || echo "FAIL $f"'`
-  (a FAIL file: run `.venv/bin/python -m unittest tests.serve.<file>` alone to read its output).
+- Unit tests: `./almond test` (`tests/run_all.sh`, parallel; or `./almond test serve|cli|tools`; no GPU or model needed).
+  Single file: `.venv/bin/python -m unittest tests.serve.<file>`.
 - How the engines work and every measured number: `docs/ds4/V41_EXACT_FAST.md`, `docs/ds4/AMD_HIP_NOTES.md`,
   `docs/MODELS.md`, `docs/ENGINE_PLAN.md` (how the engines became one), `docs/ENGINE_REVIEW.md` (the October
   review, its findings cited in the code); the state and what is open: `HANDOVER.md`.

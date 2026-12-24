@@ -1,6 +1,6 @@
 """tools/mtp_rt.py - plan v0.3 P6: the MTP draft layer's runtime files, from the packed MTP GGUF.
 
-    python tools/qwen/mtp_rt.py --gguf models/mtp-bf16/mtp-q2_0.gguf --out models/mtp-bf16/rt
+    python tools/models/qwen/mtp_rt.py --gguf models/mtp-bf16/mtp-q2_0.gguf --out models/mtp-bf16/rt
 
 Writes
   experts.bin   512 routed experts in the engine's blob layout (`src/qwen/include/almond/qwen/kernels/cpu/expert.hpp`): gate/up

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Hy4's tokenizer directory (the server's format: vocab.json, merges.txt, token_type.json, tokenizer.json,
-chat_template.jinja, as tools/almond_tokenizer.py writes from a GGUF) from the EXL3 pack's own Hugging Face files,
+chat_template.jinja, as tools/common/almond_tokenizer.py writes from a GGUF) from the EXL3 pack's own Hugging Face files,
 so that the pack alone serves Hy4 (no GGUF downloaded for its tokenizer).
 
-    python3 tools/hy4/pack_tokenizer.py models/hy4-exl3-3.0 models/hy4-exl3-3.0   -> models/hy4-exl3-3.0/tokenizer/
+    python3 tools/models/hy4/pack_tokenizer.py models/hy4-exl3-3.0 models/hy4-exl3-3.0   -> models/hy4-exl3-3.0/tokenizer/
 """
 import json, os, sys
 

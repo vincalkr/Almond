@@ -180,6 +180,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(text, flush=True)
 
     say("weights", "[almond] starting the engine: reading the model's weights ...")
+    phase = "reading model weights"
     pos = offset
     while not done.wait(0.5):
         try:
@@ -197,24 +198,41 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                     continue
                 key, detail = step
                 if key == "trunk":
+                    phase = "building trunk image"
                     say("trunk", f"[almond] {detail}")
                 elif key == "arena":
+                    phase = "loading experts into RAM"
                     say("arena", f"[almond] {loading}\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window; it says ready when it is.")
                 elif key == "loaded":
+                    phase = "warming GPU cache"
                     say("loaded" + detail, f"[almond] experts loaded: {detail} ({time.time() - t0:.0f} s so far)")
+                    m_sp = re.search(r"\((\d+(?:\.\d+)?)\s*GB/s\)", detail)
+                    if m_sp and float(m_sp.group(1)) < 2.0:
+                        mdir = "models/"
+                        for flag in ("-m", "--glm-pack", "--native", "--pack"):
+                            if flag in args and args.index(flag) + 1 < len(args):
+                                p = args[args.index(flag) + 1]
+                                mdir = p if os.path.isdir(p) else (os.path.dirname(p) or mdir)
+                                break
+                        say("slow_ssd",
+                            f"[almond] warning: slow SSD read ({m_sp.group(1)} GB/s). Check/rewrite with:\n"
+                            f"         .venv/bin/python tools/disk/model_read_check.py check {mdir}")
                 elif key == "cache":
+                    phase = "filling GPU expert cache"
                     say("cache" + detail, f"[almond] filling the GPU's expert cache ({detail}) ...")
                 elif key == "up":
+                    phase = "finalizing startup"
                     say("up", "[almond] almost ready ...")
         if time.time() - last > beat:
             last = time.time()
+            elapsed = f"{time.time() - t0:.0f} s"
             if tty:
-                print(f"\r\x1b[2K[almond] still starting ({time.time() - t0:.0f} s) ...", end="", flush=True)
+                print(f"\r\x1b[2K[almond] {phase} ({elapsed}) ...", end="", flush=True)
                 inline = True
             else:
-                print(f"[almond] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+                print(f"[almond] {phase} ({elapsed}) - please wait ...", flush=True)
     clear_inline()
 
 

@@ -1,10 +1,10 @@
 """tools/mtp_pack.py - plan v0.3 P6 prep: the MTP draft block as a GGUF, from the BF16 tensors.
 
 llama.cpp's qwen4exp converter drops the MTP head (`supports_mtp_export = False`), and the flyweight MTP GGUF is
-no longer on this PC, so this packs its own from the 31 `mtp.*` tensors fetched by tools/qwen/mtp_fetch.py:
+no longer on this PC, so this packs its own from the 31 `mtp.*` tensors fetched by tools/models/qwen/mtp_fetch.py:
 
-    python tools/qwen/mtp_pack.py --src models/qwen38-mtp-bf16 --experts q2_0 --out mtp-q2_0.gguf
-    python tools/qwen/mtp_pack.py --src ... --experts q4_0 --out mtp-q4_0.gguf       (acceptance comparison arm)
+    python tools/models/qwen/mtp_pack.py --src models/qwen38-mtp-bf16 --experts q2_0 --out mtp-q2_0.gguf
+    python tools/models/qwen/mtp_pack.py --src ... --experts q4_0 --out mtp-q4_0.gguf       (acceptance comparison arm)
 
 Layout: dense tensors (attention, indexer, hyper-connections, shared expert, router, fc/norms) stay BF16 (F32 for
 1-D norms), ~0.18 GB. The routed experts keep the checkpoint's fused layout - `gate_up_proj` [512, 1280, 2560] and
@@ -136,7 +136,7 @@ QUANT = {"q2_0": (q2_0, gguf.GGMLQuantizationType.Q2_0, 64, 18),
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src", required=True, help="directory written by tools/qwen/mtp_fetch.py fetch")
+    ap.add_argument("--src", required=True, help="directory written by tools/models/qwen/mtp_fetch.py fetch")
     ap.add_argument("--experts", choices=sorted(QUANT), default="q2_0")
     ap.add_argument("--out", required=True)
     ap.add_argument("--check-experts", type=int, default=8, help="experts per tensor used for the error report")

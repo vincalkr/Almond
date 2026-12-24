@@ -1,6 +1,6 @@
 """almond_target: what Almond's own engine needs to run a GGUF almond-quant made ("Prepare for Almond").
 
-The engine does not run a GGUF as it is: `src/qwen` reads a pack made from it (tools/qwen/iq_pack.py: the expert
+The engine does not run a GGUF as it is: `src/qwen` reads a pack made from it (tools/models/qwen/iq_pack.py: the expert
 offsets, the float tensors in the form its kernels read, the tokenizer) and serves the quantized tensors natively from
 the GGUF. So a new GGUF needs (1) types the engine's kernels have, (2) its own pack, (3) a configuration.
 

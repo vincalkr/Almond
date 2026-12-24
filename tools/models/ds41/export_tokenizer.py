@@ -2,7 +2,7 @@
 """Export DeepSeek-V4.1-Flash's tokenizer (the HF checkpoint's tokenizer.json) into the directory layout Almond's
 server reads: vocab.json, merges.txt, token_type.json (llama.cpp's: 3 = control (added, special), 4 = user-defined
 (added, not special: <｜System｜>, <｜User｜>, <｜Assistant｜> ... - HF matches them whole), 1 = normal), and a marker
-chat_template.jinja (serve_ds41.py renders with DeepSeek's own encoder, never this file).  The same tables as the
+chat_template.jinja (serve/adapters/ds41.py renders with DeepSeek's own encoder, never this file).  The same tables as the
 GGUF's tokenizer.ggml.* keys (v41_gguf_meta.py), so the server and the engine agree on every id.
 
   export_tokenizer.py [HF_DIR] OUT_DIR          (needs the `tokenizers` package: export time only)
@@ -39,7 +39,7 @@ def main():
     with open(os.path.join(out, "token_type.json"), "w") as f:
         json.dump([3 if i in special else 4 if i in added else 1 for i in range(n)], f)
     with open(os.path.join(out, "chat_template.jinja"), "w", encoding="utf-8") as f:
-        f.write("{# DeepSeek-V4.1: rendered by serve_ds41.py with DeepSeek's encoder (dsv41_encoding.py) #}\n")
+        f.write("{# DeepSeek-V4.1: rendered by serve/adapters/ds41.py with DeepSeek's encoder (dsv41_encoding.py) #}\n")
     print(f"{n} tokens ({len(special)} special), {len(merges)} merges -> {out}")
 
 

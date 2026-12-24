@@ -506,8 +506,8 @@ F.OutputParser.finish = _op_finish_mistral
 S.OutputParser = F.OutputParser
 
 
-# ---- conversations on disk ("conversation_dir" in the configuration): same SAVE / RESTORE pattern as serve_glimmer.py
-# and serve_hy4.py, plus an LCP fallback so agent turns whose previous <think> block was stripped still restore the
+# ---- conversations on disk ("conversation_dir" in the configuration): same SAVE / RESTORE pattern as serve/adapters/glimmer.py
+# and serve/adapters/hy4.py, plus an LCP fallback so agent turns whose previous <think> block was stripped still restore the
 # saved session (MistralEngine saves its recent GDP snapshots inside the session file for lossless rollback).
 def _key_list(val) -> list[str]:
     if isinstance(val, list):

@@ -1,4 +1,4 @@
-// tools/hy4/exl3/exl3_pack_check.cpp - phase A's first check (docs/hy4/EXL3_NATIVE_PLAN.md): every weight the pack
+// tools/models/hy4/exl3/exl3_pack_check.cpp - phase A's first check (docs/hy4/EXL3_NATIVE_PLAN.md): every weight the pack
 // reader (src/exl3/hy4/pack_reader.hpp) gives a trunk layer, against the same tensor of a reference GGUF
 // (the Q8_0), on the CPU: the EXL3 linears reconstructed to fp16, the unquantized ones as stored. Prints, per tensor,
 // the GGUF name it maps to, the shapes and the relative L2 error from the reference.

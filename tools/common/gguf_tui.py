@@ -5,8 +5,8 @@ Proof of concept. No dependencies beyond the standard library (curses); reads on
 header, so a 100 GB shard opens in a moment. A split model (-00001-of-0000N) is read as
 one: every shard's tensors are listed with the shard they live in.
 
-  python3 tools/gguf_tui.py models/qwen38-27b/Qwen3.8-27B-Q8_0.gguf
-  python3 tools/gguf_tui.py FILE --dump        # plain-text report, no TUI
+  python3 tools/common/gguf_tui.py models/qwen38-27b/Qwen3.8-27B-Q8_0.gguf
+  python3 tools/common/gguf_tui.py FILE --dump        # plain-text report, no TUI
 
 Keys: Tab / 1-5 switch view, arrows/PgUp/PgDn/Home/End move, / filter, s sort (tensors),
 Enter details, q quit.

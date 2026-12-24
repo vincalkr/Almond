@@ -3,7 +3,7 @@
 the engine reads with --dfly (src/hy4/hy4_engine.cpp). BF16 kept as is; kv_b_proj split into the per-head key and
 value halves in the layout of the trunk's attn_k_b / attn_v_b.
 
-  PYTHONPATH=third_party/llama.cpp/gguf-py .venv/bin/python tools/hy4/dfly_convert.py \
+  PYTHONPATH=third_party/llama.cpp/gguf-py .venv/bin/python tools/models/hy4/dfly_convert.py \
       models/hy4-dfly2/model-00148-of-00148.safetensors models/hy4-dfly2/hy4-dfly2-bf16.gguf
 """
 import json

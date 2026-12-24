@@ -4,7 +4,7 @@ metrics) in front of the DeepSeek-V4.1-Flash engine (`ds41_generate --serve`).  
 swaps in V4.1's pieces:
 
 - tokenizer: the GGUF's BPE (tokenizer dir from export_tokenizer.py) with llama.cpp's `joyai-llm` pre-split
-  (tools/almond_tokenizer.py; == HF tokenizers on 465,645 tokens)
+  (tools/common/almond_tokenizer.py; == HF tokenizers on 465,645 tokens)
 - chat template: DeepSeek's own encoder (dsv41_encoding.encode_messages), not Jinja
 - reasoning effort: V4.1's numeric 1-100 ("Reasoning Effort: N" system prefix).  Names: high / xhigh = 75,
   max = 100, a number 1-100 as given, none / 0 = thinking off; low = 50 (DeepSeek's encoder),
@@ -14,7 +14,7 @@ swaps in V4.1's pieces:
   note the LEADING SPACE in the tag names) parsed as DeepSeek's parse_tool_calls does; the `calls` wrapper is
   stripped from the stream.  A value may carry an escape of its own closing tag: undone.
 
-  serve_ds41.py --engine almond --config local/ds41-local.json --port 8150   (./almond serve -m ds41 does this)
+  serve/adapters/ds41.py --engine almond --config local/ds41-local.json --port 8150   (./almond serve -m ds41 does this)
 """
 import json
 import os
@@ -213,7 +213,7 @@ def to_encoder_messages(messages, tools):
 
 class Ds41Template:
     """Stands in for F.ChatTemplate: render(messages, tools, add_generation_prompt, **kwargs) -> prompt text."""
-    source = "{# DeepSeek-V4.1: rendered by serve_ds41.py with DeepSeek's encoder (dsv41_encoding.py) #}"
+    source = "{# DeepSeek-V4.1: rendered by serve/adapters/ds41.py with DeepSeek's encoder (dsv41_encoding.py) #}"
 
     def __init__(self, path=None):
         pass
@@ -247,7 +247,7 @@ def _svc_init_ds41(self, engine, tokenizer, template, *a, **k):
     self.effort_end = False      # #458's tail-turn trick is the server's default template text; V4.1's effort lives in the first system turn
     # V4.1's own markers are GGUF type 4 (<｜User｜>, <｜Assistant｜>, <｜deepseek_image｜>, ｜DSML｜, ...), which the
     # server's literal list (type-3 control tokens only) leaves out.  Written inside a message's text - an agent
-    # reading serve_ds41.py or a chat template - they opened a turn, or <｜deepseek_image｜> made DeepSeek's encoder
+    # reading serve/adapters/ds41.py or a chat template - they opened a turn, or <｜deepseek_image｜> made DeepSeek's encoder
     # refuse the request with a 400 that every later turn of the conversation repeated.  Now they are text there too;
     # only the ones the encoder writes are markers.
     types = getattr(tokenizer, "token_types", None)
@@ -387,7 +387,7 @@ S.OutputParser = F.OutputParser
 # ---- images (opt-in: a "vision" section in the config and --vision <gguf> in the engine's args)
 # The engine encodes the images itself (ds41_generate --vision: the ViT on the second card, or on card 0 for the
 # request).  So the server's encoder process is replaced by the preprocessing alone: DeepSeek's image_processor
-# (tools/v41/vision/ds41_image.py, bit-identical patches) writes one SVP1 record per image, and the server's existing
+# (tools/models/ds41/vision/ds41_image.py, bit-identical patches) writes one SVP1 record per image, and the server's existing
 # path does the rest - the FIFO, the combined file, the GENI line.  Each <｜deepseek_image｜> the template writes
 # becomes its image's whole span: llm_h * (llm_w + 1) + 2 image tokens.
 sys.path.insert(0, str(V41 / "vision"))

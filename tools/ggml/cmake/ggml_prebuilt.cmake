@@ -1,4 +1,4 @@
-# tools/v41/cmake/ggml_prebuilt.cmake - link the ggml that ALMOND_GGML_DIR has ALREADY built.
+# tools/ggml/cmake/ggml_prebuilt.cmake - link the ggml that ALMOND_GGML_DIR has ALREADY built.
 #
 #   cmake -DALMOND_GGML_DIR=/path/to/llama.cpp -DALMOND_GGML_PREBUILT=/path/to/llama.cpp/build ...
 #

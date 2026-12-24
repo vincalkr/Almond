@@ -447,6 +447,14 @@ def make_handler(models: Models, api_keys: list, autoload: bool):
     return Handler
 
 
+def _lan_ips() -> list[str]:
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2).stdout
+        return [ip for ip in out.split() if ":" not in ip and not ip.startswith("127.")]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=str(ROOT / "local" / "router.json"), help="the models (default local/router.json)")
@@ -487,7 +495,12 @@ def main() -> int:
     auth = " · API key required" if keys else ""
     print(f"  {_c('1;32', 'Ready:')}  http://{a.host}:{a.port}/v1  {_c('2', f'({len(models.models)} models, default: {models.default}{auth})')}", flush=True)
     if a.host not in LOOPBACK:
-        print(f"  {_c('1;33', 'LAN:')}    listening on all interfaces (protect with --api-key)", flush=True)
+        ips = _lan_ips()
+        if ips:
+            urls = ", ".join(f"http://{ip}:{a.port}/v1" for ip in ips)
+            print(f"  {_c('1;33', 'LAN:')}    {urls}", flush=True)
+        else:
+            print(f"  {_c('1;33', 'LAN:')}    listening on {a.host}:{a.port} (API key required)", flush=True)
     print(f"  {_c('2', 'Stop:   Ctrl+C  |  Monitor: ./almond monitor  |  Chat: ./almond -m <model>')}", flush=True)
     server.serve_forever()
     models.unload()

@@ -9,9 +9,9 @@ Jinja chat template; this shim swaps in GLM's differences:
 
 - tool calls: GLM writes `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`; the server's
   parser reads `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`.  The stream is
-  translated, as serve_ds41.py does for DeepSeek's DSML, so every heuristic of that parser keeps working.
+  translated, as serve/adapters/ds41.py does for DeepSeek's DSML, so every heuristic of that parser keeps working.
 
-  serve_glm.py --engine almond --config local/glm-local.json --port 8150   (./almond serve --model glm does this)
+  serve/adapters/glm.py --engine almond --config local/glm-local.json --port 8150   (./almond serve --model glm does this)
 """
 import os
 import re

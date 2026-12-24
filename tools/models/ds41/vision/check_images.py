@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """check_images.py - ask the running server (./almond serve --config local/ds41-local-vision.json) about pictures.
 
-    python3 tools/v41/vision/check_images.py [--url http://127.0.0.1:8150] [--question "..."] IMAGE [IMAGE ...]
+    python3 tools/models/ds41/vision/check_images.py [--url http://127.0.0.1:8150] [--question "..."] IMAGE [IMAGE ...]
 
 Each image goes as an OpenAI image_url data: URL with the question, temperature 0, thinking off; prints the answer,
 the prompt / completion tokens and the wall time.  Several images can also go in ONE request (--together).

@@ -1,12 +1,12 @@
-"""tools/qwen/mtp_fetch.py - plan v0.3, P0.3/P6: the MTP block from the BF16 checkpoint, without the checkpoint.
+"""tools/models/qwen/mtp_fetch.py - plan v0.3, P0.3/P6: the MTP block from the BF16 checkpoint, without the checkpoint.
 
 The GSQ-RCO GGUF ships no MTP head. The BF16 checkpoint (Qwen/Qwen3.8-Flash-Next, 360 GB in 131 shards) does:
 31 `mtp.*` tensors scattered over 28 shards. Safetensors puts a JSON header (name -> dtype, shape, byte range)
 at the start of each shard, so HTTP range requests can read the headers and then only the MTP tensors.
 
-    python tools/qwen/qwen/mtp_fetch.py inventory --out DIR          # headers only (a few KB per shard)
-    python tools/qwen/qwen/mtp_fetch.py fetch --out DIR [--only SUBSTR]  # the MTP tensors themselves, resumable
-    python tools/qwen/qwen/mtp_fetch.py verify --out DIR             # the fetched tensors against SHA256 (exit 3: bad ones)
+    python tools/models/qwen/mtp_fetch.py inventory --out DIR          # headers only (a few KB per shard)
+    python tools/models/qwen/mtp_fetch.py fetch --out DIR [--only SUBSTR]  # the MTP tensors themselves, resumable
+    python tools/models/qwen/mtp_fetch.py verify --out DIR             # the fetched tensors against SHA256 (exit 3: bad ones)
 
 `fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range,
 sha256). It never downloads anything but the ranges named in the headers. Nothing here runs a model.
@@ -386,7 +386,7 @@ def resolve_repo():
     except urllib.error.HTTPError as e:
         if e.code == 404 and "/resolve/%s/" % REVISION in REPO:
             if (os.environ.get("ALMOND_ALLOW_UNPINNED") or "").strip() != "1":
-                sys.exit("the pinned version of the checkpoint (%s) is no longer on Hugging Face: update tools/qwen/mtp_fetch.py" % REVISION)
+                sys.exit("the pinned version of the checkpoint (%s) is no longer on Hugging Face: update tools/models/qwen/mtp_fetch.py" % REVISION)
             print("ALMOND_ALLOW_UNPINNED=1: the checkpoint's pinned revision %s is gone: reading its current files "
                   "(main); every tensor is still checked against the pinned SHA256" % REVISION, file=sys.stderr)
             REPO = REPO.replace("/resolve/%s/" % REVISION, "/resolve/main/")

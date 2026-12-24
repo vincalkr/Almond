@@ -464,11 +464,11 @@ F.OutputParser.feed = _op_feed_glimmer
 F.OutputParser.finish = _op_finish_glimmer
 S.OutputParser = F.OutputParser
 
-# ---- conversations on disk ("conversation_dir" in the configuration): the same as serve_hy4.py's (the engine's
+# ---- conversations on disk ("conversation_dir" in the configuration): the same as serve/adapters/hy4.py's (the engine's
 # SAVE / RESTORE after each reply and for a prompt that continues a saved conversation the engine no longer holds).
 # Without it the engine's only reuse is its single in-RAM prefix cache (src/glimmer/glimmer.cpp, prompt()): any
 # engine restart - a model switch on the router, a server restart - empties it and the next prompt is read from
-# token 0.  Copied here because importing serve_hy4.py would also bring Hy4's sampling.
+# token 0.  Copied here because importing serve/adapters/hy4.py would also bring Hy4's sampling.
 import hashlib  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402

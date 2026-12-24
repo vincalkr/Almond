@@ -8,7 +8,7 @@ BF16 [5120] each) next to embed.weight.  This copies those 266 tensors byte for 
 Only HTTP range reads: the two safetensors headers, shard 1's data (0.90 GiB) and 30 KB of shard 2.  --shard1 FILE
 uses a shard 1 already on disk instead of downloading it.  Standard library only.
 
-    python3 tools/v41/vision/make_vision_gguf.py [--out models/vision-1017/DeepSeek-V4.1-Flash-1017-Vision.gguf]
+    python3 tools/models/ds41/vision/make_vision_gguf.py [--out models/vision-1017/DeepSeek-V4.1-Flash-1017-Vision.gguf]
 """
 import argparse
 import hashlib

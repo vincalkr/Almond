@@ -5,7 +5,7 @@ those rows only: a smaller head is faster and takes less VRAM, but a token outsi
 The shipped subset was built from English and code and had 27 of the vocabulary's 55,328 Han tokens, so an answer in
 Chinese drafted almost nothing (#137).  This adds whole scripts to a subset:
 
-    python tools/qwen/draft_vocab.py --gguf <model>-00001-of-0000N.gguf --base data/draft_vocab.bin --add cjk \
+    python tools/models/qwen/draft_vocab.py --gguf <model>-00001-of-0000N.gguf --base data/draft_vocab.bin --add cjk \
         --out data/draft_vocab.bin
 
 --add takes han, kana, hangul, cjk_punct, cjk (those four) or cyrillic.  The base ids keep their order; the added ones follow in
@@ -15,7 +15,7 @@ A language written in a script the base already holds (French, Spanish, German..
 words and word pieces, not a whole script.  --corpus adds the tokens of a text corpus in that language: the most
 frequent ones that together cover --coverage (default 0.99) of the corpus's token occurrences (#597):
 
-    python tools/qwen/draft_vocab.py --gguf <model>-00001-of-0000N.gguf --base data/draft_vocab_en.bin \
+    python tools/models/qwen/draft_vocab.py --gguf <model>-00001-of-0000N.gguf --base data/draft_vocab_en.bin \
         --corpus fr1.txt fr2.txt ... --coverage 0.99 --out data/draft_vocab_fr.bin
 
 It prints the share of the corpus's occurrences outside the base and outside the new subset.  --add and --corpus

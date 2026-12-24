@@ -15,6 +15,10 @@ Commands:
   ./almond stop [SECONDS]            stop this folder's servers (killed if still running after 30 s)
   ./almond models                    the models downloaded, their quantization and size, the configurations using them,
                                      then the names -m takes (one per router entry whose files are there)
+  ./almond doctor                    check GPUs, binaries, shared libs, ports, disk space, and router models
+  ./almond switch MODEL              preload or switch the active model on the running router
+  ./almond service CMD               manage the router as a systemd --user service (install|start|stop|status|logs)
+  ./almond test [serve|cli|tools]    run unit tests in parallel (tests/run_all.sh)
   ./almond telegram                  the same chat on a Telegram bot (local/telegram.json)
   ./almond monitor [--plain]         the running server's state, refreshed every second (alias: --monitor)
 
@@ -861,6 +865,7 @@ import launch  # noqa: E402  (./almond serve)
 import agent_extra as AX  # noqa: E402  (the agent's optional tools: --tools)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 import almond_notify  # noqa: E402  (ALMOND_NOTIFY: Telegram / desktop when something long ends)
+import client as _client  # noqa: E402  (shared ALMOND_URL / ALMOND_API_KEY defaults)
 LOGO = launch.LOGO   # the header, the same at a server's start
 
 HISTORY = Path.home() / ".almond_history"
@@ -6384,6 +6389,37 @@ def main() -> int:
     if sys.argv[1:2] == ["models"]:          # what is downloaded, its quantization and what it takes on the disk
         print(models_text(TTY))
         return 0
+    if sys.argv[1:2] == ["doctor"]:          # quick environment & model health check
+        import doctor
+        return doctor.main()
+    if sys.argv[1:2] == ["switch"]:          # preload / switch model on the running router
+        sp = argparse.ArgumentParser(prog="./almond switch", description="Preload or switch model on the running router")
+        sp.add_argument("model", help="model id or alias (e.g. qwen4, glm, ds41, hy4, glimmer, mistral)")
+        sp.add_argument("--url", default=_client.default_url())
+        sp.add_argument("--api-key", default=_client.default_api_key())
+        sa = sp.parse_args(sys.argv[2:])
+        api = Api(sa.url, sa.api_key)
+        if not api.up():
+            raise SystemExit(f"almond switch: nothing answers at {sa.url} (start with ./almond serve)")
+        tmp = object.__new__(Chat)
+        tmp.api, tmp.models = api, []
+        tmp.refresh()
+        m = tmp.find(sa.model)
+        if m is None:
+            raise SystemExit(f"almond switch: no model {sa.model!r}; available: " + ", ".join(x["id"] for x in tmp.models))
+        if (m.get("status") or {}).get("value") == "loaded":
+            print(f"{m['id']} is already loaded")
+            return 0
+        print(f"loading {m['id']} ...", flush=True)
+        t0 = time.time()
+        api.post("/models/load", {"model": m["id"]})
+        print(f"{m['id']} loaded in {time.time() - t0:.0f} s")
+        return 0
+    if sys.argv[1:2] == ["service"]:         # manage router as a systemd --user service
+        import service
+        return service.main(sys.argv[2:])
+    if sys.argv[1:2] == ["test"]:            # run unit tests in parallel
+        os.execv(str(ROOT / "tests" / "run_all.sh"), [str(ROOT / "tests" / "run_all.sh"), *sys.argv[2:]])
     if sys.argv[1:2] == ["stop"]:
         os.execv(str(ROOT / "stop.sh"), [str(ROOT / "stop.sh"), *sys.argv[2:]])
     if sys.argv[1:2] in (["monitor"], ["chats"], ["clear-chats"], ["sessions"], ["clear-sessions"]):
@@ -6400,9 +6436,9 @@ def main() -> int:
     g6 = ap.add_argument_group("Other")
     g0.add_argument("-p", "--prompt", help="one prompt: the answer on stdout, then exit")
     g0.add_argument("-m", "--model", help="the model (a name from /models or its start: glm, deepseek, qwen, ...)")
-    g5.add_argument("--url", default=os.environ.get("ALMOND_URL", "http://127.0.0.1:8150"),
+    g5.add_argument("--url", default=_client.default_url(),
                     help="the router or server (default http://127.0.0.1:8150, env ALMOND_URL)")
-    g5.add_argument("--api-key", default=os.environ.get("ALMOND_API_KEY", ""), help="env ALMOND_API_KEY")
+    g5.add_argument("--api-key", default=_client.default_api_key(), help="env ALMOND_API_KEY")
     t = g1.add_mutually_exclusive_group()
     t.add_argument("--nothink", action="store_true", help="answer without thinking")
     t.add_argument("--think", action="store_true", help="the model's default thinking level")

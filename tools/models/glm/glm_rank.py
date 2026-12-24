@@ -5,7 +5,7 @@ The same order as v41_rank.py (routing count per BYTE of blob, hottest first), w
 ds41_generate --dump-routes DIR's LNN.json, the blob bytes come from the GGUF's per-layer expert tensor types (the
 GSQ-RCO packs mix Q2_K, Q3_K and Q4_K by layer).  Dense layers (no ffn_*_exps) are left out.
 
-    python3 tools/v41/glm_rank.py --gguf M.gguf --stats local/glm-ref/routes17k --out local/glm-rank.bin
+    python3 tools/models/glm/glm_rank.py --gguf M.gguf --stats local/glm-ref/routes17k --out local/glm-rank.bin
 writes int32 (layer, expert) pairs and prints the routed share covered by the first N GiB.
 """
 import argparse

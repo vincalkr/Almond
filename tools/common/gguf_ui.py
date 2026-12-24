@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """gguf_ui: Textual browser for GGUF files (the parser lives in gguf_tui.py).
 
-  .venv/bin/python tools/gguf_ui.py MODEL.gguf
+  .venv/bin/python tools/common/gguf_ui.py MODEL.gguf
 
 Views: Overview (cards + quantization mix), Tensors (filter, sort by clicking a column, detail
 panel), Quantization, Layers (one stacked bar per block), Metadata (tree). Keys in the footer.
 
-  .venv/bin/python tools/gguf_ui.py MODEL.gguf --export [DIR]   # Markdown + JSON report, no UI
+  .venv/bin/python tools/common/gguf_ui.py MODEL.gguf --export [DIR]   # Markdown + JSON report, no UI
 
 `e` in the UI writes the same report into the current directory.
 """

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """gguf_tokenizer.py SHARD1.gguf OUT_DIR TOKENIZER_JSON [CHAT_TEMPLATE] - the tokenizer directory Almond's DeepSeek server reads
-(vocab.json, merges.txt, token_type.json; tools/v41/serve/export_tokenizer.py's layout) taken from a GGUF's own
+(vocab.json, merges.txt, token_type.json; tools/models/ds41/export_tokenizer.py's layout) taken from a GGUF's own
 tokenizer.ggml.* metadata, so a pack downloaded without the HF checkpoint gets its tokenizer from its first shard
 (Unsloth's 1214 shard 1 holds only metadata).  The token types come from the checkpoint's tokenizer.json (3 = special
 added token, 4 = added, not special, 1 = normal), as export_tokenizer.py writes them: the GGUF marks the 49

@@ -3,7 +3,7 @@
 Where Almond stands and what is open. How it runs: [README](README.md); every model's configuration and
 measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `docs/`.
 
-## State (2026-12-06)
+## State (2026-12-24)
 
 - **Machine:** two RX 7900 XTX (card 1 behind two chipset bridges, an effective PCIe x2, ~3.3 GB/s), Ryzen 9 9900X,
   122 GiB RAM, PCIe 5.0 NVMe; Ubuntu 26.10, kernel 7.3.0-11, `iommu=pt`, ROCm 10.2 (`/opt/rocm/core-10.2`, named by
@@ -11,10 +11,16 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   give wrong results and NaN (docs/hy4/SPEED_WORK.md, 2026-12-02; `build-gpu/gpu_stress`, docs/GPU_STRESS.md).
   Power-tune (NVMe APST and CPU C3 off, the `performance` governor) runs with a server.
 - **Engines:** `build-hip-fused/almond-engine` (DeepSeek `src/ds41`, GLM `src/glm`, Qwen3.8-Flash-Next `src/qwen`,
-  Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B
-  `src/qwen35`, Hy4 `src/hy4`) on one vendored ggml; Inkling on its own engine
-  (`build-inkling/almond-inkling-native`). The router (`./almond serve --router`) serves them at `127.0.0.1:8150`,
-  one loaded at a time; `./almond` is the terminal chat and agent, `./almond telegram` the same on a bot.
+  Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B `src/qwen35`,
+  Hy4 `src/hy4`, Muse Glimmer 1.5 `src/glimmer`, Mistral 5 Nano / Flash `src/mistral`) on one vendored ggml
+  (`tools/ggml/` patches). The router (`./almond serve`, default `qwen4-35b-a3b`; `--router` stays accepted;
+  `--host 0.0.0.0 --api-key KEY` for LAN) serves them at `127.0.0.1:8150`, one loaded at a time, via
+  `serve/adapters/`. `./almond` is the terminal chat and agent, `./almond telegram` the same on a bot.
+- **Repository layout:** `serve/adapters/` (6 model adapters), `serve/{tokens,start_log}.py` (extracted from
+  `server.py`), `tools/common/` (shared GGUF/tokenizer/notify helpers), `tools/ggml/` (patches + cmake),
+  `tools/gpu/` (`gpu_stress.hip`, `hip/`, `memguard.sh`), `tools/vision/` (shared encoder build),
+  `tools/models/{ds41,glm,qwen,hy4}/`, `tools/cli/{cmd_display,scheduler}.py`, `tests/{serve,cli,tools}/`,
+  `docs/README.md` (index), `local/archive/` (gitignored old logs and sweeps).
 - **The models** (configurations, router names and numbers: docs/MODELS.md, "The configurations now"):
   - DeepSeek-V4.1-Flash-1214 (since 2026-12-15; 1017 before): since 2026-12-18 Unsloth's UD-IQ2_XXS, exact routing;
     Lucebox against the 1214 teacher ppl 9.54, KL 0.158 (AtomicChat's IQ2_XXS before: 10.61, 0.289, decode 19-21 tok/s).
@@ -27,7 +33,12 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   - Hy4-flash: the EXL3 3.0 bpw pack read by Almond (`-m DIR`, `--exl3-cache`), MTP + DFly2, 128K by default and a
     256K profile; KL 0.328 from Q8_0 (docs/hy4/EXL3.md). IQ2_AH, Maya-S and Xylolabs' files were measured and
     deleted; their numbers stay in docs/hy4/GGUF_NOTES.md.
-  - Inkling 2 Mini: UD-Q4_K_XL on Almond's own engine, 256K on one card or 1M on two with DSpark.
+  - Muse Glimmer 1.5 (30B dense): UD-Q4_K_XL on card 0 (256K, `q8_0` KV, DFlash2, GPU ViT) and Q8_0 on two cards
+    (`local/glimmer-q8-local.json`, optional `--tp`).
+  - Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): UD-Q4_K_XL (`MXFP4` experts + `Q8_0` dense), 256K/512K,
+    MTP + CPU Pixtral ViT (`local/mistral-nano-local.json`, `local/mistral-nano-512k-local.json`).
+  - Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`): IQ2_XXS, 256K, embedded MTP + CPU Pixtral ViT
+    (`local/mistral-flash-local.json`).
 - **Server:** OpenAI and Anthropic APIs, `/v1/completions`, tokenize / detokenize / apply-template, an opt-in Batch API, speech to text (whisper.cpp) and text to speech (Piper), MCP tools for the agent.
 
 ## Open

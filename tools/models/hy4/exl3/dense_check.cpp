@@ -1,4 +1,4 @@
-// tools/hy4/exl3/dense_check.cpp - phase B's check of one dense trunk linear run from its EXL3 trellis (--exl3-dense,
+// tools/models/hy4/exl3/dense_check.cpp - phase B's check of one dense trunk linear run from its EXL3 trellis (--exl3-dense,
 // src/hy4/hy4_exl3.cu): the ggml_ext_moe function on a card, for a few tokens (the multi-row GEMV) and for a prompt
 // step (reconstruction + hipBLAS), against the CPU reference decode times the same inputs, in double.
 //

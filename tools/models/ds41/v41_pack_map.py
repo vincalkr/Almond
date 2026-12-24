@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v41_pack_map.py - the per-expert quant types of a GGUF pack, as ds41_generate --rank's byte map.
 
-    python3 tools/v41/v41_pack_map.py PACK-00001-of-NNNNN.gguf > map.json
+    python3 tools/models/ds41/v41_pack_map.py PACK-00001-of-NNNNN.gguf > map.json
 
 `v41_rank.py` ranks (layer, expert) by routed tokens per BYTE of the blob an expert occupies, so a pack that mixes
 formats needs to say which format each expert's gate/up and down are in.  Two pack shapes exist: one stacked tensor per

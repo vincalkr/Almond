@@ -1,4 +1,4 @@
-// tools/hy4/exl3/exl3_layer_probe.cpp - one Hy4-flash MoE layer's routed experts, EXL3 (src/exl3's kernels) against
+// tools/models/hy4/exl3/exl3_layer_probe.cpp - one Hy4-flash MoE layer's routed experts, EXL3 (src/exl3's kernels) against
 // GGUF quantizations: the same token through the same k experts, error from a reference GGUF (the Q8_0), and the
 // EXL3 kernel's time for one token. A measurement step for running EXL3 experts inside Almond (docs/hy4/EXL3.md).
 //

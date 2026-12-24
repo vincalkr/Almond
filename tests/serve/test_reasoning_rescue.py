@@ -207,7 +207,7 @@ class VisibleAnswer(unittest.TestCase):
         self.assertEqual(self.run_all(self.HEAD + "a `b " + CALL + "\nthen")[0], ("write",))
 
     def test_a_held_call_is_settled_under_a_wrapped_feed(self):
-        # serve_glm.py wraps feed() and skips an empty delta: finish() must still settle a call held after an open
+        # serve/adapters/glm.py wraps feed() and skips an empty delta: finish() must still settle a call held after an open
         # backtick (GLM-5.3, 2026-11-05: the whole call arrived in one delta, then the turn ended)
         class Wrapped(OutputParser):
             def feed(self, delta):

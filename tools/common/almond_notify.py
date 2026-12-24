@@ -1,4 +1,4 @@
-"""tools/almond_notify.py - a short message when something long ends: on Telegram (the bot of local/telegram.json, to its
+"""tools/common/almond_notify.py - a short message when something long ends: on Telegram (the bot of local/telegram.json, to its
 first allowed user) and/or on the desktop (notify-send).  Off unless ALMOND_NOTIFY names the channels:
 
     ALMOND_NOTIFY=telegram           ALMOND_NOTIFY=desktop           ALMOND_NOTIFY=telegram,desktop

@@ -1,4 +1,4 @@
-// tools/hy4/exl3/pack_image_check.cpp - phase A's CPU check of the trunk image that `--hy4 -m DIR` builds from an EXL3
+// tools/models/hy4/exl3/pack_image_check.cpp - phase A's CPU check of the trunk image that `--hy4 -m DIR` builds from an EXL3
 // pack (src/hy4/hy4_pack.cpp, docs/hy4/EXL3_NATIVE_PLAN.md): the image opened as the engine opens it, its geometry read
 // as the engine reads it, and its tensors against a reference GGUF of the model (the Q8_0) by name, shape and, for the
 // ones both keep in a float type or Q8_0, values (relative L2). The reference's routed experts and Engram table are

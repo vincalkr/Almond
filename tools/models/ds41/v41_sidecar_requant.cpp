@@ -1,4 +1,4 @@
-// tools/v41/v41_sidecar_requant.cpp - requantize ONLY the DSpark routed-expert tensors of the V41-MTP-Vision.gguf
+// tools/models/ds41/v41_sidecar_requant.cpp - requantize ONLY the DSpark routed-expert tensors of the V41-MTP-Vision.gguf
 // sidecar (the 9 `mtp.N.ffn.experts.{w1,w2,w3}.weight` tensors, currently MXFP4 ~7.2 GB) to a smaller type, leaving
 // every other tensor (attention, shared expert, heads, vision) byte-identical.
 //
