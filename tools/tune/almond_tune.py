@@ -159,13 +159,13 @@ def probe_hardware() -> HostHardware:
 # ---------------------------------------------------------------------------
 
 ENGINE_SHIMS: Dict[str, str] = {
-    "ds41": "tools/v41/serve/serve_ds41.py",
-    "glm": "tools/glm/serve/serve_glm.py",
-    "hy4": "tools/hy4/serve/serve_hy4.py",
-    "qwen": "tools/qwen/serve/serve_qwen.py",
-    "qwen35": "tools/qwen/serve/serve_qwen.py",
-    "glimmer": "tools/glimmer/serve/serve_glimmer.py",
-    "mistral": "tools/mistral/serve/serve_mistral.py",
+    "ds41": "serve/adapters/ds41.py",
+    "glm": "serve/adapters/glm.py",
+    "hy4": "serve/adapters/hy4.py",
+    "qwen": "serve/adapters/qwen.py",
+    "qwen35": "serve/adapters/qwen.py",
+    "glimmer": "serve/adapters/glimmer.py",
+    "mistral": "serve/adapters/mistral.py",
 }
 
 

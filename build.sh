@@ -43,7 +43,7 @@ cmake -S . -B build-qwen4 "${COMMON[@]}" \
     -DALMOND_GGML_DIR="$PWD/third_party/llama.cpp" -DALMOND_GGML_PREBUILT="$PWD/third_party/llama.cpp/build-hip" \
     -DALMOND_DSV41_HC_MIX=ON -DALMOND_DSV41_FQ_OP=ON -DALMOND_QWEN_GEOMETRY=qwen4_35b
 cmake --build build-qwen4 --target ds41_generate -j "$JOBS"
-echo "=== image encoder for GLM and Qwen (tools/glm/vision: llama.cpp's mtmd at the engine's pinned commit + GLM-5.3's tower)"
+echo "=== image encoder for GLM and Qwen (tools/vision: llama.cpp's mtmd at the engine's pinned commit + GLM-5.3's tower)"
 # the pinned llama.cpp the GLM engine's build fetched, copied and patched (tools/vision/glm5next_patch.py, idempotent)
 VL=build-vision/llama.cpp
 # (llama.cpp's mtmd at the commit GLM's encoder was written against: a shallow fetch, once)
@@ -51,11 +51,11 @@ if [ ! -d "$VL" ]; then
     mkdir -p "$VL" && git -C "$VL" init -q && git -C "$VL" remote add origin https://github.com/ggml-org/llama.cpp &&
         git -C "$VL" fetch -q --depth 1 origin 3cf03257f219afbe7334045ff7c6a06ac68c627d && git -C "$VL" checkout -q FETCH_HEAD
 fi
-python3 tools/glm/vision/glm5next_patch.py "$VL"
-cmake -S tools/glm/vision -B build-vision/build "${COMMON[@]}" -DLLAMA_DIR="$PWD/$VL" \
+python3 tools/vision/glm5next_patch.py "$VL"
+cmake -S tools/vision -B build-vision/build "${COMMON[@]}" -DLLAMA_DIR="$PWD/$VL" \
     -DALMOND_VISION_HIP=ON -DGGML_HIP_NO_VMM=ON
 cmake --build build-vision/build --target almond-vision -j "$JOBS"
-echo "=== image encoder for Hy4-flash (the same tools/glm/vision against llama.cpp PR #32517's mtmd: its hy_v4_flash projector)"
+echo "=== image encoder for Hy4-flash (the same tools/vision against llama.cpp PR #32517's mtmd: its hy_v4_flash projector)"
 # llama.cpp PR #32517 at the commit the engine was checked against (a shallow fetch of the PR's ref, once)
 VH=build-vision-hy4/llama.cpp
 HY4_PR_COMMIT=0a054d0b02454c998e068381d15f3f6615bdd987
@@ -64,7 +64,7 @@ if [ ! -d "$VH" ]; then
         { git -C "$VH" fetch -q --depth 1 origin "$HY4_PR_COMMIT" || git -C "$VH" fetch -q origin pull/32517/head; } &&
         git -C "$VH" checkout -q "$HY4_PR_COMMIT"
 fi
-cmake -S tools/glm/vision -B build-vision-hy4 -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$PWD/$VH"
+cmake -S tools/vision -B build-vision-hy4 -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$PWD/$VH"
 cmake --build build-vision-hy4 --target almond-vision -j "$JOBS"
 echo "=== done: build-hip-fused/almond-engine, build-vision/build/bin/almond-vision, build-vision-hy4/bin/almond-vision"
 # gpu_stress: VRAM / ALU / matrix-core stability test for overclocked or undervolted cards (docs/GPU_STRESS.md)

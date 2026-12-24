@@ -1,6 +1,6 @@
 #!/bin/sh
 # Stops every Almond process of this folder that ./almond serve started: the servers (DeepSeek, GLM, Qwen, Qwen27,
-# Hy4 and the router), their launch.py wrappers and the engine / image-encoder workers, the way Ctrl+C would.
+# Hy4, Glimmer, Mistral and the router), their launch.py wrappers and the engine / image-encoder workers, the way Ctrl+C would.
 # ./almond serve switches power-tune off once no server is left.  What is still running after TIMEOUT seconds
 # (default 30) is killed (SIGKILL).
 #   ./stop.sh            stop, wait up to 30 s, then kill what is left
@@ -20,7 +20,7 @@ done
 TIMEOUT=${TIMEOUT:-$DEF}
 
 # this folder's servers and router only (another checkout's are left alone); keep in sync with launch.py's SERVERS
-servers() { pgrep -f "$R/tools/(v41/serve/serve_ds41|glm/serve/serve_glm|qwen/serve/serve_qwen|hy4/serve/serve_hy4|glimmer/serve/serve_glimmer|mistral/serve/serve_mistral|router/almond_router)[.]py" 2>/dev/null; }
+servers() { pgrep -f "$R/(serve/adapters/(ds41|glm|qwen|hy4|glimmer|mistral)|tools/router/almond_router)[.]py" 2>/dev/null; }
 
 # ./almond serve's wrapper ignores INT/TERM/HUP on purpose: it waits for its server, then switches power-tune off.
 # It exits with its server; a leftover wrapper (its server already gone) is killed below once the servers are done.

@@ -64,7 +64,7 @@ print(len(picked), "files selected")' "$DEST" "$BASE" "$STEM" "$WITH_ENGRAM"
 mkdir -p "$(dirname "$META")"
 if [ ! -s "$META" ]; then
     if [ "$WITH_ENGRAM" = 1 ]; then
-        python3 "$HERE/tools/v41/ds41_pack_meta.py" \
+        python3 "$HERE/tools/models/ds41/ds41_pack_meta.py" \
             --pack "$DEST/$STEM-00001-of-00005.gguf" \
             --ref-keys "$HERE/local/rco-iq2xxs-meta/geometry-keys.json" \
             --out "$META"

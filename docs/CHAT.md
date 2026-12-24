@@ -5,15 +5,15 @@ Telegram, images, speech, embeddings and the conversation caches. The README has
 
 ## The server and the router
 
-`./almond serve` serves DeepSeek-V4.1-Flash; `--model glm`, `qwen`, `qwen27`, `hy4` or `inkling` another
-model, `--config FILE` a given configuration (the README's table lists them). `src/glm` and `src/qwen` are MIT
-(`src/glm/LICENSE`, `src/qwen/LICENSE`). `local/fetch.sh` downloads and prepares the files.
-`./almond serve --router` puts every model of `local/router.json` behind one address, as llama-server's
+`./almond serve` starts the router by default (`--router` stays accepted), putting every model of `local/router.json` behind one address, as llama-server's
 router mode does: `GET /v1/models` lists them with their status (loaded / loading / unloaded), context and thinking
 levels (`reasoning_levels`, `reasoning_default`); `POST /models/load` / `/models/unload {"model": NAME}`; a request that
 names another model loads it, stopping the one running once its requests are done (the cards hold one at a time:
 GLM loaded in 32 s, DeepSeek in 38 s from the file cache). The others go to the loaded model; `--no-autoload` refuses
 instead.
+Use `-m` / `--model` (`ds41`, `glm`, `qwen`, `qwen27`, `hy4`, `glimmer`, `mistral`) or `--config FILE` to start a single
+model's server (the README's table lists them). `src/glm` and `src/qwen` are MIT
+(`src/glm/LICENSE`, `src/qwen/LICENSE`). `local/fetch.sh` downloads and prepares the files.
 `./almond models` lists what is downloaded: each item of `local/fetch.sh` (its quantization and source in the
 description), present / partial / missing, what its files take on the disk, the configurations that use it (and
 whether the router lists them), then each folder of `models/` as du measures it and the free space

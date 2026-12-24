@@ -408,21 +408,29 @@ def run_bench(run, suites, opts, limit=None, on_result=None, stop=lambda: False)
     return run
 
 
+def _default_url() -> str:
+    u = (os.environ.get("ALMOND_URL") or "http://127.0.0.1:8150").rstrip("/")
+    return u if u.endswith("/v1") else u + "/v1"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default="http://127.0.0.1:8150/v1")
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--url", default=_default_url(), help="OpenAI base URL (default: $ALMOND_URL or http://127.0.0.1:8150/v1)")
+    ap.add_argument("-m", "--model", required=True)
     ap.add_argument("--suites", default="", help="comma-separated; default every downloaded suite but arena-hard")
     ap.add_argument("--preset", choices=["quick", "full"], default="quick")
     ap.add_argument("--limit", type=int, help="tasks per suite, overriding the preset")
     ap.add_argument("--judge-model")
     ap.add_argument("--judge-url")
-    ap.add_argument("--api-key")
+    ap.add_argument("--api-key", default=os.environ.get("ALMOND_API_KEY") or None, help="env ALMOND_API_KEY")
     ap.add_argument("--max-tokens", type=int, help="override every suite's own limit")
-    ap.add_argument("--reasoning", choices=["none", "low", "medium", "high"],
-                    help="the thinking level sent as reasoning_effort (default: the server's, Almond's is high)")
+    ap.add_argument("--reasoning", "--think-level", dest="reasoning",
+                    choices=["none", "off", "low", "medium", "high", "xhigh", "max"],
+                    help="the thinking level sent as reasoning_effort ('off' = 'none'; default: the server's)")
     ap.add_argument("--resume", help="a run file to continue")
     a = ap.parse_args()
+    if a.reasoning == "off":
+        a.reasoning = "none"
     have = available_suites()
     pick = [s for s in a.suites.split(",") if s in have] if a.suites else [s for s in have if s != "arena-hard"]
     opts = {"url": a.url, "model": a.model, "judge_model": a.judge_model, "judge_url": a.judge_url,

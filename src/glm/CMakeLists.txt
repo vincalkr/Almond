@@ -97,7 +97,7 @@ target_link_libraries(glm_prefill PUBLIC glm_engine ${_glm_gpu_blas_target} ${_g
 if(ALMOND_HIPBLASLT_AVAILABLE)
   target_compile_definitions(glm_prefill PRIVATE ALMOND_HIPBLASLT_AVAILABLE=1)
   target_link_libraries(glm_prefill PRIVATE roc::hipblaslt)
-  add_executable(tune_hipblaslt ${PROJECT_SOURCE_DIR}/tools/glm/hip/tune_hipblaslt.cpp)
+  add_executable(tune_hipblaslt ${PROJECT_SOURCE_DIR}/tools/gpu/hip/tune_hipblaslt.cpp)
   target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
 endif()
 

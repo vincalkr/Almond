@@ -9,12 +9,12 @@ PY=${ALMOND_PY:-$R/.venv/bin/python}
 if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
     sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0
 fi
-for a in "$@"; do [ "$a" = "--dump" ] && exec "$PY" "$R/tools/gguf_tui.py" "$@"; done
+for a in "$@"; do [ "$a" = "--dump" ] && exec "$PY" "$R/tools/common/gguf_tui.py" "$@"; done
 if "$PY" -c "import textual" 2>/dev/null; then
-    exec "$PY" "$R/tools/gguf_ui.py" "$@"
+    exec "$PY" "$R/tools/common/gguf_ui.py" "$@"
 fi
 for a in "$@"; do
     [ "$a" = "--export" ] && { echo "gguf-inspect: --export needs textual ($PY -m pip install textual)" >&2; exit 1; }
 done
 echo "gguf-inspect: textual not installed, using the plain curses interface" >&2
-exec "$PY" "$R/tools/gguf_tui.py" "$@"
+exec "$PY" "$R/tools/common/gguf_tui.py" "$@"

@@ -25,26 +25,26 @@ if(TARGET ggml-cpu)
         target_compile_definitions(ds41_dense PRIVATE DS41_HAVE_CUDA)
     endif()
     # opt-in: the activation rounding as ONE ggml op (GGML_OP_DSV41_FAKE_QUANT) instead of ds41_ops.hpp's stock-op
-    # composite.  Needs the llama.cpp tree patched with tools/v41/ggml/dsv41-fake-quant.patch (the tree is not tracked
+    # composite.  Needs the llama.cpp tree patched with tools/ggml/dsv41-fake-quant.patch (the tree is not tracked
     # here, so the stock build never depends on it).  Bit-identical (test_ds41_fq); decode 26.3 -> 27.7 tok/s.
-    option(ALMOND_DSV41_FQ_OP "DeepSeek-V4.1: fused activation rounding op (needs tools/v41/ggml/dsv41-fake-quant.patch)" OFF)
+    option(ALMOND_DSV41_FQ_OP "DeepSeek-V4.1: fused activation rounding op (needs tools/ggml/dsv41-fake-quant.patch)" OFF)
     if(ALMOND_DSV41_FQ_OP)
         file(READ ${_v41_ggml_src}/../include/ggml.h _v41_ggml_h)
         if(NOT _v41_ggml_h MATCHES "GGML_OP_DSV41_FAKE_QUANT")
             message(FATAL_ERROR "ALMOND_DSV41_FQ_OP: ${_v41_ggml_src}/.. is not patched - run: patch -p1 -d <llama.cpp> "
-                                "< ${CMAKE_CURRENT_SOURCE_DIR}/tools/v41/ggml/dsv41-fake-quant.patch")
+                                "< ${CMAKE_CURRENT_SOURCE_DIR}/tools/ggml/dsv41-fake-quant.patch")
         endif()
         target_compile_definitions(ds41_dense PRIVATE ALMOND_DSV41_FQ_OP)
     endif()
     # opt-in: the two HC mixes of one Block.hc_mixes (mul, add, sigmoid, scale) as ONE ggml op
     # (GGML_OP_DSV41_HC_MIXES) instead of the stock-op composite.  Needs the llama.cpp tree patched with
-    # tools/v41/ggml/dsv41-fuse.patch (the tree is not tracked here).  Bit-identical (test_ds41_hcmix).
-    option(ALMOND_DSV41_HC_MIX "DeepSeek-V4.1: fused HC mix op (needs tools/v41/ggml/dsv41-fuse.patch)" OFF)
+    # tools/ggml/dsv41-fuse.patch (the tree is not tracked here).  Bit-identical (test_ds41_hcmix).
+    option(ALMOND_DSV41_HC_MIX "DeepSeek-V4.1: fused HC mix op (needs tools/ggml/dsv41-fuse.patch)" OFF)
     if(ALMOND_DSV41_HC_MIX)
         file(READ ${_v41_ggml_src}/../include/ggml.h _v41_ggml_h_mix)
         if(NOT _v41_ggml_h_mix MATCHES "GGML_OP_DSV41_HC_MIXES")
             message(FATAL_ERROR "ALMOND_DSV41_HC_MIX: ${_v41_ggml_src}/.. is not patched - run: patch -p1 -d <llama.cpp> "
-                                "< ${CMAKE_CURRENT_SOURCE_DIR}/tools/v41/ggml/dsv41-fuse.patch")
+                                "< ${CMAKE_CURRENT_SOURCE_DIR}/tools/ggml/dsv41-fuse.patch")
         endif()
         target_compile_definitions(ds41_dense PRIVATE ALMOND_DSV41_HC_MIX)
     endif()
@@ -208,7 +208,7 @@ endif()
 # v41-dspark-shrink: requantize the DSpark routed-expert tensors of the sidecar (MXFP4 -> Q3_K / Q2_K / IQ4_XS / ...)
 # so the acceptance-vs-size trade can be measured with test_ds41_dspark.  Uses only ggml's gguf API + ggml_quantize_chunk.
 if(TARGET ggml AND TARGET ggml-base)
-    add_executable(v41_sidecar_requant ${CMAKE_CURRENT_SOURCE_DIR}/tools/v41/v41_sidecar_requant.cpp)
+    add_executable(v41_sidecar_requant ${CMAKE_CURRENT_SOURCE_DIR}/tools/models/ds41/v41_sidecar_requant.cpp)
     target_link_libraries(v41_sidecar_requant PRIVATE ggml ggml-base)
 endif()
 # --conversation-cache-mib: the conversation pool's storage (ds41_conv_pool.hpp).  The CPU

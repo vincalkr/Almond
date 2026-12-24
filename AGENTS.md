@@ -6,8 +6,7 @@ DeepSeek-V4.1-Flash-1214 (Unsloth's UD-IQ2_XXS), GLM-5.3-Flash (GSQ-RCO 3.5bit) 
 (GSQ-RCO IQ3_S) on one card. One C++/HIP executable, `build-hip-fused/almond-engine` (DeepSeek's path in `src/ds41`,
 GLM's in `src/glm` when its arguments name `--glm-pack`, Qwen's in `src/qwen` when they name `--qwen`, the dense
 Qwen3.8-27B's in `src/qwen35` when they name `--qwen35`, the shared libraries in `src/` and `include/`); an OpenAI- and Anthropic-compatible server (`serve/`,
-started per model by `tools/v41/serve/serve_ds41.py`, `tools/glm/serve/serve_glm.py` or
-`tools/qwen/serve/serve_qwen.py` through `./almond serve`); the router (`tools/router/almond_router.py`, `./almond
+started per model by `serve/adapters/` (`ds41.py`, `glm.py`, `qwen.py`, `hy4.py`, `glimmer.py`, `mistral.py`) through `./almond serve`); the router (`tools/router/almond_router.py`, `./almond
 serve --router`);
 the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurations, tools and measurements in
 `local/`, `tools/` and `docs/`.
@@ -15,10 +14,9 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 ## Running it
 
 - `./almond` alone prints the help; `./almond -m glm` (or any other option) starts the router on `127.0.0.1:8150` if
-  nothing answers and chats with that model (default GLM);
-  `./almond serve` one model's server (DeepSeek; `--model glm` GLM, `--model qwen` Qwen), `./almond serve --router` all
-  of them
-  behind one address.
+  nothing answers and chats with that model (default `qwen4-35b-a3b`);
+  `./almond serve` the router by default (all models in `local/router.json` on demand; `--router` stays accepted; `-m` /
+  `--model` for one model's server, e.g. `-m ds41`, `-m glm`, `-m qwen`).
   Never expose a server beyond `127.0.0.1` without `--api-key`. `./stop.sh` stops this folder's server.
   `./almond telegram` the same chat on a Telegram bot (`tools/telegram/almond_telegram.py`, long polling, token and
   allowed user ids in `local/telegram.json`, which git ignores).
@@ -126,12 +124,12 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 ## Working on the code
 
 - `./build.sh`: ggml from the vendored `third_party/llama.cpp/ggml` (its changes also kept as patches in
-  `tools/v41/ggml/`) into `third_party/llama.cpp/build-hip`, the engine into `build-hip-fused`, GLM's image encoder
+  `tools/ggml/`) into `third_party/llama.cpp/build-hip`, the engine into `build-hip-fused`, the image encoder (`tools/vision/`)
   into `build-vision`. HIP only.
-- Server tests: `.venv/bin/python -m unittest discover -s serve -p "test_*.py" -t .` (no GPU or model needed).
-  Faster, one process per test file (no pytest-xdist in the venv; 644 tests, 35 files, 2026-12-06):
-  `ls serve/test_*.py | xargs -P 16 -I{} sh -c 'f=$(basename {} .py); .venv/bin/python -m unittest serve.$f >/dev/null 2>&1 && echo "OK $f" || echo "FAIL $f"'`
-  (a FAIL file: run `.venv/bin/python -m unittest serve.<file>` alone to read its output).
+- Server tests: `.venv/bin/python -m unittest discover -s tests/serve -p "test_*.py" -t .` (no GPU or model needed;
+  all tests: `-s tests`). Faster, one process per test file:
+  `ls tests/serve/test_*.py | xargs -P 16 -I{} sh -c 'f=$(basename {} .py); .venv/bin/python -m unittest tests.serve.$f >/dev/null 2>&1 && echo "OK $f" || echo "FAIL $f"'`
+  (a FAIL file: run `.venv/bin/python -m unittest tests.serve.<file>` alone to read its output).
 - How the engines work and every measured number: `docs/ds4/V41_EXACT_FAST.md`, `docs/ds4/AMD_HIP_NOTES.md`,
   `docs/MODELS.md`, `docs/ENGINE_PLAN.md` (how the engines became one), `docs/ENGINE_REVIEW.md` (the October
   review, its findings cited in the code); the state and what is open: `HANDOVER.md`.

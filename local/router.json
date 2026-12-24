@@ -16,5 +16,5 @@
     {"model": "mistral", "config": "local/mistral-nano-512k-local.json"},
     {"model": "mistral", "config": "local/mistral-flash-local.json"}
   ],
-  "default": "glm"
+  "default": "qwen4-35b-a3b"
 }

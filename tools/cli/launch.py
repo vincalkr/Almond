@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""launch - starts one model's server or the router: what `./almond serve` does.
+"""launch - starts the router or one model's server: what `./almond serve` does.
 
-  ./almond serve                 DeepSeek-V4.1-Flash-1214 on cards 0 and 1 (card 1 as the expert tier), images on when
-                                 the encoder is there
-  ./almond serve --gpu 1         one card (0 or 1); --gpu 0,1 two cards, as the default
-  ./almond serve --router        every model in local/router.json behind one address (tools/router/almond_router.py):
-                                 the request's "model" loads it (stopping the other); /v1/models lists them with their
-                                 thinking levels.  The chat: ./almond (starts the router itself when nothing answers)
-  ./almond serve --model glm     GLM-5.3-Flash (GSQ-RCO 3.5bit) on Almond's engine (src/glm), the layers split over
-                                 both cards: local/glm-local.json, tools/glm/serve/serve_glm.py
-  ./almond serve --model qwen    Qwen3.8-Flash-Next (GSQ-RCO IQ3_S) on Almond's engine (src/qwen, --qwen):
-                                 local/qwen-local.json, tools/qwen/serve/serve_qwen.py
-  ./almond serve --model qwen27  the dense Qwen3.8-27B (GSQ-RCO IQ3_S + its MTP block) on src/qwen35 (--qwen35):
-                                 local/qwen27-local.json (-vision with its encoder), tools/qwen/serve/serve_qwen.py;
-                                 --config local/qwen27-q8-local.json the Q8_0 on two cards
+  ./almond serve                 the router: every model in local/router.json behind one address
+                                 (tools/router/almond_router.py), loaded on demand when requested.
+                                 The chat (./almond) starts it automatically when nothing answers.
+  ./almond serve --router        the same (explicit)
+  ./almond serve --host 0.0.0.0 --api-key KEY
+                                 expose the router to other PCs on the network (required: --api-key or ALMOND_API_KEY)
+  ./almond serve -m ds41         DeepSeek-V4.1-Flash-1214 on cards 0 and 1 (alias: --model deepseek);
+                                 --gpu 1 for one card, --gpu 0,1 for two
+  ./almond serve -m glm          GLM-5.3-Flash (GSQ-RCO 3.5bit): local/glm-local.json (-vision with its encoder)
+  ./almond serve -m qwen         Qwen3.8-Flash-Next (UD-Q4_K_XL): local/qwen-local.json
+  ./almond serve -m qwen27       Qwen3.8-27B (dense): local/qwen27-local.json (-vision with its encoder);
+                                 --config local/qwen27-q8-local.json for the Q8_0 on two cards
+  ./almond serve -m hy4          Hy4-flash: local/hy4-local.json (-vision with its encoder)
+  ./almond serve -m glimmer      Muse Glimmer 1.5 (30B dense; aliases: muse-glimmer, muse-glimmer-1.5)
+  ./almond serve -m mistral      Mistral 5 Nano (aliases: mistral-nano, nemochonk)
+  ./almond serve --config FILE   that configuration (the model is inferred from its engine flags if -m is omitted)
+  ./almond serve --port PORT     listen on PORT (default: 8150)
+  ./almond serve --session-log [DIR]
+                                 write every request and answer to DIR/<date>.jsonl (default: local/session-log;
+                                 works with the router too via ALMOND_SESSION_LOG)
   ./almond serve --whisper       POST /v1/audio/transcriptions and /translations (whisper.cpp large-v3-turbo on the
-                                 CPU, serve/audio.py); with --router for every model; local/fetch.sh whisper
+                                 CPU, serve/audio.py); with the router for every model; local/fetch.sh whisper
   ./almond serve --embed         POST /v1/embeddings (EmbeddingGemma 2 on the CPU; serve/embed.py); local/fetch.sh
                                  embedding
   ./almond serve --voice-replies --whisper and --tts, and a chat request that brings audio (input_audio) gets the
@@ -30,10 +37,9 @@
 
 --gpu picks DeepSeek's configuration: local/ds41-local-vision.json for two cards, local/ds41-local-1gpu-vision.json for
 one; without the vision encoder in models/vision-1214 (the 1214 pack carries the image routing bias itself)
-the text-only ones (local/ds41-local.json, local/ds41-local-1gpu.json).  The encoder is loaded on card 0 only for a
-request with images and freed after it.  --config FILE uses that file instead.  Other arguments go to the server, for
-example:  ./almond serve --port 8151.  ./almond stop stops this folder's servers.  The settings and the measured
-numbers: docs/ds4/.
+the text-only ones (local/ds41-local.json, local/ds41-local-1gpu.json).  Passing --gpu alone implies -m ds41.
+--config FILE uses that file instead.  ./almond stop stops this folder's servers.  The settings and the measured
+numbers: docs/ds4/, docs/MODELS.md.
 
 Standard library only: it runs under any python3 and starts the server with the one that has the server's packages.
 """
@@ -64,12 +70,11 @@ def logo():
     print(f"\x1b[1;36m{LOGO}\x1b[0m", file=sys.stderr, flush=True)
 
 
-SHIMS = {"ds41": "tools/v41/serve/serve_ds41.py", "glm": "tools/glm/serve/serve_glm.py",
-         "qwen": "tools/qwen/serve/serve_qwen.py", "qwen27": "tools/qwen/serve/serve_qwen.py",
-         "hy4": "tools/hy4/serve/serve_hy4.py",
-         "glimmer": "tools/glimmer/serve/serve_glimmer.py", "mistral": "tools/mistral/serve/serve_mistral.py"}
-SERVERS = (r"tools/(v41/serve/serve_ds41|glm/serve/serve_glm|qwen/serve/serve_qwen|hy4/serve/serve_hy4|"
-           r"glimmer/serve/serve_glimmer|mistral/serve/serve_mistral|router/almond_router)[.]py")
+SHIMS = {"ds41": "serve/adapters/ds41.py", "glm": "serve/adapters/glm.py",
+         "qwen": "serve/adapters/qwen.py", "qwen27": "serve/adapters/qwen.py",
+         "hy4": "serve/adapters/hy4.py",
+         "glimmer": "serve/adapters/glimmer.py", "mistral": "serve/adapters/mistral.py"}
+SERVERS = (r"(serve/adapters/(ds41|glm|qwen|hy4|glimmer|mistral)|tools/router/almond_router)[.]py")
 
 
 def say(text: str):
@@ -94,20 +99,44 @@ def server_python() -> str:
          "  or point at one: ALMOND_PY=/path/to/python ./almond serve")
 
 
+def _resolve_path(p: str) -> Path:
+    return Path(p) if os.path.isabs(p) else ROOT / p
+
+
 def parse(argv: list) -> tuple:
-    """--gpu, --config, --model, --ctx and --router are taken out; the rest go to the server as they are."""
-    o = {"gpu": "", "config": "", "model": "ds41", "router": False, "ctx": os.environ.get("ALMOND_CTX", "")}
+    """-m/--model, --gpu, --config, --ctx, --port, --session-log and --router are taken out; the rest go to the server.
+    When none of --model, --config, --gpu or --router is given, the router starts by default."""
+    o = {"gpu": "", "config": "", "model": "ds41", "router": False, "ctx": os.environ.get("ALMOND_CTX", ""),
+         "port": ""}
+    has_model = has_config = has_gpu = False
     rest, i = [], 0
     while i < len(argv):
         a = argv[i]
         key, eq, val = a.partition("=")
-        if key in ("--gpu", "--config", "--model", "--ctx"):
+        if key == "-m":
+            key = "--model"
+        if key in ("--gpu", "--config", "--model", "--ctx", "--port"):
             if not eq:
                 if i + 1 >= len(argv):
                     fail(f"{a} needs a value")
                 i += 1
                 val = argv[i]
             o[key[2:]] = val
+            if key == "--model":
+                has_model = True
+            elif key == "--config":
+                has_config = True
+            elif key == "--gpu":
+                has_gpu = True
+        elif key == "--session-log":
+            if eq:
+                log_dir = val
+            elif i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                i += 1
+                log_dir = argv[i]
+            else:
+                log_dir = "local/session-log"
+            os.environ["ALMOND_SESSION_LOG"] = log_dir
         elif a == "--router":
             o["router"] = True
         elif a == "--embed":        # /v1/embeddings (serve/embed.py): EmbeddingGemma 2 on the CPU
@@ -126,16 +155,19 @@ def parse(argv: list) -> tuple:
         else:
             rest.append(a)
         i += 1
-    g = o["gpu"] or "0,1"
-    if not all(c.isdigit() for c in g.split(",")):
+    if not o["router"] and not has_model and not has_config and not has_gpu:
+        o["router"] = True
+    if o["gpu"] and not all(c.isdigit() for c in o["gpu"].split(",")):
         fail(f"--gpu takes card numbers: 0, 1 or 0,1 (got '{o['gpu']}')")
+    if o["port"] and not o["port"].isdigit():
+        fail(f"--port takes a port number (got '{o['port']}')")
     if o["model"] == "deepseek":
         o["model"] = "ds41"
     if o["model"] in ("mistral-nano", "nemochonk"):
         o["model"] = "mistral"
     if o["model"] in ("muse-glimmer", "muse-glimmer-1.5"):
         o["model"] = "glimmer"
-    if o["config"] and not any(a.partition("=")[0] == "--model" for a in argv):
+    if has_config and not has_model:
         o["model"] = config_model(o["config"], o["model"])
     return o, rest
 
@@ -144,9 +176,8 @@ def config_model(cfg: str, default: str) -> str:
     """The server a configuration needs when --model is not given, from the engine arguments it names (--qwen35,
     --qwen, --glm-pack): --config local/qwen27-q8-local.json alone started DeepSeek's server on the 27B."""
     try:
-        c = json.loads((ROOT / cfg).read_text() if not os.path.isabs(cfg) else open(cfg).read())
+        c = json.loads(_resolve_path(cfg).read_text())
         args = c.get("args", [])
-        exe = str(c.get("exe") or "")
     except (OSError, ValueError, AttributeError):
         return default
     for flag, model in (("--qwen35", "qwen27"), ("--qwen", "qwen"), ("--glm-pack", "glm"), ("--hy4", "hy4"),
@@ -160,29 +191,30 @@ def pick_config(o: dict) -> str:
     """The configuration run for --model / --gpu when --config does not name one."""
     m = o["model"]
     if m not in SHIMS:
-        fail(f"--model takes ds41, glm, qwen, qwen27, hy4, glimmer or mistral (got '{m}')")
+        fail(f"--model takes ds41 (deepseek), glm, qwen, qwen27, hy4, glimmer (muse-glimmer, muse-glimmer-1.5) or "
+             f"mistral (mistral-nano, nemochonk) (got '{m}')")
     default_cfg = {"glimmer": "local/glimmer-local.json",
                    "mistral": "local/mistral-nano-local.json"}.get(m, "")
-    exe = (json.load(open(ROOT / (o.get("config") or default_cfg))).get("exe") or "") \
-        if m in ("glimmer", "mistral") and (o.get("config") or (ROOT / default_cfg).is_file()) else ""
-    if exe and not os.access(ROOT / exe, os.X_OK):
+    cfg_path = _resolve_path(o["config"] or default_cfg) if (o.get("config") or default_cfg) else None
+    exe = (json.loads(cfg_path.read_text()).get("exe") or "") \
+        if m in ("glimmer", "mistral") and cfg_path and cfg_path.is_file() else ""
+    if exe and not os.access(_resolve_path(exe), os.X_OK):
         fail(f"{exe} is not built (./build.sh builds it)")
     if m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
         fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
     if m not in ("ds41", "qwen27", "hy4", "glimmer", "mistral"):   # the dense 27B has no experts; Hy4 places its experts by layer
         # the expert profile the engine starts its VRAM pools from and saves what it learns into: its shipped one
-        # until this machine has its own
         # until this machine has its own.  A configuration may name its own file (qwen-q4: the same model's experts in
         # another quantization, so the same layers and experts): that one is seeded too, or the engine stops at start
         profs = [ROOT / f"local/{m}-expert-profile.bin"]
         if o["config"]:
-            a = json.load(open(ROOT / o["config"])).get("args", [])
+            a = json.loads(_resolve_path(o["config"]).read_text()).get("args", [])
             if "--expert-profile" in a and a.index("--expert-profile") + 1 < len(a):
-                profs.append(ROOT / a[a.index("--expert-profile") + 1])
+                profs.append(_resolve_path(a[a.index("--expert-profile") + 1]))
         for prof in profs:
             if not (prof.is_file() and prof.stat().st_size):
                 import shutil
-                shutil.copy(ROOT / f"tools/{m}/data/expert-profile-{m}.bin", prof)
+                shutil.copy(ROOT / f"tools/models/{m}/data/expert-profile-{m}.bin", prof)
     if o["config"]:
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
         hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
@@ -246,15 +278,20 @@ def parse_ctx(text: str) -> int:
 
 
 def with_ctx(cfg: str, ctx: str) -> str:
-    """The context window in a copy of the configuration (DeepSeek's --ctx, GLM's and Qwen's --max-context); the
-    configuration itself is not changed."""
+    """The context window in a copy of the configuration (DeepSeek/Glimmer/Mistral: --ctx, GLM/Qwen/Qwen27:
+    --max-context, Hy4: -c); the configuration itself is not changed."""
     try:
         ctx = str(parse_ctx(ctx))
     except ValueError as e:
         fail(str(e))
-    c = json.load(open(cfg))
+    c = json.loads(_resolve_path(cfg).read_text())
     a = c["args"]
-    flag = "--max-context" if "--glm-pack" in a or "--qwen" in a or "--qwen35" in a else "--ctx"
+    if "--hy4" in a:
+        flag = "-c"
+    elif "--glm-pack" in a or "--qwen" in a or "--qwen35" in a:
+        flag = "--max-context"
+    else:
+        flag = "--ctx"
     if flag in a:
         a[a.index(flag) + 1] = ctx
     else:
@@ -271,7 +308,7 @@ def whole(p) -> bool:
 
 def missing(cfg: str) -> list:
     """The model files the configuration names (-m, --engram, the pack, its tokenizer) that are not here."""
-    c = json.load(open(cfg))
+    c = json.loads(_resolve_path(cfg).read_text())
     a = c.get("args", [])
     val = lambda f: a[a.index(f) + 1] if f in a else ""
     model, pack = val("-m"), val("--glm-pack")
@@ -327,6 +364,13 @@ def voxtral_env() -> None:
         os.environ.setdefault("ALMOND_TTS_VOXTRAL_VOICES", json.dumps(conf["voices"]))
 
 
+def _short_path(p: str) -> str:
+    try:
+        return str(Path(p).resolve().relative_to(ROOT))
+    except ValueError:
+        return p
+
+
 def serve(argv: list) -> int:
     o, rest = parse(argv)
     voxtral_env()
@@ -336,22 +380,27 @@ def serve(argv: list) -> int:
     # ALMOND_HOME must be this repository: the shim imports serve/, tools/ and almond_tokenizer from it
     os.environ["ALMOND_HOME"] = str(ROOT)
     py = server_python()
-    say(f"ALMOND_HOME={ROOT}, python {py}")
     if o["router"]:
         # the router starts each model through this module (power-tune with it), so it needs nothing else here
-        os.execv(py, [py, str(ROOT / "tools/router/almond_router.py"), *rest])
+        os.execv(py, [py, str(ROOT / "tools/router/almond_router.py"),
+                      *(["--port", o["port"]] if o["port"] else []), *rest])
     if "--describe" in rest:        # the router's listing (the name and thinking levels, nothing loaded)
         os.environ["DS41_POWER_TUNE"] = "0"
     cfg = pick_config(o)
     if o["ctx"]:
         cfg = with_ctx(cfg, o["ctx"])
-    say(f"config {cfg}, cards {o['gpu'] or 'as the config says'}" +
-        (f", context {parse_ctx(o['ctx'])}" if o["ctx"] else ""))
+    cards = f", cards {o['gpu']}" if o["gpu"] else ""
+    ctx_s = f", ctx {parse_ctx(o['ctx'])}" if o["ctx"] else ""
+    if "--describe" not in rest:
+        if os.environ.get("ALMOND_ROUTER_CHILD"):
+            print(f"  config: {_short_path(cfg)}{cards}{ctx_s}", file=sys.stderr, flush=True)
+        else:
+            say(f"config {_short_path(cfg)}{cards}{ctx_s}")
     gone = missing(cfg)
     if gone:
         fail(f"missing for {cfg}:\n" + "\n".join("  " + p for p in gone) +
              "\nfetch the model first - see the README, '1. Get the model files'.")
-    cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", "8150", "--config", cfg,
+    cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
            *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
 
     # local/power-tune.sh for as long as the server runs (+11% short answers, +21% at ~25K context, measured
@@ -361,7 +410,10 @@ def serve(argv: list) -> int:
     tuned = tune and os.access(PT, os.X_OK) and \
         subprocess.run(["sudo", "-n", PT, "on"], capture_output=True).returncode == 0
     if tuned:
-        say("power-tune on (NVMe APST off, CPU C3 off, performance governor); off again when the server ends")
+        if os.environ.get("ALMOND_ROUTER_CHILD"):
+            print("  power-tune: on (NVMe APST off, CPU C3 off, performance)", file=sys.stderr, flush=True)
+        else:
+            say("power-tune on (NVMe APST off, CPU C3 off, performance governor); off again when the server ends")
     elif tune and not os.access(PT, os.X_OK):
         say("power-tune not installed (sudo local/install-power-tune.sh switches it on and off with the server)")
     if not tuned:

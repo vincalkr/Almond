@@ -150,5 +150,5 @@ if [ -f local/mistral-nano-local.json ] || [ -f local/mistral-flash-local.json ]
 fi
 
 echo
-echo "done. ./almond serve starts DeepSeek, --model {glm,qwen,qwen27,qwen27-q8,qwen4,hy4,glimmer,glimmer-q8,mistral}"
-echo "starts that model, --router all of them on demand; ./almond is the CLI."
+echo "done. ./almond serve starts the router (all models on demand), -m {ds41,glm,qwen,qwen27,hy4,glimmer,mistral}"
+echo "(or --config FILE) starts one model; ./almond is the CLI."

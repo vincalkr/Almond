@@ -9,4 +9,4 @@ BITS=${1:-3.5}
 G=$R/models/glm53-gsq-rco/GLM-5.3-Flash-GSQ-RCO-${BITS}bit.gguf
 OUT=$R/models/glm53-gsq-rco/pack; [ "$BITS" = 3.5 ] || OUT=$OUT-$BITS
 [ -s "$G" ] || { echo "glm-pack.sh: $G is missing" >&2; exit 1; }
-"$PY" "$R/tools/glm/iq_pack.py" --gguf "$G" --out "$OUT" --compat-bf16
+"$PY" "$R/tools/models/glm/iq_pack.py" --gguf "$G" --out "$OUT" --compat-bf16

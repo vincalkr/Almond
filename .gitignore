@@ -120,6 +120,7 @@ core.[0-9]*
 /local/sweep-prof-rco/trace-*/
 # working notes and reviews, kept on this box
 /local/reports/
+/local/archive/
 /models
 /.venv
 # source directories named core (not core dumps)

@@ -161,7 +161,7 @@ fetch() {
     case $1 in
         deepseek)            DRY_RUN=$DRY_RUN CONN=$CONN "$R/local/fetch-unsloth-1214.sh";;
         deepseek-vision)     [ "$DRY_RUN" = 1 ] || { mkdir -p "$M/vision-1214"
-                             "$PY" "$R/tools/v41/vision/make_vision_gguf.py" --checkpoint 1214 --out "$M/vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf"; };;
+                             "$PY" "$R/tools/models/ds41/vision/make_vision_gguf.py" --checkpoint 1214 --out "$M/vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf"; };;
         glm)                 get $GLM_REPO GLM-5.3-Flash-GSQ-RCO-3.5bit.gguf "$M/glm53-gsq-rco/GLM-5.3-Flash-GSQ-RCO-3.5bit.gguf"
                              [ "$DRY_RUN" = 1 ] || [ -n "$(ls -A "$M/glm53-gsq-rco/pack" 2>/dev/null)" ] ||
                                  sh "$R/local/glm-pack.sh";;
@@ -176,24 +176,24 @@ fetch() {
                              get $GLM_SRC_REPO vision/GLM-5.3-Flash-vocab.gguf "$M/glm53-vision/GLM-5.3-Flash-vocab.gguf";;
         qwen)                for f in $QWEN_Q4_SHARDS; do get $QWEN_Q4_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
                              [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen38-q4-pack/native_experts.txt" ] ||
-                                 "$PY" "$R/tools/qwen/iq_pack.py" --gguf "$(echo "$QWEN_Q4_SHARDS" | head -1)" --out "$M/qwen38-q4-pack" --compat-bf16;;
+                                 "$PY" "$R/tools/models/qwen/iq_pack.py" --gguf "$(echo "$QWEN_Q4_SHARDS" | head -1)" --out "$M/qwen38-q4-pack" --compat-bf16;;
         qwen4-mtp)           [ -s "$M/qwen4-mtp/experts.bin" ] && { echo "have   qwen4-mtp"; return; }
                              [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen4-35B-A3B mtp.* tensors (1.7 GB of range reads)"; return; }
                              # as qwen-mtp: the checkpoint's 31 mtp.* tensors (SHA256-checked), Q2_0 experts, the engine's layout
-                             "$PY" "$R/tools/qwen/mtp_fetch.py" fetch --model qwen4 --out "$M/qwen4-mtp-bf16"
-                             "$PY" "$R/tools/qwen/mtp_pack.py" --src "$M/qwen4-mtp-bf16" --experts q2_0 --out "$M/qwen4-mtp-bf16/mtp-q2_0.gguf"
-                             "$PY" "$R/tools/qwen/mtp_rt.py" --gguf "$M/qwen4-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen4-mtp"
-                             cp "$R/tools/qwen/data/draft_vocab.bin" "$M/qwen4-mtp/draft_vocab.bin"
+                             "$PY" "$R/tools/models/qwen/mtp_fetch.py" fetch --model qwen4 --out "$M/qwen4-mtp-bf16"
+                             "$PY" "$R/tools/models/qwen/mtp_pack.py" --src "$M/qwen4-mtp-bf16" --experts q2_0 --out "$M/qwen4-mtp-bf16/mtp-q2_0.gguf"
+                             "$PY" "$R/tools/models/qwen/mtp_rt.py" --gguf "$M/qwen4-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen4-mtp"
+                             cp "$R/tools/models/qwen/data/draft_vocab.bin" "$M/qwen4-mtp/draft_vocab.bin"
                              gio trash "$M/qwen4-mtp-bf16" && echo "the 1.7 GB of BF16 tensors went to the trash";;
         qwen4-vision)        get $Q4_REPO mmproj-BF16.gguf "$Q4D/mmproj-BF16.gguf"
                              # almond-vision's text side: shard 1's metadata without tensors, pre-tokenizer qwen35 (its llama.cpp
                              # predates "qwen4"); needs the model's shard 1 (the qwen4-q8 item)
                              [ "$DRY_RUN" = 1 ] || [ -s "$Q4D/Qwen4-35B-A3B-vocab.gguf" ] ||
-                                 "$PY" "$R/tools/qwen/vocab_gguf.py" "$(echo "$Q4_Q8_SHARDS" | head -1)" "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
+                                 "$PY" "$R/tools/common/vocab_gguf.py" "$(echo "$Q4_Q8_SHARDS" | head -1)" "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
         qwen4-q8)            for f in $Q4_Q8_SHARDS; do get $Q4_REPO Q8_0/$(basename "$f") "$f"; done
                              # local/qwen4-q8-local.json reads the pack made from it; the n-gram table stays in shard 2
                              [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-q8-pack/index.txt" ] ||
-                                 "$PY" "$R/tools/qwen/iq_pack.py" --gguf "$Q4D/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf" \
+                                 "$PY" "$R/tools/models/qwen/iq_pack.py" --gguf "$Q4D/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf" \
                                      --out "$M/qwen4-35b-q8-pack" --compat-bf16
                              # the expert profile local/qwen4-q8-local.json starts from (STRP v1: every (layer, expert), expert-major, the
                              # engine's write_expert_profile format); the server refines it as it runs (--expert-profile-save)
@@ -211,10 +211,10 @@ with open(sys.argv[1], "wb") as f:
                              [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen3.8-Flash-Next mtp.* tensors (5.2 GB of range reads)"; return; }
                              # the checkpoint's 31 mtp.* tensors (HTTP ranges of 28 shards, SHA256-checked), packed with
                              # Q2_0 experts, laid out for the engine, and the draft head's token subset beside them
-                             "$PY" "$R/tools/qwen/mtp_fetch.py" fetch --out "$M/qwen38-mtp-bf16"
-                             "$PY" "$R/tools/qwen/mtp_pack.py" --src "$M/qwen38-mtp-bf16" --experts q2_0 --out "$M/qwen38-mtp-bf16/mtp-q2_0.gguf"
-                             "$PY" "$R/tools/qwen/mtp_rt.py" --gguf "$M/qwen38-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen38-mtp"
-                             cp "$R/tools/qwen/data/draft_vocab.bin" "$M/qwen38-mtp/draft_vocab.bin"
+                             "$PY" "$R/tools/models/qwen/mtp_fetch.py" fetch --out "$M/qwen38-mtp-bf16"
+                             "$PY" "$R/tools/models/qwen/mtp_pack.py" --src "$M/qwen38-mtp-bf16" --experts q2_0 --out "$M/qwen38-mtp-bf16/mtp-q2_0.gguf"
+                             "$PY" "$R/tools/models/qwen/mtp_rt.py" --gguf "$M/qwen38-mtp-bf16/mtp-q2_0.gguf" --out "$M/qwen38-mtp"
+                             cp "$R/tools/models/qwen/data/draft_vocab.bin" "$M/qwen38-mtp/draft_vocab.bin"
                              gio trash "$M/qwen38-mtp-bf16" && echo "the 5.2 GB of BF16 tensors went to the trash";;
         qwen-vision)         get $QWEN_REPO mmproj-Qwen3.8-Flash-Next-BF16.gguf "$M/qwen38-q4/mmproj-Qwen3.8-Flash-Next-BF16.gguf";;
         qwen27)              get $Q27_REPO Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
@@ -246,13 +246,13 @@ with open(sys.argv[1], "wb") as f:
                              for i in 1 2 3 4 5 6 7 8 9; do get $HY4E_REPO model-0000$i-of-00009.safetensors "$HY4E/model-0000$i-of-00009.safetensors"; done
                              get $HY4M_REPO mtp/Hy4-Flash-mtp-BF16.gguf_file "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"
                              [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/tokenizer/vocab.json" ] ||
-                                 "$PY" "$R/tools/hy4/pack_tokenizer.py" "$HY4E" "$HY4E"
+                                 "$PY" "$R/tools/models/hy4/pack_tokenizer.py" "$HY4E" "$HY4E"
                              [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/hy4-vocab.gguf" ] ||   # the image encoder's text side (vocab only)
-                                 "$PY" "$R/tools/hy4/vocab_gguf.py" "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf" "$HY4E/tokenizer" "$HY4E/hy4-vocab.gguf"
+                                 "$PY" "$R/tools/common/vocab_gguf.py" "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf" "$HY4E/tokenizer" "$HY4E/hy4-vocab.gguf"
                              [ -s "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" ] || {
                                  get tencent/Hy4-flash model-00148-of-00148.safetensors "$M/hy4-dfly2/model-00148-of-00148.safetensors"
                                  [ "$DRY_RUN" = 1 ] && return
-                                 PYTHONPATH="$R/third_party/llama.cpp/gguf-py" "$PY" "$R/tools/hy4/dfly_convert.py" \
+                                 PYTHONPATH="$R/third_party/llama.cpp/gguf-py" "$PY" "$R/tools/models/hy4/dfly_convert.py" \
                                      "$M/hy4-dfly2/model-00148-of-00148.safetensors" "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" &&
                                      gio trash "$M/hy4-dfly2/model-00148-of-00148.safetensors"; };;
         gui-agent)           get mradermacher/MAI-UI-8B-GGUF MAI-UI-8B.Q4_K_M.gguf "$M/gui-agent/MAI-UI-8B.Q4_K_M.gguf"
@@ -331,13 +331,13 @@ tok27() {   # the 27B's tokenizer, exported from the GGUF; the chat template is 
             # carries a copy that lacks a `| safe`), so the folder is the same whichever quantization it came from
     [ "$DRY_RUN" = 1 ] && return
     [ -s "$Q27/tokenizer/vocab.json" ] && return
-    PYTHONPATH="$R/tools/qwen" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$1" --out "$Q27"
-    cp "$R/tools/qwen/data/qwen27_chat_template.jinja" "$Q27/tokenizer/chat_template.jinja"
+    PYTHONPATH="$R/tools/common:$R" "$PY" "$R/tools/common/almond_tokenizer.py" --gguf "$1" --out "$Q27"
+    cp "$R/tools/models/qwen/data/qwen27_chat_template.jinja" "$Q27/tokenizer/chat_template.jinja"
 }
 tok_extract() {   # export tokenizer/ + chat_template.jinja from a GGUF into OUT_DIR/tokenizer/
     [ "$DRY_RUN" = 1 ] && return
     [ -s "$2/tokenizer/vocab.json" ] && return
-    PYTHONPATH="$R/tools/qwen:$R/tools/v41:$R/tools/hy4:$R/tools" "$PY" "$R/tools/almond_tokenizer.py" --gguf "$1" --out "$2"
+    PYTHONPATH="$R/tools/common:$R" "$PY" "$R/tools/common/almond_tokenizer.py" --gguf "$1" --out "$2"
 }
 # this machine: the cards with 16 GiB or more (an integrated GPU does not count), the RAM, the free disk
 CARDS=$( { rocm-smi --showmeminfo vram --json 2>/dev/null || true; } | python3 -c "import json,sys

@@ -43,11 +43,26 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrad
        "proxy-connection", "content-length"}
 
 
+def _fmt_ctx(n) -> str:
+    if not isinstance(n, int) or n <= 0:
+        return "?"
+    if n >= (1 << 20) and n % (1 << 20) == 0:
+        return f"{n >> 20}M"
+    if n >= (1 << 10) and n % (1 << 10) == 0:
+        return f"{n >> 10}K"
+    return str(n)
+
+
+def _c(code: str, text: str) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if sys.stdout.isatty() else text
+
+
 class Models:
     """The models, the one child server that runs, and the switch between them."""
 
-    def __init__(self, entries: list, default: str | None, child_port: int, api_key: str, start_s: float):
-        self.child_port, self.api_key, self.start_s = child_port, api_key, start_s
+    def __init__(self, entries: list, default: str | None, child_port: int, api_key: str, start_s: float,
+                 public_url: str = ""):
+        self.child_port, self.api_key, self.start_s, self.public_url = child_port, api_key, start_s, public_url
         self.lock = threading.RLock()           # the switch: one load / unload at a time
         self.cv = threading.Condition()         # requests in flight to the child
         self.active = 0
@@ -55,19 +70,45 @@ class Models:
         self.current = None                     # the id the child serves (status "loaded" once it answers)
         self.loading = None
         self.models = {}                        # id -> {"run": [...], "info": describe(), "failed": exit code or None}
+        self.skipped = []
         for e in entries:
             run = ["--model", e.get("model", "ds41")] + (["--config", e["config"]] if e.get("config") else [])
             info = describe(run)
             if info is None:            # its files are not in models/ (local/fetch.sh): left out of the listing
-                print(f"router: skipped {' '.join(run)}: its model files are not downloaded (local/fetch.sh)", flush=True)
+                self.skipped.append(" ".join(run))
                 continue
             mid = e.get("id") or info["model"]
             self.models[mid] = {"run": run, "info": info, "failed": None}
-            print(f"router: {mid} ({' '.join(run)}): context {info.get('max_context')}, thinking "
-                  f"{'/'.join(v for v, *_ in info.get('reasoning_levels') or [])}", flush=True)
         self.default = default if default in self.models else next(iter(self.models), None)
         if default and default not in self.models:      # "default" may name a launch.py model ("glm") as well as an id
             self.default = next((m for m, d in self.models.items() if d["run"][1] == default), self.default)
+
+    def print_table(self):
+        if not self.models:
+            print("router: no models found (run local/fetch.sh)", flush=True)
+            return
+        w_id = max(len("MODEL"), max(len(m) for m in self.models))
+        rows = []
+        for mid, d in self.models.items():
+            info = d["info"]
+            ctx = _fmt_ctx(info.get("max_context"))
+            vis = "yes" if info.get("images") else "-"
+            think = "/".join(v for v, *_ in info.get("reasoning_levels") or []) or "-"
+            note = "default" if mid == self.default else ""
+            rows.append((mid, ctx, vis, think, note))
+        w_th = max(len("THINKING"), max(len(r[3]) for r in rows))
+        head = f"  {'MODEL':<{w_id}}  {'CTX':<5}  {'VISION':<6}  {'THINKING':<{w_th}}  NOTE"
+        line = "  " + "─" * (len(head) - 2)
+        print(_c("1;36", head), flush=True)
+        print(_c("2", line), flush=True)
+        for mid, ctx, vis, think, note in rows:
+            name_s = _c("1", f"{mid:<{w_id}}") if note else f"{mid:<{w_id}}"
+            note_s = _c("33", note) if note else ""
+            vis_s = _c("32", f"{vis:<6}") if vis == "yes" else _c("2", f"{vis:<6}")
+            print(f"  {name_s}  {ctx:<5}  {vis_s}  {_c('2', f'{think:<{w_th}}')}  {note_s}", flush=True)
+        if self.skipped:
+            print(_c("2", f"  ({len(self.skipped)} model(s) skipped: files not downloaded)"), flush=True)
+        print(flush=True)
 
     # ---- the listing
     def status(self, mid: str) -> dict:
@@ -174,9 +215,12 @@ class Models:
             cmd = [sys.executable, str(LAUNCH), *d["run"], "--port", str(self.child_port), "--host", "127.0.0.1"]
             if self.api_key:
                 cmd += ["--api-key", self.api_key]
-            print(f"router: loading {mid}: {' '.join(cmd)}", flush=True)
+            print(f"\n{_c('1;36', '▸ Loading')} {_c('1', mid)} ...", flush=True)
             self.loading, d["failed"] = mid, None
-            self.proc = subprocess.Popen(cmd, cwd=ROOT, start_new_session=True)
+            child_env = dict(os.environ, ALMOND_ROUTER_CHILD="1")
+            if self.public_url:
+                child_env["ALMOND_PUBLIC_URL"] = self.public_url
+            self.proc = subprocess.Popen(cmd, cwd=ROOT, start_new_session=True, env=child_env)
             self.current = mid
             try:
                 t0 = time.time()
@@ -188,7 +232,7 @@ class Models:
                     try:
                         h = json.loads(fetch(self.child_port, "GET", "/health", api_key=self.api_key)[2] or b"{}")
                         if h.get("loaded"):
-                            print(f"router: {mid} loaded in {time.time() - t0:.0f} s", flush=True)
+                            print(f"{_c('1;32', '✓ Loaded')} {_c('1', mid)} in {time.time() - t0:.0f} s", flush=True)
                             return None
                     except (OSError, ValueError, http.client.HTTPException):
                         pass
@@ -420,8 +464,9 @@ def main() -> int:
     if a.host not in LOOPBACK and not keys:
         raise SystemExit("router: listening beyond this PC needs --api-key")
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
+    public_url = f"http://{a.host}:{a.port}/v1"
     models = Models(cfg.get("models") or [], cfg.get("default"), a.child_port, keys[0] if keys else "",
-                    a.start_timeout)
+                    a.start_timeout, public_url=public_url)
     class Server(ThreadingHTTPServer):
         def handle_error(self, request, client_address):
             # a client that goes away mid-request (the chat's Ctrl+C) is not an error worth a traceback
@@ -438,10 +483,15 @@ def main() -> int:
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGINT, bye)
     signal.signal(signal.SIGTERM, bye)
-    print(f"router: http://{a.host}:{a.port}/v1 - {len(models.models)} models, default {models.default}", flush=True)
+    models.print_table()
+    auth = " · API key required" if keys else ""
+    print(f"  {_c('1;32', 'Ready:')}  http://{a.host}:{a.port}/v1  {_c('2', f'({len(models.models)} models, default: {models.default}{auth})')}", flush=True)
+    if a.host not in LOOPBACK:
+        print(f"  {_c('1;33', 'LAN:')}    listening on all interfaces (protect with --api-key)", flush=True)
+    print(f"  {_c('2', 'Stop:   Ctrl+C  |  Monitor: ./almond monitor  |  Chat: ./almond -m <model>')}", flush=True)
     server.serve_forever()
     models.unload()
-    print("router: stopped", flush=True)
+    print(_c("2", "router: stopped"), flush=True)
     return 0
 
 

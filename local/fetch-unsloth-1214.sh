@@ -6,8 +6,8 @@
 #       Q6_K, shared experts Q8_0 / Q5_K, embeddings Q8_0, 165 GB without the Engram table; shard 1 metadata only,
 #       shard 6 the Q5_K Engram table (135 GB), which --engram reads in place
 #   DEST/tokenizer/        the server's tokenizer, from shard 1's metadata and the checkpoint's tokenizer.json
-#                          (tools/v41/gguf_tokenizer.py)
-#   local/unsloth-1214-ud-iq2xxs-meta/meta.gguf   the geometry overlay (tools/v41/ds41_pack_meta.py; in the repo,
+#                          (tools/models/ds41/gguf_tokenizer.py)
+#   local/unsloth-1214-ud-iq2xxs-meta/meta.gguf   the geometry overlay (tools/models/ds41/ds41_pack_meta.py; in the repo,
 #                          rebuilt here only when missing)
 #
 # The pack is in llama.cpp's upstream layout; the engine reads it through DS41_META with ALMOND_MMQ_IQ1S=1 and
@@ -51,11 +51,11 @@ if [ ! -s "$DEST/tokenizer/vocab.json" ]; then
     curl -sfL -o "$T/tokenizer.json" https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/main/tokenizer.json
     curl -sfL -o "$T/chat_template.jinja" \
         https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/resolve/main/chat_template.jinja
-    "$PY" "$HERE/tools/v41/gguf_tokenizer.py" "$DEST/$STEM-00001-of-00006.gguf" "$DEST/tokenizer" "$T/tokenizer.json" \
+    "$PY" "$HERE/tools/models/ds41/gguf_tokenizer.py" "$DEST/$STEM-00001-of-00006.gguf" "$DEST/tokenizer" "$T/tokenizer.json" \
         "$T/chat_template.jinja"
     rm -rf "$T"
 fi
 mkdir -p "$(dirname "$META")"
-[ -s "$META" ] || python3 "$HERE/tools/v41/ds41_pack_meta.py" --pack "$DEST/$STEM-00001-of-00006.gguf" \
+[ -s "$META" ] || python3 "$HERE/tools/models/ds41/ds41_pack_meta.py" --pack "$DEST/$STEM-00001-of-00006.gguf" \
     --ref-keys "$HERE/local/rco-iq2xxs-meta/geometry-keys.json" --out "$META"
 echo "DeepSeek-V4.1-Flash-1214 (Unsloth UD-IQ2_XXS): ready in $DEST"

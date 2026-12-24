@@ -478,5 +478,6 @@ class BenchApp(App):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default="http://127.0.0.1:8150/v1")
+    ap.add_argument("--url", default=bc._default_url(),
+                    help="OpenAI base URL (default: $ALMOND_URL or http://127.0.0.1:8150/v1)")
     BenchApp(ap.parse_args().url).run()

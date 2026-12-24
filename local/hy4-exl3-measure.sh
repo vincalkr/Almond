@@ -17,7 +17,7 @@ stop() { kill "$1" 2>/dev/null; for _ in $(seq 1 60); do kill -0 "$1" 2>/dev/nul
 maya() {   # tag config what...
     local tag=$1 cfg=$2; shift 2
     log "maya $tag"
-    (cd "$A" && exec .venv/bin/python tools/hy4/serve/serve_hy4.py --engine almond --config "$cfg" --port 8150) > "$OUT/$tag-server.log" 2>&1 &
+    (cd "$A" && exec .venv/bin/python serve/adapters/hy4.py --engine almond --config "$cfg" --port 8150) > "$OUT/$tag-server.log" 2>&1 &
     local p=$!
     if wait_up http://127.0.0.1:8150 $p; then grep -E "layers per card|engram-place" "$OUT"/*engine*.log 2>/dev/null | tail -2 >> "$OUT/progress.log"
         free -g | sed -n 2p >> "$OUT/progress.log"; $B http://127.0.0.1:8150 "$tag" "$@" >> "$OUT/results.jsonl"
