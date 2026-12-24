@@ -3606,6 +3606,94 @@ def usage_new() -> dict:
             "decode_ms": 0.0}
 
 
+def _latest_load_phase(log_path: Path, start_pos: int) -> str:
+    """Best-effort current phase from local/router.log written since `start_pos`."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(start_pos)
+            chunk = f.read()[-16384:].decode("utf-8", "replace")
+    except OSError:
+        return ""
+    for line in reversed(chunk.splitlines()):
+        s = line.strip()
+        if "almost ready" in s:
+            return "almost ready"
+        if "filling the GPU's expert cache" in s:
+            return "filling GPU cache"
+        if "experts loaded:" in s:
+            return "warming GPU cache"
+        if "loading the experts" in s or "loading the most-used experts" in s or "mapping the experts" in s:
+            return "loading experts into RAM"
+        if "reading the model's weights" in s:
+            return "reading weights"
+        if "loading the vision encoder" in s:
+            return "loading vision encoder"
+    return ""
+
+
+def _load_with_progress(api: Api, mid: str, label: str | None = None) -> float:
+    """Call POST /models/load with an animated spinner + progress bar + elapsed time + live phase on TTY."""
+    msg = label or f"loading {mid}"
+    t0 = time.time()
+    is_local = api.host in ("127.0.0.1", "localhost")
+    log_path = ROOT / "local" / "router.log"
+    start_pos = 0
+    if is_local and log_path.is_file():
+        try:
+            start_pos = log_path.stat().st_size
+        except OSError:
+            pass
+    if not TTY:
+        say(f"{msg} ...")
+        api.post("/models/load", {"model": mid})
+        dt = time.time() - t0
+        say(f"{mid} loaded in {dt:.0f} s")
+        return dt
+
+    done = threading.Event()
+    err: list[BaseException] = []
+
+    def worker():
+        try:
+            api.post("/models/load", {"model": mid})
+        except BaseException as e:
+            err.append(e)
+        finally:
+            done.set()
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    bar_w = 14
+    step = 0
+    phase = ""
+    out_stream = sys.stdout
+    try:
+        while not done.wait(0.15):
+            if is_local and step % 4 == 0:
+                p = _latest_load_phase(log_path, start_pos)
+                if p:
+                    phase = p
+            el = time.time() - t0
+            pos = step % (bar_w * 2)
+            head = pos if pos < bar_w else (bar_w * 2 - pos - 1)
+            seg = "".join("█" if abs(i - head) <= 1 else "░" for i in range(bar_w))
+            ph = f"  {DIM}{phase}{RESET}" if phase else ""
+            out_stream.write(f"\r\x1b[2K  {CYAN}{frames[step % len(frames)]}{RESET} {BOLD}{msg}{RESET}  "
+                             f"{CYAN}[{seg}]{RESET}  {el:3.0f}s{ph}")
+            out_stream.flush()
+            step += 1
+    finally:
+        out_stream.write("\r\x1b[2K")
+        out_stream.flush()
+        th.join(timeout=1)
+    if err:
+        raise err[0]
+    dt = time.time() - t0
+    say(f"  {GREEN}✓{RESET} {BOLD}{mid}{RESET} {DIM}loaded in {dt:.0f} s{RESET}")
+    return dt
+
+
 class Chat:
     def __init__(self, api: Api, a):
         self.api, self.a = api, a
@@ -3684,11 +3772,8 @@ class Chat:
         finally:
             if bar:
                 self.bar.start()
-            say(f"{DIM}loading {mid} again ...{RESET}")
-            t0 = time.time()
             try:
-                self.api.post("/models/load", {"model": mid})
-                say(f"{DIM}{mid} loaded in {time.time() - t0:.0f} s{RESET}")
+                _load_with_progress(self.api, mid, f"loading {mid} again")
                 self.refresh()
                 self.model = self.find(mid) or self.model
             except (OSError, RuntimeError, http.client.HTTPException) as e:
@@ -3737,10 +3822,7 @@ class Chat:
             raise SystemExit("almond: the server lists no models")
         self.model = m
         if (m.get("status") or {}).get("value") != "loaded":
-            say(f"{DIM}loading {m['id']} (a minute or two the first time) ...{RESET}")
-            t0 = time.time()
-            self.api.post("/models/load", {"model": m["id"]})
-            say(f"{DIM}{m['id']} loaded in {time.time() - t0:.0f} s{RESET}")
+            _load_with_progress(self.api, m["id"])
             self.refresh()
             self.model = self.find(m["id"]) or m
         if self.level is not None and self.level not in self.values():
@@ -4416,9 +4498,20 @@ class Chat:
     # ---- the conversation
     def banner(self):
         m = self.model
-        say(f"{BOLD}almond{RESET} - {m['id']}, context {m.get('max_context') or '?'}, thinking {self.level_text()}"
-            + (f", agent in {os.getcwd()}" if self.agent else "") + ". /help for the commands.")
-        say(f"{DIM}sampling: {self.sampling_text()}{RESET}")
+        ctx = m.get("max_context")
+        ctx_s = (f"{ctx // 1048576}M" if isinstance(ctx, int) and ctx >= 1048576 and ctx % 1048576 == 0
+                 else f"{ctx // 1024}K" if isinstance(ctx, int) and ctx >= 1024 and ctx % 1024 == 0
+                 else str(ctx or "?"))
+        say(f"{BOLD}almond{RESET} {GRAY}·{RESET} {CYAN}{BOLD}{m['id']}{RESET} {GRAY}·{RESET} {ctx_s} "
+            f"{GRAY}·{RESET} thinking {self.level_text()}")
+        parts = []
+        if self.agent:
+            cwd = os.getcwd()
+            home = str(Path.home())
+            parts.append("agent: " + ("~" + cwd[len(home):] if cwd.startswith(home) else cwd))
+        parts.append("sampling: " + self.sampling_text())
+        parts.append("/help")
+        say(f"{DIM}  {'  |  '.join(parts)}{RESET}")
 
     def clear_screen(self):
         """The screen and its scrollback emptied, the cursor at the top, the status bar drawn again."""
@@ -5664,10 +5757,49 @@ def gb(n: int) -> str:
     return f"{n / 1e9:.1f} GB"
 
 
-def models_text(color: bool = True) -> str:
-    """./almond models: each item local/fetch.sh knows (its quantization is in the description), its state, what its
-    files take on the disk, the configurations that use it and whether the router lists them; then each folder of
-    models/ as du measures it, and the free space."""
+def _router_cfg_path(e: dict) -> str:
+    """Real configuration path for a router.json entry (resolving model defaults via launch.pick_config)."""
+    if e.get("config"):
+        return str(e["config"])
+    try:
+        o, _ = launch.parse(["--model", e.get("model", "ds41")])
+        cfile = Path(launch.pick_config(o)).resolve()
+        return str(cfile.relative_to(ROOT)) if ROOT in cfile.parents else str(cfile)
+    except (SystemExit, OSError, ValueError):
+        return f"local/{e.get('model', 'ds41')}-local.json"
+
+
+_QUANT_RE = re.compile(
+    r"\b(EXL3\s+[\d.]+\s*bpw|GSQ-RCO\s+[\d.]+\s*bit|UD-(?:IQ|Q)[0-9A-Z_]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[0-9A-Z_]+|MXFP4|NVFP4|BF16|F16|F32)\b",
+    re.I,
+)
+
+
+def _extract_quant(desc: str) -> tuple[str, str]:
+    """Extract (quant_label, cleaned_description) from a fetch.sh item description."""
+    m = _QUANT_RE.search(desc)
+    if not m:
+        return "-", " ".join(desc.split())
+    q = m.group(1)
+    q = re.sub(r"GSQ-RCO\s+([\d.]+)\s*bit", r"RCO-\1b", q, flags=re.I)
+    q = re.sub(r"EXL3\s+([\d.]+)\s*bpw", r"EXL3-\1", q, flags=re.I)
+    q = q.upper() if q.lower().startswith(("ud-", "iq", "q", "bf", "f", "mxfp", "nvfp")) else q
+    cleaned = desc[:m.start()] + desc[m.end():]
+    cleaned = re.sub(r"\(\s*,\s*", "(", cleaned)
+    cleaned = re.sub(r",\s*,", ",", cleaned)
+    cleaned = re.sub(r",\s*\+", " +", cleaned)
+    cleaned = re.sub(r",\s*\)", ")", cleaned)
+    cleaned = re.sub(r"\s+\)", ")", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\ban\s+quant\b", "a quant", cleaned)
+    cleaned = re.sub(r"\s+,", ",", cleaned)
+    cleaned = re.sub(r"  +", " ", cleaned).strip()
+    return q, cleaned
+
+
+def models_text(color: bool = True, full: bool = False) -> str:
+    """./almond models: router models table first (aligned, with default & power-tune profile), then a compact
+    summary of downloaded items and disk usage. Pass --full for per-config links and raw models/ du breakdown."""
     out = subprocess.run(["bash", str(ROOT / "local" / "fetch.sh"), "--tsv"], capture_output=True, text=True,
                          timeout=60)
     if out.returncode != 0:
@@ -5676,48 +5808,22 @@ def models_text(color: bool = True) -> str:
         router = json.loads((ROOT / "local" / "router.json").read_text())
     except (OSError, ValueError):
         router = {"models": []}
+    default_id = router.get("default")
     listed = set()
     for e in router.get("models") or []:
-        listed.add(e.get("config") or f"local/{e.get('model')}-local.json")
+        rc = _router_cfg_path(e)
+        listed.add(rc)
+        listed.add(rc.replace("-vision.json", ".json"))
     configs = {}
-    for c in sorted((ROOT / "local").glob("[!.]*-local*.json")):     # (not launch.py's .run-ctx-* copies)
+    for c in sorted((ROOT / "local").glob("[!.]*-local*.json")):
         try:
             configs["local/" + c.name] = c.read_text()
         except OSError:
             pass
     g = (lambda c, t: f"{c}{t}{RESET}") if color else (lambda c, t: t)
-    rows = [g(BOLD, f"  {'item':<20} {'state':<8} {'on disk':>9}  quantization, source, size expected")]
-    used = 0
-    for line in out.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 4:
-            continue
-        item, state, desc, files = parts[0], parts[1], parts[2], [Path(x) for x in parts[3].split("|") if x]
-        size = sum(disk_bytes(x) for x in files if x.exists())
-        used += size
-        def uses(paths):
-            rel = [str(x.relative_to(ROOT)) if ROOT in x.parents else str(x) for x in paths]
-            return [c for c, t in configs.items() if any(r in t for r in rel)]
-        # by its own files first (a tokenizer folder two quantizations share says nothing), else by any of them
-        cfgs = uses([x for x in files if x.suffix]) or uses(files)
-        st = g(GREEN if state == "present" else YELLOW if state == "partial" else GRAY, f"{state:<8}")
-        rows.append(f"  {item:<20} {st} {gb(size) if size else '-':>9}  {desc}")
-        if cfgs and state != "missing":
-            rows.append(g(DIM, "  " + " " * 39 + "configurations: " + ", ".join(
-                c + ("" if c in listed or c.replace("-vision", "") in listed else " (not in the router)")
-                for c in cfgs)))
-    m = ROOT / "models"
-    rows += ["", g(BOLD, "  models/ on the disk (du; the items' files above are a part of it)")]
-    total = 0
-    if m.is_dir():
-        for d in sorted(x for x in m.iterdir() if not x.name.startswith(".")):
-            n = disk_bytes(d)
-            total += n
-            rows.append(f"  {d.name + ('/' if d.is_dir() else ''):<32} {gb(n):>9}")
-        free = os.statvfs(m)
-        rows.append(f"  {'total':<32} {gb(total):>9}   free on the disk: {gb(free.f_bavail * free.f_frsize)}")
-    rows += ["", g(BOLD, f"  {'-m NAME':<12} {'model id':<36} {'context':>7}  {'cards':<5} configuration (local/router.json, "
-                          "the ones whose files are downloaded)")]
+
+    # 1. Router models table (what users actually invoke with -m)
+    router_rows = []
     for e in router.get("models") or []:
         run = ["--model", e.get("model", "ds41")] + (["--config", e["config"]] if e.get("config") else [])
         try:
@@ -5725,12 +5831,11 @@ def models_text(color: bool = True) -> str:
                                cwd=ROOT, capture_output=True, text=True, timeout=60)
             info = json.loads((r.stdout.strip().splitlines() or [""])[-1])
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            continue                                    # its files are missing (launch.py: "missing for ...")
+            continue
         mid = e.get("id") or info.get("model", "?")
-        # the short name: the router entry's own model when it has no config (glm, ds41), else an alias, else the id
         names = sorted((k for k, v in CHAT_ALIASES.items() if v == mid and k not in LEGACY_IDS), key=len)
         short = e.get("model", "ds41") if not e.get("config") else names[0] if names else mid
-        cfg = e.get("config") or f"local/{e.get('model')}-local.json"
+        cfg = _router_cfg_path(e)
         try:
             c = json.loads((ROOT / cfg).read_text())
         except (OSError, ValueError):
@@ -5738,14 +5843,74 @@ def models_text(color: bool = True) -> str:
         gpu = c.get("gpu", 0)
         gpu = ",".join(map(str, gpu)) if isinstance(gpu, list) else str(gpu)
         ctx = info.get("max_context")
-        if not ctx:                                     # hy4's describe has none: its -c in the config
+        if not ctx:
             a = [str(x) for x in c.get("args") or []]
             ctx = next((int(a[i + 1]) for i, x in enumerate(a[:-1])
                         if x in ("-c", "--ctx-size", "--max-context") and a[i + 1].isdigit()), 0)
-        ctx = "?" if not ctx else f"{ctx // 1048576}M" if ctx % 1048576 == 0 else f"{ctx // 1024}K"
-        rows.append(f"  {short:<12} {mid:<36} {ctx:>7}  {gpu:<5} {cfg}")
-    rows.append(g(DIM, "  (-m also takes the model id or its start; a -vision configuration is picked when its "
-                       "encoder is there)"))
+        ctx_s = "?" if not ctx else f"{ctx // 1048576}M" if ctx % 1048576 == 0 else f"{ctx // 1024}K"
+        pt, _ = launch.power_tune_profile(cfg) if (ROOT / cfg).is_file() else ("?", "")
+        note = "default" if default_id in (mid, e.get("id"), e.get("model")) else ""
+        router_rows.append((short, mid, ctx_s, gpu, pt, cfg, note))
+
+    rows = []
+    if router_rows:
+        w_sh = max(len("-m NAME"), max(len(r[0]) for r in router_rows))
+        w_id = max(len("MODEL ID"), max(len(r[1]) for r in router_rows))
+        w_cf = max(len("CONFIG"), max(len(r[5]) for r in router_rows))
+        head = f"  {'-m NAME':<{w_sh}}  {'MODEL ID':<{w_id}}  {'CTX':>4}  {'GPU':<4}  {'PT':<4}  {'CONFIG':<{w_cf}}  NOTE"
+        rows.append(g(CYAN + BOLD, head))
+        rows.append(g(DIM, "  " + "─" * (len(head) - 2)))
+        for short, mid, ctx_s, gpu, pt, cfg, note in router_rows:
+            note_s = g(YELLOW, note) if note else ""
+            id_s = g(BOLD, f"{mid:<{w_id}}") if note else f"{mid:<{w_id}}"
+            rows.append(f"  {short:<{w_sh}}  {id_s}  {ctx_s:>4}  {gpu:<4}  {g(DIM, f'{pt:<4}')}  {cfg:<{w_cf}}  {note_s}")
+        rows.append(g(DIM, "  (PT: power-tune profile auto-selected per model; -vision config picked automatically when present)"))
+
+    # 2. Compact downloaded items summary (with QUANT column)
+    item_rows = []
+    for line in out.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4:
+            continue
+        item, state, desc, files = parts[0], parts[1], parts[2], [Path(x) for x in parts[3].split("|") if x]
+        size = sum(disk_bytes(x) for x in files if x.exists())
+        quant, desc_short = _extract_quant(desc)
+        item_rows.append((item, state, size, quant, desc_short, files))
+    w_it = max(len("ITEM"), max((len(r[0]) for r in item_rows), default=4))
+    w_qt = max(len("QUANT"), max((len(r[3]) for r in item_rows), default=5))
+    head2 = f"  {'ITEM':<{w_it}}  {'STATE':<8}  {'QUANT':<{w_qt}}  {'SIZE':>8}  DESCRIPTION"
+    rows += ["", g(CYAN + BOLD, head2)]
+    rows.append(g(DIM, "  " + "─" * max(len(head2) - 2, 78)))
+    for item, state, size, quant, desc_short, files in item_rows:
+        st = g(GREEN if state == "present" else YELLOW if state == "partial" else GRAY, f"{state:<8}")
+        qt = g(CYAN if quant != "-" else DIM, f"{quant:<{w_qt}}")
+        rows.append(f"  {item:<{w_it}}  {st}  {qt}  {gb(size) if size else '-':>8}  {desc_short}")
+        if full and state != "missing":
+            def uses(paths):
+                rel = [str(x.relative_to(ROOT)) if ROOT in x.parents else str(x) for x in paths]
+                return [c for c, t in configs.items() if any(r in t for r in rel)]
+            cfgs = uses([x for x in files if x.suffix]) or uses(files)
+            if cfgs:
+                rows.append(g(DIM, "  " + " " * (w_it + w_qt + 22) + "configs: " + ", ".join(
+                    c + ("" if c in listed or c.replace("-vision.json", ".json") in listed else " (not in router)")
+                    for c in cfgs)))
+
+    # 3. Total disk usage (detailed per-folder only with --full)
+    m = ROOT / "models"
+    if m.is_dir():
+        total = 0
+        sub_rows = []
+        for d in sorted(x for x in m.iterdir() if not x.name.startswith(".")):
+            n = disk_bytes(d)
+            total += n
+            sub_rows.append(f"  {d.name + ('/' if d.is_dir() else ''):<32} {gb(n):>9}")
+        free = os.statvfs(m)
+        if full:
+            rows += ["", g(CYAN + BOLD, "  models/ on disk (du)")]
+            rows.extend(sub_rows)
+        rows.append("")
+        rows.append(f"  {g(BOLD, 'Disk:')} {gb(total)} used in models/  |  {gb(free.f_bavail * free.f_frsize)} free"
+                    + ("" if full else g(DIM, "  (./almond models --full for details)")))
     return "\n".join(rows)
 
 
@@ -6508,7 +6673,7 @@ def main() -> int:
         import almond_telegram
         return almond_telegram.main()
     if sys.argv[1:2] == ["models"]:          # what is downloaded, its quantization and what it takes on the disk
-        print(models_text(TTY))
+        print(models_text(TTY, full="--full" in sys.argv[2:]))
         return 0
     if sys.argv[1:2] == ["doctor"]:          # quick environment & model health check
         import doctor
@@ -6531,10 +6696,7 @@ def main() -> int:
         if (m.get("status") or {}).get("value") == "loaded":
             print(f"{m['id']} is already loaded")
             return 0
-        print(f"loading {m['id']} ...", flush=True)
-        t0 = time.time()
-        api.post("/models/load", {"model": m["id"]})
-        print(f"{m['id']} loaded in {time.time() - t0:.0f} s")
+        _load_with_progress(api, m["id"])
         return 0
     if sys.argv[1:2] == ["service"]:         # manage router as a systemd --user service
         import service
