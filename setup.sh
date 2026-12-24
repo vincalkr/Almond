@@ -8,7 +8,7 @@
 #      and Mistral's tokenizers); a model's quantizations are separate items there (GLM 3.5 bit, Qwen3.8-27B
 #      IQ3_S / Q8_0, Muse Glimmer 1.5 Q4 / Q8), with a suggestion from this machine's cards and RAM
 #   4. ./build.sh: the engine (all native model paths in build-hip-fused/almond-engine) and the image encoders
-#   5. power-tune (optional, sudo once): NVMe and CPU idle states off while a server runs (local/install-power-tune.sh)
+#   5. power-tune (optional, sudo once): auto full/cpu/off profile per model (local/install-power-tune.sh)
 #   6. each model's context, written into its configurations
 #
 # Each step says what it finds and asks before it changes anything; a step with nothing to do is skipped.
@@ -53,8 +53,14 @@ if [ $built = 0 ] || [ "$CHECK" = 0 ]; then
     if ask "  run ./build.sh now (the first time ~30-60 minutes)?"; then ./build.sh; fi
 fi
 
-echo "== 5. power-tune (+11% short answers, +21% at ~25K context on DeepSeek, measured 2026-10-21)"
-if [ -x /usr/local/sbin/almond-power-tune ]; then ok "installed: a server switches it on and off after"
+echo "== 5. power-tune (auto full/cpu/off per model; NVMe sleeps on models without SSD decode reads)"
+if [ -x /usr/local/sbin/almond-power-tune ]; then
+    if cmp -s local/power-tune.sh /usr/local/sbin/almond-power-tune; then
+        ok "installed and up to date (full/cpu/off)"
+    else
+        miss "power-tune outdated (missing latest profiles from local/power-tune.sh)"
+        if ask "  update it (asks for your sudo password once)?"; then sudo local/install-power-tune.sh; fi
+    fi
 else
     miss "power-tune (optional)"
     if ask "  install it (asks for your sudo password once)?"; then sudo local/install-power-tune.sh; fi
