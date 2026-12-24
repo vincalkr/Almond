@@ -3217,8 +3217,11 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
-        if state == "reading" and progress:
-            live["prompt_read"], live["prompt_total"] = progress
+        if state == "reading":
+            if progress:
+                live["prompt_read"], live["prompt_total"] = progress
+            elif s.get("prompt_tokens"):
+                live["prompt_total"] = s.get("prompt_tokens")
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:

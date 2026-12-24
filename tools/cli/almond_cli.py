@@ -1489,8 +1489,24 @@ def live_text(live: dict, model: str, phase: str, secs: float, width: int) -> st
     """The bottom line while a request runs, from /metrics' live state."""
     state = live.get("state")
     if state == "reading":
-        read, total = live.get("prompt_read") or 0, live.get("prompt_total") or 0
-        tail = (f" {'~' if live.get('estimate') else ''}{_f(read)} / {_f(total)} tokens  {_f(live.get('prefill_tok_s_mean'), 0)} tok/s  {secs:.0f} s")
+        read = live.get("prompt_read") or 0
+        total = live.get("prompt_total") or live.get("prompt_tokens") or 0
+        est = "~" if live.get("estimate") else ""
+        rate = live.get("prefill_tok_s_mean")
+        if read == 0:
+            # First prefill chunk still in flight (no PP line yet): animate smoothly and show total tokens
+            frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+            step = int(secs * 5)
+            tok_txt = f" {est}{_f(total)} tokens" if total else ""
+            rate_txt = f"  {_f(rate, 0)} tok/s" if rate else ""
+            tail = f"{tok_txt}{rate_txt}  {secs:.0f} s"
+            head = f"{frames[step % len(frames)]} {model}  reading prompt "
+            n = max(10, min(28, width - len(head) - len(tail) - 3))
+            pos = step % (n * 2)
+            at = pos if pos < n else (n * 2 - pos - 1)
+            bar = "".join("#" if abs(i - at) <= 1 else "." for i in range(n))
+            return head + "[" + bar + "]" + tail
+        tail = (f" {est}{_f(read)} / {_f(total)} tokens  {_f(rate, 0)} tok/s  {secs:.0f} s")
         head = f"{model}  reading the prompt "
         n = max(10, min(40, width - len(head) - len(tail) - 3))
         k = int(n * read / total) if total else 0
