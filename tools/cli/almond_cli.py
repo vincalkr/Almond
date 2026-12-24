@@ -1794,6 +1794,7 @@ COMPACT_MIN_FREE = 8192
 COMPACT_TAIL_DIVISOR = 10
 COMPACT_TAIL_CAP = 50000
 COMPACT_SUMMARY_MAX = 8192      # the summary's tokens, its thinking included
+COMPACT_THINK_MAX = 2048        # cap thinking during /compact so >=6144 tokens always remain for the summary
 COMPACT_PROMPT = """[Almond, not the user] The conversation is about to be shortened: everything above will be \
 replaced by your notes, and only the latest messages will stay as they are. Write those notes now, so that you can \
 carry on the work from them alone.
@@ -4784,6 +4785,9 @@ class Chat:
         if self.level:
             body["reasoning_effort"] = self.level
         body.update({k: v for k, v in self.sampling.items() if k != "max_tokens"})
+        # cap thinking without changing reasoning_effort, so the server's KV prefix stays warm and never runs out of room
+        cur_b = body.get("reasoning_budget_tokens")
+        body["reasoning_budget_tokens"] = min(int(cur_b), COMPACT_THINK_MAX) if cur_b else COMPACT_THINK_MAX
         summary, t0 = [], time.time()
         self.bar.run(self.model["id"], self.ctx_used)
         try:
@@ -4792,6 +4796,7 @@ class Chat:
             # prefix holds), then with no tools offered at all
             for attempt in range(3):
                 called = False
+                end_finish = None
                 # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply)
                 r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "")
                 for kind, v in self.api.stream(body):
@@ -4801,8 +4806,10 @@ class Chat:
                     elif kind == "tool":        # a tool call while summarizing: the summary stops before it
                         called = True
                         break
-                    elif kind == "end" and v.get("usage"):
-                        self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                    elif kind == "end":
+                        end_finish = v.get("finish") or v.get("finish_reason")
+                        if v.get("usage"):
+                            self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
                 r.end()
                 if not called or "".join(summary).strip():
                     break
@@ -4830,7 +4837,8 @@ class Chat:
         self.bar.done()
         text = "".join(summary).strip()
         if not text:
-            say(f"{RESET}{RED}compaction: the summary was empty; the conversation is as it was{RESET}")
+            why = " (reached max_tokens while thinking)" if end_finish == "length" else ""
+            say(f"{RESET}{RED}compaction: the summary was empty{why}; the conversation is as it was{RESET}")
             return False
         # the full history first, beside the chats (not one of them: --chats and /sessions list local/chats/*.json)
         rate = self.token_rate()                # the history's own rate, before it is replaced
