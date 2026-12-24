@@ -152,8 +152,10 @@ def check_models() -> tuple[list[str], int]:
                 mname = json.loads(Path(cfile).read_text(encoding="utf-8")).get("model_name")
             except (OSError, ValueError):
                 mname = ""
+            profile, _ = launch.power_tune_profile(cfile)
             tag = _c("33", " [default]") if default in (e.get("model"), e.get("id"), mname) else ""
-            lines.append(_ok(f"{rel_cfg}{tag}"))
+            pt_tag = _c("2", f" [pt:{profile}]")
+            lines.append(_ok(f"{rel_cfg}{pt_tag}{tag}"))
     lines.append(f"  summary: {ready} ready, {missing_n} incomplete (default: {default})")
     return lines, 0
 

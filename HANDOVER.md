@@ -9,7 +9,12 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
   122 GiB RAM, PCIe 5.0 NVMe; Ubuntu 26.10, kernel 7.3.0-11, `iommu=pt`, ROCm 10.2 (`/opt/rocm/core-10.2`, named by
   `/etc/ld.so.conf.d/rocm.conf`). The cards run at factory voltage and clocks: an undervolt or overclock made kernels
   give wrong results and NaN (docs/hy4/SPEED_WORK.md, 2026-12-02; `build-gpu/gpu_stress`, docs/GPU_STRESS.md).
-  Power-tune (NVMe APST and CPU C3 off, the `performance` governor) runs with a server.
+  Power-tune (`local/power-tune.sh`, re-install once with `sudo local/install-power-tune.sh`) selects its profile
+  automatically per model config via `tools/cli/launch.py`: `full` (NVMe APST off + C3 off + `performance`) for
+  SSD-decode models (`ds41`, `qwen`, `hy4` with `--engram-place ssd`, or `"ssd_decode": true`), `cpu` (NVMe APST
+  on so the SSD can sleep + C3 off + `performance`) for VRAM+RAM/CPU MoE (`glm`, `qwen4`, `mistral`), and `off`
+  for dense VRAM models (`qwen27`, `glimmer`, or `"dense": true`). Override with `"power_tune"` in the config or
+  `ALMOND_POWER_TUNE` / `DS41_POWER_TUNE`.
 - **Engines:** `build-hip-fused/almond-engine` (DeepSeek `src/ds41`, GLM `src/glm`, Qwen3.8-Flash-Next `src/qwen`,
   Qwen4-35B-A3B on the same path compiled for its shape in `build-qwen4`, the dense Qwen3.8-27B `src/qwen35`,
   Hy4 `src/hy4`, Muse Glimmer 1.5 `src/glimmer`, Mistral 5 Nano / Flash `src/mistral`) on one vendored ggml

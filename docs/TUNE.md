@@ -28,7 +28,9 @@ Three tabs (keys `1`, `2`, `3`; `r` refreshes, `q` quits):
 
 - Every trial generates a temporary non-destructive config: `--expert-profile-save` / `--rank-save` are stripped,
   disk conversation slots and `fit_max_tokens` are disabled so each prompt decodes a fixed 300 tokens (`--max-tokens`),
-  and `almond-power-tune on` is invoked when installed.
+  and `almond-power-tune` is invoked when installed (`full` / `cpu` / `off` selected automatically per model config,
+  keeping NVMe APST on so the SSD can sleep on models without SSD decode reads; see `tools/cli/launch.py` and
+  `local/power-tune.sh`).
 - `ab` runs an alternated **ABBA** schedule (`base-r1 -> opt-r1 -> opt-r2 -> base-r2` for `--rounds 2`) with
   `temperature: 0`, `reasoning_effort: none`, and unique session prefixes so cached prefixes are never reused.
 - `--parity` sends an extra fixed greedy prompt (`temperature: 0`, 64 tokens) to both baseline and candidate and checks

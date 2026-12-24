@@ -15,8 +15,11 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
 
 - `./almond` alone prints the help; `./almond -m glm` (or any other option) starts the router on `127.0.0.1:8150` if
   nothing answers and chats with that model (default `qwen4-35b-a3b`);
-  `./almond serve` the router by default (all models in `local/router.json` on demand; `--router` stays accepted; `-m` /
-  `--model` for one model's server, e.g. `-m ds41`, `-m glm`, `-m qwen`).
+  `./almond serve` the router by default (all models in `local/router.json` on demand; `--router` stays accepted;
+  `--lan` for LAN with `local/api-key.txt`; `-m` / `--model` for one model's server, e.g. `-m ds41`, `-m glm`, `-m qwen`).
+  `./almond doctor` checks GPUs, binaries, ports, disk, and each model's auto power-tune profile (`full` / `cpu` / `off`,
+  letting the SSD sleep when not streaming from disk during decode; `sudo local/install-power-tune.sh` installs `cpu`).
+  `./almond switch MODEL`, `./almond service ...` (`systemd --user`), `./almond-bench summary`.
   Never expose a server beyond `127.0.0.1` without `--api-key`. `./stop.sh` stops this folder's server.
   `./almond telegram` the same chat on a Telegram bot (`tools/telegram/almond_telegram.py`, long polling, token and
   allowed user ids in `local/telegram.json`, which git ignores).

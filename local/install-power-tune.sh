@@ -22,9 +22,9 @@ U=${SUDO_USER:?run it with sudo from your own user, not from a root shell}
 SRC="$(cd "$(dirname "$0")" && pwd)/power-tune.sh"
 install -o root -g root -m 0755 "$SRC" "$BIN"
 TMP=$(mktemp)
-printf '%s ALL=(root) NOPASSWD: %s on, %s off, %s show\n' "$U" "$BIN" "$BIN" "$BIN" > "$TMP"
+printf '%s ALL=(root) NOPASSWD: %s on, %s full, %s cpu, %s off, %s show\n' "$U" "$BIN" "$BIN" "$BIN" "$BIN" "$BIN" > "$TMP"
 visudo -cf "$TMP" >/dev/null
 install -o root -g root -m 0440 "$TMP" "$RULE"
 rm -f "$TMP"
-echo "installed $BIN (root:root 0755) and $RULE: $U may run 'sudo -n $BIN on|off|show'"
-echo "./almond serve now switches it on at start and off when the server ends (DS41_POWER_TUNE=0 turns that off)"
+echo "installed $BIN (root:root 0755) and $RULE: $U may run 'sudo -n $BIN on|full|cpu|off|show'"
+echo "./almond serve now selects full/cpu/off automatically per model (DS41_POWER_TUNE=0|cpu|full|auto overrides)"

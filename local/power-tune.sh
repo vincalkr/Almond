@@ -3,12 +3,13 @@
 # reboot).  Measured 2026-10-20 (docs/ds4/V41_EXACT_FAST.md, "Where a two-card token goes"): a 9.7 MiB expert read
 # every 10 ms took 2.77 ms and every 20 ms 5.54 ms, against ~1.2 ms when the drive and a CPU core are kept busy;
 # decode's file reads come 10-20 ms apart, and the engine paid 2.5-2.9 ms per read in its slow runs.
-#   on    NVMe APST off (the drive stays in its active power state), the CPUs' deepest idle state (C3, 350 us exit
-#         latency here) off, the cpufreq governor `performance`
-#   off   back to what this machine boots with: APST tolerance 100000 us, C3 on, governor `powersave` with EPP
-#         `balance_performance`
-#   show  the current values
-#   sudo bash local/power-tune.sh on
+#   on|full  NVMe APST off (active power state), deep CPU idle (C3, >100 us) off, governor `performance`
+#            (for models that read experts/tables from SSD during decode)
+#   cpu      NVMe APST ON (100000 us, SSD can sleep and stay cool), deep CPU idle off, governor `performance`
+#            (for VRAM+RAM / CPU MoE models that do not read from SSD during decode)
+#   off      back to defaults: APST 100000 us, C3 on, governor `powersave`, EPP `balance_performance`
+#   show     the current values
+#   sudo bash local/power-tune.sh on|full|cpu|off|show
 set -e
 NVME=${NVME:-nvme0}
 apst=/sys/class/nvme/$NVME/power/pm_qos_latency_tolerance_us
@@ -24,11 +25,18 @@ deep_states() {   # the idle states with an exit latency over 100 us
         [ "$(cat $s/latency)" -gt 100 ] && basename $s
     done
 }
-case ${1:?usage: power-tune.sh on|off|show} in
-    on)
+cpu_perf() {
+    for st in $(deep_states); do for c in /sys/devices/system/cpu/cpu*/cpuidle/$st/disable; do echo 1 > $c; done; done
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > $g; done
+}
+case ${1:?usage: power-tune.sh on|full|cpu|off|show} in
+    on|full)
         echo 0 > $apst
-        for st in $(deep_states); do for c in /sys/devices/system/cpu/cpu*/cpuidle/$st/disable; do echo 1 > $c; done; done
-        for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > $g; done
+        cpu_perf
+        show ;;
+    cpu)
+        echo 100000 > $apst
+        cpu_perf
         show ;;
     off)
         echo 100000 > $apst
@@ -37,5 +45,5 @@ case ${1:?usage: power-tune.sh on|off|show} in
         for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo balance_performance > $e; done
         show ;;
     show) show ;;
-    *) echo "usage: power-tune.sh on|off|show" >&2; exit 2 ;;
+    *) echo "usage: power-tune.sh on|full|cpu|off|show" >&2; exit 2 ;;
 esac

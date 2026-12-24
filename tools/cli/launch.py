@@ -399,6 +399,56 @@ def _short_path(p: str) -> str:
         return p
 
 
+def power_tune_profile(cfg_path: str) -> tuple[str, str]:
+    """Automatically choose the power-tune profile for any current or future model config.
+
+    Returns (profile, reason) where profile is one of:
+      - 'full': NVMe APST off + CPU C3 off + performance governor (model reads from SSD during decode)
+      - 'cpu':  NVMe APST stays ON (SSD can sleep) + CPU C3 off + performance governor (VRAM+RAM / CPU MoE)
+      - 'off':  leave power states untouched (dense model fully resident in VRAM)
+
+    Overrides:
+      - env DS41_POWER_TUNE / ALMOND_POWER_TUNE: '0'/'off', 'cpu', '1'/'on'/'full', 'auto'
+      - config JSON key "power_tune": 'off' | 'cpu' | 'full' | 'auto'
+      - config JSON hints for future models: "ssd_decode": true (-> full), "dense": true (-> off)
+    """
+    env_raw = (os.environ.get("ALMOND_POWER_TUNE") or os.environ.get("DS41_POWER_TUNE") or "").strip().lower()
+    if env_raw in ("0", "off", "none"):
+        return "off", "disabled by env"
+    if env_raw == "cpu":
+        return "cpu", "forced by env"
+    if env_raw in ("1", "on", "full"):
+        return "full", "forced by env"
+    try:
+        cfg = json.loads(_resolve_path(cfg_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "full", "config unreadable"
+    opt = str(cfg.get("power_tune") or "auto").strip().lower()
+    if opt in ("off", "none", "0"):
+        return "off", "config power_tune=off"
+    if opt == "cpu":
+        return "cpu", "config power_tune=cpu"
+    if opt in ("full", "on", "1"):
+        return "full", "config power_tune=full"
+    args = [str(x) for x in cfg.get("args") or []]
+    # 1. Streaming reads from SSD during decode -> full (NVMe APST off + CPU perf)
+    if cfg.get("ssd_decode") is True:
+        return "full", "config ssd_decode=true"
+    if "--engram-place" in args and args.index("--engram-place") + 1 < len(args):
+        place = args[args.index("--engram-place") + 1].lower()
+        if place != "ram":
+            return "full", f"--engram-place {place}"
+    for flag in ("--engram", "--mmap-experts", "--resident-budget-gib", "--arena-gib"):
+        if flag in args:
+            return "full", f"SSD decode path ({flag})"
+    # 2. Dense models fully resident in VRAM -> off (SSD & CPU can both sleep)
+    has_cpu_moe = any(f in args for f in ("--cpu-moe", "--resident-experts", "--host-moe"))
+    if (cfg.get("dense") is True or any(f in args for f in ("--qwen35", "--glimmer"))) and not has_cpu_moe:
+        return "off", "dense model in VRAM"
+    # 3. Hybrid VRAM+RAM / CPU MoE (or unknown future MoE) -> cpu (SSD sleeps, CPU C3 off + performance)
+    return "cpu", "VRAM+RAM/CPU MoE (NVMe APST stays on)"
+
+
 def serve(argv: list) -> int:
     o, rest = parse(argv)
     voxtral_env()
@@ -431,18 +481,38 @@ def serve(argv: list) -> int:
     cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
            *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
 
-    # local/power-tune.sh for as long as the server runs (+11% short answers, +21% at ~25K context, measured
-    # 2026-10-21): only when local/install-power-tune.sh has been run once with sudo (a root-owned copy and a sudo
-    # rule for it alone); otherwise nothing changes.  DS41_POWER_TUNE=0 leaves the machine's settings alone.
-    tune = os.environ.get("DS41_POWER_TUNE", "1") != "0"
-    tuned = tune and os.access(PT, os.X_OK) and \
-        subprocess.run(["sudo", "-n", PT, "on"], capture_output=True).returncode == 0
-    if tuned:
-        if os.environ.get("ALMOND_ROUTER_CHILD"):
-            print("  power-tune: on (NVMe APST off, CPU C3 off, performance)", file=sys.stderr, flush=True)
-        else:
-            say("power-tune on (NVMe APST off, CPU C3 off, performance governor); off again when the server ends")
-    elif tune and not os.access(PT, os.X_OK):
+    # local/power-tune.sh chosen automatically per model config (full / cpu / off):
+    #   full: NVMe APST off + CPU C3 off + performance (SSD reads during decode)
+    #   cpu:  NVMe APST ON (SSD sleeps) + CPU C3 off + performance (VRAM+RAM / CPU MoE)
+    #   off:  defaults left alone (dense model in VRAM)
+    # Only runs when sudo local/install-power-tune.sh has been run once; DS41_POWER_TUNE / ALMOND_POWER_TUNE overrides.
+    profile, reason = power_tune_profile(cfg)
+    tuned = False
+    if profile == "off":
+        if "--describe" not in rest:
+            if os.environ.get("ALMOND_ROUTER_CHILD"):
+                print(f"  power-tune: off ({reason})", file=sys.stderr, flush=True)
+            else:
+                say(f"power-tune off ({reason})")
+    elif os.access(PT, os.X_OK):
+        cmd_pt = "on" if profile == "full" else "cpu"
+        rc_pt = subprocess.run(["sudo", "-n", PT, cmd_pt], capture_output=True).returncode
+        used = profile
+        note = reason
+        if rc_pt != 0 and profile == "cpu":
+            # Older installed /usr/local/sbin/almond-power-tune (before `cpu` was added): fall back to `on`
+            rc_pt = subprocess.run(["sudo", "-n", PT, "on"], capture_output=True).returncode
+            used = "full"
+            note = f"{reason}; fallback to 'on' - run sudo local/install-power-tune.sh to enable 'cpu'"
+        tuned = rc_pt == 0
+        if tuned and "--describe" not in rest:
+            label = "on (NVMe APST off, CPU C3 off, performance)" if used == "full" else \
+                "cpu (NVMe APST on / SSD sleep, CPU C3 off, performance)"
+            if os.environ.get("ALMOND_ROUTER_CHILD"):
+                print(f"  power-tune: {label} [{note}]", file=sys.stderr, flush=True)
+            else:
+                say(f"power-tune {label} [{note}]")
+    elif "--describe" not in rest:
         say("power-tune not installed (sudo local/install-power-tune.sh switches it on and off with the server)")
     if not tuned:
         os.execv(py, cmd)
