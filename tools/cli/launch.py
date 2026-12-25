@@ -14,7 +14,7 @@
   ./almond serve -m qwen         Qwen3.8-Flash-Next (UD-Q4_K_XL): local/qwen-local.json
   ./almond serve -m qwen27       Qwen3.8-27B (dense): local/qwen27-local.json (-vision with its encoder);
                                  --config local/qwen27-q8-local.json for the Q8_0 on two cards
-  ./almond serve -m hy4          Hy4-flash: local/hy4-local.json (-vision with its encoder)
+  ./almond serve -m hy4          Hy4.1-flash: local/hy41-local.json (-vision with its encoder)
   ./almond serve -m glimmer      Muse Glimmer 1.5 (30B dense; aliases: muse-glimmer, muse-glimmer-1.5)
   ./almond serve -m mistral      Mistral 5 Nano (aliases: mistral-nano, nemochonk)
   ./almond serve --config FILE   that configuration (the model is inferred from its engine flags if -m is omitted)
@@ -246,7 +246,7 @@ def pick_config(o: dict) -> str:
     if o["config"]:
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
         hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
-            whole(ROOT / "models/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf")
+            whole(ROOT / "models/hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf")
         if m == "hy4" and hy4_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
             return twin
         return o["config"]
@@ -256,13 +256,11 @@ def pick_config(o: dict) -> str:
         on = vision and whole(ROOT / "models/glm53-vision/mmproj-GLM-5.3-Flash-F16.gguf")
         return str(ROOT / ("local/glm-local-vision.json" if on else "local/glm-local.json"))
     if m == "hy4":
-        # Hy4-flash on src/hy4 (--hy4): two cards, the routed experts that do not fit in VRAM read from RAM, the
-        # Engram table in RAM when it fits or from the SSD (--engram auto)
-        # with its encoder (local/fetch.sh hy4-vision) and the almond-vision built against llama.cpp PR #32517's mtmd
-        # (build.sh, build-vision-hy4): images on, read on the CPU
+        # Hy4.1-flash on src/hy4 (--hy4): two cards, EXL3 3.0 bpw + DFly2.1 drafter, Engram from SSD
+        # with its encoder (local/fetch.sh hy4-vision) and build-vision-hy4/bin/almond-vision (CPU)
         on = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
-            whole(ROOT / "models/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf")
-        return str(ROOT / ("local/hy4-local-vision.json" if on else "local/hy4-local.json"))
+            whole(ROOT / "models/hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf")
+        return str(ROOT / ("local/hy41-local-vision.json" if on else "local/hy41-local.json"))
     if m == "glimmer":
         return str(ROOT / "local/glimmer-local.json")
     if m == "mistral":

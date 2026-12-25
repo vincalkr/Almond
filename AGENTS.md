@@ -44,15 +44,14 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   entry); the router leaves out an entry whose files are not downloaded.
 - Qwen3.8-27B (dense): `local/qwen27-local.json` (`./almond serve --model qwen27`, `src/qwen35`, `--qwen35`: one
   card, 192K, q8_0 KV, MTP 3; `-vision` with its encoder); `local/qwen27-q8-local.json` the Q8_0 on two cards, 256K (with `--tp`, tensor parallel, docs/MODELS.md) (`./almond -m qwen27-q8`). Files in `models/qwen38-27b` (docs/MODELS.md, "Qwen3.8-27B").
-- Hy4-flash: `local/hy4-local.json` (128K; `local/hy4-256k-local.json` 256K, `./almond -m hy4-256k`; `-vision` with its encoder and `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, the experts that
-  do not fit in VRAM read from RAM, the Engram table from the SSD or RAM, `--engram-place auto`); since 2026-12-03
-  the EXL3 3.0 bpw pack alone (`models/hy4-exl3-3.0`, `-m DIR`: Almond builds the trunk from it with its linears made
-  Q8_0 at load, the routed experts from the pack through `--exl3-cache`, Engram from its rings; KL from Q8_0 0.328
-  against Maya-S's 0.535, whose files are deleted) with Tencent's MTP block from `models/hy4-mtp` (`--mtp-from`), the
-  DFly2 drafter (`--dfly`, `--draft-auto`), the tokenizer from the pack's own files (`tools/hy4/pack_tokenizer.py`) and
-  the image encoder in `models/hy4-iq2ah`; images with `build-vision-hy4/bin/almond-vision` (built against the PR's
-  mtmd), its text side the tensor-less `models/hy4-exl3-3.0/hy4-vocab.gguf` (`tools/hy4/vocab_gguf.py`);
-  docs/hy4/EXL3_NATIVE_PLAN.md, docs/hy4/GGUF_NOTES.md.
+- Hy4.1-flash: `local/hy41-local.json` (128K, `HY4_EXL3_GLOBAL_PROF=1 HY4_EXL3_PEER=1`; `local/hy41-256k-local.json`
+  256K, `./almond -m hy4-256k`, `--ubatch 512 --reserve-mib 3600,1600`; `-vision` with its encoder and
+  `build-vision-hy4`) (`./almond serve --model hy4`, `src/hy4`, `--hy4`: cards 0 and 1, Engram from SSD,
+  `--engram-place ssd`): `Xylolabs/Hy4.1-flash-EXL3-3.0bpw` (`models/hy41-exl3-3.0`, 9 shards + combined `K=4`
+  `ngram_embedding.safetensors`, `local/fetch.sh hy4`), official BF16 DFly2.1 drafter (`models/hy41-dfly2`,
+  `logit_correction`, `sample_from_anchor=true`, `--mtp-n 2`), metadata GGUF from `models/hy4-mtp`, and CPU vision
+  encoder `mmproj-Hy4.1-flash-BF16.gguf` + `hy41-vocab.gguf`. Reusable EXL3 cache policy in
+  `include/almond/exl3/core/exl3_cache_policy.hpp`; docs/hy4/EXL3.md, docs/hy4/EXL3_NATIVE_PLAN.md.
 - Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): `local/mistral-nano-local.json` (`./almond -m mistral`,
   `./almond serve --model mistral`): Unsloth's `UD-Q4_K_XL` (native MXFP4 routed experts + 16-byte aligned SoA `Q8_0`
   dense / `output.weight` / `token_embd.weight`, 49.72 GiB) in `models/mistral-5-nano-q4/UD-Q4_K_XL/` +

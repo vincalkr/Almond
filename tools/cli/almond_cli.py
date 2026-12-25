@@ -33,7 +33,7 @@ Saved chats and engine sessions (nothing is started):
                                      a chat whose cache is gone is kept, only its prompt is read again
 
 Models (-m, a name from /models or its start): glm, deepseek, qwen, qwen4, qwen4-1m, qwen27, qwen27-q8,
-hy4, hy4-256k, glimmer, glimmer-q8, mistral, mistral-5-flash ...  Thinking levels are the model's own:
+hy4, hy4-256k, hy4.1, hy4.1-256k, glimmer, glimmer-q8, mistral, mistral-5-flash ...  Thinking levels are the model's own:
 GLM-5.3-Flash low / high / max (it always thinks); DeepSeek-V4.1 off / low / high / max (= 0 / 50 / 75 / 100);
 Qwen3.8 off / low / medium / xhigh.
 """
@@ -3813,7 +3813,7 @@ class Chat:
         n = name.lower()
         # the launcher's model names; "qwen" would otherwise also match the two Qwen3.8-27B entries
         alias = {"ds41": "deepseek", "ds4": "deepseek", "qwen": "qwen3.8-flash-next", "qwen-q4": "qwen3.8-flash-next", "qwen-1m": "qwen3.8-flash-next-1m", "qwen4": "qwen4-35b-a3b", "qwen4-1m": "qwen4-35b-a3b-1m", "qwen3.8-flash-next-q4": "qwen3.8-flash-next", "qwen3.8-flash-next-q4-1m": "qwen3.8-flash-next-1m", "qwen4-35b-a3b-q8": "qwen4-35b-a3b", "qwen27": "qwen3.8-27b",
-                 "qwen27-q8": "qwen3.8-27b-q8", "qwen27-dspine": "qwen3.8-27b-dspine", "qwen27-q8-dspine": "qwen3.8-27b-q8-dspine", "hy4": "hy4-flash", "hy4-256k": "hy4-flash-256k", "glimmer": "muse-glimmer-1.5", "glimmer-q8": "muse-glimmer-1.5-q8", "mistral": "mistral-5-nano", "mistral-nano": "mistral-5-nano", "mistral-512k": "mistral-5-nano-512k", "mistral-nano-512k": "mistral-5-nano-512k"}.get(n, n)
+                 "qwen27-q8": "qwen3.8-27b-q8", "qwen27-dspine": "qwen3.8-27b-dspine", "qwen27-q8-dspine": "qwen3.8-27b-q8-dspine", "hy4": "hy4.1-flash", "hy41": "hy4.1-flash", "hy4.1": "hy4.1-flash", "hy4-256k": "hy4.1-flash-256k", "hy41-256k": "hy4.1-flash-256k", "hy4.1-256k": "hy4.1-flash-256k", "glimmer": "muse-glimmer-1.5", "glimmer-q8": "muse-glimmer-1.5-q8", "mistral": "mistral-5-nano", "mistral-nano": "mistral-5-nano", "mistral-512k": "mistral-5-nano-512k", "mistral-nano-512k": "mistral-5-nano-512k"}.get(n, n)
         for want in (n, alias):
             for m in self.models:
                 if m["id"].lower() == want:
@@ -5773,7 +5773,7 @@ def session_dirs() -> list[tuple[str, Path]]:
                            ("Qwen27", "qwen27-local.json", lambda c: c.get("conversation_dir")),
                            ("Qwen4", "qwen4-q8-local.json", lambda c: c.get("conversation_dir")),
                            ("Glimmer", "glimmer-local.json", lambda c: c.get("conversation_dir")),
-                           ("Hy4", "hy4-local.json", lambda c: c.get("conversation_dir")),
+                           ("Hy4.1", "hy41-local.json", lambda c: c.get("conversation_dir")),
                            ("Mistral Nano", "mistral-nano-local.json", lambda c: c.get("conversation_dir")),
                            ("Mistral Nano 512K", "mistral-nano-512k-local.json", lambda c: c.get("conversation_dir")),
                            ("Mistral Flash", "mistral-flash-local.json", lambda c: c.get("conversation_dir"))):
@@ -6079,7 +6079,7 @@ def sessions_text(model: str | None = None) -> str:
 LEGACY_IDS = {"qwen3.8-flash-next-q4", "qwen3.8-flash-next-q4-1m", "qwen4-35b-a3b-q8"}
 
 CHAT_ALIASES = {"ds41": "deepseek", "ds4": "deepseek", "qwen": "qwen3.8-flash-next", "qwen-q4": "qwen3.8-flash-next", "qwen-1m": "qwen3.8-flash-next-1m", "qwen4": "qwen4-35b-a3b", "qwen4-1m": "qwen4-35b-a3b-1m", "qwen3.8-flash-next-q4": "qwen3.8-flash-next", "qwen3.8-flash-next-q4-1m": "qwen3.8-flash-next-1m", "qwen4-35b-a3b-q8": "qwen4-35b-a3b", "qwen27": "qwen3.8-27b",
-                "qwen27-q8": "qwen3.8-27b-q8", "qwen27-dspine": "qwen3.8-27b-dspine", "qwen27-q8-dspine": "qwen3.8-27b-q8-dspine", "hy4": "hy4-flash", "hy4-256k": "hy4-flash-256k", "glimmer": "muse-glimmer-1.5", "glimmer-q8": "muse-glimmer-1.5-q8", "mistral": "mistral-5-nano", "mistral-nano": "mistral-5-nano", "mistral-512k": "mistral-5-nano-512k", "mistral-nano-512k": "mistral-5-nano-512k"}
+                "qwen27-q8": "qwen3.8-27b-q8", "qwen27-dspine": "qwen3.8-27b-dspine", "qwen27-q8-dspine": "qwen3.8-27b-q8-dspine", "hy4": "hy4.1-flash", "hy41": "hy4.1-flash", "hy4.1": "hy4.1-flash", "hy4-256k": "hy4.1-flash-256k", "hy41-256k": "hy4.1-flash-256k", "hy4.1-256k": "hy4.1-flash-256k", "glimmer": "muse-glimmer-1.5", "glimmer-q8": "muse-glimmer-1.5-q8", "mistral": "mistral-5-nano", "mistral-nano": "mistral-5-nano", "mistral-512k": "mistral-5-nano-512k", "mistral-nano-512k": "mistral-5-nano-512k"}
 
 
 def chat_model_match(model_id: str, name: str | None, ids: set) -> bool:

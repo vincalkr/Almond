@@ -93,7 +93,7 @@ GL=(local/glm-local.json local/glm-local-vision.json)
 QW=(local/qwen-local.json)
 QW27=(local/qwen27-local.json local/qwen27-local-vision.json local/qwen27-q8-local.json)
 QW4=(local/qwen4-q8-local.json)
-HY4=(local/hy4-local.json local/hy4-local-vision.json)
+HY4=(local/hy41-local.json local/hy41-local-vision.json)
 GM=(local/glimmer-local.json local/glimmer-q8-local.json)
 MS=(local/mistral-nano-local.json local/mistral-flash-local.json)
 cur=$(ctx_of local/ds41-local.json --ctx)
@@ -130,11 +130,11 @@ if [ -f local/qwen4-q8-local.json ]; then
         [ -n "$v" ] && set_ctx --max-context "$v" "${QW4[@]}"
     fi
 fi
-if [ -f local/hy4-local.json ]; then
-    cur=$(ctx_of local/hy4-local.json -c)
-    echo "  Hy4-flash: $cur tokens now (use hy4-256k-local.json for 256K)"
+if [ -f local/hy41-local.json ]; then
+    cur=$(ctx_of local/hy41-local.json -c)
+    echo "  Hy4.1-flash: $cur tokens now (use hy41-256k-local.json for 256K)"
     if [ "$CHECK" = 0 ]; then
-        read -r -p "  new context for Hy4-flash (empty = keep $cur): " v
+        read -r -p "  new context for Hy4.1-flash (empty = keep $cur): " v
         [ -n "$v" ] && set_ctx -c "$v" "${HY4[@]}"
     fi
 fi

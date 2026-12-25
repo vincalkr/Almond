@@ -35,9 +35,10 @@ measurements: [docs/MODELS.md](docs/MODELS.md) and the per-model pages under `do
     (`qwen-1m`, YaRN x4) not measured yet.
   - Qwen4-35B-A3B: Q8_0 on card 0 and RAM (`local/qwen4-q8-local.json`; the UD-Q4_K_XL configuration removed on 2026-12-14), MTP, images; MTP weights of 2026-12-07 (+17% decode, docs/qwen4/PLAN.md).
   - Qwen3.8-27B: IQ3_S on one card (192K) or Q8_0 on two (`--tp`, 256K); several requests at once with `--batch`.
-  - Hy4-flash: the EXL3 3.0 bpw pack read by Almond (`-m DIR`, `--exl3-cache`), MTP + DFly2, 128K by default and a
-    256K profile; KL 0.328 from Q8_0 (docs/hy4/EXL3.md). IQ2_AH, Maya-S and Xylolabs' files were measured and
-    deleted; their numbers stay in docs/hy4/GGUF_NOTES.md.
+  - Hy4.1-flash: `Xylolabs/Hy4.1-flash-EXL3-3.0bpw` (`models/hy41-exl3-3.0`, combined `K=4` `ngram_embedding.safetensors`),
+    official DFly2.1 (`logit_correction`, `--mtp-n 2`), 128K (`HY4_EXL3_GLOBAL_PROF=1 HY4_EXL3_PEER=1`) and 256K
+    (`--ubatch 512 --reserve-mib 3600,1600`), vision via `mmproj-Hy4.1-flash-BF16.gguf` (`local/fetch.sh hy4 hy4-vision`).
+    Old Hy4.0-flash files and configs were removed on 2026-12-25 (docs/hy4/EXL3.md).
   - Muse Glimmer 1.5 (30B dense): UD-Q4_K_XL on card 0 (256K, `q8_0` KV, DFlash2, GPU ViT) and Q8_0 on two cards
     (`local/glimmer-q8-local.json`, optional `--tp`).
   - Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`): UD-Q4_K_XL (`MXFP4` experts + `Q8_0` dense), 256K/512K,

@@ -793,5 +793,13 @@ Also generated `models/hy41-exl3-3.0/hy41-vocab.gguf`, created `local/hy41-local
 `--exl3-profile local/hy41-expert-profile.txt`, `HY4_EXL3_GLOBAL_PROF=1`, and `HY4_EXL3_PEER=1` (`645` peer experts
 on card 1, `0` copies on card 1, `0.87 / 0.76 GiB` free).
 
+256K (`local/hy41-256k-local.json` / `-vision`): `--ubatch 512 --reserve-mib 3600,1600`, DFly2.1 `--mtp-n 2`,
+`HY4_EXL3_GLOBAL_PROF=1` (no `PEER=1`). Verified: `ROCm0 2123 MiB ROCm1 1778 MiB`, `0.62 / 1.97 GiB` free,
+`10,882 / 20,992` experts resident (`51.8%`), `loaded in 36.3 s`, DFly2.1 `18 / 30` accepted (`60.0%`, `2.20 tok/round`,
+`27.05 tok/s`). Vision encoder (`mmproj-Hy4.1-flash-BF16.gguf` + `hy41-vocab.gguf`) verified on CPU (`READY 3072`,
+`OK 56 56 1 861`). Old Hy4.0-flash files (`models/hy4-exl3-3.0`, `models/hy4-dfly2`, `models/hy4-iq2ah`, ~114 GB)
+and configs were removed on 2026-12-25; `models/hy4-mtp/Hy4-Flash-mtp-BF16.gguf` is retained as the `--mtp-from`
+metadata source (`local/fetch.sh hy4 hy4-vision` fetches the complete Hy4.1-flash setup on a new machine).
+
 
 

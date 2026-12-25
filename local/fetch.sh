@@ -5,8 +5,8 @@
 #   ./local/fetch.sh glm glm-mtp   those items, no question
 #   ./local/fetch.sh qwen qwen-mtp  Qwen3.8-Flash-Next and its draft block
 #   ./local/fetch.sh qwen27-q8   the dense Qwen3.8-27B at Q8_0 (the quantization is chosen here: qwen27 or qwen27-q8)
-#   ./local/fetch.sh hy4        Hy4-flash: the EXL3 3.0 bpw pack, Tencent's MTP block, the DFly2 drafter, the tokenizer
-#   ./local/fetch.sh hy4-vision Hy4-flash's image encoder (mmproj BF16)
+#   ./local/fetch.sh hy4        Hy4.1-flash: EXL3 3.0 bpw (Xylolabs), DFly2.1 drafter, metadata GGUF, tokenizer
+#   ./local/fetch.sh hy4-vision Hy4.1-flash's image encoder (mmproj BF16, Xylolabs)
 #   ./local/fetch.sh glimmer    Muse Glimmer 1.5 UD-Q4_K_XL + DFlash2 drafter + tokenizer (one card)
 #   ./local/fetch.sh mistral    Mistral 5 Nano UD-Q4_K_XL + tokenizer (two cards; add mistral-mtp mistral-vision)
 #   ./local/fetch.sh --list     the list only
@@ -38,10 +38,10 @@ Q27_REPO=ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF
 Q27_Q8_REPO=unsloth/Qwen3.8-27B-GGUF
 Q27=$M/qwen38-27b
 DS_SHARDS=$(for i in 1 2 3 4 5 6; do echo "$M/unsloth-1214-ud-iq2xxs/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-0000$i-of-00006.gguf"; done; echo "$M/unsloth-1214-ud-iq2xxs/tokenizer")
-HY4_REPO=AngelSlim/Hy4-flash-GGUF
+HY4_VIS_REPO=Xylolabs/Hy4.1-flash-GGUF
 HY4M_REPO=peasantsmith/Hy4-Flash-Maya-GGUF
-HY4E_REPO=0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0
-HY4E=$M/hy4-exl3-3.0
+HY4E_REPO=Xylolabs/Hy4.1-flash-EXL3-3.0bpw
+HY4E=$M/hy41-exl3-3.0
 GLIMMER_REPO=unsloth/Muse-Glimmer-1.5-30B-GGUF
 GLIMMER_D=$M/muse-glimmer-1.5
 MISTRAL_REPO=unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF
@@ -71,8 +71,8 @@ desc() {
         qwen27)              echo "Qwen3.8-27B dense, GSQ-RCO IQ3_S + MTP block (ISTA-DASLab), one card           12.1 GB";;
         qwen27-q8)           echo "Qwen3.8-27B dense, Q8_0 + MTP block (unsloth), two cards                       29.0 GB";;
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
-        hy4-vision)          echo "Hy4-flash image encoder (mmproj BF16, AngelSlim)                                 1.0 GB";;
-        hy4)                 echo "Hy4-flash EXL3 3.0 bpw, the whole model (0xBakeer) + MTP + DFly2 drafter         ~105 GB";;
+        hy4-vision)          echo "Hy4.1-flash image encoder (mmproj BF16, Xylolabs)                               1.0 GB";;
+        hy4)                 echo "Hy4.1-flash EXL3 3.0 bpw (Xylolabs) + DFly2.1 drafter + metadata GGUF           ~105 GB";;
         glimmer)             echo "Muse Glimmer 1.5 30B UD-Q4_K_XL + DFlash2 Q4_K_M (Unsloth), one card            17.6 GB";;
         glimmer-q8)          echo "Muse Glimmer 1.5 30B Q8_0 + DFlash2 Q8_0 (Unsloth), two cards                   32.6 GB";;
         glimmer-vision)      echo "Muse Glimmer 1.5 image encoder (mmproj Q8_0, Unsloth)                            2.1 GB";;
@@ -103,8 +103,8 @@ files() {   # the files that make the item present
         qwen27)              echo "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"; echo "$Q27/tokenizer";;
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
-        hy4-vision)          echo "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
-        hy4)                 for i in 1 2 3 4 5 6 7 8 9; do echo "$HY4E/model-0000$i-of-00009.safetensors"; done; echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy4-dfly2/hy4-dfly2-bf16.gguf";;
+        hy4-vision)          echo "$HY4E/mmproj-Hy4.1-flash-BF16.gguf";;
+        hy4)                 for i in 1 2 3 4 5 6 7 8 9; do echo "$HY4E/model-0000$i-of-00009.safetensors"; done; echo "$HY4E/ngram_embedding.safetensors"; echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$HY4E/hy41-vocab.gguf"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy41-dfly2/hy41-dfly2-bf16.gguf";;
         glimmer)             echo "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"; echo "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"; echo "$GLIMMER_D/tokenizer";;
         glimmer-q8)          echo "$GLIMMER_D/Muse-Glimmer-1.5-30B-Q8_0.gguf"; echo "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"; echo "$GLIMMER_D/tokenizer";;
         glimmer-vision)      echo "$GLIMMER_D/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";;
@@ -222,7 +222,7 @@ with open(sys.argv[1], "wb") as f:
         qwen27-q8)           get $Q27_Q8_REPO Qwen3.8-27B-Q8_0.gguf "$Q27/Qwen3.8-27B-Q8_0.gguf"
                              tok27 "$Q27/Qwen3.8-27B-Q8_0.gguf";;
         qwen27-vision)       get $Q27_REPO mmproj-Qwen3.8-27B-BF16.gguf "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
-        hy4-vision)          get $HY4_REPO mmproj-Hy4-flash-bf16.gguf "$M/hy4-iq2ah/mmproj-Hy4-flash-bf16.gguf";;
+        hy4-vision)          get $HY4_VIS_REPO mmproj-Hy4.1-flash-BF16.gguf "$HY4E/mmproj-Hy4.1-flash-BF16.gguf";;
         glimmer)             get $GLIMMER_REPO Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
                              get $GLIMMER_REPO dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
                              tok_extract "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" "$GLIMMER_D";;
@@ -237,24 +237,26 @@ with open(sys.argv[1], "wb") as f:
         mistral-flash)       get $MISTRAL_FLASH_REPO NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf "$MISTRAL_FLASH_D/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf"
                              get $MISTRAL_FLASH_REPO mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf "$MISTRAL_FLASH_D/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"
                              tok_extract "$MISTRAL_FLASH_D/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf" "$MISTRAL_FLASH_D";;
-        hy4)                 # the whole model from the EXL3 pack (Almond builds the trunk from it, linears made Q8_0 at load,
-                             # Engram from its rings), the tokenizer from the pack's own files (tools/hy4/pack_tokenizer.py),
-                             # Tencent's MTP block (as peasantsmith publishes it); the DFly2 drafter from Tencent's last shard, converted
-                             # (tools/hy4/dfly_convert.py), the shard then trashed
-                             for f in config.json quantization_config.json model.safetensors.index.json tokenizer.json \
-                                      tokenizer_config.json chat_template.jinja; do get $HY4E_REPO $f "$HY4E/$f"; done
+        hy4)                 # Hy4.1-flash EXL3 3.0 bpw (Xylolabs: 9 shards + combined K=4 ngram_embedding.safetensors),
+                             # tokenizer from the pack (tools/models/hy4/pack_tokenizer.py), metadata GGUF for --mtp-from,
+                             # and official DFly2.1 drafter from tencent/Hy4.1-flash last shard (converted, shard trashed)
+                             for f in config.json generation_config.json processor_config.json quantization_config.json \
+                                      model.safetensors.index.json tokenizer.json tokenizer_config.json chat_template.jinja; do
+                                 get $HY4E_REPO $f "$HY4E/$f"
+                             done
                              for i in 1 2 3 4 5 6 7 8 9; do get $HY4E_REPO model-0000$i-of-00009.safetensors "$HY4E/model-0000$i-of-00009.safetensors"; done
+                             get $HY4E_REPO ngram_embedding.safetensors "$HY4E/ngram_embedding.safetensors"
                              get $HY4M_REPO mtp/Hy4-Flash-mtp-BF16.gguf_file "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"
                              [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/tokenizer/vocab.json" ] ||
                                  "$PY" "$R/tools/models/hy4/pack_tokenizer.py" "$HY4E" "$HY4E"
-                             [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/hy4-vocab.gguf" ] ||   # the image encoder's text side (vocab only)
-                                 "$PY" "$R/tools/common/vocab_gguf.py" "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf" "$HY4E/tokenizer" "$HY4E/hy4-vocab.gguf"
-                             [ -s "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" ] || {
-                                 get tencent/Hy4-flash model-00148-of-00148.safetensors "$M/hy4-dfly2/model-00148-of-00148.safetensors"
+                             [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/hy41-vocab.gguf" ] ||
+                                 "$PY" "$R/tools/common/vocab_gguf.py" "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf" "$HY4E/tokenizer" "$HY4E/hy41-vocab.gguf"
+                             [ -s "$M/hy41-dfly2/hy41-dfly2-bf16.gguf" ] || {
+                                 get tencent/Hy4.1-flash model-00132-of-00132.safetensors "$M/hy41-dfly2/model-00132-of-00132.safetensors"
                                  [ "$DRY_RUN" = 1 ] && return
                                  PYTHONPATH="$R/third_party/llama.cpp/gguf-py" "$PY" "$R/tools/models/hy4/dfly_convert.py" \
-                                     "$M/hy4-dfly2/model-00148-of-00148.safetensors" "$M/hy4-dfly2/hy4-dfly2-bf16.gguf" &&
-                                     gio trash "$M/hy4-dfly2/model-00148-of-00148.safetensors"; };;
+                                     "$M/hy41-dfly2/model-00132-of-00132.safetensors" "$M/hy41-dfly2/hy41-dfly2-bf16.gguf" &&
+                                     gio trash "$M/hy41-dfly2/model-00132-of-00132.safetensors"; };;
         gui-agent)           get mradermacher/MAI-UI-8B-GGUF MAI-UI-8B.Q4_K_M.gguf "$M/gui-agent/MAI-UI-8B.Q4_K_M.gguf"
                              get mradermacher/MAI-UI-8B-GGUF MAI-UI-8B.mmproj-Q8_0.gguf "$M/gui-agent/MAI-UI-8B.mmproj-Q8_0.gguf"
                              get mradermacher/MAI-UI-2B-GGUF MAI-UI-2B.Q4_K_M.gguf "$M/gui-agent/MAI-UI-2B.Q4_K_M.gguf"
