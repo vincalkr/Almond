@@ -37,11 +37,20 @@ TOP = {
     "mtp_fusion.enorm.weight": "dfly.fuse.enorm.weight",
     "mtp_fusion.hnorm.weight": "dfly.fuse.hnorm.weight",
     "mtp_fusion.gate": "dfly.fuse.gate.weight",
+    "mtp_fusion.gate1": "dfly.fuse.gate1.weight",
+    "mtp_fusion.gate2": "dfly.fuse.gate2.weight",
     "hidden_correction.hidden_norm.weight": "dfly.corr.hidden_norm.weight",
     "hidden_correction.embed_norm.weight": "dfly.corr.embed_norm.weight",
     "hidden_correction.gate_proj.weight": "dfly.corr.gate.weight",
     "hidden_correction.up_proj.weight": "dfly.corr.up.weight",
     "hidden_correction.down_proj.weight": "dfly.corr.down.weight",
+    "logit_correction.hidden_norm.weight": "dfly.lcorr.hidden_norm.weight",
+    "logit_correction.embed_norm.weight": "dfly.lcorr.embed_norm.weight",
+    "logit_correction.gate_proj.weight": "dfly.lcorr.gate.weight",
+    "logit_correction.up_proj.weight": "dfly.lcorr.up.weight",
+    "logit_correction.down_proj.weight": "dfly.lcorr.down.weight",
+    "logit_correction.out_proj.weight": "dfly.lcorr.out.weight",
+    "logit_correction.slot_scale": "dfly.lcorr.slot_scale.weight",
 }
 
 
@@ -70,7 +79,7 @@ def main(src, dst):
         t = raw[base + a: base + b].view(np.uint16).reshape(v["shape"])
         r = k[len(P):]
         if r.startswith("confidence_head."):
-            continue                       # vLLM leaves it out too
+            continue                       # vLLM leaves confidence_head out
         if r in TOP:
             put(TOP[r], t)
             continue

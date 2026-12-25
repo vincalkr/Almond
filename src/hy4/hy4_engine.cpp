@@ -1809,8 +1809,12 @@ struct Hy4Engine::Impl {
         ggml_tensor * emb = ggml_get_rows(c, W("token_embd.weight"), in.tok);           // [D, nt]
         ggml_tensor * e0 = ggml_view_2d(c, emb, D, 1, emb->nb[1], 0);
         ggml_tensor * f = ggml_concat(c, norm(c, cont(c, e0), "dfly.fuse.enorm.weight"), norm(c, in.hprev, "dfly.fuse.hnorm.weight"), 0);
-        f = ggml_mul(c, ggml_mul_mat(c, W("dfly.fuse.eh_proj.weight"), f), W("dfly.fuse.gate.weight"));
-        ggml_tensor * h = ggml_add(c, emb, ggml_pad(c, f, 0, nt - 1, 0, 0));
+        ggml_tensor * fused = ggml_mul_mat(c, W("dfly.fuse.eh_proj.weight"), f);
+        ggml_tensor * h = ggml_add(c, emb, ggml_pad(c, ggml_mul(c, fused, W("dfly.fuse.gate.weight")), 0, nt - 1, 0, 0));
+        if (W("dfly.fuse.gate1.weight") && nt > 1)
+            h = ggml_add(c, h, ggml_pad(c, ggml_pad(c, ggml_mul(c, fused, W("dfly.fuse.gate1.weight")), 0, 0, 1, 0), 0, nt - 2, 0, 0));
+        if (W("dfly.fuse.gate2.weight") && nt > 2)
+            h = ggml_add(c, h, ggml_pad(c, ggml_pad(c, ggml_mul(c, fused, W("dfly.fuse.gate2.weight")), 0, 0, 2, 0), 0, nt - 3, 0, 0));
         for (size_t i = 0; i < dfly_tl.size(); ++i) {
             const int64_t T = dfly_tl[i];
             const std::string b = "dfly." + std::to_string(i) + ".";
@@ -1856,16 +1860,33 @@ struct Hy4Engine::Impl {
         }
         ggml_tensor * hf = norm(c, h, "dfly.final_norm.weight");
         ggml_tensor * prev = cont(c, e0);
-        for (int64_t j = 1; j < nt; ++j) {
+        const bool is_lcorr = W("dfly.lcorr.out.weight") != nullptr;
+        // DFly2.1 uses sample_from_anchor=true (slots 0..nt-2); DFly2 uses slots 1..nt-1.
+        const int64_t slot_off = is_lcorr ? 0 : 1;
+        for (int64_t step = 0; step < nt - 1; ++step) {
+            const int64_t j = step + slot_off;
             ggml_tensor * hj = cont(c, ggml_view_2d(c, hf, D, 1, hf->nb[1], (size_t) j * hf->nb[1]));
-            ggml_tensor * ci = ggml_concat(c, norm(c, hj, "dfly.corr.hidden_norm.weight"), norm(c, prev, "dfly.corr.embed_norm.weight"), 0);
-            ggml_tensor * cg = ggml_mul_mat(c, W("dfly.corr.gate.weight"), ci), * cu = ggml_mul_mat(c, W("dfly.corr.up.weight"), ci);
-            hj = ggml_add(c, hj, ggml_mul_mat(c, W("dfly.corr.down.weight"), ggml_swiglu_split(c, cg, cu)));
-            ggml_tensor * id = ggml_argmax(c, ggml_mul_mat(c, W("output.weight"), hj));   // [1] I32
+            ggml_tensor * logits = nullptr;
+            if (is_lcorr) {
+                // DFly2.1 logit_correction: low-rank delta added to output logits with per-slot scale.
+                ggml_tensor * ci = ggml_concat(c, norm(c, hj, "dfly.lcorr.hidden_norm.weight"), norm(c, prev, "dfly.lcorr.embed_norm.weight"), 0);
+                ggml_tensor * cg = ggml_mul_mat(c, W("dfly.lcorr.gate.weight"), ci), * cu = ggml_mul_mat(c, W("dfly.lcorr.up.weight"), ci);
+                ggml_tensor * cd = ggml_mul_mat(c, W("dfly.lcorr.down.weight"), ggml_swiglu_split(c, cg, cu));
+                ggml_tensor * cl = ggml_mul_mat(c, W("dfly.lcorr.out.weight"), cd);
+                ggml_tensor * ss = W("dfly.lcorr.slot_scale.weight");
+                ggml_tensor * sc = ggml_cast(c, ggml_view_1d(c, ss, 1, (size_t) std::min<int64_t>(step, ss->ne[0] - 1) * ggml_element_size(ss)), GGML_TYPE_F32);
+                logits = ggml_add(c, ggml_mul_mat(c, W("output.weight"), hj), ggml_mul(c, cl, sc));
+            } else {
+                ggml_tensor * ci = ggml_concat(c, norm(c, hj, "dfly.corr.hidden_norm.weight"), norm(c, prev, "dfly.corr.embed_norm.weight"), 0);
+                ggml_tensor * cg = ggml_mul_mat(c, W("dfly.corr.gate.weight"), ci), * cu = ggml_mul_mat(c, W("dfly.corr.up.weight"), ci);
+                hj = ggml_add(c, hj, ggml_mul_mat(c, W("dfly.corr.down.weight"), ggml_swiglu_split(c, cg, cu)));
+                logits = ggml_mul_mat(c, W("output.weight"), hj);
+            }
+            ggml_tensor * id = ggml_argmax(c, logits);   // [1] I32
             ggml_set_output(id);
             ggml_build_forward_expand(gf, id);
             in.idv.push_back(id);
-            if (j + 1 < nt) prev = ggml_get_rows(c, W("token_embd.weight"), id);
+            if (step + 1 < nt - 1) prev = ggml_get_rows(c, W("token_embd.weight"), id);
         }
         return gf;
     }
@@ -2553,7 +2574,9 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
                 err = "--dfly: trunk layer " + std::to_string(T) + " is not on the last card";
                 return false;
             }
-        if (!P.W("dfly.4.attn_q_b.weight") || !P.W("dfly.corr.down.weight")) { err = "--dfly: not a DFly2 GGUF"; return false; }
+        if (!P.W("dfly.4.attn_q_b.weight") || (!P.W("dfly.corr.down.weight") && !P.W("dfly.lcorr.out.weight"))) {
+            err = "--dfly: not a DFly2/DFly2.1 GGUF"; return false;
+        }
     }
     P.warm_cpu_weights();
     if (o.pin_experts || o.prefetch_experts || std::getenv("HY4_PREFETCH")) {  // register the mapped weights the CPU reads: the copies a

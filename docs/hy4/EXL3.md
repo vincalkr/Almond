@@ -763,5 +763,35 @@ Verified end-to-end (2026-12-25, `local/hy41-local.json`, `-c 131072`, no MTP/DF
 `35.7 GiB` kept RAM, `0.79 / 2.88 GiB` free), and generated coherent text at `24.31 tok/s` (`89.8%` decode resident,
 `0` copies on card 1) on `"The capital of France is"` -> `" Paris. The capital of Germany is Berlin. The capital of France is Paris."`.
 
+#### Official DFly2.1 (`logit_correction`, `sample_from_anchor=true`) + peer optimization (2026-12-25)
+
+Downloaded Tencent's official BF16 DFly2.1 shard (`tencent/Hy4.1-flash/model-00132-of-00132.safetensors`, `1.59 GiB`),
+extended `tools/models/hy4/dfly_convert.py` (`logit_correction.*` -> `dfly.lcorr.*`, optional `mtp_fusion.gate1/gate2`),
+and converted it to `models/hy41-dfly2/hy41-dfly2-bf16.gguf` (`92` tensors, `1.6 GiB`).
+
+Added native DFly2.1 support in `src/hy4/hy4_engine.cpp`:
+- `fuse012` optional `gate1` / `gate2` projection into draft slots 1 and 2;
+- `sample_from_anchor=true` (slots `0..nt-2` instead of DFly2's `1..nt-1`);
+- low-rank `logit_correction`: `logits = output.weight @ h + slot_scale[step] * (out_proj @ down_proj @ swiglu(norm(h) :: norm(prev)))`.
+
+Also generated `models/hy41-exl3-3.0/hy41-vocab.gguf`, created `local/hy41-local-vision.json`, and captured
+`local/hy41-expert-profile.txt`. Measured with `HY4_EXL3_GLOBAL_PROF=1 HY4_EXL3_PEER=1` (`-c 131072 --reserve-mib 1800,1500 --temp 0`):
+
+| Workload | Config | Drafts accepted | tok/round | Decode tok/s | Prefill |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Coding (192 tok) | `nodraft + peer` | — | 1.00 | 25.37 tok/s | — |
+| Coding (192 tok) | `dfly21 n=3` (before `sample_from_anchor` fix) | 79 / 339 (23.3%) | 1.70 | 20.82 tok/s | — |
+| Coding (192 tok) | `dfly21 n=7 + peer` | 125 / 469 (26.7%) | 2.87 | 22.06 tok/s | — |
+| Coding (192 tok) | `dfly21 n=5 + peer` | 112 / 395 (28.4%) | 2.42 | 22.93 tok/s | — |
+| Coding (192 tok) | `dfly21 n=3 + peer` | 109 / 246 (44.3%) | 2.33 | 27.50 tok/s | — |
+| **Coding (192 tok)** | **`dfly21 n=2 + peer`** | **107 / 168 (63.7%)** | **2.27** | **31.39 tok/s** | — |
+| 8K (128 tok) | `nodraft` (no profile) | — | 1.00 | 18.39 tok/s | 552.3 tok/s |
+| 8K (128 tok) | `dfly21 n=3 + peer` | 73 / 162 (45.1%) | 2.35 | 20.51 tok/s | 518.6 tok/s |
+| **8K (128 tok)** | **`dfly21 n=2 + peer`** | **73 / 112 (65.2%)** | **2.30** | **22.42 tok/s** | **519.6 tok/s** |
+
+`local/hy41-local.json` and `local/hy41-local-vision.json` now use `--dfly models/hy41-dfly2/hy41-dfly2-bf16.gguf --mtp-n 2`,
+`--exl3-profile local/hy41-expert-profile.txt`, `HY4_EXL3_GLOBAL_PROF=1`, and `HY4_EXL3_PEER=1` (`645` peer experts
+on card 1, `0` copies on card 1, `0.87 / 0.76 GiB` free).
+
 
 
