@@ -5740,6 +5740,17 @@ def monitor_text(m: dict, model: dict | None = None) -> str:
     lines.append(f"CPU        {_f(hw.get('cpu'))}%" + (f" of {st.get('threads')} threads" if st.get("threads") else "")
                  + f"   RAM {gb(hw.get('ram_used'))} / {gb(hw.get('ram_total'))} GB"
                  + f"   disk read {_f(hw.get('disk_read_mb'))} MB/s, write {_f(hw.get('disk_write_mb'), 1)} MB/s")
+    if isinstance(hw.get("power_tune"), dict):
+        pt = hw["power_tune"]
+        apst = pt.get("nvme_apst_us")
+        parts = []
+        if apst is not None:
+            parts.append("APST off" if apst == 0 else "APST on")
+        if pt.get("c3_off") is not None:
+            parts.append("C3 off" if pt["c3_off"] else "C3 on")
+        if pt.get("governor"):
+            parts.append(pt["governor"])
+        lines.append(f"power-tune {pt.get('mode') or '?'}" + (f" ({', '.join(parts)})" if parts else ""))
     cc = m.get("conversation_cache") or {}
     if cc.get("requests"):
         lines.append(f"conv cache {_f(cc.get('requests_reused'))} of {_f(cc.get('requests'))} requests reused part of "

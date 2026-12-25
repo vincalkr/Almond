@@ -111,6 +111,26 @@ def pcie_text(p: dict | None, color: bool = True) -> str:
     return t
 
 
+def power_tune_text(pt: dict | None, color: bool = True) -> str:
+    """Live power-tune line from telemetry (serve/telemetry.py power_tune_state)."""
+    if not isinstance(pt, dict):
+        return ""
+    mode = pt.get("mode") or "unknown"
+    details = []
+    apst = pt.get("nvme_apst_us")
+    if apst is not None:
+        details.append("APST off" if apst == 0 else "APST on")
+    if pt.get("c3_off") is not None:
+        details.append("C3 off" if pt["c3_off"] else "C3 on")
+    if pt.get("governor"):
+        details.append(pt["governor"])
+    suffix = f" ({', '.join(details)})" if details else ""
+    if color:
+        col = {"full": "yellow", "cpu": "cyan", "off": "green", "nvme": "yellow", "partial": "yellow"}.get(mode, "dim")
+        return f"PTune  [{col}]{mode}[/]{suffix}"
+    return f"PTune  {mode}{suffix}"
+
+
 def hardware_text(m: dict) -> str:
     hw, st = m.get("hardware") or {}, m.get("hardware_static") or {}
     lines = []
@@ -131,6 +151,9 @@ def hardware_text(m: dict) -> str:
     lines.append(f"CPU    {_f(hw.get('cpu'))}%" + (f" of {st.get('threads')} threads" if st.get("threads") else ""))
     lines.append(f"RAM    {_gb(hw.get('ram_used'))} / {_gb(hw.get('ram_total'))} GB")
     lines.append(f"Disk   read {_rate(hw.get('disk_read_mb'))}, write {_rate(hw.get('disk_write_mb'))}")
+    pt_line = power_tune_text(hw.get("power_tune"))
+    if pt_line:
+        lines.append(pt_line)
     return "\n".join(lines)
 
 

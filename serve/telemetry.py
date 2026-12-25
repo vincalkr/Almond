@@ -310,6 +310,65 @@ class _CpuRamFallback:
             return None, None
 
 
+def power_tune_state():
+    """Live Linux power-tune state read from sysfs (matches local/power-tune.sh).
+
+    Returns {"mode": "full"|"cpu"|"off"|"nvme"|"partial", "nvme_apst_us": int|None,
+    "c3_off": bool|None, "governor": str|None, "epp": str|None}, or None when unavailable.
+    """
+    if os.name == "nt":
+        return None
+    def _r(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    nvme_name = os.environ.get("NVME") or "nvme0"
+    apst_raw = _r(f"/sys/class/nvme/{nvme_name}/power/pm_qos_latency_tolerance_us")
+    if apst_raw is None:
+        base = "/sys/class/nvme"
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                apst_raw = _r(f"{base}/{name}/power/pm_qos_latency_tolerance_us")
+                if apst_raw is not None:
+                    break
+    nvme_us = int(apst_raw) if apst_raw is not None and apst_raw.lstrip("-").isdigit() else None
+
+    c3_off = None
+    idle_dir = "/sys/devices/system/cpu/cpu0/cpuidle"
+    if os.path.isdir(idle_dir):
+        deep = []
+        for st in sorted(os.listdir(idle_dir)):
+            if not st.startswith("state"):
+                continue
+            lat_s = _r(f"{idle_dir}/{st}/latency")
+            dis_s = _r(f"{idle_dir}/{st}/disable")
+            if lat_s and dis_s and lat_s.isdigit() and dis_s.isdigit() and int(lat_s) > 100:
+                deep.append(int(dis_s) == 1)
+        if deep:
+            c3_off = all(deep)
+
+    gov = _r("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    epp = _r("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+    if nvme_us is None and c3_off is None and gov is None:
+        return None
+    nvme_on = (nvme_us == 0)
+    cpu_perf = (c3_off is True and gov == "performance")
+    if nvme_on and cpu_perf:
+        mode = "full"
+    elif cpu_perf:
+        mode = "cpu"
+    elif nvme_on:
+        mode = "nvme"
+    elif c3_off is True or gov == "performance":
+        mode = "partial"
+    else:
+        mode = "off"
+    return {"mode": mode, "nvme_apst_us": nvme_us, "c3_off": c3_off, "governor": gov, "epp": epp}
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
@@ -394,6 +453,9 @@ class Telemetry:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        pt = power_tune_state()
+        if pt is not None:
+            s["power_tune"] = pt
         if self.extra:
             try:
                 s.update(self.extra())
