@@ -406,6 +406,43 @@ struct Checkpoint::Impl {
         return tensor(p, rows, cols, type, size_t(cols) * (type == 30 ? 2 : 4));
     }
 
+    // A BF16 matrix, accepting either stored BF16 (zero-copy) or F16 (widened to F32 then rounded to BF16).
+    Tensor direct_bf16(const std::string& name, int rows, int cols) {
+        const SafetensorsFile& f = file(name);
+        const StTensor* t = f.find(name);
+        const std::vector<int64_t> want = {rows, cols};
+        need(t && t->shape == want, "missing or incompatible tensor " + name + " (need BF16/F16 of shape " + shape_text(want) + ")");
+        if (t->dtype == "BF16") return tensor(f.data(*t), rows, cols, 30, size_t(cols) * 2);
+        need(t->dtype == "F16", name + ": is " + t->dtype + ", expected BF16 or F16");
+        const auto* src = reinterpret_cast<const uint16_t*>(f.data(*t));
+        const size_t n = size_t(rows) * cols;
+        auto* dst = own<uint16_t>(n);
+        for (size_t i = 0; i < n; ++i) dst[i] = kernels::bf16_from_f32(kernels::f32_from_f16(src[i]));
+        return tensor(reinterpret_cast<const uint8_t*>(dst), rows, cols, 30, size_t(cols) * 2);
+    }
+
+    bool has_tensor(const std::string& name) const {
+        std::string path;
+        size_t offset = 0, bytes = 0;
+        return model->locate(name, path, offset, bytes);
+    }
+
+    // Copy a BF16/F16 tensor's raw values as BF16 into `dst`.
+    void read_bf16_into(const std::string& name, const std::vector<int64_t>& shape, uint16_t* dst) {
+        const SafetensorsFile& f = file(name);
+        const StTensor* t = f.find(name);
+        need(t && t->shape == shape, "missing or incompatible tensor " + name + " (need BF16/F16 of shape " + shape_text(shape) + ")");
+        const size_t n = t->nelem();
+        if (t->dtype == "BF16") {
+            std::memcpy(dst, f.data(*t), n * 2);
+        } else if (t->dtype == "F16") {
+            const auto* src = reinterpret_cast<const uint16_t*>(f.data(*t));
+            for (size_t i = 0; i < n; ++i) dst[i] = kernels::bf16_from_f32(kernels::f32_from_f16(src[i]));
+        } else {
+            fail("tensor " + name + " is " + t->dtype + ", expected BF16 or F16");
+        }
+    }
+
     // One trellis linear; `out` is the logical output count where the pack padded the projection.
     Tensor linear(const std::string& name, int out, int in) {
         const almond::exl3::Exl3Linear L = model->linear(name);
@@ -865,16 +902,39 @@ void Checkpoint::Impl::build_kv_b() {
     struct Task { int layer, first, count; };
     std::vector<Task> tasks;
     for (int il = 0; il < cfg.layers; ++il) {
-        const almond::exl3::Exl3Linear& L = linears[size_t(il)] =
-            model->linear("model.layers." + std::to_string(il) + ".self_attn.kv_b_proj");
         const int heads = cfg.heads[size_t(il)];
+        const std::string base = "model.layers." + std::to_string(il) + ".self_attn.kv_b_proj";
+        keys.emplace_back(size_t(heads) * Kr * NoR * 2);
+        values.emplace_back(size_t(heads) * V * Kr * 2);
+        if (has_tensor(base + ".weight")) {
+            // Unquantized F16/BF16 [heads * (NoR + V), Kr] (e.g. Xylolabs Hy4.1-flash EXL3 packs).
+            const SafetensorsFile& f = file(base + ".weight");
+            const StTensor* t = f.find(base + ".weight");
+            const std::vector<int64_t> want = {int64_t(heads) * (NoR + V), Kr};
+            need(t && t->shape == want && (t->dtype == "F16" || t->dtype == "BF16"),
+                 base + ".weight: expected F16/BF16 of shape " + shape_text(want));
+            const auto* src = reinterpret_cast<const uint16_t*>(f.data(*t));
+            const bool is_f16 = (t->dtype == "F16");
+            auto* kdst = keys.back().data();
+            auto* vdst = values.back().data();
+            for (int h = 0; h < heads; ++h) {
+                for (int a = 0; a < NoR + V; ++a) {
+                    const uint16_t* row = src + size_t(h * (NoR + V) + a) * Kr;
+                    for (int c = 0; c < Kr; ++c) {
+                        const uint16_t b = is_f16 ? kernels::bf16_from_f32(kernels::f32_from_f16(row[c])) : row[c];
+                        if (a < NoR) std::memcpy(kdst + (size_t(h) * Kr + c) * NoR * 2 + size_t(a) * 2, &b, 2);
+                        else std::memcpy(vdst + (size_t(h) * V + (a - NoR)) * Kr * 2 + size_t(c) * 2, &b, 2);
+                    }
+                }
+            }
+            continue;
+        }
+        const almond::exl3::Exl3Linear& L = linears[size_t(il)] = model->linear(base);
         need(L.frac == 0 && L.layout == Exl3TrellisLayout::Native,
              "self_attn.kv_b_proj: not an integer-rate native trellis");
         need(L.in() == Kr && L.out() == heads * (NoR + V), "self_attn.kv_b_proj of layer " + std::to_string(il) +
                                                                  ": expected " + std::to_string(heads * (NoR + V)) +
                                                                  " x " + std::to_string(Kr));
-        keys.emplace_back(size_t(heads) * Kr * NoR * 2);
-        values.emplace_back(size_t(heads) * V * Kr * 2);
         for (int first = 0; first < L.nj; first += kReconstructChunk)
             tasks.push_back({il, first, std::min(kReconstructChunk, L.nj - first)});
     }
@@ -1384,10 +1444,10 @@ void Checkpoint::load_layer(int il, Layer& l) {
         // token_key_norm is the key norm, key_norm the pooling norm (the GGUF's indexer.k_norm
         // and indexer_compressor_norm); the GGUF and the pack both keep the position bias as
         // [group position][dim].
-        l.ik = d.direct(ix + "token_key_projection.weight", "BF16", I, H, 30);
+        l.ik = d.direct_bf16(ix + "token_key_projection.weight", I, H);
         l.ikn = norm(ix + "token_key_norm.weight", I);
         l.iq = d.linear(ix + "query_projection", IH * I, Qr);
-        l.iw = d.direct(ix + "head_weight_projection.weight", "BF16", IH, H, 30);
+        l.iw = d.direct_bf16(ix + "head_weight_projection.weight", IH, H);
         l.iv = d.direct(ix + "key_value_projection.weight", "F32", I, I, 0);
         l.ig = d.direct(ix + "key_gate_projection.weight", "F32", I, I, 0);
         l.iape = d.direct(ix + "intra_group_ape", "F32", Group, I, 0);
@@ -1399,33 +1459,55 @@ void Checkpoint::load_layer(int il, Layer& l) {
         // engram_kv rows 0..4H: the four key projections, one per stream; 4H..5H: the value projection.
         auto* kv = d.own<uint16_t>(size_t((HC + 1) * H) * (EN * EH));
         float* bias = d.own<float>(size_t((HC + 1) * H));
-        for (int k = 0; k <= HC; ++k) {
-            const std::string p = (k < HC ? ex + "key_projs." + std::to_string(k) : ex + "value_proj");
-            const auto* w = reinterpret_cast<const uint16_t*>(d.raw(p + ".weight", "BF16", {H, EN * EH}));
-            const auto* b = reinterpret_cast<const uint16_t*>(d.raw(p + ".bias", "BF16", {H}));
-            std::memcpy(kv + size_t(k) * H * (EN * EH), w, size_t(H) * (EN * EH) * 2);
-            for (int j = 0; j < H; ++j) bias[size_t(k) * H + j] = kernels::f32_from_bf16(b[j]);
+        if (d.has_tensor(ex + "key_proj.weight")) {
+            d.read_bf16_into(ex + "key_proj.weight", {HC * H, EN * EH}, kv);
+            const float* kb = d.f32_values(ex + "key_proj.bias", size_t(HC * H));
+            std::memcpy(bias, kb, size_t(HC * H) * 4);
+        } else {
+            for (int k = 0; k < HC; ++k) {
+                const std::string p = ex + "key_projs." + std::to_string(k);
+                d.read_bf16_into(p + ".weight", {H, EN * EH}, kv + size_t(k) * H * (EN * EH));
+                const float* b = d.f32_values(p + ".bias", size_t(H));
+                std::memcpy(bias + size_t(k) * H, b, size_t(H) * 4);
+            }
         }
+        d.read_bf16_into(ex + "value_proj.weight", {H, EN * EH}, kv + size_t(HC) * H * (EN * EH));
+        const float* vb = d.f32_values(ex + "value_proj.bias", size_t(H));
+        std::memcpy(bias + size_t(HC) * H, vb, size_t(H) * 4);
         l.ekv = tensor(reinterpret_cast<const uint8_t*>(kv), (HC + 1) * H, EN * EH, 30, size_t(EN * EH) * 2);
         l.ekvb = tensor(reinterpret_cast<const uint8_t*>(bias), (HC + 1) * H, 1, 0, size_t((HC + 1) * H) * 4);
         // engram_gate [stream][dim] is the product of the stream's key and query norm weights.
         float* gate = d.own<float>(size_t(HC) * H);
-        for (int k = 0; k < HC; ++k) {
-            const auto* nk = reinterpret_cast<const uint16_t*>(d.raw(ex + "norm_key." + std::to_string(k) + ".weight", "BF16", {H}));
-            const auto* nq = reinterpret_cast<const uint16_t*>(d.raw(ex + "norm_query." + std::to_string(k) + ".weight", "BF16", {H}));
-            for (int j = 0; j < H; ++j) gate[size_t(k) * H + j] = kernels::f32_from_bf16(nk[j]) * kernels::f32_from_bf16(nq[j]);
+        if (d.has_tensor(ex + "norm_key.weight")) {
+            const float* nk = d.f32_values(ex + "norm_key.weight", size_t(HC * H));
+            const float* nq = d.f32_values(ex + "norm_query.weight", size_t(HC * H));
+            for (size_t i = 0; i < size_t(HC) * H; ++i) gate[i] = nk[i] * nq[i];
+        } else {
+            for (int k = 0; k < HC; ++k) {
+                const float* nk = d.f32_values(ex + "norm_key." + std::to_string(k) + ".weight", size_t(H));
+                const float* nq = d.f32_values(ex + "norm_query." + std::to_string(k) + ".weight", size_t(H));
+                for (int j = 0; j < H; ++j) gate[size_t(k) * H + j] = nk[j] * nq[j];
+            }
         }
         l.eg = tensor(reinterpret_cast<const uint8_t*>(gate), HC, H, 0, size_t(H) * 4);
         float* lookup = d.own<float>(size_t(EN) * EH);
-        for (int h = 0; h < EN; ++h)
-            std::memcpy(lookup + size_t(h) * EH, d.f32_values(ex + "lookup_per_head_norms." + std::to_string(h) + ".weight", EH),
-                        size_t(EH) * 4);
+        if (d.has_tensor(ex + "head_norm.weight")) {
+            std::memcpy(lookup, d.f32_values(ex + "head_norm.weight", size_t(EN * EH)), size_t(EN * EH) * 4);
+        } else {
+            for (int h = 0; h < EN; ++h)
+                std::memcpy(lookup + size_t(h) * EH, d.f32_values(ex + "lookup_per_head_norms." + std::to_string(h) + ".weight", EH),
+                            size_t(EH) * 4);
+        }
         l.eln = tensor(reinterpret_cast<const uint8_t*>(lookup), EN, EH, 0, size_t(EH) * 4);
         l.epg = norm(ex + "unified_pre_gamma", H);
         float* scales = d.own<float>(size_t(HC) * H);
-        for (int k = 0; k < HC; ++k)
-            std::memcpy(scales + size_t(k) * H, d.f32_values(ex + "unified_per_hc_scales." + std::to_string(k), H),
-                        size_t(H) * 4);
+        if (d.has_tensor(ex + "branch_scales")) {
+            std::memcpy(scales, d.f32_values(ex + "branch_scales", size_t(HC * H)), size_t(HC * H) * 4);
+        } else {
+            for (int k = 0; k < HC; ++k)
+                std::memcpy(scales + size_t(k) * H, d.f32_values(ex + "unified_per_hc_scales." + std::to_string(k), H),
+                            size_t(H) * 4);
+        }
         l.ehs = tensor(reinterpret_cast<const uint8_t*>(scales), HC, H, 0, size_t(H) * 4);
         l.engram_table = d.engram[size_t(l.engram)].table;
         d.dense += size_t((HC + 1) * H) * (EN * EH) * 2;

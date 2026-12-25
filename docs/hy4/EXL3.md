@@ -751,5 +751,17 @@ Extended `open_engram()` in `src/exl3/hy4/pack_reader.cpp` to also read the sing
 (`model.layers.<il>.engram_layer.multi_head_embedding.embedding.*`), row sums, and `config.json` moduli are verified
 identically; the combined file is opened once and shared across all 4 Engram rings.
 
+Also handled the three remaining layout differences in `Xylolabs/Hy4.1-flash-EXL3-3.0bpw` (`src/exl3/hy4/pack_reader.cpp`):
+- unquantized `self_attn.kv_b_proj.weight` (`F16 [heads * (NoR + V), Kr]`), split directly into BF16 `k_b` / `v_b`;
+- `F16` `compressed_indexer.{token_key_projection,head_weight_projection}.weight` (converted to BF16 via `direct_bf16()`);
+- stacked `engram_layer.*` tensors (`key_proj.{weight,bias}`, `value_proj.{weight,bias}` F16, `norm_key.weight`,
+  `norm_query.weight`, `head_norm.weight`, `branch_scales`).
+
+Verified end-to-end (2026-12-25, `local/hy41-local.json`, `-c 131072`, no MTP/DFly2.1/profile yet):
+`models/hy41-exl3-3.0` built its `8.00 GiB` Q8_0 trunk image in `188.3 s` (read back in `1.6 s`), loaded in `29.2 s`
+(`12,424 / 20,992` experts resident = `59.2%`, `28` layers at `206` on card 0, `13` layers at `512` on card 1,
+`35.7 GiB` kept RAM, `0.79 / 2.88 GiB` free), and generated coherent text at `24.31 tok/s` (`89.8%` decode resident,
+`0` copies on card 1) on `"The capital of France is"` -> `" Paris. The capital of Germany is Berlin. The capital of France is Paris."`.
+
 
 

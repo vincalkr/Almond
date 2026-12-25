@@ -10,6 +10,7 @@
     {"model": "qwen27", "config": "local/qwen27-q8-local.json"},
     {"model": "hy4"},
     {"model": "hy4", "config": "local/hy4-256k-local.json"},
+    {"model": "hy4", "config": "local/hy41-local.json"},
     {"model": "glimmer"},
     {"model": "glimmer", "config": "local/glimmer-q8-local.json"},
     {"model": "mistral"},
