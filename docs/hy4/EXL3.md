@@ -719,4 +719,28 @@ Key takeaways:
 - Reaching Strata-class prefill (`6.59 s` on 8K) still requires changing placement itself from the `30/11` layer split
   to a uniform per-expert split across card 0 + card 1 + CPU across all 41 MoE layers.
 
+#### Global 41-layer `HY4_EXL3_SPLIT_ALL=1` with card 1 CPU overflow (2026-12-25)
+
+Added opt-in `HY4_EXL3_SPLIT_ALL=1` in `src/hy4/hy4_exl3.cu` (implies `HY4_EXL3_PEER=1`, optional
+`HY4_EXL3_PEER_C1_OWN=N`). Instead of pinning 100% of card 1's 11 layers (`512/512`), card 1 keeps only the globally
+hottest experts of its layers (with `adapt=false`, **zero PCIe x2 weight copies**), donates all freed slots
+(`2,051-3,013` experts = `5.11-7.50 GiB`) to card 0's hottest missing experts, and serves card 1's cold-tail misses
+in parallel on Almond's built-in AVX-512 VNNI/VBMI CPU pool (`run_rows_bg` / `run_rows_join`).
+
+Measured on 8,192 real-text tokens (`-c 131072 --reserve-mib 1800,1500 -n 128 --temp 0`, `hy4-expert-profile.txt`):
+
+| Configuration | c1 own / peer donated | c0 decode copies (host ms) | c1 CPU dec join | c0 pf / c1 pf | Prefill 8K | Decode 128 (`ms/step`) |
+| --- | :---: | ---: | ---: | :---: | ---: | ---: |
+| **`peer`** *(active on `hy4`)* | **512 / 647** | 10,058 (1,051 ms) | 0 ms | **8.91 s / 3.12 s** | **441.5 tok/s (18.55 s)** | **33.49 tok/s (3.32 ms)** |
+| `split_384` | 384 / 2,051 | 11,277 (1,291 ms) | 308 ms | 9.27 s / 5.25 s | 382.5 tok/s (21.41 s) | 23.43 tok/s (3.82 ms) |
+| `split_320` | 320 / 2,755 | **5,782 (712 ms)** | 366 ms | 9.44 s / 8.20 s | 331.3 tok/s (24.73 s) | 27.89 tok/s (3.67 ms) |
+| `split_auto` | 278-311 / 3,013 | **6,378 (768 ms)** | 486 ms | 9.44 s / 8.56 s | 330.4 tok/s (24.80 s) | 25.99 tok/s (3.62 ms) |
+
+Conclusion: on this machine (card 0 x16, card 1 x2, 12-core Zen 5 DDR5, 38.2 vs 52.3 GiB pinned RAM), `SPLIT_ALL` cuts
+card 0's decode copies by 37-43%, but card 1's CPU overflow costs more (`366-486 ms` decode, `+2.1-5.4 s` prefill)
+than it saves, so `peer` (`c1_own=512`, `0` x2 copies) stays the best setting and `SPLIT_ALL` remains opt-in.
+(Note: our offline simulation on real Dec 18 -> Dec 25 maps showed `SPLIT_ALL` rises from `64.45%` to `68.63%` static
+VRAM hit rate — worth re-testing once `local/hy4-expert-profile-live.txt` replaces the older `hy4-expert-profile.txt`.)
+
+
 

@@ -1315,9 +1315,10 @@ struct HBell {                    // mapped host memory, read and written by the
     volatile uint32_t done;       // the host: its descriptors are on the card
     int32_t layer, routes, k, nt;
     int32_t has_peer;
+    int32_t has_cpu;
     int32_t ids[kMissSlots];
     float w[kMissSlots];
-    float x[8 * 3072];            // populated only when peer_on is active (nt <= 8, n_in == 3072)
+    float x[8 * 3072];            // populated when peer_on or cpu_dec_on is active (nt <= 8, n_in == 3072)
 };
 
 __global__ void bell_publish(HBell * b, const int32_t * __restrict__ ids, const float * __restrict__ x,
@@ -1329,7 +1330,7 @@ __global__ void bell_publish(HBell * b, const int32_t * __restrict__ ids, const 
         const int nx = nt * n_in;
         for (int i = threadIdx.x; i < nx; i += blockDim.x) b->x[i] = x[i];
     }
-    if (threadIdx.x == 0) { b->layer = layer; b->routes = routes; b->k = k; b->nt = nt; b->has_peer = 0; }
+    if (threadIdx.x == 0) { b->layer = layer; b->routes = routes; b->k = k; b->nt = nt; b->has_peer = 0; b->has_cpu = 0; }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { b->seq = b->seq + 1u; __threadfence_system(); }
@@ -1346,6 +1347,13 @@ __global__ void add_peer_out_f32(float * __restrict__ out, const float * __restr
     if (!b->has_peer) return;
     for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int) gridDim.x * blockDim.x)
         out[i] += peer_out[i];
+}
+
+__global__ void add_cpu_dec_out_f32(float * __restrict__ out, const float * __restrict__ cpu_out,
+                                    const HBell * __restrict__ b, int n) {
+    if (!b->has_cpu) return;
+    for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int) gridDim.x * blockDim.x)
+        out[i] += cpu_out[i];
 }
 
 // the step's descriptors (uploaded by the host) -> the K3 chain's groups, tokens and slots
@@ -1440,11 +1448,13 @@ struct CCard {
     long peer_dec_routes = 0, peer_pf_routes = 0;
     double peer_pf_us = 0;
     // HY4_EXL3_CPU_PREFILL=1 scratch buffers (per card, single-threaded prefill path).
-    DevBuf<float> d_cpu_out;
-    std::vector<float> h_pf_x, h_cpu_rows, h_cpu_sum, c_w;
+    // HY4_EXL3_SPLIT_ALL=1 also enables cpu_dec_on on card 1 (PCIe x2): misses go to CPU AVX-512 with 0 x2 copies.
+    bool cpu_dec_on = false;
+    DevBuf<float> d_cpu_out, d_cpu_dec_out;
+    std::vector<float> h_pf_x, h_cpu_rows, h_cpu_sum, h_cpu_dec_out, c_w;
     std::vector<int32_t> c_ids, c_tok, c_dst;
-    long cpu_pf_routes = 0;
-    double cpu_pf_join_us = 0;
+    long cpu_pf_routes = 0, cpu_dec_routes = 0;
+    double cpu_pf_join_us = 0, cpu_dec_us = 0;
 };
 
 struct CLayer {
@@ -1493,11 +1503,13 @@ void card_loop(CCard * C) {
         if (C->adapt_lfu) L->lfu.on_step();
         const bool track_prof = !L->prof_hits.empty();
         const bool use_peer = C->peer_on && L->peer_card && !L->peer_slot_of.empty();
+        const bool use_cpu_dec = C->cpu_dec_on && L->owner->cpu_moe && L->arena != nullptr;
         miss_e.clear();
         std::vector<int> loc_r, peer_r;
         std::vector<k3::Mat> loc_m, peer_m;
         loc_r.reserve((size_t) R); loc_m.reserve((size_t) 3 * R);
         if (use_peer) { peer_r.reserve((size_t) R); peer_m.reserve((size_t) 3 * R); }
+        if (use_cpu_dec) { C->c_ids.clear(); C->c_tok.clear(); C->c_dst.clear(); C->c_w.clear(); }
         for (int r = 0; r < R; ++r) {
             int e = C->bell->ids[r];
             if (e < 0 || e >= 512) {
@@ -1518,6 +1530,15 @@ void card_loop(CCard * C) {
                 for (int p = 0; p < 3; ++p) peer_m.push_back(rec_mat(prec, p));
                 L->hits++;
                 C->peer_dec_routes++;
+                continue;
+            }
+            if (use_cpu_dec && sl < 0) {
+                C->c_ids.push_back(e);
+                C->c_tok.push_back(r / K);
+                C->c_dst.push_back((int32_t) C->c_dst.size());
+                C->c_w.push_back(C->bell->w[r]);
+                L->misses++;
+                C->cpu_dec_routes++;
                 continue;
             }
             const uint8_t * rec;
@@ -1563,7 +1584,14 @@ void card_loop(CCard * C) {
         }
         const int n_loc = (int) loc_r.size();
         const int n_peer = (int) peer_r.size();
-        if (n_peer > 0) (void) hipMemsetAsync(C->kparts.p, 0, (size_t) R * k3::Dim * 4, C->copy);
+        const int n_cpu = use_cpu_dec ? (int) C->c_ids.size() : 0;
+        if (n_peer > 0 || n_cpu > 0) (void) hipMemsetAsync(C->kparts.p, 0, (size_t) R * k3::Dim * 4, C->copy);
+        if (n_cpu > 0) {
+            C->h_cpu_rows.resize((size_t) n_cpu * k3::Dim);
+            L->owner->cpu_moe->run_rows_bg(L->layer, C->bell->x, k3::Dim,
+                                           C->c_ids.data(), C->c_tok.data(), C->c_dst.data(),
+                                           n_cpu, C->h_cpu_rows.data(), k3::Dim);
+        }
 
         // Launch peer card execution asynchronously BEFORE waiting on primary card's PCIe H2D expert copies.
         CCard * P = n_peer > 0 ? L->peer_card : nullptr;
@@ -1688,6 +1716,21 @@ void card_loop(CCard * C) {
             C->bell->has_peer = 1;
             plk.unlock();
         }
+        if (n_cpu > 0) {
+            const auto tc0 = std::chrono::steady_clock::now();
+            L->owner->cpu_moe->run_rows_join();
+            const size_t x_n = (size_t) NT * k3::Dim;
+            C->h_cpu_dec_out.assign(x_n, 0.0f);
+            for (int r = 0; r < n_cpu; ++r) {
+                const float wr = C->c_w[(size_t) r];
+                const float * src = C->h_cpu_rows.data() + (size_t) r * k3::Dim;
+                float * dst = C->h_cpu_dec_out.data() + (size_t) C->c_tok[(size_t) r] * k3::Dim;
+                for (int j = 0; j < k3::Dim; ++j) dst[j] += wr * src[j];
+            }
+            (void) hipMemcpyAsync(C->d_cpu_dec_out.p, C->h_cpu_dec_out.data(), x_n * 4, hipMemcpyHostToDevice, C->copy);
+            C->bell->has_cpu = 1;
+            C->cpu_dec_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
+        }
         (void) hipStreamSynchronize(C->copy);
         C->steps++;
         C->misses += (long) miss_e.size();
@@ -1737,7 +1780,9 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     using namespace k3;
     if (routes <= kMissSlots) {
         const int R = (int) routes;
-        const bool copy_xw = C->peer_on && L->peer_card && !L->peer_slot_of.empty() && nt <= 8 && n_in == Dim;
+        const bool want_peer_xw = C->peer_on && L->peer_card && !L->peer_slot_of.empty();
+        const bool want_cpu_xw = C->cpu_dec_on && L->arena != nullptr;
+        const bool copy_xw = (want_peer_xw || want_cpu_xw) && nt <= 8 && n_in == Dim;
         bell_publish<<<1, 64, 0, st>>>(C->bell, ids, x, w, R, (int) k, (int) nt, (int) n_in, L->layer, copy_xw);
         bell_wait<<<1, 1, 0, st>>>(C->bell);
         const int mr = nt > 1 && C->group ? 8 : 1;   // one token: every group has one row
@@ -1754,9 +1799,13 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, d_mats, d_dst, C->kparts.p);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
         weighted_sum_f32<<<grid, 256, 0, st>>>(C->kparts.p, w, (int) k, (int) n_out, out);
-        if (copy_xw) {
+        if (copy_xw && want_peer_xw) {
             add_peer_out_f32<<<(unsigned) std::min<int64_t>(1024, (nt * n_out + 255) / 256), 256, 0, st>>>(
                 out, C->d_peer_out.p, C->bell, (int) (nt * n_out));
+        }
+        if (copy_xw && want_cpu_xw) {
+            add_cpu_dec_out_f32<<<(unsigned) std::min<int64_t>(1024, (nt * n_out + 255) / 256), 256, 0, st>>>(
+                out, C->d_cpu_dec_out.p, C->bell, (int) (nt * n_out));
         }
         return;
     }
@@ -1765,7 +1814,7 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     const auto pt0 = std::chrono::steady_clock::now();
     double stage_us = 0;
     const bool use_peer_pf = C->peer_on && L->peer_card && !L->peer_slot_of.empty();
-    const bool use_cpu_pf = L->owner->cpu_pf && L->owner->cpu_moe && L->arena != nullptr && n_in == Dim && n_out == Dim;
+    const bool use_cpu_pf = (L->owner->cpu_pf || C->cpu_dec_on) && L->owner->cpu_moe && L->arena != nullptr && n_in == Dim && n_out == Dim;
     C->hid.resize((size_t) routes);
     (void) hipMemcpyAsync(C->hid.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
     if (use_peer_pf || use_cpu_pf) {
@@ -1926,7 +1975,8 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     }
 
     // HY4_EXL3_CPU_PREFILL=1: launch non-resident, non-peer experts on CPU AVX-512 pool in parallel with GPUs.
-    const int cpu_max_r = L->owner->cpu_pf_max_rows;
+    // On card 1 with HY4_EXL3_SPLIT_ALL=1 (cpu_dec_on), force ALL missing routes to CPU (zero PCIe x2 copies).
+    const int cpu_max_r = C->cpu_dec_on ? 0 : L->owner->cpu_pf_max_rows;
     int n_cpu_routes = 0;
     if (use_cpu_pf) {
         C->c_ids.clear(); C->c_tok.clear(); C->c_dst.clear(); C->c_w.clear();
@@ -2151,7 +2201,8 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
         x->first_moe = first_moe;
         if (const char * ps = std::getenv("HY4_EXL3_PROFILE_SAVE")) x->profile_save = ps;
         const bool global_prof = std::getenv("HY4_EXL3_GLOBAL_PROF") && std::getenv("HY4_EXL3_GLOBAL_PROF")[0] == '1';
-        const bool peer_mode = std::getenv("HY4_EXL3_PEER") && std::getenv("HY4_EXL3_PEER")[0] == '1';
+        const bool split_all = std::getenv("HY4_EXL3_SPLIT_ALL") && std::getenv("HY4_EXL3_SPLIT_ALL")[0] == '1';
+        const bool peer_mode = split_all || (std::getenv("HY4_EXL3_PEER") && std::getenv("HY4_EXL3_PEER")[0] == '1');
         const int peer_c1_own_env = (std::getenv("HY4_EXL3_PEER_C1_OWN") && std::atoi(std::getenv("HY4_EXL3_PEER_C1_OWN")) > 0)
                                         ? std::atoi(std::getenv("HY4_EXL3_PEER_C1_OWN")) : 0;
         const size_t peer_keep_mib = (std::getenv("HY4_EXL3_PEER_KEEP_MIB") && std::atoi(std::getenv("HY4_EXL3_PEER_KEEP_MIB")) > 0)
@@ -2321,7 +2372,10 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 C->peer_krows.need(MaxRoutes);
                 C->peer_kdst.need(MaxRoutes);
             }
-            if (cpu_pf_mode) C->d_cpu_out.need((size_t) 2048 * Dim);
+            if (cpu_pf_mode || split_all) {
+                C->d_cpu_out.need((size_t) 2048 * Dim);
+                if (split_all) C->d_cpu_dec_out.need((size_t) 8 * Dim);
+            }
             cards[dev] = C.get();
             x->ccards.push_back(std::move(C));
         }
@@ -2366,21 +2420,68 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             almond::exl3::cache::SlotPlan plan;
             int min_per = 0, max_per = 0;
             if (peer_active && dev == c1_dev) {
-                // Card 1 holds its own layers' top `c1_own` experts and donates the remaining slots to card 0's hot misses.
+                // Card 1 holds its own layers' top experts (zero PCIe x2 weight copies) and donates the remaining slots
+                // to card 0's hot misses. With HY4_EXL3_SPLIT_ALL=1, card 1 allocates globally across all 41 MoE layers
+                // (its cold-tail misses run on CPU AVX-512 instead of PCIe x2).
                 const int nlay = (int) card_ls.size();
-                const int max_uniform = (int) std::min<int64_t>(NE, nlay > 0 ? room_slots / nlay : 0);
-                // Default to keeping 100% of card 1's own layers resident (zero PCIe x2 weight copies) and donating spare VRAM.
-                const int c1_own = peer_c1_own_env > 0 ? std::min(peer_c1_own_env, max_uniform) : max_uniform;
-                plan = almond::exl3::cache::allocate_slots_global(card_prof, nlay, NE, c1_own * nlay, c1_own, c1_own);
-                min_per = max_per = c1_own;
-                const int64_t used = (int64_t) plan.total_used;
-                // Ensure card 1 retains enough total free VRAM (compute buffers + HIP pool + peer scratch).
-                // Default 3300 MiB fits 128K; larger contexts (e.g. 256K) can raise it via HY4_EXL3_PEER_KEEP_MIB.
                 const size_t want_dev = budget.count(dev) ? budget.at(dev) : 0;
                 const size_t target_free = peer_keep_mib << 20;
                 const int64_t extra_keep = want_dev < target_free
                                                ? (int64_t) (((target_free - want_dev) + kRec - 1) / kRec) : 0;
-                peer_spare[dev] = (int) std::max<int64_t>(0, room_slots - used - extra_keep);
+                const int64_t c1_cap = std::max<int64_t>(0, room_slots - extra_keep);
+                const int max_uniform = (int) std::min<int64_t>(NE, nlay > 0 ? c1_cap / nlay : 0);
+                if (split_all && peer_c1_own_env <= 0 && !prof.empty()) {
+                    // Global allocation across all 41 MoE layers using c0 + c1 total slots.
+                    const int64_t c0_cap = std::max<int64_t>(0, card_room_slots[c0_dev] - (use_pf ? 2 * NE : 0));
+                    const int64_t tot_cap = c0_cap + c1_cap;
+                    std::vector<std::vector<long>> all_prof;
+                    std::vector<int> c1_idx;
+                    for (auto * q : ls) {
+                        const int pi = q->layer - first_moe;
+                        all_prof.push_back((pi >= 0 && pi < (int) prof.size()) ? prof[(size_t) pi] : std::vector<long>{});
+                    }
+                    auto plan_all = almond::exl3::cache::allocate_slots_global(all_prof, (int) ls.size(), NE, (int) std::min<int64_t>(tot_cap, (int64_t) ls.size() * NE), 0, NE);
+                    std::vector<int> c1_cnt((size_t) nlay, 0);
+                    int64_t c1_sum = 0;
+                    for (size_t ci = 0; ci < card_ls.size(); ++ci) {
+                        for (size_t ai = 0; ai < ls.size(); ++ai) {
+                            if (ls[ai]->layer == card_ls[ci]->layer) {
+                                c1_cnt[ci] = plan_all.counts[ai];
+                                c1_sum += c1_cnt[ci];
+                                break;
+                            }
+                        }
+                    }
+                    while (c1_sum > c1_cap) {
+                        int best_i = -1;
+                        for (size_t ci = 0; ci < card_ls.size(); ++ci)
+                            if (c1_cnt[ci] > 0 && (best_i < 0 || c1_cnt[ci] > c1_cnt[(size_t) best_i])) best_i = (int) ci;
+                        if (best_i < 0) break;
+                        c1_cnt[(size_t) best_i]--;
+                        c1_sum--;
+                    }
+                    plan.counts = c1_cnt;
+                    plan.order.resize((size_t) nlay);
+                    plan.total_used = (int) c1_sum;
+                    min_per = NE; max_per = 0;
+                    for (size_t ci = 0; ci < card_ls.size(); ++ci) {
+                        min_per = std::min(min_per, c1_cnt[ci]);
+                        max_per = std::max(max_per, c1_cnt[ci]);
+                        std::vector<int> ord(NE);
+                        for (int e = 0; e < NE; ++e) ord[(size_t) e] = e;
+                        if (!card_prof[ci].empty())
+                            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                                return card_prof[ci][(size_t) a] > card_prof[ci][(size_t) b];
+                            });
+                        plan.order[ci] = std::move(ord);
+                    }
+                    peer_spare[dev] = (int) std::max<int64_t>(0, c1_cap - c1_sum);
+                } else {
+                    const int c1_own = peer_c1_own_env > 0 ? std::min(peer_c1_own_env, max_uniform) : max_uniform;
+                    plan = almond::exl3::cache::allocate_slots_global(card_prof, nlay, NE, c1_own * nlay, c1_own, c1_own);
+                    min_per = max_per = c1_own;
+                    peer_spare[dev] = (int) std::max<int64_t>(0, c1_cap - (int64_t) plan.total_used);
+                }
             } else if (global_prof && !prof.empty()) {
                 plan = almond::exl3::cache::allocate_slots_global_with_prefetch(card_prof, (int) card_ls.size(), NE, room_slots, use_pf);
                 min_per = plan.min_count;
@@ -2489,10 +2590,10 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                              C1->device, take, C0->device, take * (double) kRec / 1073741824.0);
             }
         }
-        if (cpu_pf_mode) {
+        if (cpu_pf_mode || (split_all && peer_active)) {
             using namespace almond::exl3::kernels::cpu;
             if (!Exl3CpuMoe::supported() || (x->band8 && !Exl3CpuMoe::band8_supported())) {
-                std::fprintf(stderr, "hy4: HY4_EXL3_CPU_PREFILL=1 disabled (CPU does not support required EXL3 ISA%s)\n",
+                std::fprintf(stderr, "hy4: EXL3 CPU MoE disabled (CPU does not support required EXL3 ISA%s)\n",
                              x->band8 ? " for Band8" : "");
             } else {
                 x->cpu_moe = std::make_unique<Exl3CpuMoe>();
@@ -2500,9 +2601,11 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 if (cpu_pf_threads > 0) x->cpu_moe->set_threads(cpu_pf_threads);
                 const Exl3CpuTrellisLayout lay = x->band8 ? Exl3CpuTrellisLayout::Band8 : Exl3CpuTrellisLayout::Native;
                 std::vector<Exl3CpuMatrix> mg(NE), mu(NE), md(NE);
-                int nreg = 0;
+                int nreg = 0, c1_reg = 0;
                 for (auto & L : x->clayers) {
                     if (!L->arena) continue;
+                    const bool is_c1 = peer_active && L->card && L->card->device == c1_dev;
+                    if (!cpu_pf_mode && !is_c1) continue;
                     for (int e = 0; e < NE; ++e) {
                         const uint8_t * rec = L->arena + (size_t) e * kRec;
                         auto g = rec_mat(rec, 0), u = rec_mat(rec, 1), d = rec_mat(rec, 2);
@@ -2512,15 +2615,23 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                     }
                     x->cpu_moe->add_layer(L->layer, mg.data(), mu.data(), md.data(), NE);
                     ++nreg;
+                    if (is_c1) ++c1_reg;
                 }
-                x->cpu_pf = (nreg > 0);
-                x->cpu_pf_max_rows = cpu_pf_max_rows;
-                std::fprintf(stderr, "hy4: --exl3-experts cache: CPU prefill enabled (%d non-full layers, %s, threads=%d, max_rows=%d, drop_prefetch=%d)\n",
-                             nreg, x->band8 ? "Band8" : "Native", cpu_pf_threads, cpu_pf_max_rows, cpu_pf_drop_prefetch ? 1 : 0);
+                if (cpu_pf_mode) {
+                    x->cpu_pf = (nreg > 0);
+                    x->cpu_pf_max_rows = cpu_pf_max_rows;
+                    std::fprintf(stderr, "hy4: --exl3-experts cache: CPU prefill enabled (%d non-full layers, %s, threads=%d, max_rows=%d, drop_prefetch=%d)\n",
+                                 nreg, x->band8 ? "Band8" : "Native", cpu_pf_threads, cpu_pf_max_rows, cpu_pf_drop_prefetch ? 1 : 0);
+                }
+                if (split_all && peer_active && c1_reg > 0) {
+                    cards[c1_dev]->cpu_dec_on = true;
+                    std::fprintf(stderr, "hy4: --exl3-experts cache: SPLIT_ALL card %d CPU overflow enabled (%d layers, zero PCIe x2 copies)\n",
+                                 c1_dev, c1_reg);
+                }
             }
         }
         for (auto & C : x->ccards) {
-            C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT");
+            C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT") && !C->cpu_dec_on;
             C->adapt_lfu = adapt_lfu;
             C->group = !std::getenv("HY4_EXL3_NO_GROUP");
             C->th = std::thread(card_loop, C.get());
@@ -2621,11 +2732,14 @@ void exl3_cache_stats(Exl3Experts * x) {
         if (C->peer_on)
             std::fprintf(stderr, "hy4: --exl3-experts cache: card %d peer offloaded %ld decode routes, %ld prompt routes (%.2f s peer launch)\n",
                          C->device, C->peer_dec_routes, C->peer_pf_routes, C->peer_pf_us / 1e6);
+        if (C->cpu_dec_routes > 0)
+            std::fprintf(stderr, "hy4: --exl3-experts cache: card %d CPU decode computed %ld routes (%.1f ms join+add)\n",
+                         C->device, C->cpu_dec_routes, C->cpu_dec_us / 1e3);
         if (C->cpu_pf_routes > 0)
             std::fprintf(stderr, "hy4: --exl3-experts cache: card %d CPU prefill computed %ld routes (%.2f s join wait)\n",
                          C->device, C->cpu_pf_routes, C->cpu_pf_join_us / 1e6);
     }
-    if (x->cpu_pf && x->cpu_moe) {
+    if ((x->cpu_pf || x->cpu_moe) && x->cpu_moe) {
         const auto st = x->cpu_moe->stats();
         static const char * kIsa[] = { "scalar", "avx2", "avx512bw", "avx512vnni", "avx512vbmi" };
         const char * isa_s = (st.isa >= 0 && st.isa <= 4) ? kIsa[st.isa] : "?";
