@@ -56,7 +56,10 @@
     "GGML_CUDA_GRAPH_RECAPTURE_MAX": "16",
     "GGML_CUDA_GRAPH_CAPTURE_MAX": "128",
     "ALMOND_EXPERT_MAP": "local/expert-map-hy4-vision.json",
-    "ALMOND_H2D_COUNTER": "local/h2d-hy4-vision.counter"
+    "ALMOND_H2D_COUNTER": "local/h2d-hy4-vision.counter",
+    "HY4_EXL3_GLOBAL_PROF": "1",
+    "HY4_EXL3_PEER": "1",
+    "HY4_EXL3_PROFILE_SAVE": "local/hy4-expert-profile-live.txt"
   },
   "vision": {
     "exe": "build-vision-hy4/bin/almond-vision",
