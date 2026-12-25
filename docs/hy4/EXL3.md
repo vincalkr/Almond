@@ -677,3 +677,46 @@ Measured on a 4,096-token real-text prompt (`docs/hy4/EXL3.md`, `GGUF_NOTES.md`,
 (`31/10 -> 30/11`), cutting decode step time by 20% and PCIe copies/step by 30% while keeping `1.97 GiB` free on card 1
 and exact `KL 0.00000` output (without needing `HY4_EXL3_PEER=1` on 256K).
 
+Local configs updated (2026-12-25): `local/hy4-local*.json` enables `HY4_EXL3_GLOBAL_PROF=1`, `HY4_EXL3_PEER=1`, and
+`HY4_EXL3_PROFILE_SAVE=local/hy4-expert-profile-live.txt`; `local/hy4-256k-local*.json` uses `--ubatch 512`,
+`--reserve-mib 2000,1600`, `HY4_EXL3_GLOBAL_PROF=1`, and `HY4_EXL3_PROFILE_SAVE=local/hy4-expert-profile-live.txt`.
+
+#### Native hybrid CPU prefill (`HY4_EXL3_CPU_PREFILL=1`, 2026-12-25)
+
+Wired Almond's own built-in AVX-512 VNNI/VBMI EXL3 CPU pool (`src/exl3/cpu/exl3_moe.cpp`, consuming `L->arena`'s
+canonical `Band8` layout directly with `set_cache_budget(0)` — zero extra RAM copy, zero external dependencies) into
+`src/hy4/hy4_exl3.cu` behind opt-in env flags:
+
+- `HY4_EXL3_CPU_PREFILL=1`: runs non-resident, non-peer prefill experts on the CPU pool in parallel with GPU 0 and
+  optional peer GPU 1 (`run_rows_bg` / `run_rows_join`). By default (`HY4_EXL3_CPU_NO_PREFETCH=1`) drops card 0's
+  `1.58 GiB` prompt prefetch buffers, reclaiming ~627-642 extra resident VRAM experts on card 0.
+- `HY4_EXL3_CPU_MAX_ROWS=N`: hybrid route filter — only missing experts with `<= N` rows go to CPU (avoids
+  `Exl3CpuMoe`'s `MAX_M=4` repeated DDR5 scans on busy experts); larger missing experts stay on GPU 0.
+- `HY4_EXL3_CPU_THREADS=N`: optional CPU pool thread override (default `0` = all physical cores).
+
+Measured on 8,192 real-text tokens (`-c 131072 --reserve-mib 1800,1500 -n 128 --temp 0`):
+
+| Configuration | Resident | Staged | CPU rows (`trellis`) | CPU wait | Prefill 8K | Decode 128 (`ms/step`, `copies/step`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base` (`u1024`, prefetch) | 11,632 (55.4%) | 68,885 | 0 | — | 458.3 tok/s (17.87 s) | 23.32 (3.48 ms, 9.91) |
+| **`peer`** (`GLOBAL_PROF=1 PEER=1`) | 12,283 (58.5%) | 63,752 | 0 | — | **546.1 tok/s (15.00 s)** | **31.95** (3.48 ms, 8.60) |
+| `cpu_pf` (`max_rows=0`, drop pf) | 12,278 (58.5%) | 0 | 1,900,021 (1,328.4 GB) | 18.33 s | 213.4 tok/s (38.39 s) | 26.00 (3.62 ms, 10.45) |
+| `peer+cpu` `max_rows=0` (drop pf) | 12,910 (61.5%) | 0 | 1,727,279 (1,208.5 GB) | 16.26 s | 220.3 tok/s (37.18 s) | 23.21 (3.66 ms, 9.99) |
+| `peer+cpu` `max_rows=4` (drop pf) | 12,910 (61.5%) | 46,399 | 28,880 (33.2 GB) | 0.00 s | 349.9 tok/s (23.41 s) | 32.56 (3.32 ms, 7.55) |
+| `peer+cpu` `max_rows=8` (drop pf) | 12,910 (61.5%) | 38,437 | 79,778 (75.5 GB) | 0.00 s | 430.2 tok/s (19.04 s) | 22.69 (3.47 ms, 9.09) |
+| `peer+cpu` `max_rows=16` (drop pf) | **12,910 (61.5%)** | **27,735** | **210,031 (173.4 GB)** | **0.00 s** | 456.0 tok/s (17.96 s) | **33.76 (3.13 ms, 6.47)** |
+| `peer+cpu` `max_rows=24` (drop pf) | 12,910 (61.5%) | 20,810 | 350,043 (273.4 GB) | 0.46 s | 404.9 tok/s (20.23 s) | 22.53 (3.55 ms, 7.60) |
+| `peer+cpu` `max_rows=32` (drop pf) | 12,910 (61.5%) | 15,855 | 489,862 (371.2 GB) | 1.93 s | 434.1 tok/s (18.87 s) | 25.33 (3.48 ms, 8.64) |
+| `peer+cpu` `max_rows=16` (keep pf) | 12,274 (58.5%) | 30,857 | 224,654 (184.7 GB) | 1.90 s | 423.7 tok/s (19.33 s) | 25.03 (3.24 ms, 8.42) |
+
+Key takeaways:
+- `peer` (no CPU prefill) wins prefill by a wide margin (`546.1 tok/s`, **+19.2% vs `base`**) and keeps decode fast
+  (`31.95 tok/s`, **-36.2% copies vs `base`**).
+- `HY4_EXL3_CPU_PREFILL=1` stays opt-in: with `max_rows=0`, `Exl3CpuMoe`'s `MAX_M=4` chunks re-stream busy experts from
+  DDR5 (`1.3 TB` for 8K). With `max_rows=16` and `drop_prefetch=1`, CPU wait is `0.00 s` and reclaimed VRAM pushes
+  resident experts to `12,910` (61.5%, `92.6%` decode resident, `3.13 ms/step`), trading prefill (`546 -> 456 tok/s`,
+  same as `base`) because per-slice fallback staging to `pfst` synchronizes each slice.
+- Reaching Strata-class prefill (`6.59 s` on 8K) still requires changing placement itself from the `30/11` layer split
+  to a uniform per-expert split across card 0 + card 1 + CPU across all 41 MoE layers.
+
+
