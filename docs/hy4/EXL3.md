@@ -742,5 +742,14 @@ than it saves, so `peer` (`c1_own=512`, `0` x2 copies) stays the best setting an
 (Note: our offline simulation on real Dec 18 -> Dec 25 maps showed `SPLIT_ALL` rises from `64.45%` to `68.63%` static
 VRAM hit rate — worth re-testing once `local/hy4-expert-profile-live.txt` replaces the older `hy4-expert-profile.txt`.)
 
+#### Combined `ngram_embedding.safetensors` support (Hy4.1-flash EXL3, 2026-12-25)
+
+Extended `open_engram()` in `src/exl3/hy4/pack_reader.cpp` to also read the single-file 4-ring
+`ngram_embedding.safetensors` layout used by `Xylolabs/Hy4.1-flash-EXL3-3.0bpw` (`K=4`, 30.73 GiB) and
+`Honkware/Hy4.1-flash-exl3-3.0bpw` (`K=3`, 23.36 GiB, includes `mtp.safetensors` 0.47 GiB), alongside the existing
+4-file `engram.layers.{1,11,21,31}.safetensors` layout (`0xBakeer`). All metadata, tensor names
+(`model.layers.<il>.engram_layer.multi_head_embedding.embedding.*`), row sums, and `config.json` moduli are verified
+identically; the combined file is opened once and shared across all 4 Engram rings.
+
 
 

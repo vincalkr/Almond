@@ -696,26 +696,19 @@ void Checkpoint::Impl::open_engram() {
                                                      std::to_string(EN) + " heads of " + std::to_string(EH) +
                                                      " values, found " + std::to_string(heads) + " x " +
                                                      std::to_string(cfg.engram_row_dim));
-    for (size_t e = 0; e < cfg.engram_layers.size(); ++e) {
-        const int il = cfg.engram_layers[e], layer_id = il + 1;
-        need(il >= 0 && il < cfg.layers, "config.json: engram_layer_ids names layer " + std::to_string(il));
-        const std::string path = dir + "/engram.layers." + std::to_string(il) + ".safetensors";
-        struct stat sb {};
-        need(::stat(path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode), "missing Engram table " + path);
-        std::ifstream in(path, std::ios::binary);
-        uint64_t length = 0;
-        in.read(reinterpret_cast<char*>(&length), 8);
-        need(bool(in) && length > 0 && length < (64u << 20), path + ": bad safetensors header length");
-        std::string header(size_t(length), '\0');
-        in.read(header.data(), std::streamsize(length));
-        need(bool(in), path + ": cannot read the header");
-        const Json json = parse_json(header, path);
-        const Json* md = json.find("__metadata__");
-        need(md && md->kind == Json::Object, path + ": no format metadata");
-        need(text_of(*md, "format", path) == "exl3_ngram_trellis", path + ": not an exl3_ngram_trellis file");
-        need(text_of(*md, "codebook", path) == "mul1", path + ": only the mul1 codebook is supported");
+    const std::string combined_path = dir + "/ngram_embedding.safetensors";
+    struct stat csb {};
+    const bool has_combined = ::stat(combined_path.c_str(), &csb) == 0 && S_ISREG(csb.st_mode);
+    const SafetensorsFile* combined_file = nullptr;
+    Json combined_json;
+    int64_t combined_K = 0, combined_dim = 0;
+    auto parse_md = [&](const std::string& path, const Json& md, bool need_layer, int layer_id,
+                        int64_t& out_K, int64_t& out_dim, int64_t& out_rows) {
+        need(md.kind == Json::Object, path + ": no format metadata");
+        need(text_of(md, "format", path) == "exl3_ngram_trellis", path + ": not an exl3_ngram_trellis file");
+        need(text_of(md, "codebook", path) == "mul1", path + ": only the mul1 codebook is supported");
         const auto number = [&](const char* key) -> int64_t {
-            const Json& v = md->at(key);
+            const Json& v = md.at(key);
             need(v.kind == Json::String, path + ": metadata " + key + " is not a string");
             char* stop = nullptr;
             const int64_t n = std::strtoll(v.text.c_str(), &stop, 10);
@@ -723,23 +716,75 @@ void Checkpoint::Impl::open_engram() {
             return n;
         };
         need(number("version") == 1, path + ": unsupported format version");
-        const int64_t K = number("K"), dim = number("row_dim"), rows = number("rows");
-        const int64_t stored_layer = number("layer_id");
-        need(stored_layer == layer_id, path + ": holds Engram layer " + std::to_string(stored_layer) +
-                                           ", this layer reads " + std::to_string(layer_id));
-        need(K >= 1 && K <= 8 && dim == EH && (dim * K) % 16 == 0 && rows > 0 && rows <= INT32_MAX,
-             path + ": unsupported table geometry");
-        std::string key;
-        for (const auto& kv : json.members) {
-            const std::string suffix = ".trellis";
-            if (kv.first != "__metadata__" && kv.first.size() > suffix.size() &&
-                kv.first.compare(kv.first.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                need(key.empty(), path + ": more than one trellis tensor");
-                key = kv.first.substr(0, kv.first.size() - suffix.size());
-            }
+        out_K = number("K");
+        out_dim = number("row_dim");
+        out_rows = number("rows");
+        if (need_layer) {
+            const int64_t stored_layer = number("layer_id");
+            need(stored_layer == layer_id, path + ": holds Engram layer " + std::to_string(stored_layer) +
+                                               ", this layer reads " + std::to_string(layer_id));
         }
-        need(!key.empty(), path + ": no trellis tensor");
-        auto f = std::make_unique<SafetensorsFile>(path);
+        need(out_K >= 1 && out_K <= 8 && out_dim == EH && (out_dim * out_K) % 16 == 0 && out_rows > 0 && out_rows <= INT32_MAX,
+             path + ": unsupported table geometry");
+    };
+    auto read_header = [&](const std::string& path) -> Json {
+        std::ifstream in(path, std::ios::binary);
+        uint64_t length = 0;
+        in.read(reinterpret_cast<char*>(&length), 8);
+        need(bool(in) && length > 0 && length < (64u << 20), path + ": bad safetensors header length");
+        std::string header(size_t(length), '\0');
+        in.read(header.data(), std::streamsize(length));
+        need(bool(in), path + ": cannot read the header");
+        return parse_json(header, path);
+    };
+    for (size_t e = 0; e < cfg.engram_layers.size(); ++e) {
+        const int il = cfg.engram_layers[e], layer_id = il + 1;
+        need(il >= 0 && il < cfg.layers, "config.json: engram_layer_ids names layer " + std::to_string(il));
+        const std::string split_path = dir + "/engram.layers." + std::to_string(il) + ".safetensors";
+        struct stat sb {};
+        const bool use_split = ::stat(split_path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
+        need(use_split || has_combined, "missing Engram table " + split_path + " (and no " + combined_path + ")");
+        const std::string& path = use_split ? split_path : combined_path;
+        const SafetensorsFile* f = nullptr;
+        int64_t K = 0, dim = 0, rows = 0;
+        std::string key;
+        if (use_split) {
+            const Json json = read_header(path);
+            const Json* md = json.find("__metadata__");
+            need(md != nullptr, path + ": no format metadata");
+            parse_md(path, *md, true, layer_id, K, dim, rows);
+            for (const auto& kv : json.members) {
+                const std::string suffix = ".trellis";
+                if (kv.first != "__metadata__" && kv.first.size() > suffix.size() &&
+                    kv.first.compare(kv.first.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    need(key.empty(), path + ": more than one trellis tensor");
+                    key = kv.first.substr(0, kv.first.size() - suffix.size());
+                }
+            }
+            need(!key.empty(), path + ": no trellis tensor");
+            auto owned_f = std::make_unique<SafetensorsFile>(path);
+            f = owned_f.get();
+            files.emplace(path, std::move(owned_f));
+        } else {
+            if (!combined_file) {
+                combined_json = read_header(combined_path);
+                const Json* md = combined_json.find("__metadata__");
+                need(md != nullptr, combined_path + ": no format metadata");
+                int64_t total_rows = 0;
+                parse_md(combined_path, *md, false, 0, combined_K, combined_dim, total_rows);
+                auto owned_f = std::make_unique<SafetensorsFile>(combined_path);
+                combined_file = owned_f.get();
+                files.emplace(combined_path, std::move(owned_f));
+            }
+            f = combined_file;
+            K = combined_K;
+            dim = combined_dim;
+            key = "model.layers." + std::to_string(il) + ".engram_layer.multi_head_embedding.embedding";
+            const StTensor* tt = f->find(key + ".trellis");
+            need(tt && tt->shape.size() == 2 && tt->shape[0] > 0 && tt->shape[0] <= INT32_MAX,
+                 path + ": missing or invalid tensor " + key + ".trellis");
+            rows = tt->shape[0];
+        }
         const int words = 1 + int(dim * K / 16);
         const uint8_t* table = stored(*f, key + ".trellis", "I16", {rows, words});
         const uint8_t* bias16 = stored(*f, key + ".head_bias", "F16", {heads, dim});
@@ -780,7 +825,6 @@ void Checkpoint::Impl::open_engram() {
             module.offsets[size_t(h)] = uint64_t(offsets[h]);
         }
         engram.push_back(std::move(module));
-        files.emplace(path, std::move(f));
     }
 }
 
