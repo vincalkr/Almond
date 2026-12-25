@@ -4527,7 +4527,7 @@ class Chat:
             parts.append("agent: " + ("~" + cwd[len(home):] if cwd.startswith(home) else cwd))
         parts.append("sampling: " + self.sampling_text())
         parts.append("/help")
-        say(f"{DIM}  {'  |  '.join(parts)}{RESET}")
+        say(f"{DIM}{'  |  '.join(parts)}{RESET}")
 
     def clear_screen(self):
         """The screen and its scrollback emptied, the cursor at the top, the status bar drawn again."""
@@ -5442,31 +5442,67 @@ class Chat:
             else:
                 cmd = head.split()[0][1:]
                 words = head.split()
+                first_arg = len(words) == 1
+
+                def _paths(p: str) -> list[str]:
+                    return [x + ("/" if os.path.isdir(x) else "") for x in sorted(glob.glob(os.path.expanduser(p) + "*"))]
+
+                def _dirs(p: str) -> list[str]:
+                    return [x + "/" for x in sorted(glob.glob(os.path.expanduser(p) + "*")) if os.path.isdir(x)]
+
                 def _job_ids():
                     with JOBS.lock:
                         return [str(j["id"]) for j in sorted(JOBS.jobs.values(), key=lambda x: x["id"])]
+
                 def _sched_ids():
                     with SCHEDULE.lock:
                         return [str(t["id"]) for t in sorted(SCHEDULE.tasks.values(), key=lambda x: x["at"])]
+
                 def _queue_ids():
                     with TYPEAHEAD.lock:
                         return [str(i) for i in range(1, len(TYPEAHEAD.queue) + 1)]
-                opts = {"model": lambda: [m["id"] for m in self.models],
-                        "think": self.values, "agent": lambda: ["on", "off"], "plan": lambda: ["on", "off"],
-                        "long": lambda: ["on", "off"], "auto-approve": lambda: ["on", "off"],
-                        "verbose": lambda: ["on", "off"],
-                        "yes": lambda: ["on", "off"], "goal": lambda: ["clear"], "copy": lambda: ["code"],
-                        "tools": lambda: ["all", "none"] + list(AX.EXTRA_NAMES),
-                        "jobs": lambda: _job_ids() if len(words) >= 2 and words[1] in ("stop", "log") else ["log", "stop"],
-                        "queue": lambda: _queue_ids() if len(words) >= 2 and words[1] in ("edit", "drop") else ["now", "edit", "drop", "clear"],
-                        "schedule": lambda: _sched_ids() + ["all"] if len(words) >= 2 and words[1] == "stop" else ["stop"],
-                        "set": lambda: ["temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty",
-                                        "seed", "max_tokens"],
-                        "load": lambda: ["full"] if len(words) >= 2 else [f.stem for f, _ in self.saved()],
-                        "delete": lambda: [f.stem for f, _ in self.saved()]}.get(cmd)
-                self.matches = [o for o in (opts() if opts else []) if o.startswith(text)]
-                if not opts and cmd in ("read", "cd", "export", "image", "audio", "index"):
-                    self.matches = [p + ("/" if os.path.isdir(p) else "") for p in glob.glob(os.path.expanduser(text) + "*")]
+
+                def _saved():
+                    return [f.stem for f, _ in self.saved()]
+
+                opts = {
+                    "model": lambda: [m["id"] for m in self.models] if first_arg else [],
+                    "think": lambda: (self.values() if self.model else []) if first_arg else [],
+                    "agent": lambda: ["on", "off"] if first_arg else [],
+                    "gui": lambda: ["on", "off"] if first_arg else [],
+                    "voice": lambda: ["on", "off"] if first_arg else [],
+                    "plan": lambda: ["on", "off"] if first_arg else [],
+                    "long": lambda: ["on", "off"] if first_arg else [],
+                    "auto-approve": lambda: ["on", "off"] if first_arg else [],
+                    "verbose": lambda: ["on", "off"] if first_arg else [],
+                    "yes": lambda: ["on", "off"] if first_arg else [],
+                    "show": lambda: ["full"] if first_arg else [],
+                    "cmd": lambda: ["full", "short"] if first_arg else [],
+                    "goal": lambda: ["clear"] if first_arg else [],
+                    "todo": lambda: ["clear"] if first_arg else [],
+                    "copy": lambda: ["code"] if first_arg else [],
+                    "memory": lambda: ["rm", "clear"] if first_arg else [],
+                    "allow": lambda: (["clear"] + _dirs(text)) if first_arg else [],
+                    "tools": lambda: ["all", "none"] + list(AX.EXTRA_NAMES),
+                    "jobs": lambda: ["log", "stop"] if first_arg else (_job_ids() if len(words) == 2 and words[1] in ("stop", "log") else []),
+                    "queue": lambda: ["now", "edit", "drop", "clear"] if first_arg else (_queue_ids() if len(words) == 2 and words[1] in ("edit", "drop") else []),
+                    "schedule": lambda: ["at", "every", "stop"] if first_arg else (_sched_ids() + ["all"] if len(words) == 2 and words[1] == "stop" else []),
+                    "history": lambda: ["add", "drop"] if first_arg else (["full"] if len(words) >= 3 and words[1] == "add" else []),
+                    "set": lambda: ["temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty",
+                                    "seed", "max_tokens"] if first_arg else [],
+                    "load": lambda: _saved() if first_arg else (["full"] if len(words) == 2 else []),
+                    "delete": lambda: _saved() if first_arg else [],
+                    "index": lambda: (["drop", "files", "forget"] + _dirs(text)) if first_arg else (
+                        _dirs(text) if len(words) == 2 and words[1] in ("drop", "files") else (
+                            _paths(text) if len(words) == 2 and words[1] == "forget" else [])),
+                    "audio": lambda: (["lang=it", "lang=en"] if first_arg and text.startswith("lang") else _paths(text)),
+                }.get(cmd)
+                ex_text = os.path.expanduser(text)
+                self.matches = [o for o in (opts() if opts else []) if o.startswith(text) or (ex_text != text and o.startswith(ex_text))]
+                if not opts and cmd in ("read", "export", "image"):
+                    self.matches = _paths(text)
+                elif not opts and cmd == "cd":
+                    self.matches = _dirs(text)
         try:
             return self.matches[state] + ("" if self.matches[state].endswith("/") or len(self.matches) > 1 else " ")
         except IndexError:

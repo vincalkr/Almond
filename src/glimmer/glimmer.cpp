@@ -1601,7 +1601,19 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
                 }
                 for (; i < rgb_bytes; ++i) hsh = (hsh ^ rgb[i]) * 1099511628211ull;
             }
-            const int32_t n_est = (k < spans.size()) ? (int32_t) spans[k].len : 0;
+            if (!E.m.vision.loaded()) {
+                std::fclose(fp);
+                why = "no --mmproj loaded";
+                return false;
+            }
+            const int mult = E.m.vision.patch_size() * E.m.vision.merge_size();
+            if (w <= 0 || h <= 0 || mult <= 0 || (w % mult) != 0 || (h % mult) != 0) {
+                std::fclose(fp);
+                why = "image size " + std::to_string(w) + "x" + std::to_string(h) +
+                      " must be a positive multiple of " + std::to_string(mult);
+                return false;
+            }
+            const int32_t n_est = (int32_t) (((int64_t) (w / mult)) * (int64_t) (h / mult));
             metas.push_back({true, w, h, rgb_bytes, n_est, data_off, key, hsh});
         } else if (std::memcmp(magic, "SVE1", 4) == 0) {
             int32_t hd[4];
@@ -1638,23 +1650,39 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
         }
     }
 
-    if (metas.size() != spans.size()) {
+    // Map each encoded image record to its exact <|patch|> slice.
+    // Glimmer's chat template emits `<|patch|>` with no separator between adjacent images,
+    // so multiple consecutive images appear as a single contiguous run in rq.ids.
+    std::vector<Span> pic_spans;
+    pic_spans.reserve(metas.size());
+    size_t si = 0, soff = 0;
+    for (size_t k = 0; k < metas.size(); ++k) {
+        const size_t need = (size_t) metas[k].n;
+        if (si >= spans.size() || need == 0 || need > spans[si].len - soff) {
+            std::fclose(fp);
+            why = "image count mismatch (" + std::to_string(metas.size()) + " encoded vs " +
+                  std::to_string(spans.size()) + " runs, failed at image " + std::to_string(k + 1) +
+                  " needing " + std::to_string(need) + " <|patch|> tokens)";
+            return false;
+        }
+        pic_spans.push_back({spans[si].start + soff, need});
+        soff += need;
+        if (soff == spans[si].len) {
+            ++si;
+            soff = 0;
+        }
+    }
+    if (si != spans.size() || soff != 0) {
         std::fclose(fp);
-        why = "image count mismatch (" + std::to_string(metas.size()) + " encoded vs " +
-              std::to_string(spans.size()) + " runs)";
+        why = "image token count mismatch (" + std::to_string(metas.size()) + " encoded images do not fill " +
+              std::to_string(spans.size()) + " <|patch|> run(s))";
         return false;
     }
 
-    // Fill rq.key for every image span so we can compute the exact same reusable prefix `common` as Engine::run().
+    // Fill rq.key for every image slice so we can compute the exact same reusable prefix `common` as Engine::run().
     for (size_t k = 0; k < metas.size(); ++k) {
-        if ((size_t) metas[k].n != spans[k].len) {
-            std::fclose(fp);
-            why = "prompt image " + std::to_string(k + 1) + " has " + std::to_string(spans[k].len) +
-                  " <|patch|> tokens, encoded has " + std::to_string(metas[k].n);
-            return false;
-        }
-        for (size_t t = 0; t < spans[k].len; ++t) {
-            rq.key[spans[k].start + t] = make_patch_key(metas[k].hsh, (int32_t) t);
+        for (size_t t = 0; t < pic_spans[k].len; ++t) {
+            rq.key[pic_spans[k].start + t] = make_patch_key(metas[k].hsh, (int32_t) t);
         }
     }
 
@@ -1678,7 +1706,7 @@ bool image_request(Engine& E, const std::string& file, const std::vector<std::st
     size_t skipped = 0;
     for (size_t k = 0; k < metas.size(); ++k) {
         const RecMeta& rm = metas[k];
-        const Span& sp = spans[k];
+        const Span& sp = pic_spans[k];
         if (sp.start + sp.len <= common) {
             // Already resident in the live KV prefix: never read by trunk(), so skip RGB I/O, ViT encode & LRU churn.
             ++skipped;
