@@ -610,3 +610,46 @@ exchanges in place of the lane shuffles, the Qwen attention and the q8_0 dequant
 27.01 s before, 26.62 / 26.63 s with them (-1.3%). Server, 128K configuration, prefill ~8.5K, six requests each:
 499.7-567.2 tok/s before, 517.8-573.2 with them, inside the spread. On by default (identical results, measured
 faster); `HY4_PF_RMTILE=0` gives the kernel of before.
+
+### Reusable EXL3 cache policy and cross-GPU peer cache (2026-12-25)
+
+Analysis of real session expert maps (`local/expert-map-hy4.json` from 2026-12-18 and `local/expert-map-hy4-vision.json`
+from 2026-12-25) showed `local/hy4-expert-profile.txt` hit only 41.4-47.6% of card 0's routes (vs 67.9-75.6% oracle
+uniform at 200 slots/layer, and 83.9-88.9% oracle global across all 41 layers).
+
+Added model-agnostic helpers in `include/almond/exl3/core/exl3_cache_policy.hpp` (tested by
+`tests/tools/test_exl3_cache_policy.cpp`), safety checks on `hipStreamSynchronize` and `0 <= expert_id < NE` in
+`src/hy4/hy4_exl3.cu` (prevents `SIGSEGV` on corrupted GPU expert ids), and four opt-in env flags (default path
+unchanged):
+
+- `HY4_EXL3_PROFILE_SAVE=<path>`: merges live route hits atomically into `<path>` at exit.
+- `HY4_EXL3_GLOBAL_PROF=1`: greedy cross-layer slot allocation per card respecting double-buffered prefetch capacity.
+- `HY4_EXL3_ADAPT_LFU=1`: decayed-frequency victim selection with admission and stale guards.
+- `HY4_EXL3_PEER=1` (optional `HY4_EXL3_PEER_C1_OWN=N`): static peer expert donation from card 1's spare VRAM to
+  card 0's hottest missing experts; both GPUs execute every card 0 MoE layer in parallel over host-staged activations
+  (no P2P required). Default keeps 100% of card 1's own layers resident (zero weight copies over card 1's PCIe 4.0 x2
+  link) and reserves ~3.3 GiB free on card 1 for compute buffers and HIP pool.
+
+Measured on a held-out 4,096-token real session slice (2026-12-25, `-n 128 --temp 0`, 128K `local/hy4-local.json`
+flags, `--reserve-mib 1800,1500`):
+
+| Configuration | Prefill 4K | Decode 128 | Resident% | Decode copies (c0 / c1) | Staged (pf) | Resident |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base` (`hy4-expert-profile.txt`, LRU) | 506.2 / 507.1 tok/s | 26.12 / 26.05 tok/s | 87.8-87.9% | 14,944-15,065 / 0 | 35,532 | 11,632 |
+| `lfu` (`hy4-expert-profile.txt`, `ADAPT_LFU=1`) | 538.1 tok/s | 23.84 tok/s | 84.7% | 18,325 / 0 | 35,532 | 11,632 |
+| `dec18` (2026-12-18 profile, LRU) | 538.5 tok/s | 26.42 tok/s | 88.3% | 14,469 / 0 | 35,062 | 11,632 |
+| `dec18_global_lru` (`GLOBAL_PROF=1`, LRU) | 537.7 tok/s | 26.52 tok/s | 88.3% | 14,470 / 0 | 34,987 | 11,649 |
+| `peer` (`PEER=1 GLOBAL_PROF=1`, auto `c1_own=512`) | 491.7 / 482.7 tok/s | **31.70 / 32.74 tok/s** | **88.4%** | **11,517-11,605 / 0** | **32,475** | **12,285** |
+
+Notes:
+- `ADAPT_LFU=1` with profile seeding lost ~10% decode (stale seed declined ~9,000 useful swaps); stays off.
+- `PEER_C1_OWN=256/320` (evicting card 1's own experts to donate 3,030-3,670 slots) cut card 0 copies by 47-48%
+  (14,944 -> 7,709-7,959) and raised hit rate to 90.5-90.6%, but card 1's PCIe 4.0 x2 copies cost 831 us/expert
+  (1,368-2,303 ms decode, 6.50-8.45 s prompt) and lowered net speed to 17.7-22.2 tok/s.
+- With `c1_own=512` (zero x2 copies), `peer` was deterministic across runs (identical first 32 ids, 38 DFly2 rounds,
+  89/114 drafts accepted = 3.34 tok/round vs base's 47 rounds = 2.72 tok/round; ~102-106 ms/round vs 104 ms/round).
+- Perplexity & KL over 2,047 scored rows (`-c 4096`): `base` vs `base` and `GLOBAL_PROF=1` vs `base` both give
+  `ppl 321.4998`, `KL 0.00000`, `100.00%` top-1. On `peer`, single-layer `L1` output matches `base` to
+  `max_diff 6.89-7.55e-6`, `mean_diff 4.35-5.03e-8` (0 rows > `1e-4`), and chunk `ppl` stays flat (`320.79-322.05` vs
+  `321.50`), while discrete top-16 tie flips (`28/1024` rows > `1e-3` at `L2`) yield `KL 0.52-0.56` (`80.7-81.1%`
+  top-1). Keep `HY4_EXL3_PEER=1` opt-in.

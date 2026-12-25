@@ -340,6 +340,7 @@ __global__ __launch_bounds__(256) void middle_grouped_f16_kernel(
     const uint16_t* u_svh = mats[3 * r + 1].svh;
     const uint16_t* d_suh = mats[3 * r + 2].suh;
 
+    if (!g_svh) return;
     float vals[6];
     float local_max = 0.f;
     #pragma unroll
@@ -414,6 +415,7 @@ __global__ __launch_bounds__(256) void postscale_scatter_f32_kernel(
     const int tid = int(threadIdx.x);
     const int r = int(blockIdx.x);
     const int dst_r = dst_slots[r];
+    if (dst_r < 0) return;
     const int half = tid >> 7, t = tid & 127;
     const uint16_t* svh = mats[3 * r + 2].svh;
     float* dst = parts_dev + size_t(dst_r) * Dim;
@@ -998,6 +1000,28 @@ __global__ void weighted_sum_f32(const float * __restrict__ parts, const float *
     }
 }
 
+__global__ void f32_to_f16_vec(const float * __restrict__ x, __half * __restrict__ y, long n) {
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+        y[i] = __float2half(x[i]);
+}
+
+__global__ void add_f16_to_f32(float * __restrict__ out, const __half * __restrict__ add, long n) {
+    for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long) gridDim.x * blockDim.x)
+        out[i] += __half2float(add[i]);
+}
+
+__global__ void weighted_scatter_add_f32(const float * __restrict__ rows, const int32_t * __restrict__ tok,
+                                         const float * __restrict__ w, int n_routes, int n_out, float * __restrict__ out) {
+    const int r = (int) blockIdx.y;
+    if (r >= n_routes) return;
+    const int t = tok[r];
+    const float wr = w[r];
+    float * dst = out + (size_t) t * n_out;
+    const float * src = rows + (size_t) r * n_out;
+    for (int j = (int) blockIdx.x * blockDim.x + threadIdx.x; j < n_out; j += (int) gridDim.x * blockDim.x)
+        atomicAdd(dst + j, wr * src[j]);
+}
+
 template <typename T> struct DevBuf {
     T * p = nullptr;
     size_t cap = 0;
@@ -1278,13 +1302,23 @@ k3::Mat rec_mat(const uint8_t * rec, int p) {
 struct HBell {                    // mapped host memory, read and written by the card and the host thread
     volatile uint32_t seq;        // the card: a step published
     volatile uint32_t done;       // the host: its descriptors are on the card
-    int32_t layer, routes, k;
+    int32_t layer, routes, k, nt;
+    int32_t has_peer;
     int32_t ids[kMissSlots];
+    float w[kMissSlots];
+    float x[8 * 3072];            // populated only when peer_on is active (nt <= 8, n_in == 3072)
 };
 
-__global__ void bell_publish(HBell * b, const int32_t * __restrict__ ids, int routes, int k, int layer) {
+__global__ void bell_publish(HBell * b, const int32_t * __restrict__ ids, const float * __restrict__ x,
+                             const float * __restrict__ w, int routes, int k, int nt, int n_in, int layer,
+                             bool copy_xw) {
     for (int i = threadIdx.x; i < routes; i += blockDim.x) b->ids[i] = ids[i];
-    if (threadIdx.x == 0) { b->layer = layer; b->routes = routes; b->k = k; }
+    if (copy_xw) {
+        for (int i = threadIdx.x; i < routes; i += blockDim.x) b->w[i] = w[i];
+        const int nx = nt * n_in;
+        for (int i = threadIdx.x; i < nx; i += blockDim.x) b->x[i] = x[i];
+    }
+    if (threadIdx.x == 0) { b->layer = layer; b->routes = routes; b->k = k; b->nt = nt; b->has_peer = 0; }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { b->seq = b->seq + 1u; __threadfence_system(); }
@@ -1294,6 +1328,13 @@ __global__ void bell_wait(const HBell * b) {
     const uint32_t want = b->seq;
     while (b->done != want) __builtin_amdgcn_s_sleep(2);
     __threadfence_system();
+}
+
+__global__ void add_peer_out_f32(float * __restrict__ out, const float * __restrict__ peer_out,
+                                 const HBell * __restrict__ b, int n) {
+    if (!b->has_peer) return;
+    for (int i = (int) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int) gridDim.x * blockDim.x)
+        out[i] += peer_out[i];
 }
 
 // the step's descriptors (uploaded by the host) -> the K3 chain's groups, tokens and slots
@@ -1369,6 +1410,24 @@ struct CCard {
     bool pre_freed[2] = { false, false };
     std::vector<int> layers;                  // this card's layers, in order
     double pf_wait_us = 0;
+    // HY4_EXL3_PEER=1 (opt-in): cross-GPU per-expert cache. A peer card holds static resident experts
+    // donated from another card's cold tail and executes those routes in parallel (no PCIe weight copy).
+    bool peer_on = false;
+    CCard * peer_card = nullptr;
+    std::mutex peer_mu;
+    hipStream_t peer_st = nullptr;
+    DevBuf<float> d_peer_out;                 // decode: peer partial sum returned to primary card
+    DevBuf<uint16_t> d_peer_pout16;           // prefill: peer partial sum (F16) returned to primary card
+    DevBuf<float> peer_x, peer_w, peer_out, peer_kparts, peer_pout32;
+    DevBuf<uint16_t> peer_pout16;
+    DevBuf<k3::Mat> peer_kmats;
+    DevBuf<k3::GroupDesc> peer_kgroups;
+    DevBuf<int32_t> peer_krows, peer_kdst;
+    std::vector<float> h_pf_w;
+    std::vector<float> h_peer_out;
+    std::vector<uint16_t> h_peer_pout16;
+    long peer_dec_routes = 0, peer_pf_routes = 0;
+    double peer_pf_us = 0;
 };
 
 struct CLayer {
@@ -1389,6 +1448,10 @@ struct CLayer {
     // ALMOND_EXPERT_MAP: the routes each expert took from a resident VRAM slot / copied from pinned RAM (empty without
     // it); read by exl3_expert_map while the card thread adds to them (a count off by one in a snapshot is fine)
     std::vector<uint32_t> n_vram, n_ram;
+    // Static peer-resident experts stored on another GPU (HY4_EXL3_PEER=1).
+    CCard * peer_card = nullptr;
+    std::vector<int> peer_slot_of;            // expert -> index in peer_slot_ptr, or -1
+    std::vector<uint8_t *> peer_slot_ptr;
 };
 
 static const bool g_expert_map = almond::expert_map_path() != nullptr;
@@ -1407,11 +1470,17 @@ void card_loop(CCard * C) {
         const auto t0 = std::chrono::steady_clock::now();
         CLayer * L = C->by_layer[(size_t) C->bell->layer];
         const int R = C->bell->routes;
+        const int K = C->bell->k > 0 ? C->bell->k : 1;
+        const int NT = C->bell->nt > 0 ? C->bell->nt : (R + K - 1) / K;
         ++C->tick;
         if (C->adapt_lfu) L->lfu.on_step();
         const bool track_prof = !L->prof_hits.empty();
+        const bool use_peer = C->peer_on && L->peer_card && !L->peer_slot_of.empty();
         miss_e.clear();
-        C->hmats.resize((size_t) 3 * R);
+        std::vector<int> loc_r, peer_r;
+        std::vector<k3::Mat> loc_m, peer_m;
+        loc_r.reserve((size_t) R); loc_m.reserve((size_t) 3 * R);
+        if (use_peer) { peer_r.reserve((size_t) R); peer_m.reserve((size_t) 3 * R); }
         for (int r = 0; r < R; ++r) {
             int e = C->bell->ids[r];
             if (e < 0 || e >= 512) {
@@ -1423,9 +1492,18 @@ void card_loop(CCard * C) {
             }
             if (C->adapt_lfu) L->lfu.record(e);
             if (track_prof) L->prof_hits[(size_t) e]++;
-            const uint8_t * rec;
             const int sl = L->slot_of[(size_t) e];
-            if (g_expert_map) (sl >= 0 ? L->n_vram : L->n_ram)[(size_t) e]++;
+            const int psl = (use_peer && sl < 0) ? L->peer_slot_of[(size_t) e] : -1;
+            if (g_expert_map) ((sl >= 0 || psl >= 0) ? L->n_vram : L->n_ram)[(size_t) e]++;
+            if (psl >= 0) {
+                const uint8_t * prec = L->peer_slot_ptr[(size_t) psl];
+                peer_r.push_back(r);
+                for (int p = 0; p < 3; ++p) peer_m.push_back(rec_mat(prec, p));
+                L->hits++;
+                C->peer_dec_routes++;
+                continue;
+            }
+            const uint8_t * rec;
             if (sl >= 0) { rec = L->slot_ptr[(size_t) sl]; L->hits++; L->slot_used[(size_t) sl] = C->tick; }
             else if (C->adapt && !L->slot_ptr.empty()) {
                 // LRU by default; with HY4_EXL3_ADAPT_LFU=1, decayed-frequency victim selection with admission & stale guards.
@@ -1463,27 +1541,90 @@ void card_loop(CCard * C) {
                 rec = C->miss + (size_t) m * kRec;
                 L->misses++;
             }
-            for (int p = 0; p < 3; ++p) C->hmats[(size_t) 3 * r + p] = rec_mat(rec, p);
+            loc_r.push_back(r);
+            for (int p = 0; p < 3; ++p) loc_m.push_back(rec_mat(rec, p));
         }
+        const int n_loc = (int) loc_r.size();
+        const int n_peer = (int) peer_r.size();
+        if (n_peer > 0) (void) hipMemsetAsync(C->kparts.p, 0, (size_t) R * k3::Dim * 4, C->copy);
+
+        // Launch peer card execution asynchronously BEFORE waiting on primary card's PCIe H2D expert copies.
+        CCard * P = n_peer > 0 ? L->peer_card : nullptr;
+        std::unique_lock<std::mutex> plk;
+        if (P) {
+            plk = std::unique_lock<std::mutex>(P->peer_mu);
+            (void) hipSetDevice(P->device);
+            std::vector<int> pord((size_t) n_peer);
+            for (int i = 0; i < n_peer; ++i) pord[(size_t) i] = i;
+            if (C->group) std::stable_sort(pord.begin(), pord.end(), [&](int a, int b) {
+                return C->bell->ids[peer_r[(size_t) a]] < C->bell->ids[peer_r[(size_t) b]];
+            });
+            std::vector<k3::GroupDesc> pgr((size_t) n_peer);
+            std::vector<int32_t> prows((size_t) n_peer), pdst((size_t) n_peer);
+            std::vector<k3::Mat> pm((size_t) 3 * n_peer);
+            int png = 0;
+            for (int s2 = 0; s2 < n_peer; ++s2) {
+                const int idx = pord[(size_t) s2];
+                const int orig_r = peer_r[(size_t) idx];
+                for (int p = 0; p < 3; ++p) pm[(size_t) 3 * s2 + p] = peer_m[(size_t) 3 * idx + p];
+                prows[(size_t) s2] = orig_r / K;
+                pdst[(size_t) s2] = orig_r;
+                const bool same = C->group && s2 > 0 && C->bell->ids[peer_r[(size_t) pord[(size_t) s2 - 1]]] == C->bell->ids[orig_r]
+                                  && pgr[(size_t) png - 1].rows < 8;
+                if (same) pgr[(size_t) png - 1].rows++;
+                else pgr[(size_t) png++] = { pm[(size_t) 3 * s2], pm[(size_t) 3 * s2 + 1], pm[(size_t) 3 * s2 + 2], s2, 1 };
+            }
+            const size_t x_n = (size_t) NT * k3::Dim;
+            P->peer_x.need(x_n); P->peer_w.need((size_t) R); P->peer_out.need(x_n); P->peer_kparts.need((size_t) R * k3::Dim);
+            P->peer_kgroups.need((size_t) n_peer); P->peer_krows.need((size_t) n_peer); P->peer_kdst.need((size_t) n_peer);
+            P->peer_kmats.need((size_t) 3 * n_peer);
+            (void) hipMemcpyAsync(P->peer_x.p, C->bell->x, x_n * 4, hipMemcpyHostToDevice, P->peer_st);
+            (void) hipMemcpyAsync(P->peer_w.p, C->bell->w, (size_t) R * 4, hipMemcpyHostToDevice, P->peer_st);
+            (void) hipMemcpyAsync(P->peer_kgroups.p, pgr.data(), (size_t) n_peer * sizeof(k3::GroupDesc), hipMemcpyHostToDevice, P->peer_st);
+            (void) hipMemcpyAsync(P->peer_krows.p, prows.data(), (size_t) n_peer * 4, hipMemcpyHostToDevice, P->peer_st);
+            (void) hipMemcpyAsync(P->peer_kdst.p, pdst.data(), (size_t) n_peer * 4, hipMemcpyHostToDevice, P->peer_st);
+            (void) hipMemcpyAsync(P->peer_kmats.p, pm.data(), (size_t) 3 * n_peer * sizeof(k3::Mat), hipMemcpyHostToDevice, P->peer_st);
+            (void) hipMemsetAsync(P->peer_kparts.p, 0, (size_t) R * k3::Dim * 4, P->peer_st);
+            const int mr = NT > 1 && C->group ? 8 : 1;
+            k3::launch_rdna_k3_grouped<true>(mr, L->owner->band8, dim3(k3::kK3Tiles / 8, k3::kK3Parts, unsigned(2 * png)),
+                                             P->peer_st, P->peer_x.p, k3::Dim, P->peer_krows.p, nullptr, nullptr, P->peer_kgroups.p, png, P->kz.p);
+            k3::middle_grouped_f16_kernel<<<dim3((unsigned) n_peer), 256, 0, P->peer_st>>>(
+                P->kz.p, P->kz.p + (size_t) k3::MaxRoutes * k3::kK3Parts * k3::Dim, P->peer_kmats.p, 0.0f, P->kmid.p, P->kmid_scale.p);
+            k3::launch_rdna_k3_grouped<false>(mr, L->owner->band8, dim3(k3::kK3Tiles / 8, k3::kK3Parts, unsigned(png)),
+                                              P->peer_st, nullptr, 0, nullptr, P->kmid.p, P->kmid_scale.p, P->peer_kgroups.p, png, P->kzd.p);
+            k3::postscale_scatter_f32_kernel<<<dim3((unsigned) n_peer), 256, 0, P->peer_st>>>(
+                P->kzd.p, P->peer_kmats.p, P->peer_kdst.p, P->peer_kparts.p);
+            weighted_sum_f32<<<dim3((unsigned) ((k3::Dim + 255) / 256), (unsigned) NT), 256, 0, P->peer_st>>>(
+                P->peer_kparts.p, P->peer_w.p, K, k3::Dim, P->peer_out.p);
+            C->h_peer_out.resize(x_n);
+            (void) hipMemcpyAsync(C->h_peer_out.data(), P->peer_out.p, x_n * 4, hipMemcpyDeviceToHost, P->peer_st);
+            (void) hipSetDevice(C->device);
+        }
+
         // routes sorted by expert: each expert's rows (tokens) in one group of up to 8, so a verify step of several
         // tokens reads an expert's weights once (the kernel accumulates each row the same way, alone or in a group)
-        const int K = C->bell->k > 0 ? C->bell->k : 1;
         if (C->pin_meta && C->h_kmeta && C->d_kmeta && R <= k3::MaxRoutes) {
             auto * dst_gr = (k3::GroupDesc *) C->h_kmeta;
             auto * dst_rows = (int32_t *) (C->h_kmeta + C->kmeta_off_rows);
             auto * dst_dst = (int32_t *) (C->h_kmeta + C->kmeta_off_dst);
             auto * dst_mats = (k3::Mat *) (C->h_kmeta + C->kmeta_off_mats);
             std::memset(dst_gr, 0, (size_t) R * sizeof(k3::GroupDesc));
-            C->ord_tmp.resize((size_t) R);
-            for (int r = 0; r < R; ++r) C->ord_tmp[(size_t) r] = r;
-            if (C->group) std::stable_sort(C->ord_tmp.begin(), C->ord_tmp.end(), [&](int a, int b) { return C->bell->ids[a] < C->bell->ids[b]; });
+            std::memset(dst_mats, 0, (size_t) 3 * R * sizeof(k3::Mat));
+            for (int s2 = n_loc; s2 < R; ++s2) dst_dst[s2] = -1;
+            C->ord_tmp.resize((size_t) n_loc);
+            for (int i = 0; i < n_loc; ++i) C->ord_tmp[(size_t) i] = i;
+            if (C->group) std::stable_sort(C->ord_tmp.begin(), C->ord_tmp.end(), [&](int a, int b) {
+                return C->bell->ids[loc_r[(size_t) a]] < C->bell->ids[loc_r[(size_t) b]];
+            });
             int ng = 0;
-            for (int s2 = 0; s2 < R; ++s2) {
-                const int r = C->ord_tmp[(size_t) s2];
-                for (int p = 0; p < 3; ++p) dst_mats[(size_t) 3 * s2 + p] = C->hmats[(size_t) 3 * r + p];
-                dst_rows[s2] = r / K;
-                dst_dst[s2] = r;
-                const bool same = C->group && s2 > 0 && C->bell->ids[C->ord_tmp[(size_t) s2 - 1]] == C->bell->ids[r] && dst_gr[(size_t) ng - 1].rows < 8;
+            for (int s2 = 0; s2 < n_loc; ++s2) {
+                const int idx = C->ord_tmp[(size_t) s2];
+                const int orig_r = loc_r[(size_t) idx];
+                for (int p = 0; p < 3; ++p) dst_mats[(size_t) 3 * s2 + p] = loc_m[(size_t) 3 * idx + p];
+                dst_rows[s2] = orig_r / K;
+                dst_dst[s2] = orig_r;
+                const bool same = C->group && s2 > 0 && C->bell->ids[loc_r[(size_t) C->ord_tmp[(size_t) s2 - 1]]] == C->bell->ids[orig_r]
+                                  && dst_gr[(size_t) ng - 1].rows < 8;
                 if (same) dst_gr[(size_t) ng - 1].rows++;
                 else dst_gr[(size_t) ng++] = { dst_mats[(size_t) 3 * s2], dst_mats[(size_t) 3 * s2 + 1], dst_mats[(size_t) 3 * s2 + 2], s2, 1 };
             }
@@ -1491,28 +1632,44 @@ void card_loop(CCard * C) {
             (void) hipMemcpyAsync(C->d_kmeta, C->h_kmeta, copy_bytes, hipMemcpyHostToDevice, C->copy);
         } else {
             C->hgr.assign((size_t) R, k3::GroupDesc{});
-            C->hrows.resize((size_t) R); C->hdst2.resize((size_t) R);
+            C->hrows.assign((size_t) R, 0);
+            C->hdst2.assign((size_t) R, -1);
+            C->hmats.assign((size_t) 3 * R, k3::Mat{});
             {
-                std::vector<int> ord((size_t) R);
-                for (int r = 0; r < R; ++r) ord[(size_t) r] = r;
-                if (C->group) std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return C->bell->ids[a] < C->bell->ids[b]; });
-                std::vector<k3::Mat> sm((size_t) 3 * R);
+                std::vector<int> ord((size_t) n_loc);
+                for (int i = 0; i < n_loc; ++i) ord[(size_t) i] = i;
+                if (C->group) std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                    return C->bell->ids[loc_r[(size_t) a]] < C->bell->ids[loc_r[(size_t) b]];
+                });
                 int ng = 0;
-                for (int s2 = 0; s2 < R; ++s2) {
-                    const int r = ord[(size_t) s2];
-                    for (int p = 0; p < 3; ++p) sm[(size_t) 3 * s2 + p] = C->hmats[(size_t) 3 * r + p];
-                    C->hrows[(size_t) s2] = r / K;
-                    C->hdst2[(size_t) s2] = r;
-                    const bool same = C->group && s2 > 0 && C->bell->ids[ord[(size_t) s2 - 1]] == C->bell->ids[r] && C->hgr[(size_t) ng - 1].rows < 8;
+                for (int s2 = 0; s2 < n_loc; ++s2) {
+                    const int idx = ord[(size_t) s2];
+                    const int orig_r = loc_r[(size_t) idx];
+                    for (int p = 0; p < 3; ++p) C->hmats[(size_t) 3 * s2 + p] = loc_m[(size_t) 3 * idx + p];
+                    C->hrows[(size_t) s2] = orig_r / K;
+                    C->hdst2[(size_t) s2] = orig_r;
+                    const bool same = C->group && s2 > 0 && C->bell->ids[loc_r[(size_t) ord[(size_t) s2 - 1]]] == C->bell->ids[orig_r]
+                                      && C->hgr[(size_t) ng - 1].rows < 8;
                     if (same) C->hgr[(size_t) ng - 1].rows++;
-                    else C->hgr[(size_t) ng++] = { sm[(size_t) 3 * s2], sm[(size_t) 3 * s2 + 1], sm[(size_t) 3 * s2 + 2], s2, 1 };
+                    else C->hgr[(size_t) ng++] = { C->hmats[(size_t) 3 * s2], C->hmats[(size_t) 3 * s2 + 1], C->hmats[(size_t) 3 * s2 + 2], s2, 1 };
                 }
-                C->hmats.swap(sm);
             }
             (void) hipMemcpyAsync(C->kgroups.p, C->hgr.data(), (size_t) R * sizeof(k3::GroupDesc), hipMemcpyHostToDevice, C->copy);
             (void) hipMemcpyAsync(C->krows.p, C->hrows.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
             (void) hipMemcpyAsync(C->kdst.p, C->hdst2.data(), (size_t) R * 4, hipMemcpyHostToDevice, C->copy);
             (void) hipMemcpyAsync(C->kmats.p, C->hmats.data(), (size_t) 3 * R * sizeof(k3::Mat), hipMemcpyHostToDevice, C->copy);
+        }
+        if (P) {
+            (void) hipSetDevice(P->device);
+            const hipError_t pe = hipStreamSynchronize(P->peer_st);
+            if (pe != hipSuccess)
+                std::fprintf(stderr, "hy4: peer decode L%d (n_peer=%d, R=%d, NT=%d) failed: %s\n",
+                             L->layer, n_peer, R, NT, hipGetErrorString(pe));
+            (void) hipSetDevice(C->device);
+            const size_t x_n = (size_t) NT * k3::Dim;
+            (void) hipMemcpyAsync(C->d_peer_out.p, C->h_peer_out.data(), x_n * 4, hipMemcpyHostToDevice, C->copy);
+            C->bell->has_peer = 1;
+            plk.unlock();
         }
         (void) hipStreamSynchronize(C->copy);
         C->steps++;
@@ -1539,7 +1696,9 @@ static void pre_fill(CCard * C, CLayer * Lx, int b) {
         run_n = 0;
     };
     for (int e = 0; e < 512 && n < C->pre_cap; ++e) {
-        if (Lx->slot_of[(size_t) e] >= 0) { flush(); continue; }
+        if (Lx->slot_of[(size_t) e] >= 0 || (!Lx->peer_slot_of.empty() && Lx->peer_slot_of[(size_t) e] >= 0)) {
+            flush(); continue;
+        }
         if (!run_n) run_e = e;
         pos[(size_t) e] = n;
         ++n; ++run_n;
@@ -1561,7 +1720,8 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     using namespace k3;
     if (routes <= kMissSlots) {
         const int R = (int) routes;
-        bell_publish<<<1, 64, 0, st>>>(C->bell, ids, R, (int) k, L->layer);
+        const bool copy_xw = C->peer_on && L->peer_card && !L->peer_slot_of.empty() && nt <= 8 && n_in == Dim;
+        bell_publish<<<1, 64, 0, st>>>(C->bell, ids, x, w, R, (int) k, (int) nt, (int) n_in, L->layer, copy_xw);
         bell_wait<<<1, 1, 0, st>>>(C->bell);
         const int mr = nt > 1 && C->group ? 8 : 1;   // one token: every group has one row
         const k3::GroupDesc * d_gr = C->pin_meta && C->d_kmeta ? (const k3::GroupDesc *) C->d_kmeta : C->kgroups.p;
@@ -1577,14 +1737,23 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         postscale_scatter_f32_kernel<<<dim3((unsigned) R), 256, 0, st>>>(C->kzd.p, d_mats, d_dst, C->kparts.p);
         dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
         weighted_sum_f32<<<grid, 256, 0, st>>>(C->kparts.p, w, (int) k, (int) n_out, out);
+        if (copy_xw) {
+            add_peer_out_f32<<<(unsigned) std::min<int64_t>(1024, (nt * n_out + 255) / 256), 256, 0, st>>>(
+                out, C->d_peer_out.p, C->bell, (int) (nt * n_out));
+        }
         return;
     }
     // a prompt step: grouped by expert on the host; resident experts read in place, the others staged into one of two
     // halves of the staging slots; the copies of a slice overlap the previous slice's compute (events, no host waits)
     const auto pt0 = std::chrono::steady_clock::now();
     double stage_us = 0;
+    const bool use_peer_pf = C->peer_on && L->peer_card && !L->peer_slot_of.empty();
     C->hid.resize((size_t) routes);
     (void) hipMemcpyAsync(C->hid.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
+    if (use_peer_pf) {
+        C->h_pf_w.resize((size_t) routes);
+        (void) hipMemcpyAsync(C->h_pf_w.data(), w, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
+    }
     C->px16.need((size_t) (n_in * nt));
     f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, (__half *) C->px16.p, n_in * nt);
     // --exl3-prefetch: this layer's non-resident experts from a prefetch buffer (filled now if the layer before
@@ -1626,12 +1795,121 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         C->hdst[(size_t) p] = (int32_t) r;
     }
     C->ptok.need((size_t) routes); C->pdst.need((size_t) routes); C->prows.need((size_t) (routes * n_out));
-    (void) hipMemcpyAsync(C->ptok.p, C->htok.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
-    (void) hipMemcpyAsync(C->pdst.p, C->hdst.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
     const int cap = pf::kWmmaBatchCap, half = kPfSlots / 2;
     pf::MoePassScratch sc;
     sc.wmma_x = C->pwx.p; sc.group_y = C->pgy.p; sc.wmma_g = C->pwg.p; sc.wmma_u = C->pwu.p; sc.wmma_h = C->pwh.p;
     auto pm = [](const k3::Mat & m) { return pf::PfMat{ m.trellis, m.suh, m.svh, m.ki, m.nj, m.words }; };
+
+    // HY4_EXL3_PEER=1: split peer-resident experts off to peer card in parallel (zero PCIe weight copies).
+    std::vector<int32_t> p_tok, p_dst;
+    std::vector<float> p_w;
+    std::vector<pf::PfGroup> p_groups;
+    struct PSlice { int first, rows, g0, ng; std::array<int, 4> ca; std::array<int, 3> cm; };
+    std::vector<PSlice> p_sl;
+    std::vector<pf::PfGroup> p_up;
+    if (use_peer_pf) {
+        for (int e = 0; e < NE; ++e) {
+            const int f = cnt[(size_t) e], n0 = cnt[(size_t) e + 1] - f;
+            if (n0 <= 0) continue;
+            if (L->slot_of[(size_t) e] >= 0) continue;
+            const int psl = L->peer_slot_of[(size_t) e];
+            if (psl < 0) continue;
+            const uint8_t * prec = L->peer_slot_ptr[(size_t) psl];
+            int p_f = (int) p_tok.size();
+            for (int q = 0; q < n0; ++q) {
+                const int32_t orig_r = C->hdst[(size_t) (f + q)];
+                p_tok.push_back(C->htok[(size_t) (f + q)]);
+                p_dst.push_back(p_f + q);
+                p_w.push_back(C->h_pf_w[(size_t) orig_r]);
+            }
+            int n = n0, cur = p_f;
+            while (n > 0) {
+                const int take = std::min(n, cap);
+                if (p_sl.empty() || p_sl.back().rows + take > cap) {
+                    p_sl.push_back({ cur, 0, (int) p_groups.size(), 0, {}, {} });
+                }
+                PSlice & PS = p_sl.back();
+                p_groups.push_back({ pm(rec_mat(prec, 0)), pm(rec_mat(prec, 1)), pm(rec_mat(prec, 2)), cur - PS.first, take });
+                PS.rows += take; PS.ng++;
+                cur += take; n -= take;
+            }
+        }
+        for (PSlice & PS : p_sl) {
+            for (int c = 0; c < 3; ++c) {
+                PS.ca[(size_t) c] = (int) p_up.size();
+                for (int g = PS.g0; g < PS.g0 + PS.ng; ++g) {
+                    const auto & G = p_groups[(size_t) g];
+                    const int gc = G.rows >= 48 ? 2 : G.rows >= 17 ? 1 : 0;
+                    if (gc == c) { p_up.push_back(G); PS.cm[(size_t) c] = std::max(PS.cm[(size_t) c], (int) G.rows); }
+                }
+            }
+            PS.ca[3] = (int) p_up.size();
+        }
+    }
+    const int n_peer_routes = (int) p_tok.size();
+    CCard * P = n_peer_routes > 0 ? L->peer_card : nullptr;
+    std::unique_lock<std::mutex> plk;
+    std::vector<uint16_t> h_px16;
+    if (P) {
+        const auto ppt0 = std::chrono::steady_clock::now();
+        C->peer_pf_routes += n_peer_routes;
+        const size_t px_n = (size_t) nt * n_in;
+        h_px16.resize(px_n);
+        (void) hipMemcpyAsync(h_px16.data(), C->px16.p, px_n * 2, hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+        plk = std::unique_lock<std::mutex>(P->peer_mu);
+        (void) hipSetDevice(P->device);
+        P->px16.need(px_n);
+        P->ptok.need((size_t) n_peer_routes);
+        P->pdst.need((size_t) n_peer_routes);
+        P->prows.need((size_t) n_peer_routes * n_out);
+        P->pgroups.need(p_up.size());
+        P->peer_w.need((size_t) n_peer_routes);
+        P->peer_pout32.need((size_t) nt * n_out);
+        P->peer_pout16.need((size_t) nt * n_out);
+        (void) hipMemcpyAsync(P->px16.p, h_px16.data(), px_n * 2, hipMemcpyHostToDevice, P->peer_st);
+        (void) hipMemcpyAsync(P->ptok.p, p_tok.data(), (size_t) n_peer_routes * 4, hipMemcpyHostToDevice, P->peer_st);
+        (void) hipMemcpyAsync(P->pdst.p, p_dst.data(), (size_t) n_peer_routes * 4, hipMemcpyHostToDevice, P->peer_st);
+        (void) hipMemcpyAsync(P->peer_w.p, p_w.data(), (size_t) n_peer_routes * 4, hipMemcpyHostToDevice, P->peer_st);
+        (void) hipMemcpyAsync(P->pgroups.p, p_up.data(), p_up.size() * sizeof(pf::PfGroup), hipMemcpyHostToDevice, P->peer_st);
+        pf::MoePassScratch psc;
+        psc.wmma_x = P->pwx.p; psc.group_y = P->pgy.p; psc.wmma_g = P->pwg.p; psc.wmma_u = P->pwu.p; psc.wmma_h = P->pwh.p;
+        for (const PSlice & PS : p_sl) {
+            (void) hipMemsetAsync(P->pwg.p, 0, (size_t) PS.rows * pf::F * 2, P->peer_st);
+            (void) hipMemsetAsync(P->pwu.p, 0, (size_t) PS.rows * pf::F * 2, P->peer_st);
+            (void) hipMemsetAsync(P->pwh.p, 0, (size_t) PS.rows * pf::F * 2, P->peer_st);
+            (void) hipMemsetAsync(P->pwx.p, 0, (size_t) PS.rows * pf::F * 2, P->peer_st);
+            (void) hipMemsetAsync(P->pgy.p, 0, (size_t) PS.rows * pf::F * 4, P->peer_st);
+            for (int c = 0; c < 3; ++c) {
+                const int g0 = PS.ca[(size_t) c], g1 = PS.ca[(size_t) c + 1];
+                if (g1 <= g0) continue;
+                pf::launch_wmma_moe_batch<false>(P->pgroups.p + g0, g1 - g0, PS.rows, PS.cm[(size_t) c], L->owner->band8, 0.0f,
+                                                 P->px16.p, P->ptok.p + PS.first, P->pdst.p + PS.first, psc, P->prows.p, nullptr, nullptr, P->peer_st);
+            }
+        }
+        (void) hipMemsetAsync(P->peer_pout32.p, 0, (size_t) nt * n_out * 4, P->peer_st);
+        dim3 sgrid((unsigned) ((n_out + 255) / 256), (unsigned) n_peer_routes);
+        weighted_scatter_add_f32<<<sgrid, 256, 0, P->peer_st>>>(P->prows.p, P->ptok.p, P->peer_w.p, n_peer_routes, (int) n_out, P->peer_pout32.p);
+        f32_to_f16_vec<<<(unsigned) std::min<int64_t>(1024, (nt * n_out + 255) / 256), 256, 0, P->peer_st>>>(
+            P->peer_pout32.p, (__half *) P->peer_pout16.p, nt * n_out);
+        C->h_peer_pout16.resize((size_t) nt * n_out);
+        (void) hipMemcpyAsync(C->h_peer_pout16.data(), P->peer_pout16.p, (size_t) nt * n_out * 2, hipMemcpyDeviceToHost, P->peer_st);
+        const hipError_t ple = hipGetLastError();
+        if (ple != hipSuccess)
+            std::fprintf(stderr, "hy4: peer prefill launch L%d (n_peer=%d, nt=%lld) failed: %s\n",
+                         L->layer, n_peer_routes, (long long) nt, hipGetErrorString(ple));
+        (void) hipSetDevice(C->device);
+        C->peer_pf_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ppt0).count();
+        (void) hipMemsetAsync(C->prows.p, 0, (size_t) routes * n_out * 4, st);
+    }
+
+    // Repack local routes contiguously when peer experts are offloaded so each slice's group.first stays exact in [0, S.rows).
+    std::vector<int32_t> l_tok, l_dst;
+    if (n_peer_routes > 0) {
+        l_tok.reserve((size_t) routes - (size_t) n_peer_routes);
+        l_dst.reserve((size_t) routes - (size_t) n_peer_routes);
+    }
+
     // the slices: whole experts (an expert with more rows than cap is cut), at most cap rows and half staged experts
     struct Slice { int first, rows, g0, ng, half; };
     std::vector<Slice> sl;
@@ -1647,11 +1925,21 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     for (int e = 0; e < NE; ++e) {
         int f = cnt[(size_t) e], n = cnt[(size_t) e + 1] - f;
         const int slot = L->slot_of[(size_t) e];
-        if (g_expert_map && n > 0) (slot >= 0 ? L->n_vram : L->n_ram)[(size_t) e] += (uint32_t) n;
+        const int psl = (use_peer_pf && slot < 0) ? L->peer_slot_of[(size_t) e] : -1;
+        if (g_expert_map && n > 0) ((slot >= 0 || psl >= 0) ? L->n_vram : L->n_ram)[(size_t) e] += (uint32_t) n;
         if (!L->prof_hits.empty() && n > 0) L->prof_hits[(size_t) e] += (long) n;
+        if (use_peer_pf && L->slot_of[(size_t) e] < 0 && L->peer_slot_of[(size_t) e] >= 0) continue;
+        int cur_f = f;
+        if (n_peer_routes > 0 && n > 0) {
+            cur_f = (int) l_tok.size();
+            for (int q = 0; q < n; ++q) {
+                l_tok.push_back(C->htok[(size_t) (f + q)]);
+                l_dst.push_back(C->hdst[(size_t) (f + q)]);
+            }
+        }
         while (n > 0) {
             const int take = std::min(n, cap);
-            if (sl.empty() || sl.back().rows + take > cap || (pb < 0 && slot < 0 && staged == half)) open_slice(f);
+            if (sl.empty() || sl.back().rows + take > cap || (pb < 0 && slot < 0 && staged == half)) open_slice(cur_f);
             Slice & S = sl.back();
             const uint8_t * rec;
             if (slot >= 0) rec = L->slot_ptr[(size_t) slot];
@@ -1665,10 +1953,19 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
                 stage.emplace_back((int) C->hgroups.size(), e);
                 ++staged; L->pf_misses++;
             }
-            C->hgroups.push_back({ pm(rec_mat(rec, 0)), pm(rec_mat(rec, 1)), pm(rec_mat(rec, 2)), f - S.first, take });
+            C->hgroups.push_back({ pm(rec_mat(rec, 0)), pm(rec_mat(rec, 1)), pm(rec_mat(rec, 2)), cur_f - S.first, take });
             S.rows += take; S.ng++;
-            f += take; n -= take;
+            cur_f += take; n -= take;
         }
+    }
+    if (n_peer_routes > 0) {
+        if (!l_tok.empty()) {
+            (void) hipMemcpyAsync(C->ptok.p, l_tok.data(), l_tok.size() * 4, hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(C->pdst.p, l_dst.data(), l_dst.size() * 4, hipMemcpyHostToDevice, st);
+        }
+    } else {
+        (void) hipMemcpyAsync(C->ptok.p, C->htok.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(C->pdst.p, C->hdst.data(), (size_t) routes * 4, hipMemcpyHostToDevice, st);
     }
     // the groups of every slice in one upload, sorted by size class inside each slice
     std::vector<pf::PfGroup> up;
@@ -1724,6 +2021,19 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
     }
     dim3 grid((unsigned) ((n_out + 255) / 256), (unsigned) nt);
     weighted_sum_f32<<<grid, 256, 0, st>>>(C->prows.p, w, (int) k, (int) n_out, out);
+    if (P) {
+        (void) hipSetDevice(P->device);
+        const hipError_t pe = hipStreamSynchronize(P->peer_st);
+        if (pe != hipSuccess)
+            std::fprintf(stderr, "hy4: peer prefill sync L%d (n_peer=%d, nt=%lld) failed: %s\n",
+                         L->layer, n_peer_routes, (long long) nt, hipGetErrorString(pe));
+        (void) hipSetDevice(C->device);
+        const size_t px_o = (size_t) nt * n_out;
+        (void) hipMemcpyAsync(C->d_peer_pout16.p, C->h_peer_pout16.data(), px_o * 2, hipMemcpyHostToDevice, st);
+        add_f16_to_f32<<<(unsigned) std::min<int64_t>(1024, (px_o + 255) / 256), 256, 0, st>>>(
+            out, (const __half *) C->d_peer_pout16.p, px_o);
+        plk.unlock();
+    }
     if (pb >= 0) {
         const int my = C->ev_next; C->ev_next = (C->ev_next + 1) % CCard::kEv;
         (void) hipEventRecord(C->evf[my], st);
@@ -1737,15 +2047,17 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
 
 
 Exl3Experts::~Exl3Experts() {
+    // Stop and join all card threads first so no thread touches a peer card's freed allocations.
+    for (auto & C : ccards) C->stop = true;
+    for (auto & C : ccards) if (C->th.joinable()) C->th.join();
     for (auto & C : ccards) {
-        C->stop = true;
-        if (C->th.joinable()) C->th.join();
         (void) hipSetDevice(C->device);
         for (auto * p : C->slot_blocks) (void) hipFree(p);
         if (C->miss) (void) hipFree(C->miss);
         if (C->pfst) (void) hipFree(C->pfst);
         for (int b = 0; b < 2; ++b) if (C->pre[b]) (void) hipFree(C->pre[b]);
         if (C->copy) (void) hipStreamDestroy(C->copy);
+        if (C->peer_st) (void) hipStreamDestroy(C->peer_st);
         if (C->bell) (void) hipHostFree((void *) C->bell);
         if (C->h_kmeta) (void) hipHostFree(C->h_kmeta);
         if (C->d_kmeta) (void) hipFree(C->d_kmeta);
@@ -1765,6 +2077,9 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
         x->first_moe = first_moe;
         if (const char * ps = std::getenv("HY4_EXL3_PROFILE_SAVE")) x->profile_save = ps;
         const bool global_prof = std::getenv("HY4_EXL3_GLOBAL_PROF") && std::getenv("HY4_EXL3_GLOBAL_PROF")[0] == '1';
+        const bool peer_mode = std::getenv("HY4_EXL3_PEER") && std::getenv("HY4_EXL3_PEER")[0] == '1';
+        const int peer_c1_own_env = (std::getenv("HY4_EXL3_PEER_C1_OWN") && std::atoi(std::getenv("HY4_EXL3_PEER_C1_OWN")) > 0)
+                                        ? std::atoi(std::getenv("HY4_EXL3_PEER_C1_OWN")) : 0;
         const bool adapt_lfu = std::getenv("HY4_EXL3_ADAPT_LFU") && std::getenv("HY4_EXL3_ADAPT_LFU")[0] == '1';
         const uint32_t decay_steps = (std::getenv("HY4_EXL3_DECAY_STEPS") && std::atoi(std::getenv("HY4_EXL3_DECAY_STEPS")) > 0)
                                          ? (uint32_t) std::atoi(std::getenv("HY4_EXL3_DECAY_STEPS")) : 256u;
@@ -1870,6 +2185,7 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             C->device = dev;
             C->by_layer.assign((size_t) max_layer + 1, nullptr);
             if (hipStreamCreateWithFlags(&C->copy, hipStreamNonBlocking) != hipSuccess) { err = "stream"; return false; }
+            if (peer_mode && hipStreamCreateWithFlags(&C->peer_st, hipStreamNonBlocking) != hipSuccess) { err = "peer stream"; return false; }
             for (int q = 0; q < CCard::kEv; ++q) {
                 (void) hipEventCreateWithFlags(&C->evc[q], hipEventDisableTiming);
                 (void) hipEventCreateWithFlags(&C->evf[q], hipEventDisableTiming);
@@ -1909,19 +2225,48 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             C->pwx.need(capr * pf::F); C->pwg.need(capr * pf::F); C->pwu.need(capr * pf::F); C->pwh.need(capr * pf::F);
             C->pgy.need(capr * pf::F); C->pgroups.need(3 * 512);
             C->prows.need((size_t) 32768 * pf::F); C->ptok.need(32768); C->pdst.need(32768); C->px16.need((size_t) 2048 * pf::F);
+            if (peer_mode) {
+                C->d_peer_out.need((size_t) 8 * Dim);
+                C->d_peer_pout16.need((size_t) 2048 * Dim);
+                C->peer_x.need((size_t) 8 * Dim);
+                C->peer_w.need(32768);
+                C->peer_out.need((size_t) 8 * Dim);
+                C->peer_kparts.need((size_t) MaxRoutes * Dim);
+                C->peer_pout32.need((size_t) 2048 * Dim);
+                C->peer_pout16.need((size_t) 2048 * Dim);
+                C->peer_kmats.need(3 * MaxRoutes);
+                C->peer_kgroups.need(MaxRoutes);
+                C->peer_krows.need(MaxRoutes);
+                C->peer_kdst.need(MaxRoutes);
+            }
             cards[dev] = C.get();
             x->ccards.push_back(std::move(C));
         }
-        size_t resident = 0, total_slots = 0, freed = 0;
+        // Pre-compute per-card room slots so HY4_EXL3_PEER=1 can donate cold-tail slots from card 1 to card 0's hot misses.
+        std::map<int, int64_t> card_room_slots;
         for (auto & kv : nl) {
             const int dev = kv.first;
-            CCard * C = cards[dev];
             (void) hipSetDevice(dev);
             size_t fr = 0, tot = 0;
             (void) hipMemGetInfo(&fr, &tot);
             const size_t want = budget.count(dev) ? budget.at(dev) : 0;
             const size_t room = fr > want ? fr - want : 0;
-            const int64_t room_slots = (int64_t) (room / kRec);
+            card_room_slots[dev] = (int64_t) (room / kRec);
+        }
+        const bool peer_active = peer_mode && nl.size() == 2 && !prof.empty();
+        int c0_dev = -1, c1_dev = -1;
+        if (peer_active) {
+            auto it = nl.begin();
+            c0_dev = it->first; ++it; c1_dev = it->first;
+            if (cards[c0_dev]->layers.empty()) { /* populated below */ }
+        }
+        size_t resident = 0, total_slots = 0, freed = 0;
+        std::map<int, int> peer_spare;            // dev -> extra slots left on dev for the other card's hot misses
+        for (auto & kv : nl) {
+            const int dev = kv.first;
+            CCard * C = cards[dev];
+            (void) hipSetDevice(dev);
+            const int64_t room_slots = card_room_slots[dev];
             std::vector<CLayer *> card_ls;
             std::vector<std::vector<long>> card_prof;
             for (auto & ld : layer_dev) {
@@ -1936,12 +2281,27 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             }
             almond::exl3::cache::SlotPlan plan;
             int min_per = 0, max_per = 0;
-            if (global_prof && !prof.empty()) {
+            if (peer_active && dev == c1_dev) {
+                // Card 1 holds its own layers' top `c1_own` experts and donates the remaining slots to card 0's hot misses.
+                const int nlay = (int) card_ls.size();
+                const int max_uniform = (int) std::min<int64_t>(NE, nlay > 0 ? room_slots / nlay : 0);
+                // Default to keeping 100% of card 1's own layers resident (zero PCIe x2 weight copies) and donating spare VRAM.
+                const int c1_own = peer_c1_own_env > 0 ? std::min(peer_c1_own_env, max_uniform) : max_uniform;
+                plan = almond::exl3::cache::allocate_slots_global(card_prof, nlay, NE, c1_own * nlay, c1_own, c1_own);
+                min_per = max_per = c1_own;
+                const int64_t used = (int64_t) plan.total_used;
+                // Ensure card 1 retains at least ~3.3 GiB total free (compute buffers ~1.9 GiB + HIP pool + peer scratch).
+                const size_t want_dev = budget.count(dev) ? budget.at(dev) : 0;
+                const size_t target_free = 3300ull << 20;
+                const int64_t extra_keep = want_dev < target_free
+                                               ? (int64_t) (((target_free - want_dev) + kRec - 1) / kRec) : 0;
+                peer_spare[dev] = (int) std::max<int64_t>(0, room_slots - used - extra_keep);
+            } else if (global_prof && !prof.empty()) {
                 plan = almond::exl3::cache::allocate_slots_global_with_prefetch(card_prof, (int) card_ls.size(), NE, room_slots, prefetch);
                 min_per = plan.min_count;
                 for (int c : plan.counts) max_per = std::max(max_per, c);
             } else {
-                int per = (int) std::min<size_t>(NE, room / kRec / (size_t) kv.second);
+                int per = (int) std::min<size_t>(NE, (size_t) std::max<int64_t>(0, room_slots) / (size_t) kv.second);
                 if (per < NE && prefetch) {
                     const int64_t nlay = kv.second;
                     per = (int) std::max<int64_t>(0, std::min<int64_t>(NE, nlay > 2 ? (room_slots - 2 * NE) / (nlay - 2) : 0));
@@ -1949,7 +2309,7 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 plan = almond::exl3::cache::allocate_slots_global(card_prof, (int) card_ls.size(), NE, per * (int) card_ls.size(), per, per);
                 min_per = max_per = per;
             }
-            if (min_per < NE && prefetch) {
+            if (min_per < NE && prefetch && !(peer_active && dev == c1_dev)) {
                 C->pre_cap = NE - min_per;
                 for (int b = 0; b < 2; ++b) {
                     if (hipMalloc(&C->pre[b], (size_t) C->pre_cap * kRec) != hipSuccess) { err = "prefetch buffers"; return false; }
@@ -1999,6 +2359,50 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             else
                 std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d..%d resident experts a layer (global profile, %d total)\n",
                              dev, kv.second, min_per, max_per, plan.total_used);
+        }
+        // Populate static peer experts on card 1 from card 0's hottest non-resident experts.
+        if (peer_active && peer_spare[c1_dev] > 0) {
+            CCard * C0 = cards[c0_dev];
+            CCard * C1 = cards[c1_dev];
+            struct PCand { long score; CLayer * L; int e; };
+            std::vector<PCand> cands;
+            for (int l : C0->layers) {
+                CLayer * L = C0->by_layer[(size_t) l];
+                const int pi = l - first_moe;
+                if (pi < 0 || pi >= (int) prof.size()) continue;
+                for (int e = 0; e < NE; ++e) {
+                    if (L->slot_of[(size_t) e] >= 0) continue;
+                    cands.push_back({ prof[(size_t) pi][(size_t) e], L, e });
+                }
+            }
+            std::stable_sort(cands.begin(), cands.end(), [](const PCand & a, const PCand & b) {
+                return a.score > b.score;
+            });
+            const size_t take = std::min<size_t>((size_t) peer_spare[c1_dev], cands.size());
+            if (take > 0) {
+                (void) hipSetDevice(C1->device);
+                uint8_t * pblk = nullptr;
+                if (hipMalloc(&pblk, take * kRec) != hipSuccess) { err = "peer expert slots"; return false; }
+                C1->slot_blocks.push_back(pblk);
+                for (int l : C0->layers) {
+                    CLayer * L = C0->by_layer[(size_t) l];
+                    L->peer_card = C1;
+                    L->peer_slot_of.assign(NE, -1);
+                }
+                for (size_t i = 0; i < take; ++i) {
+                    CLayer * L = cands[i].L;
+                    const int e = cands[i].e;
+                    uint8_t * dst = pblk + i * kRec;
+                    (void) hipMemcpy(dst, L->arena + (size_t) e * kRec, kRec, hipMemcpyHostToDevice);
+                    L->peer_slot_of[(size_t) e] = (int) L->peer_slot_ptr.size();
+                    L->peer_slot_ptr.push_back(dst);
+                }
+                C0->peer_on = true;
+                C0->peer_card = C1;
+                resident += take;
+                std::fprintf(stderr, "hy4: --exl3-experts cache: peer card %d holds %zu static hot experts from card %d (%.2f GiB)\n",
+                             C1->device, take, C0->device, take * (double) kRec / 1073741824.0);
+            }
         }
         for (auto & C : x->ccards) {
             C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT");
@@ -2095,10 +2499,14 @@ bool exl3_expert_map(Exl3Experts * x, const std::string & path) {
 }
 
 void exl3_cache_stats(Exl3Experts * x) {
-    for (auto & C : x->ccards)
+    for (auto & C : x->ccards) {
         std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time; "
                      "%ld prompt calls, %.2f s (%.2f s waiting for staged experts)\n",
                      C->device, C->steps, C->misses, C->host_us / 1e3, C->pf_calls, C->pf_us / 1e6, (C->pf_stage_us + C->pf_wait_us) / 1e6);
+        if (C->peer_on)
+            std::fprintf(stderr, "hy4: --exl3-experts cache: card %d peer offloaded %ld decode routes, %ld prompt routes (%.2f s peer launch)\n",
+                         C->device, C->peer_dec_routes, C->peer_pf_routes, C->peer_pf_us / 1e6);
+    }
     long h = 0, m = 0, pm2 = 0, sw = 0, dec = 0;
     for (auto & L : x->clayers) { h += L->hits; m += L->misses; pm2 += L->pf_misses; sw += L->swaps; dec += L->declined; }
     std::fprintf(stderr, "hy4: --exl3-experts cache: %ld experts swapped in%s\n", sw,
