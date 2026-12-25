@@ -1,0 +1,53 @@
+{
+  "exe": "build-hip-fused/almond-engine",
+  "args": [
+    "--hy4",
+    "-m",
+    "models/hy41-exl3-3.0",
+    "--gpus",
+    "0,1",
+    "-c",
+    "131072",
+    "--engram-place",
+    "ssd",
+    "--mtp-from",
+    "models/hy4-mtp/Hy4-Flash-mtp-BF16.gguf",
+    "--fused-hc",
+    "--dense-q8",
+    "--reserve-mib",
+    "1800,1500",
+    "--fused-proj",
+    "--fused-indexer",
+    "--gather-attn",
+    "--kv-q8",
+    "--ubatch",
+    "1024",
+    "--exl3-cache",
+    "--exl3-prefetch"
+  ],
+  "cwd": ".",
+  "tokenizer": "models/hy41-exl3-3.0/tokenizer",
+  "model_name": "hy4.1-flash",
+  "log": "local/serve-hy41-engine.log",
+  "port": 8150,
+  "backend": "hip",
+  "gpu": "0,1",
+  "sampling": {
+    "temperature": 0.9,
+    "top_p": 1.0
+  },
+  "loop_guard": true,
+  "fit_max_tokens": true,
+  "conversation_dir": "local/hy41-slots",
+  "conversation_dir_gib": 16,
+  "env": {
+    "ALMOND_MMVF_ROWS": "1",
+    "HY4_GATHER_NON_DFLY": "1",
+    "HY4_EXL3_PIN_META": "1",
+    "GGML_CUDA_GRAPH_RECAPTURE_MAX": "16",
+    "GGML_CUDA_GRAPH_CAPTURE_MAX": "128",
+    "ALMOND_EXPERT_MAP": "local/expert-map-hy41.json",
+    "ALMOND_H2D_COUNTER": "local/h2d-hy41.counter",
+    "HY4_EXL3_PROFILE_SAVE": "local/hy41-expert-profile-live.txt"
+  }
+}

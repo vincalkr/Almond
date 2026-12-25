@@ -7,8 +7,7 @@ so that the pack alone serves Hy4 (no GGUF downloaded for its tokenizer).
 """
 import json, os, sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "qwen"))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "common"))
 import almond_tokenizer as AT  # noqa: E402
 
 def main():
