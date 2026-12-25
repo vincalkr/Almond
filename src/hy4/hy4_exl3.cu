@@ -13,6 +13,7 @@
 #if defined(ALMOND_HY4_EXL3)
 
 #include "almond/exl3/artifact/exl3_model.hpp"
+#include "almond/exl3/core/exl3_cache_policy.hpp"
 #include "almond/exl3/kernels/exl3.hpp"
 
 #include <hip/hip_runtime.h>
@@ -1076,6 +1077,8 @@ struct Exl3Experts {
     std::vector<std::unique_ptr<struct CLayer>> clayers;
     std::vector<uint8_t *> arenas;
     bool band8 = false;
+    int first_moe = 0;
+    std::string profile_save;
     ~Exl3Experts();
 };
 
@@ -1133,10 +1136,22 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
         (void) hipMemcpyAsync(L->ids.data(), ids, (size_t) routes * 4, hipMemcpyDeviceToHost, st);
         C->px16.need((size_t) (n_in * nt));
         f32_to_f16<<<(unsigned) std::min<int64_t>(1024, (n_in * nt + 255) / 256), 256, 0, st>>>(x, (__half *) C->px16.p, n_in * nt);
-        (void) hipStreamSynchronize(st);
+        const hipError_t syn = hipStreamSynchronize(st);
+        if (syn != hipSuccess) {
+            std::fprintf(stderr, "hy4: exl3 run: hipStreamSynchronize failed (%s)\n", hipGetErrorString(syn));
+            return;
+        }
         const int NE = 512;
         std::vector<int> cnt(NE + 1, 0);
-        for (int64_t r = 0; r < routes; ++r) cnt[(size_t) L->ids[(size_t) r] + 1]++;
+        for (int64_t r = 0; r < routes; ++r) {
+            const int32_t e = L->ids[(size_t) r];
+            if (e < 0 || e >= NE) {
+                std::fprintf(stderr, "hy4: exl3 run: invalid expert id %d at route %lld (check GPU clock/undervolt)\n",
+                             (int) e, (long long) r);
+                return;
+            }
+            cnt[(size_t) e + 1]++;
+        }
         for (int e = 0; e < NE; ++e) cnt[(size_t) e + 1] += cnt[(size_t) e];
         std::vector<int> at(cnt.begin(), cnt.end() - 1);
         std::vector<int32_t> tok((size_t) routes), dst((size_t) routes);
@@ -1199,7 +1214,15 @@ static void run(void * user, void * stream, int dev, const float * x, const int3
     // group the routes by expert: rows (token indices) and their weights, expert by expert
     const int NE = (int) L->gate.size();
     std::vector<int> count((size_t) NE + 1, 0);
-    for (int64_t r = 0; r < routes; ++r) count[(size_t) L->ids[(size_t) r] + 1]++;
+    for (int64_t r = 0; r < routes; ++r) {
+        const int32_t e = L->ids[(size_t) r];
+        if (e < 0 || e >= NE) {
+            std::fprintf(stderr, "hy4: exl3 run: invalid expert id %d at route %lld (check GPU clock/undervolt)\n",
+                         (int) e, (long long) r);
+            return;
+        }
+        count[(size_t) e + 1]++;
+    }
     for (int e = 0; e < NE; ++e) count[(size_t) e + 1] += count[(size_t) e];
     L->grp_first = count;
     L->grp_tok.resize((size_t) routes);
@@ -1333,6 +1356,7 @@ struct CCard {
     double pf_us = 0, pf_stage_us = 0;
     uint64_t tick = 0;
     bool adapt = true;
+    bool adapt_lfu = false;
     double host_us = 0;
     // --exl3-prefetch: two buffers that hold every non-resident expert of one layer; a prompt call copies the next
     // layer's (on this card) into the other buffer while it computes, so its own copies were done during the layer before
@@ -1357,6 +1381,9 @@ struct CLayer {
     std::vector<int> slot_e;                  // resident slot -> its expert
     std::vector<uint64_t> slot_used;          // resident slot -> the last step that read it (--exl3-cache adapts)
     long swaps = 0;
+    long declined = 0;
+    almond::exl3::cache::FrequencyCache lfu;
+    std::vector<long> prof_hits;
     struct Exl3Experts * owner = nullptr;
     long hits = 0, misses = 0, pf_misses = 0;
     // ALMOND_EXPERT_MAP: the routes each expert took from a resident VRAM slot / copied from pinned RAM (empty without
@@ -1381,22 +1408,40 @@ void card_loop(CCard * C) {
         CLayer * L = C->by_layer[(size_t) C->bell->layer];
         const int R = C->bell->routes;
         ++C->tick;
+        if (C->adapt_lfu) L->lfu.on_step();
+        const bool track_prof = !L->prof_hits.empty();
         miss_e.clear();
         C->hmats.resize((size_t) 3 * R);
         for (int r = 0; r < R; ++r) {
-            const int e = C->bell->ids[r];
+            int e = C->bell->ids[r];
+            if (e < 0 || e >= 512) {
+                static std::atomic<int> bad_warned{0};
+                if (bad_warned.fetch_add(1) < 4)
+                    std::fprintf(stderr, "hy4: exl3 card_loop: invalid expert id %d at layer %d route %d (check GPU clock/undervolt)\n",
+                                 e, L->layer, r);
+                e = 0;
+            }
+            if (C->adapt_lfu) L->lfu.record(e);
+            if (track_prof) L->prof_hits[(size_t) e]++;
             const uint8_t * rec;
             const int sl = L->slot_of[(size_t) e];
             if (g_expert_map) (sl >= 0 ? L->n_vram : L->n_ram)[(size_t) e]++;
             if (sl >= 0) { rec = L->slot_ptr[(size_t) sl]; L->hits++; L->slot_used[(size_t) sl] = C->tick; }
             else if (C->adapt && !L->slot_ptr.empty()) {
-                // the expert takes the layer's least recently read slot (not one this step reads): the stream reads
-                // this layer's slots only in this layer's steps, and the previous one is finished
-                size_t v = 0;
-                uint64_t best = UINT64_MAX;
-                for (size_t q = 0; q < L->slot_used.size(); ++q)
-                    if (L->slot_used[q] < best && L->slot_used[q] + guard < C->tick) { best = L->slot_used[q]; v = q; }
-                if (best == UINT64_MAX) goto miss_slot;   // every slot read too recently: a miss slot this time
+                // LRU by default; with HY4_EXL3_ADAPT_LFU=1, decayed-frequency victim selection with admission & stale guards.
+                int v_sel = -1;
+                if (C->adapt_lfu) {
+                    v_sel = L->lfu.pick_victim(e, L->slot_e, L->slot_used, C->tick, guard);
+                    if (v_sel < 0) { L->declined++; goto miss_slot; }
+                } else {
+                    size_t v = 0;
+                    uint64_t best = UINT64_MAX;
+                    for (size_t q = 0; q < L->slot_used.size(); ++q)
+                        if (L->slot_used[q] < best && L->slot_used[q] + guard < C->tick) { best = L->slot_used[q]; v = q; }
+                    if (best == UINT64_MAX) goto miss_slot;   // every slot read too recently: a miss slot this time
+                    v_sel = (int) v;
+                }
+                const size_t v = (size_t) v_sel;
                 if (L->slot_e[v] >= 0) L->slot_of[(size_t) L->slot_e[v]] = -1;
                 L->slot_of[(size_t) e] = (int) v;
                 L->slot_e[v] = e;
@@ -1555,11 +1600,23 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         (void) hipStreamWaitEvent(st, C->evc[C->pre_done[pb]], 0);
     }
     const auto tw0 = std::chrono::steady_clock::now();
-    (void) hipStreamSynchronize(st);
+    const hipError_t syn = hipStreamSynchronize(st);
     C->pf_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tw0).count();
+    if (syn != hipSuccess) {
+        std::fprintf(stderr, "hy4: exl3 run_cached: hipStreamSynchronize failed (%s)\n", hipGetErrorString(syn));
+        return;
+    }
     const int NE = 512;
     std::vector<int> cnt(NE + 1, 0);
-    for (int64_t r = 0; r < routes; ++r) cnt[(size_t) C->hid[(size_t) r] + 1]++;
+    for (int64_t r = 0; r < routes; ++r) {
+        int32_t e = C->hid[(size_t) r];
+        if (e < 0 || e >= NE) {
+            std::fprintf(stderr, "hy4: exl3 run_cached: invalid expert id %d at layer %d route %lld (check GPU clock/undervolt)\n",
+                         (int) e, L->layer, (long long) r);
+            return;
+        }
+        cnt[(size_t) e + 1]++;
+    }
     for (int e = 0; e < NE; ++e) cnt[(size_t) e + 1] += cnt[(size_t) e];
     std::vector<int> at(cnt.begin(), cnt.end() - 1);
     C->htok.resize((size_t) routes); C->hdst.resize((size_t) routes);
@@ -1591,6 +1648,7 @@ static void run_cached(void * user, void * stream, int, const float * x, const i
         int f = cnt[(size_t) e], n = cnt[(size_t) e + 1] - f;
         const int slot = L->slot_of[(size_t) e];
         if (g_expert_map && n > 0) (slot >= 0 ? L->n_vram : L->n_ram)[(size_t) e] += (uint32_t) n;
+        if (!L->prof_hits.empty() && n > 0) L->prof_hits[(size_t) e] += (long) n;
         while (n > 0) {
             const int take = std::min(n, cap);
             if (sl.empty() || sl.back().rows + take > cap || (pb < 0 && slot < 0 && staged == half)) open_slice(f);
@@ -1704,18 +1762,17 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
         // run, and the blit copies are the ones that diverge or give NaN now and then (docs/hy4/EXL3.md).
         const auto t0 = std::chrono::steady_clock::now();
         // the usage profile: one line per MoE layer from first_moe, 512 counts (local/hy4-expert-profile.txt)
+        x->first_moe = first_moe;
+        if (const char * ps = std::getenv("HY4_EXL3_PROFILE_SAVE")) x->profile_save = ps;
+        const bool global_prof = std::getenv("HY4_EXL3_GLOBAL_PROF") && std::getenv("HY4_EXL3_GLOBAL_PROF")[0] == '1';
+        const bool adapt_lfu = std::getenv("HY4_EXL3_ADAPT_LFU") && std::getenv("HY4_EXL3_ADAPT_LFU")[0] == '1';
+        const uint32_t decay_steps = (std::getenv("HY4_EXL3_DECAY_STEPS") && std::atoi(std::getenv("HY4_EXL3_DECAY_STEPS")) > 0)
+                                         ? (uint32_t) std::atoi(std::getenv("HY4_EXL3_DECAY_STEPS")) : 256u;
+        const uint64_t stale_steps = (std::getenv("HY4_EXL3_STALE_STEPS") && std::atoll(std::getenv("HY4_EXL3_STALE_STEPS")) >= 0)
+                                         ? (uint64_t) std::atoll(std::getenv("HY4_EXL3_STALE_STEPS")) : 256ull;
         std::vector<std::vector<long>> prof;
         if (!profile.empty()) {
-            FILE * f = std::fopen(profile.c_str(), "r");
-            if (!f) { err = "cannot open the expert profile " + profile; return false; }
-            char line[1 << 14];
-            if (!std::fgets(line, sizeof line, f)) line[0] = 0;   // header
-            while (std::fgets(line, sizeof line, f)) {
-                std::vector<long> v; char * q = line;
-                for (int e = 0; e < 512; ++e) v.push_back(std::strtol(q, &q, 10));
-                prof.push_back(v);
-            }
-            std::fclose(f);
+            if (!almond::exl3::cache::load_routes_profile(profile, 512, prof, err)) return false;
         }
         // the arena: every layer's 512 records in pinned host memory, read with 16 threads
         const int NE = 512;
@@ -1864,32 +1921,56 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
             (void) hipMemGetInfo(&fr, &tot);
             const size_t want = budget.count(dev) ? budget.at(dev) : 0;
             const size_t room = fr > want ? fr - want : 0;
-            int per = (int) std::min<size_t>(NE, room / kRec / (size_t) kv.second);
-            if (per < NE && prefetch) {
-                // two buffers of NE - per records: per * layers + 2 * (NE - per) <= room
-                const int64_t slots = (int64_t) (room / kRec), nlay = kv.second;
-                per = (int) std::max<int64_t>(0, std::min<int64_t>(NE, nlay > 2 ? (slots - 2 * NE) / (nlay - 2) : 0));
-                C->pre_cap = NE - per;
+            const int64_t room_slots = (int64_t) (room / kRec);
+            std::vector<CLayer *> card_ls;
+            std::vector<std::vector<long>> card_prof;
+            for (auto & ld : layer_dev) {
+                if (ld.second != dev) continue;
+                for (auto * q : ls) {
+                    if (q->layer != ld.first) continue;
+                    card_ls.push_back(q);
+                    const int pi = q->layer - first_moe;
+                    if (pi >= 0 && pi < (int) prof.size()) card_prof.push_back(prof[(size_t) pi]);
+                    else card_prof.emplace_back();
+                }
+            }
+            almond::exl3::cache::SlotPlan plan;
+            int min_per = 0, max_per = 0;
+            if (global_prof && !prof.empty()) {
+                plan = almond::exl3::cache::allocate_slots_global_with_prefetch(card_prof, (int) card_ls.size(), NE, room_slots, prefetch);
+                min_per = plan.min_count;
+                for (int c : plan.counts) max_per = std::max(max_per, c);
+            } else {
+                int per = (int) std::min<size_t>(NE, room / kRec / (size_t) kv.second);
+                if (per < NE && prefetch) {
+                    const int64_t nlay = kv.second;
+                    per = (int) std::max<int64_t>(0, std::min<int64_t>(NE, nlay > 2 ? (room_slots - 2 * NE) / (nlay - 2) : 0));
+                }
+                plan = almond::exl3::cache::allocate_slots_global(card_prof, (int) card_ls.size(), NE, per * (int) card_ls.size(), per, per);
+                min_per = max_per = per;
+            }
+            if (min_per < NE && prefetch) {
+                C->pre_cap = NE - min_per;
                 for (int b = 0; b < 2; ++b) {
                     if (hipMalloc(&C->pre[b], (size_t) C->pre_cap * kRec) != hipSuccess) { err = "prefetch buffers"; return false; }
                 }
                 std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, prompt prefetch buffers 2 x %d experts (%.2f GiB)\n", dev,
                              C->pre_cap, 2.0 * C->pre_cap * kRec / 1073741824.0);
             }
-            for (auto & ld : layer_dev) {
-                if (ld.second != dev) continue;
-                CLayer * L = nullptr;
-                for (auto * q : ls) if (q->layer == ld.first) L = q;
+            for (size_t ci = 0; ci < card_ls.size(); ++ci) {
+                CLayer * L = card_ls[ci];
+                const int per = plan.counts[ci];
+                const auto & order = plan.order[ci];
                 L->card = C;
                 C->by_layer[(size_t) L->layer] = L;
                 C->layers.push_back(L->layer);
                 L->slot_of.assign(NE, -1);
                 if (g_expert_map) { L->n_vram.assign(NE, 0); L->n_ram.assign(NE, 0); }
-                std::vector<int> order(NE);
-                for (int e = 0; e < NE; ++e) order[(size_t) e] = e;
-                const int pi = L->layer - first_moe;
-                if (pi >= 0 && pi < (int) prof.size())
-                    std::stable_sort(order.begin(), order.end(), [&](int a, int b2) { return prof[(size_t) pi][(size_t) a] > prof[(size_t) pi][(size_t) b2]; });
+                if (!x->profile_save.empty()) L->prof_hits.assign(NE, 0);
+                if (adapt_lfu) {
+                    L->lfu.init(NE, decay_steps, stale_steps);
+                    if (!card_prof[ci].empty()) L->lfu.seed_from_profile(card_prof[ci]);
+                }
                 if (per > 0) {
                     uint8_t * blk = nullptr;
                     if (hipMalloc(&blk, (size_t) per * kRec) != hipSuccess) { err = "resident slots"; return false; }
@@ -1913,9 +1994,18 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 }
                 total_slots += NE;
             }
-            std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d resident experts a layer\n", dev, kv.second, per);
+            if (min_per == max_per)
+                std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d resident experts a layer\n", dev, kv.second, min_per);
+            else
+                std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %d layers, %d..%d resident experts a layer (global profile, %d total)\n",
+                             dev, kv.second, min_per, max_per, plan.total_used);
         }
-        for (auto & C : x->ccards) { C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT"); C->group = !std::getenv("HY4_EXL3_NO_GROUP"); C->th = std::thread(card_loop, C.get()); }
+        for (auto & C : x->ccards) {
+            C->adapt = !std::getenv("HY4_EXL3_NO_ADAPT");
+            C->adapt_lfu = adapt_lfu;
+            C->group = !std::getenv("HY4_EXL3_NO_GROUP");
+            C->th = std::thread(card_loop, C.get());
+        }
         std::fprintf(stderr, "hy4: --exl3-experts cache: %zu layers, arena %.1f GiB read in %.1f s (%.1f GiB kept), %zu of %zu experts resident (%.1f%%), %.1f s in all\n",
                      ls.size(), ls.size() * NE * (double) kRec / 1073741824.0, read_s,
                      (ls.size() * NE * (double) kRec - (double) freed) / 1073741824.0, resident, total_slots,
@@ -2009,11 +2099,24 @@ void exl3_cache_stats(Exl3Experts * x) {
         std::fprintf(stderr, "hy4: --exl3-experts cache: card %d, %ld decode steps, %ld expert copies, %.1f ms host time; "
                      "%ld prompt calls, %.2f s (%.2f s waiting for staged experts)\n",
                      C->device, C->steps, C->misses, C->host_us / 1e3, C->pf_calls, C->pf_us / 1e6, (C->pf_stage_us + C->pf_wait_us) / 1e6);
-    long h = 0, m = 0, pm2 = 0, sw = 0;
-    for (auto & L : x->clayers) { h += L->hits; m += L->misses; pm2 += L->pf_misses; sw += L->swaps; }
-    std::fprintf(stderr, "hy4: --exl3-experts cache: %ld experts swapped in\n", sw);
+    long h = 0, m = 0, pm2 = 0, sw = 0, dec = 0;
+    for (auto & L : x->clayers) { h += L->hits; m += L->misses; pm2 += L->pf_misses; sw += L->swaps; dec += L->declined; }
+    std::fprintf(stderr, "hy4: --exl3-experts cache: %ld experts swapped in%s\n", sw,
+                 dec ? (" (" + std::to_string(dec) + " LFU misses served without eviction)").c_str() : "");
     if (h + m) std::fprintf(stderr, "hy4: --exl3-experts cache: decode routes %.1f%% resident, prompt experts staged %ld\n",
                             100.0 * h / (h + m), pm2);
+    if (!x->profile_save.empty() && !x->clayers.empty()) {
+        std::vector<std::vector<long>> delta;
+        delta.reserve(x->clayers.size());
+        for (auto & L : x->clayers) {
+            if (!L->prof_hits.empty()) delta.push_back(L->prof_hits);
+            else delta.emplace_back(512, 0L);
+        }
+        if (almond::exl3::cache::save_routes_profile_merged(x->profile_save, "strata-hy4-routes-v1", 512, delta))
+            std::fprintf(stderr, "hy4: --exl3-experts cache: merged route profile saved to %s\n", x->profile_save.c_str());
+        else
+            std::fprintf(stderr, "hy4: --exl3-experts cache: failed to save route profile to %s\n", x->profile_save.c_str());
+    }
 }
 
 Exl3Experts * exl3_open(const std::string & dir, std::string & err) {
