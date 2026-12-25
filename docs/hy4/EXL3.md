@@ -653,3 +653,27 @@ Notes:
   `max_diff 6.89-7.55e-6`, `mean_diff 4.35-5.03e-8` (0 rows > `1e-4`), and chunk `ppl` stays flat (`320.79-322.05` vs
   `321.50`), while discrete top-16 tie flips (`28/1024` rows > `1e-3` at `L2`) yield `KL 0.52-0.56` (`80.7-81.1%`
   top-1). Keep `HY4_EXL3_PEER=1` opt-in.
+
+#### 256K follow-up and `HY4_EXL3_PEER_KEEP_MIB` (2026-12-25)
+
+Added `HY4_EXL3_PEER_KEEP_MIB=<mib>` (default `3300`, keeping 128K unchanged) because the 256K KV cache + indexer +
+`dmask` (allocated after `exl3_load_cached`) and larger compute buffers (`3506 MiB` vs `~1889 MiB` on card 1 at
+`--ubatch 1024`) need more headroom on card 1.
+
+Measured on a 4,096-token real-text prompt (`docs/hy4/EXL3.md`, `GGUF_NOTES.md`, `src/hy4/hy4_engine.cpp`, `-c 262144`,
+`-n 128 --temp 0`):
+
+| Configuration | Split c0/c1 | Resident | Prefill 4K | Decode 128 | ms/step | copies/step | Free c0 / c1 |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `u1024` `base` (`reserve 2800,2000`) | 31 / 10 | 10,700 (51.0%) | 457.4 tok/s | 21.20 tok/s | 4.14 ms | 12.37 | 0.77 / 1.54 GiB |
+| `u1024` `global` (`GLOBAL_PROF=1`) | 31 / 10 | 10,705 (51.0%) | **466.3 tok/s** | 21.52 tok/s | 4.08 ms | 12.30 | 0.73 / 1.54 GiB |
+| `u1024` `peer5000` (`KEEP_MIB=5000`) | 31 / 10 | 11,184 (+492) | — | OOM | — | — | 0.75 / 0.29 GiB |
+| `u1024` `peer5400` (`KEEP_MIB=5400`) | 31 / 10 | 11,027 (+335) | 445.7 tok/s | 20.89 tok/s | 4.26 ms | 12.36 | 0.75 / 0.68 GiB |
+| `u512` `global` (`reserve 2000,1600`) | **30 / 11** | **11,567 (55.1%)** | 398.9 tok/s | 22.32 tok/s | **3.27 ms** | **8.56** | 0.55 / **1.97 GiB** |
+| `u512` `peer4000` (`KEEP_MIB=4000`) | **30 / 11** | **11,927 (+373)** | 411.9 tok/s | 34.50 tok/s* | **3.34 ms** | 9.15 | 0.55 / 1.02 GiB |
+
+\*`u512 peer4000` ran 37 DFly2 rounds vs 58 in `u512 global` (`3.34` vs `3.27 ms/step`). Switching `hy4-256k` to
+`--ubatch 512 --reserve-mib 2000,1600` + `HY4_EXL3_GLOBAL_PROF=1` shifts one full layer (512 resident experts) to card 1
+(`31/10 -> 30/11`), cutting decode step time by 20% and PCIe copies/step by 30% while keeping `1.97 GiB` free on card 1
+and exact `KL 0.00000` output (without needing `HY4_EXL3_PEER=1` on 256K).
+

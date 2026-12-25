@@ -2080,6 +2080,8 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
         const bool peer_mode = std::getenv("HY4_EXL3_PEER") && std::getenv("HY4_EXL3_PEER")[0] == '1';
         const int peer_c1_own_env = (std::getenv("HY4_EXL3_PEER_C1_OWN") && std::atoi(std::getenv("HY4_EXL3_PEER_C1_OWN")) > 0)
                                         ? std::atoi(std::getenv("HY4_EXL3_PEER_C1_OWN")) : 0;
+        const size_t peer_keep_mib = (std::getenv("HY4_EXL3_PEER_KEEP_MIB") && std::atoi(std::getenv("HY4_EXL3_PEER_KEEP_MIB")) > 0)
+                                         ? (size_t) std::atoi(std::getenv("HY4_EXL3_PEER_KEEP_MIB")) : 3300ull;
         const bool adapt_lfu = std::getenv("HY4_EXL3_ADAPT_LFU") && std::getenv("HY4_EXL3_ADAPT_LFU")[0] == '1';
         const uint32_t decay_steps = (std::getenv("HY4_EXL3_DECAY_STEPS") && std::atoi(std::getenv("HY4_EXL3_DECAY_STEPS")) > 0)
                                          ? (uint32_t) std::atoi(std::getenv("HY4_EXL3_DECAY_STEPS")) : 256u;
@@ -2290,9 +2292,10 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                 plan = almond::exl3::cache::allocate_slots_global(card_prof, nlay, NE, c1_own * nlay, c1_own, c1_own);
                 min_per = max_per = c1_own;
                 const int64_t used = (int64_t) plan.total_used;
-                // Ensure card 1 retains at least ~3.3 GiB total free (compute buffers ~1.9 GiB + HIP pool + peer scratch).
+                // Ensure card 1 retains enough total free VRAM (compute buffers + HIP pool + peer scratch).
+                // Default 3300 MiB fits 128K; larger contexts (e.g. 256K) can raise it via HY4_EXL3_PEER_KEEP_MIB.
                 const size_t want_dev = budget.count(dev) ? budget.at(dev) : 0;
-                const size_t target_free = 3300ull << 20;
+                const size_t target_free = peer_keep_mib << 20;
                 const int64_t extra_keep = want_dev < target_free
                                                ? (int64_t) (((target_free - want_dev) + kRec - 1) / kRec) : 0;
                 peer_spare[dev] = (int) std::max<int64_t>(0, room_slots - used - extra_keep);
