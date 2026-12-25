@@ -104,7 +104,7 @@ files() {   # the files that make the item present
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
         hy4-vision)          echo "$HY4E/mmproj-Hy4.1-flash-BF16.gguf";;
-        hy4)                 for i in 1 2 3 4 5 6 7 8 9; do echo "$HY4E/model-0000$i-of-00009.safetensors"; done; echo "$HY4E/ngram_embedding.safetensors"; echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$HY4E/hy41-vocab.gguf"; echo "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; echo "$M/hy41-dfly2/hy41-dfly2-bf16.gguf";;
+        hy4)                 for i in 1 2 3 4 5 6 7 8 9; do echo "$HY4E/model-0000$i-of-00009.safetensors"; done; echo "$HY4E/ngram_embedding.safetensors"; echo "$HY4E/model.safetensors.index.json"; echo "$HY4E/tokenizer/vocab.json"; echo "$HY4E/hy41-vocab.gguf"; echo "$M/hy41-dfly2/hy41-dfly2-bf16.gguf";;
         glimmer)             echo "$GLIMMER_D/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"; echo "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"; echo "$GLIMMER_D/tokenizer";;
         glimmer-q8)          echo "$GLIMMER_D/Muse-Glimmer-1.5-30B-Q8_0.gguf"; echo "$GLIMMER_D/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"; echo "$GLIMMER_D/tokenizer";;
         glimmer-vision)      echo "$GLIMMER_D/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf";;
@@ -246,11 +246,13 @@ with open(sys.argv[1], "wb") as f:
                              done
                              for i in 1 2 3 4 5 6 7 8 9; do get $HY4E_REPO model-0000$i-of-00009.safetensors "$HY4E/model-0000$i-of-00009.safetensors"; done
                              get $HY4E_REPO ngram_embedding.safetensors "$HY4E/ngram_embedding.safetensors"
-                             get $HY4M_REPO mtp/Hy4-Flash-mtp-BF16.gguf_file "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"
                              [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/tokenizer/vocab.json" ] ||
                                  "$PY" "$R/tools/models/hy4/pack_tokenizer.py" "$HY4E" "$HY4E"
-                             [ "$DRY_RUN" = 1 ] || [ -s "$HY4E/hy41-vocab.gguf" ] ||
-                                 "$PY" "$R/tools/common/vocab_gguf.py" "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf" "$HY4E/tokenizer" "$HY4E/hy41-vocab.gguf"
+                             [ -s "$HY4E/hy41-vocab.gguf" ] || {
+                                 get $HY4M_REPO mtp/Hy4-Flash-mtp-BF16.gguf_file "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"
+                                 [ "$DRY_RUN" = 1 ] && return
+                                 "$PY" "$R/tools/common/vocab_gguf.py" "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf" "$HY4E/tokenizer" "$HY4E/hy41-vocab.gguf" &&
+                                     gio trash "$M/hy4-mtp/Hy4-Flash-mtp-BF16.gguf"; }
                              [ -s "$M/hy41-dfly2/hy41-dfly2-bf16.gguf" ] || {
                                  get tencent/Hy4.1-flash model-00132-of-00132.safetensors "$M/hy41-dfly2/model-00132-of-00132.safetensors"
                                  [ "$DRY_RUN" = 1 ] && return

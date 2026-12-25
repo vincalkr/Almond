@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -160,12 +162,81 @@ def check_models() -> tuple[list[str], int]:
     return lines, 0
 
 
-def main() -> int:
+def check_disk_speed() -> list[str]:
+    """Quick 16 MiB O_DIRECT cold-read sample of large model shards (>= 4 GiB) to flag slow SSD cells."""
+    lines = [_c("1;36", "SSD cold-read check (16 MiB O_DIRECT sample)")]
+    mdir = ROOT / "models"
+    if not mdir.is_dir():
+        lines.append(_warn("models/ not found"))
+        return lines
+    block = 16 << 20
+    slow = 0
+    checked = 0
+    seen: set[tuple[int, int]] = set()
+    for sub in sorted(mdir.iterdir()):
+        if not sub.is_dir():
+            continue
+        largest: tuple[int, Path] | None = None
+        for f in sub.rglob("*"):
+            if not f.is_file() or f.is_symlink():
+                continue
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if st.st_size < (4 << 30):
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            if largest is None or st.st_size > largest[0]:
+                largest = (st.st_size, f)
+        if largest is None:
+            continue
+        sz, path = largest
+        seen.add((path.stat().st_dev, path.stat().st_ino))
+        try:
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECT", 0))
+        except OSError as e:
+            lines.append(_warn(f"{sub.name}/{path.name}: cannot open O_DIRECT ({e})"))
+            continue
+        try:
+            buf = mmap.mmap(-1, block)
+            off = ((sz // 2) & ~4095)
+            t0 = time.monotonic()
+            n = os.preadv(fd, [buf], off)
+            dt = max(1e-6, time.monotonic() - t0)
+            buf.close()
+        except OSError as e:
+            lines.append(_warn(f"{sub.name}/{path.name}: read error ({e})"))
+            continue
+        finally:
+            os.close(fd)
+        gb_s = (n / 1e9) / dt
+        checked += 1
+        rel = f"{sub.name}/{path.name}"
+        if gb_s < 2.0:
+            slow += 1
+            lines.append(_warn(f"{rel}: {gb_s:.2f} GB/s (slow — run tools/disk/model_read_check.py rewrite)"))
+        else:
+            lines.append(_ok(f"{rel}: {gb_s:.2f} GB/s"))
+    if checked == 0:
+        lines.append(_warn("no model files >= 4 GiB found"))
+    elif slow:
+        lines.append(_warn(f"{slow} of {checked} sampled shard(s) below 2.0 GB/s (QD1)"))
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
     os.chdir(ROOT)
+    args = argv if argv is not None else sys.argv[1:]
     sys_lines = check_system()
     bin_lines, bin_err = check_binaries()
     mod_lines, mod_err = check_models()
-    for block in (sys_lines, bin_lines, mod_lines):
+    blocks = [sys_lines, bin_lines, mod_lines]
+    if "--disk" in args:
+        blocks.append(check_disk_speed())
+    for block in blocks:
         print("\n".join(block) + "\n")
     return 1 if mod_err else 0 if bin_err == 0 else 0
 

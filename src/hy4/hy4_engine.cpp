@@ -1902,7 +1902,7 @@ struct Hy4Engine::Impl {
     void make_inputs(ggml_context * c, const Shape & sh, Inputs & in) {
         const int64_t nt = sh.nt, kp = G.idx_kpool;
         in.sh = sh;
-        if (n_alloc > n_trunk) in.hprev = input(c, GGML_TYPE_F32, G.n_embd, 1, "inp_hprev");
+        if (n_alloc > n_trunk || dmodel) in.hprev = input(c, GGML_TYPE_F32, G.n_embd, 1, "inp_hprev");
         if (sh.mrope) {
             in.pos4 = input(c, GGML_TYPE_I32, 4 * nt, 1, "inp_pos4");
             if (sh.n_new > 0) in.new_pos4 = input(c, GGML_TYPE_I32, 4 * sh.n_new, 1, "inp_new_pos4");
@@ -1968,7 +1968,8 @@ struct Hy4Engine::Impl {
         }
         // iHC head, output norm, vocabulary projection: the last token only, or every token
         const bool mtp = n_alloc > n_trunk;
-        const int64_t no = all_logits || mtp ? nt : 1;
+        const bool need_h = mtp || dmodel != nullptr;
+        const int64_t no = all_logits || need_h ? nt : 1;
         ggml_tensor * xl = no == nt ? x : cont(c, ggml_view_3d(c, x, D, HC, 1, x->nb[1], x->nb[2],
                                                                     (size_t) (nt - 1) * x->nb[2]));
         ggml_tensor * flat = ggml_reshape_2d(c, xl, HC * D, no);
@@ -1985,11 +1986,13 @@ struct Hy4Engine::Impl {
         ggml_set_name(y, "logits");
         ggml_build_forward_expand(gf, y);
         in.logits = y;
-        if (mtp) {
-            // the MTP block's own cache follows the trunk: (state at p-1, token at p) for every token of the step
+        if (need_h) {
             in.h = hn;
             ggml_set_output(hn);
             ggml_build_forward_expand(gf, hn);
+        }
+        if (mtp) {
+            // the MTP block's own cache follows the trunk: (state at p-1, token at p) for every token of the step
             ggml_tensor * hs = nt > 1 ? ggml_concat(c, in.hprev, ggml_view_2d(c, hn, D, nt - 1, hn->nb[1], 0), 1) : in.hprev;
             mtp_layer(c, gf, emb, hs, nt, in, true);
         }
@@ -2523,19 +2526,28 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
         // must have the same shape (the per-layer arrays are checked against it, entry by entry)
         try { P.mmodel = std::make_unique<GgufModel>(GgufModel::open(o.mtp_from)); }
         catch (const std::exception & e) { err = e.what(); return false; }
-        Hy4Geometry M;
-        if (!(err = hy4_read_geometry(*P.mmodel, M, true)).empty()) { err = "--mtp-from: " + err; return false; }
-        if (M.n_nextn < 1 || M.n_layer - M.n_nextn != P.G.n_layer || M.n_embd != P.G.n_embd ||
-            M.n_vocab != P.G.n_vocab || M.n_expert != P.G.n_expert ||
-            !std::equal(P.G.head_count.begin(), P.G.head_count.end(), M.head_count.begin()) ||
-            !std::equal(P.G.swa_pattern.begin(), P.G.swa_pattern.end(), M.swa_pattern.begin()) ||
-            M.idx_types != P.G.idx_types) {
-            err = "--mtp-from: its trunk does not match the main file's"; return false;
+        bool has_mtp_tensors = false;
+        const std::string mtp_pfx = "blk." + std::to_string(P.G.n_layer) + ".";
+        for (size_t s = 0; s < P.mmodel->size() && !has_mtp_tensors; ++s)
+            for (const auto & t : P.mmodel->shard(s).tensors())
+                if (t.name.rfind(mtp_pfx, 0) == 0) { has_mtp_tensors = true; break; }
+        if (!has_mtp_tensors) {
+            P.mmodel.reset();
+        } else {
+            Hy4Geometry M;
+            if (!(err = hy4_read_geometry(*P.mmodel, M, true)).empty()) { err = "--mtp-from: " + err; return false; }
+            if (M.n_nextn < 1 || M.n_layer - M.n_nextn != P.G.n_layer || M.n_embd != P.G.n_embd ||
+                M.n_vocab != P.G.n_vocab || M.n_expert != P.G.n_expert ||
+                !std::equal(P.G.head_count.begin(), P.G.head_count.end(), M.head_count.begin()) ||
+                !std::equal(P.G.swa_pattern.begin(), P.G.swa_pattern.end(), M.swa_pattern.begin()) ||
+                M.idx_types != P.G.idx_types) {
+                err = "--mtp-from: its trunk does not match the main file's"; return false;
+            }
+            P.G.n_layer = M.n_layer;
+            P.G.n_nextn = M.n_nextn;
+            P.G.head_count = M.head_count;
+            P.G.swa_pattern = M.swa_pattern;
         }
-        P.G.n_layer = M.n_layer;
-        P.G.n_nextn = M.n_nextn;
-        P.G.head_count = M.head_count;
-        P.G.swa_pattern = M.swa_pattern;
     }
     P.n_trunk = P.G.n_layer - P.G.n_nextn;
     P.n_alloc = P.n_trunk + (o.mtp && P.G.n_nextn > 0 ? 1 : 0);
@@ -2562,7 +2574,6 @@ bool Hy4Engine::load(const std::string & gguf, const Hy4EngineOptions & o, std::
     const int th = o.threads > 0 ? o.threads : std::max(1u, std::thread::hardware_concurrency() / 2);
     ggml_backend_cpu_set_n_threads(P.cpu, th);
     if (!o.dfly.empty()) {
-        if (P.n_alloc <= P.n_trunk) { err = "--dfly needs --mtp (the trunk's final states)"; return false; }
         try { P.dmodel = std::make_unique<GgufModel>(GgufModel::open(o.dfly)); }
         catch (const std::exception & e) { err = e.what(); return false; }
         P.dfly_tl = { 25, 29, 33, 37, 41 };
@@ -2916,6 +2927,10 @@ namespace almond::hy4 {
 bool Hy4Engine::has_dfly() const { return p_->dmodel != nullptr; }
 
 bool Hy4Engine::expert_map(const std::string & path) { return p_->exl3 && hy4x::exl3_expert_map(p_->exl3, path); }
+void Hy4Engine::expert_cache_info(int64_t & slots, int64_t & cache_mib) const {
+    if (p_->exl3) hy4x::exl3_cache_summary(p_->exl3, slots, cache_mib);
+    else { slots = 0; cache_mib = 0; }
+}
 
 bool Hy4Engine::dfly_draft(int64_t token, int n, std::vector<int64_t> & out, std::string & err) {
     Impl & P = *p_;

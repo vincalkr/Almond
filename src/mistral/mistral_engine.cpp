@@ -3127,9 +3127,22 @@ int serve(MistralEngine& E) {
     E.stop = &lq->stop;
     std::thread rd([lq] { lq->run(); });
     rd.detach();
-    std::printf("INFO engine=%s model=mistral context=%lld kv=q8_0 mtp=%d vision=%d\n", ALMOND_VERSION,
-                (long long) E.o.max_ctx, (E.host.has_mtp && E.o.spec_steps > 0) ? E.o.spec_steps : 0,
-                E.vision.loaded() ? 1 : 0);
+    int64_t exp_slots = 0;
+    size_t exp_bytes = 0;
+    const HParams& hp = E.host.hp;
+    for (const auto& lg : E.lgpu) {
+        if (lg.ffn == FfnKind::MoE && lg.n_vram_exps > 0) {
+            exp_slots += lg.n_vram_exps;
+            const bool is_iq = (lg.exp_type == GGML_TYPE_IQ2_XXS);
+            const size_t blks = is_iq ? ((size_t) hp.exp_ff * (hp.moe_latent / 256) * 2)
+                                      : ((size_t) hp.exp_ff * (hp.moe_latent / 32) * 2);
+            exp_bytes += (size_t) lg.n_vram_exps * blks * (is_iq ? 66u : 17u);
+        }
+    }
+    std::printf("INFO engine=%s model=mistral context=%lld kv=q8_0 mtp=%d vision=%d expert_slots=%lld expert_cache_mib=%lld\n",
+                ALMOND_VERSION, (long long) E.o.max_ctx,
+                (E.host.has_mtp && E.o.spec_steps > 0) ? E.o.spec_steps : 0,
+                E.vision.loaded() ? 1 : 0, (long long) exp_slots, (long long) (exp_bytes >> 20));
     std::printf("READY %lld stop grammar\n", (long long) E.o.max_ctx);
     std::fflush(stdout);
 

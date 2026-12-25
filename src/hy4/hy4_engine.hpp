@@ -109,6 +109,8 @@ public:
     bool has_dfly() const;
     /// ALMOND_EXPERT_MAP: the routed experts' sources so far to that file (hy4x::exl3_expert_map); false without it.
     bool expert_map(const std::string & path);
+    /// Resident VRAM expert count and cache footprint in MiB (0 when not using the EXL3 cache).
+    void expert_cache_info(int64_t & slots, int64_t & cache_mib) const;
 
     /// The conversation in the cache to a file (tokens, the caches' used rows, the MTP states) and back; `bytes` is
     /// the file's size. restore() refuses a file of another model geometry or context layout.

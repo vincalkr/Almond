@@ -2700,6 +2700,16 @@ int64_t exl3_kv_need(Exl3Experts * x, int64_t rows) {
     return alive;
 }
 
+void exl3_cache_summary(Exl3Experts * x, int64_t & slots, int64_t & cache_mib) {
+    slots = 0;
+    cache_mib = 0;
+    if (!x) return;
+    size_t n = 0;
+    for (auto & L : x->clayers) n += L->slot_ptr.size();
+    slots = (int64_t) n;
+    cache_mib = (int64_t) ((n * (size_t) kRec) >> 20);
+}
+
 bool exl3_expert_map(Exl3Experts * x, const std::string & path) {
     if (!g_expert_map || x->clayers.empty()) return false;
     const std::string tmp = path + ".tmp";
@@ -2998,6 +3008,7 @@ uint64_t exl3_layer_bytes(Exl3Experts *, int, int) { return 0; }
 bool exl3_load_cached(Exl3Experts *, const std::vector<std::pair<int, int>> &, int, const std::string &, const std::map<int, size_t> &, bool, std::string & err) { err = "no EXL3"; return false; }
 void * exl3_user_cached(Exl3Experts *, int) { return nullptr; }
 void exl3_cache_stats(Exl3Experts *) {}
+void exl3_cache_summary(Exl3Experts *, int64_t & slots, int64_t & cache_mib) { slots = 0; cache_mib = 0; }
 bool exl3_expert_map(Exl3Experts *, const std::string &) { return false; }
 bool exl3_kv_lend(Exl3Experts *, int, void *, size_t, int64_t) { return false; }
 int64_t exl3_kv_need(Exl3Experts *, int64_t) { return 0; }

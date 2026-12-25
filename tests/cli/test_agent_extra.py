@@ -344,8 +344,11 @@ class TelegramDocs(unittest.TestCase):
 class Models(unittest.TestCase):
     def test_models_text(self):
         text = cli.models_text(color=False)
-        self.assertIn("state", text)
-        self.assertIn("models/ on the disk", text)
+        self.assertIn("STATE", text)
+        self.assertIn("QUANT", text)
+        self.assertIn("Disk:", text)
+        full = cli.models_text(color=False, full=True)
+        self.assertIn("models/ on disk", full)
 
 
 if __name__ == "__main__":

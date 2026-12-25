@@ -6729,7 +6729,7 @@ def main() -> int:
         return 0
     if sys.argv[1:2] == ["doctor"]:          # quick environment & model health check
         import doctor
-        return doctor.main()
+        return doctor.main(sys.argv[2:])
     if sys.argv[1:2] == ["switch"]:          # preload / switch model on the running router
         sp = argparse.ArgumentParser(prog="./almond switch", description="Preload or switch model on the running router")
         sp.add_argument("model", help="model id or alias (e.g. qwen4, glm, ds41, hy4, glimmer, mistral)")

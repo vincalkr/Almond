@@ -3636,6 +3636,12 @@ class Service:
             speed = f", {rate:,.0f} tok/s" if rate else ""
             reused = getattr(self.engine, "reused", 0) or 0       # from the conversation cache: not read again
             cache = f", {reused:,} from the cache" if reused else ""
+            if (reused == 0 and (s.get("prompt_tokens") or 0) >= 32768 and self.totals.get("requests", 0) > 0
+                    and pr and pr[0] and not s.get("prefix_miss_noted")):
+                with self.status_lock:
+                    (self.status if st is None else st)["prefix_miss_noted"] = True
+                print(f"[{s.get('effort') or 'almond'}] note: prefix cache miss on {s.get('prompt_tokens', 0):,}-token "
+                      "prompt (0 reused — system prompt or earlier turn changed)", flush=True)
             if s.get("pictures") and not (pr and pr[0]):
                 # before the engine's first position: it takes the pictures in (their file, the encoder's GPU memory
                 # back in the expert pool) - one line, not one every 10 s

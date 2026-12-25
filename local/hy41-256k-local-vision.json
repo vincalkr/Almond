@@ -11,7 +11,7 @@
     "--engram-place",
     "ssd",
     "--mtp-from",
-    "models/hy4-mtp/Hy4-Flash-mtp-BF16.gguf",
+    "models/hy41-exl3-3.0/hy41-vocab.gguf",
     "--fused-hc",
     "--dense-q8",
     "--reserve-mib",

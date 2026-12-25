@@ -236,10 +236,11 @@ Pack * pack_open(const std::string & dir, const std::string & meta_gguf, bool ve
         add("output_hc_fn.weight", mix.fn, { (uint64_t) c.hidden * (uint64_t) c.hc, (uint64_t) c.hc });
         add("output_hc_base.weight", mix.base); add("output_hc_scale.weight", mix.scale);
 
-        // the metadata: the model's from meta_gguf, minus its split keys, plus the pack's Engram token map
+        // the metadata: the model's from meta_gguf, minus its split / tokenizer keys (chat_template and bos_token_id
+        // are written below from the pack's own files, so a vocab-only meta_gguf with large tokenizer arrays stays clean)
         std::map<std::string, MetaValue> kv;
         for (const auto & [k, v] : meta.meta().metadata())
-            if (k.rfind("split.", 0) != 0 && k.rfind("GGUF.", 0) != 0) kv[k] = v;
+            if (k.rfind("split.", 0) != 0 && k.rfind("GGUF.", 0) != 0 && k.rfind("tokenizer.", 0) != 0) kv[k] = v;
         const std::string arch = kv.count("general.architecture") ? kv["general.architecture"].s : "hy_v4_flash";
         {   // the image is the trunk alone, as a GGUF without an MTP block: the MTP block's file counts its layer, so
             // block_count loses it, nextn_predict_layers is 0 and every per-layer array drops its last entries (the

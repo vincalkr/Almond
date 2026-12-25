@@ -31,6 +31,8 @@ bool exl3_load_cached(Exl3Experts * x, const std::vector<std::pair<int, int>> & 
                       const std::string & profile, const std::map<int, size_t> & budget, bool prefetch, std::string & err);
 void * exl3_user_cached(Exl3Experts * x, int layer);
 void exl3_cache_stats(Exl3Experts * x);
+/// Resident VRAM expert count and footprint in MiB across all cached layers (0 when uncached).
+void exl3_cache_summary(Exl3Experts * x, int64_t & slots, int64_t & cache_mib);
 /// ALMOND_EXPERT_MAP set: every cached layer's routes per expert since the start, served from a resident VRAM slot or
 /// copied from pinned RAM, and which experts are resident now, as JSON to `path` (written beside it, then renamed);
 /// false without the variable or without a cached layer.

@@ -207,7 +207,14 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
     rd.detach();
     const Hy4Geometry & G = eng.geometry();
     std::mt19937_64 rng(std::random_device{}());
-    say("INFO engine=%s model=hy4 context=%lld mtp=%d\n", ALMOND_VERSION, (long long) eng.n_ctx(), eng.has_mtp() ? 1 : 0);
+    int64_t exp_slots = 0, exp_mib = 0;
+    eng.expert_cache_info(exp_slots, exp_mib);
+    const int has_draft = (eng.has_mtp() || eng.has_dfly()) ? 1 : 0;
+    if (exp_slots > 0)
+        say("INFO engine=%s model=hy4 context=%lld mtp=%d expert_slots=%lld expert_cache_mib=%lld\n",
+            ALMOND_VERSION, (long long) eng.n_ctx(), has_draft, (long long) exp_slots, (long long) exp_mib);
+    else
+        say("INFO engine=%s model=hy4 context=%lld mtp=%d\n", ALMOND_VERSION, (long long) eng.n_ctx(), has_draft);
     say("READY %lld stop\n", (long long) eng.n_ctx());
     std::string line;
     while (lq.pop(line)) {
@@ -330,14 +337,14 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
         int64_t y = hy4_sample(lg.data(), G.n_vocab, s, hist, rng);
         bool more = emit(y);
         while (more) {
-            if (eng.has_mtp() && eng.n_past() + 2 <= eng.n_ctx()) {
+            if ((eng.has_mtp() || eng.has_dfly()) && eng.n_past() + 2 <= eng.n_ctx()) {
                 // --mtp: the block's guesses d1..dk after y, all run at once with y; each kept while the token
                 // sampled at its place is that guess (exact for any sampling), the rest cut from the cache
                 std::vector<int64_t> d;
                 ++rounds;
                 // --draft-auto: the drafter with the better recent rate; the other one every 16th round, to follow it
                 bool use_dfly = eng.has_dfly();
-                if (draft_auto && eng.has_dfly()) {
+                if (draft_auto && eng.has_dfly() && eng.has_mtp()) {
                     const int best = rate[1] > rate[0] ? 1 : 0;
                     const bool probe = ++since_other >= 16;
                     if (probe) since_other = 0;
@@ -369,7 +376,7 @@ int hy4_serve(Hy4Engine & eng, const std::vector<int64_t> & eos, const Hy4Sampli
                     more = emit(y);
                     break;
                 }
-                if (draft_auto && eng.has_dfly()) {
+                if (draft_auto && eng.has_dfly() && eng.has_mtp()) {
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
                     const double r = (double) (produced - emitted0) / std::max(ms, 1e-3);
                     double & m = rate[use_dfly ? 0 : 1];

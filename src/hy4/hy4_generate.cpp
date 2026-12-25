@@ -469,7 +469,7 @@ int hy4_main(int argc, char ** argv) {
         std::vector<float> logits;
         std::vector<int64_t> pending = toks;
         double t_prompt = 0, t_gen = 0;
-        if (eng.has_mtp() && !std::getenv("HY4_NO_SPEC")) {        // one draft per step from the MTP block, checked with the token before it
+        if ((eng.has_mtp() || eng.has_dfly()) && !std::getenv("HY4_NO_SPEC")) {        // one draft per step from the MTP/DFly drafter, checked with the token before it
             auto t1 = std::chrono::steady_clock::now();
             if (!eng.decode(toks.data(), (int64_t) toks.size(), logits, e)) { std::fprintf(stderr, "hy4: %s\n", e.c_str()); return 1; }
             t_prompt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
