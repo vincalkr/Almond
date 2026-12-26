@@ -46,6 +46,199 @@ class JobsDone(Exception):
         self.buf = buf
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[@-~]")
+_ARIA2_PROG_RE = re.compile(
+    r"\[#[0-9a-fA-F]+\s+(?P<done>[\d.]+\w*)/(?P<total>[\d.]+\w*)\((?P<pct>\d{1,3})%\)"
+    r"(?:\s+CN:\d+)?(?:\s+DL:(?P<speed>[\d.]+\w*))?(?:\s+ETA:(?P<eta>[^\s\]]+))?\]"
+)
+_ARIA2_FILE_RE = re.compile(r"^FILE:\s*(.+)$")
+_FETCH_GET_RE = re.compile(r"^get\s+\S+/([^/\s]+)\s+\(")
+_TQDM_PROG_RE = re.compile(
+    r"^(?:(?P<label>[^:\r\n]{1,120}):\s*)?(?P<pct>\d{1,3})%\|[^|\r\n]*\|\s*"
+    r"(?P<done>[\d.]+\s*[kMGTPEiB]*)/(?P<total>[\d.]+\s*[kMGTPEiB]*)\s*"
+    r"\[[^<\]]*(?:<(?P<eta>[^,\]?]+))?(?:,\s*(?P<speed>[^\]]+))?\]"
+)
+_WGET_BAR_RE = re.compile(
+    r"^(?P<label>\S+)\s+(?P<pct>\d{1,3})%\[[=>. ]+\]\s+(?P<done>[\d.,]+[KMGTP]?i?B?)"
+    r"(?:\s+(?P<speed>[\d.,]+[KMGTP]?i?B?/s))?(?:\s+eta\s+(?P<eta>[\dhms ]+))?"
+)
+_WGET_DOT_RE = re.compile(
+    r"^\s*(?P<done>\d+[KMG]?)\s+(?:\.+\s+)+(?P<pct>\d{1,3})%\s+(?P<speed>[\d.]+[KMG]?B?(?:/s)?)"
+    r"(?:\s+(?P<eta>[\dhms]+))?"
+)
+_CURL_METER_RE = re.compile(
+    r"^\s*(?P<pct>\d{1,3})\s+(?P<total>[\d.]+[kMGTPE]?)\s+\d{1,3}\s+(?P<done>[\d.]+[kMGTPE]?)\s+"
+    r"\d+\s+[\d.]+[kMGTPE]?\s+(?P<avg>[\d.]+[kMGTPE]?)\s+[\d.]+[kMGTPE]?\s+"
+    r"[\d:-]+\s+[\d:-]+\s+(?P<eta>[\d:-]+)\s+(?P<speed>[\d.]+[kMGTPE]?)"
+)
+_CURL_HASH_RE = re.compile(r"^[#O=\-\s]+\s+(?P<pct>\d{1,3}(?:\.\d+)?)%$")
+_DONE_LINE_RE = re.compile(
+    r"(?:download completed|\|OK\s*\||^==\s*step\b|^==\s*done\b|^saved to:)", re.IGNORECASE
+)
+
+
+def _norm_speed(speed: str) -> str:
+    s = (speed or "").strip()
+    if not s or s == "--":
+        return ""
+    if s in ("0", "0B"):
+        return "0B/s"
+    if not s.endswith("/s") and not s.endswith("it/s") and not s.endswith("s/it"):
+        return f"{s}/s"
+    return s
+
+
+def _norm_eta(eta: str) -> str:
+    e = (eta or "").strip()
+    if not e or e in ("--:--:--", "?", "unknown"):
+        return ""
+    return e
+
+
+def _is_aria2_framing(line: str) -> bool:
+    return (
+        line.startswith("FILE:")
+        or line.startswith("*** Download Progress Summary")
+        or bool(re.fullmatch(r"[-=]{5,}", line))
+    )
+
+
+def parse_job_progress(log_path: str | Path, max_bytes: int = 8192) -> dict | None:
+    """Parse active download progress from the tail of a background job log.
+    Supports aria2c, tqdm/huggingface_hub, wget, and curl. Returns None when no
+    active download is in progress (or after it completed / moved to a new step)."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            if size == 0:
+                return None
+            f.seek(max(0, size - max_bytes))
+            raw = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    cleaned = _ANSI_RE.sub("", raw)
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", cleaned) if ln.strip()]
+    if not lines:
+        return None
+
+    file_after = ""
+    non_framing_after = False
+    for idx in range(len(lines) - 1, -1, -1):
+        ln = lines[idx]
+        mf = _ARIA2_FILE_RE.match(ln)
+        if mf:
+            file_after = Path(mf.group(1).strip()).name
+            continue
+        if _DONE_LINE_RE.search(ln):
+            return None
+
+        m = _ARIA2_PROG_RE.search(ln)
+        if m:
+            total = m.group("total")
+            pct = int(m.group("pct"))
+            if (total == "0B" and pct == 0) or (pct >= 100 and non_framing_after):
+                return None
+            label = file_after
+            if not label:
+                for prev in range(idx - 1, -1, -1):
+                    pf = _ARIA2_FILE_RE.match(lines[prev])
+                    if pf:
+                        label = Path(pf.group(1).strip()).name
+                        break
+                    pg = _FETCH_GET_RE.match(lines[prev])
+                    if pg:
+                        label = pg.group(1)
+                        break
+            return {
+                "pct": max(0, min(100, pct)),
+                "done": m.group("done"),
+                "total": total,
+                "speed": _norm_speed(m.group("speed") or ""),
+                "eta": _norm_eta(m.group("eta") or ""),
+                "label": label,
+            }
+
+        m = _TQDM_PROG_RE.match(ln)
+        if m:
+            pct = int(m.group("pct"))
+            if pct >= 100 and non_framing_after:
+                return None
+            return {
+                "pct": max(0, min(100, pct)),
+                "done": m.group("done").replace(" ", ""),
+                "total": m.group("total").replace(" ", ""),
+                "speed": _norm_speed(m.group("speed") or ""),
+                "eta": _norm_eta(m.group("eta") or ""),
+                "label": (m.group("label") or "").strip(),
+            }
+
+        m = _WGET_BAR_RE.match(ln)
+        if m:
+            pct = int(m.group("pct"))
+            if pct >= 100 and non_framing_after:
+                return None
+            return {
+                "pct": max(0, min(100, pct)),
+                "done": m.group("done"),
+                "total": "",
+                "speed": _norm_speed(m.group("speed") or ""),
+                "eta": _norm_eta(m.group("eta") or ""),
+                "label": Path(m.group("label")).name,
+            }
+
+        m = _WGET_DOT_RE.match(ln)
+        if m:
+            pct = int(m.group("pct"))
+            if pct >= 100 and non_framing_after:
+                return None
+            return {
+                "pct": max(0, min(100, pct)),
+                "done": m.group("done"),
+                "total": "",
+                "speed": _norm_speed(m.group("speed") or ""),
+                "eta": _norm_eta(m.group("eta") or ""),
+                "label": "",
+            }
+
+        m = _CURL_METER_RE.match(ln)
+        if m:
+            total = m.group("total")
+            pct = int(m.group("pct"))
+            if total == "0" or (pct >= 100 and non_framing_after):
+                return None
+            spd = m.group("speed")
+            if spd in ("0", "0.0"):
+                spd = m.group("avg")
+            return {
+                "pct": max(0, min(100, pct)),
+                "done": m.group("done"),
+                "total": total,
+                "speed": _norm_speed(spd),
+                "eta": _norm_eta(m.group("eta") or ""),
+                "label": "",
+            }
+
+        m = _CURL_HASH_RE.match(ln)
+        if m:
+            pct = int(float(m.group("pct")))
+            if pct >= 100 and non_framing_after:
+                return None
+            return {
+                "pct": max(0, min(100, pct)),
+                "done": "",
+                "total": "",
+                "speed": "",
+                "eta": "",
+                "label": "",
+            }
+
+        if not _is_aria2_framing(ln):
+            non_framing_after = True
+
+    return None
+
+
 class Jobs:
     """The agent's background commands, for the whole session (the Agent is rebuilt on /agent, /cd, /load: the jobs
     stay).  Each one's output goes to local/jobs/; a thread waits for it and, when it ends, queues it for the model
@@ -60,6 +253,7 @@ class Jobs:
             on_finish_notify = almond_notify.send
         self.on_finish_notify = on_finish_notify
         self.lock, self.jobs, self.done, self.next, self.notify = threading.Lock(), {}, [], 1, None
+        self._prog_cache: dict[int, tuple[int, int, dict | None]] = {}
         self.enabled = False
 
     def start(self, command: str, cwd: Path, env: dict) -> dict:
@@ -145,6 +339,24 @@ class Jobs:
             out.append(f"[background job {j['id']} ended: {self.state(j)}]\n$ {j['cmd']}\n{self.tail(j, self.TAIL)}\n"
                        f"[its full output: {j['log']}]")
         return "\n\n".join(out)
+
+    def progress(self, j: dict) -> dict | None:
+        log = j.get("log")
+        if not log or j.get("t1") is not None:
+            return None
+        try:
+            st = os.stat(log)
+        except OSError:
+            return None
+        jid = j["id"]
+        with self.lock:
+            cached = self._prog_cache.get(jid)
+            if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+                return cached[2]
+        prog = parse_job_progress(log)
+        with self.lock:
+            self._prog_cache[jid] = (st.st_size, st.st_mtime_ns, prog)
+        return prog
 
     def listing(self) -> str:
         if not self.jobs:

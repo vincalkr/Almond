@@ -1147,29 +1147,102 @@ def _truncate_line(text: str, width: int) -> str:
     return text if len(text) <= width else text[:max(1, width - 1)] + "…"
 
 
+def _middle_truncate(text: str, width: int) -> str:
+    """Truncate keeping both the start and the end (e.g. GGUF shard suffix) when wider than `width`."""
+    if width <= 0 or len(text) <= width:
+        return text if width > 0 else ""
+    if width <= 5:
+        return _truncate_line(text, width)
+    left = (width - 1) // 2
+    right = width - 1 - left
+    return f"{text[:left]}…{text[-right:]}"
+
+
+def _format_job_row(j: dict, now: float, width: int) -> tuple[str, str]:
+    jid = j["id"]
+    prefix = f"● job {jid}: "
+    prog = JOBS.progress(j) if hasattr(JOBS, "progress") else None
+    if prog is not None:
+        pct = max(0, min(100, int(prog["pct"])))
+        pct_txt = f"{pct}%"
+        meta_parts = [pct_txt]
+        if prog.get("done") and prog.get("total"):
+            meta_parts.append(f"{prog['done']}/{prog['total']}")
+        elif prog.get("done"):
+            meta_parts.append(prog["done"])
+        if prog.get("speed"):
+            meta_parts.append(prog["speed"])
+        if prog.get("eta"):
+            meta_parts.append(f"ETA {prog['eta']}")
+        else:
+            meta_parts.append(f"({fmt_secs(max(0.0, now - j['t0']))})")
+        meta = "  ".join(meta_parts)
+        bar_w = max(8, min(20, width - len(prefix) - len(meta) - 4))
+        if width < len(prefix) + len(meta) + 12:
+            meta_parts = [pct_txt]
+            if prog.get("speed"):
+                meta_parts.append(prog["speed"])
+            meta = " ".join(meta_parts)
+            bar_w = max(0, min(14, width - len(prefix) - len(meta) - 3))
+        tail_meta = meta[len(pct_txt):]
+        if bar_w > 0:
+            filled = int(round(bar_w * pct / 100))
+            bar_plain = "[" + "█" * filled + "░" * (bar_w - filled) + "]"
+            bar_col = (f"{GRAY}[{RESET}{GREEN}{'█' * filled}{GRAY}{'░' * (bar_w - filled)}"
+                       f"{RESET}{GRAY}]{RESET}")
+            head_plain = f"{prefix}{bar_plain} {meta}"
+            head_col = f"{GREEN}● job {jid}{RESET}: {bar_col} {BOLD}{pct_txt}{RESET}{DIM}{tail_meta}{RESET}"
+        else:
+            head_plain = f"{prefix}{meta}"
+            head_col = f"{GREEN}● job {jid}{RESET}: {BOLD}{pct_txt}{RESET}{DIM}{tail_meta}{RESET}"
+        label = prog.get("label") or ""
+        room = width - len(head_plain) - 2
+        if label and room >= 12:
+            short = _middle_truncate(label, room)
+            return f"{head_plain}  {short}", f"{head_col}  {DIM}{short}{RESET}"
+        if len(head_plain) <= width:
+            return head_plain, head_col
+        plain = _truncate_line(head_plain, width)
+        return plain, f"{GREEN}{plain}{RESET}"
+
+    cmd = " ".join((j["cmd"].splitlines() or [""])[0].split())
+    elapsed = fmt_secs(max(0.0, now - j["t0"]))
+    suffix = f" ({elapsed})"
+    room = max(8, width - len(prefix) - len(suffix))
+    cmd = _truncate_line(cmd, room)
+    plain = f"{prefix}{cmd}{suffix}"
+    colored = f"{GREEN}● job {jid}{RESET}: {DIM}{cmd}{suffix}{RESET}"
+    if len(plain) > width:
+        plain = _truncate_line(plain, width)
+        colored = f"{GREEN}{plain}{RESET}"
+    return plain, colored
+
+
 def active_tasks_lines(width: int, max_rows: int = 6) -> list[tuple[str, str]]:
-    """Separate pinned rows for running background jobs, scheduled tasks, and active TODO step.
-    Returns a list of (plain, colored) lines (up to `max_rows`), empty when nothing is active."""
+    """Separate pinned rows for active TODO step, scheduled tasks, and running background jobs.
+    Returns a list of (plain, colored) lines (up to `max_rows`), empty when nothing is active.
+    When both the TODO step and background rows (scheduled tasks / jobs) are shown, a horizontal
+    separator line is placed between them. Jobs with an active download show an inline progress bar."""
     if width < 12 or max_rows <= 0:
         return []
     now = time.time()
-    items: list[tuple[str, str]] = []  # (plain, colored)
+    todo_items: list[tuple[str, str]] = []
+    sched_items: list[tuple[str, str]] = []
+    job_items: list[tuple[str, str]] = []
 
-    with JOBS.lock:
-        running = [j for j in sorted(JOBS.jobs.values(), key=lambda x: x["id"]) if j["t1"] is None]
-    for j in running:
-        cmd = " ".join((j["cmd"].splitlines() or [""])[0].split())
-        elapsed = fmt_secs(max(0.0, now - j["t0"]))
-        prefix = f"● job {j['id']}: "
-        suffix = f" ({elapsed})"
-        room = max(8, width - len(prefix) - len(suffix))
-        cmd = _truncate_line(cmd, room)
-        plain = f"{prefix}{cmd}{suffix}"
-        colored = f"{GREEN}● job {j['id']}{RESET}: {DIM}{cmd}{suffix}{RESET}"
+    todo_snap = list(TODO)
+    active = next((x for x in todo_snap if x.get("status") == "in_progress"), None)
+    if active:
+        done = sum(1 for x in todo_snap if x.get("status") == "completed")
+        label = " ".join(str(active.get("content") or "").split())
+        prefix = f"▸ {done}/{len(todo_snap)}: "
+        label = _truncate_line(label, max(8, width - len(prefix)))
+        plain = f"{prefix}{label}"
+        colored = f"{CYAN}▸ {done}/{len(todo_snap)}{RESET}: {DIM}{label}{RESET}"
         if len(plain) > width:
             plain = _truncate_line(plain, width)
-            colored = f"{GREEN}{plain}{RESET}"
-        items.append((plain, colored))
+            colored = f"{CYAN}{plain}{RESET}"
+        todo_items.append((plain, colored))
 
     with SCHEDULE.lock:
         sched = sorted(SCHEDULE.tasks.values(), key=lambda x: x["at"])
@@ -1186,21 +1259,19 @@ def active_tasks_lines(width: int, max_rows: int = 6) -> list[tuple[str, str]]:
         if len(plain) > width:
             plain = _truncate_line(plain, width)
             colored = f"{YELLOW}{plain}{RESET}"
-        items.append((plain, colored))
+        sched_items.append((plain, colored))
 
-    todo_snap = list(TODO)
-    active = next((x for x in todo_snap if x.get("status") == "in_progress"), None)
-    if active:
-        done = sum(1 for x in todo_snap if x.get("status") == "completed")
-        label = " ".join(str(active.get("content") or "").split())
-        prefix = f"▸ {done}/{len(todo_snap)}: "
-        label = _truncate_line(label, max(8, width - len(prefix)))
-        plain = f"{prefix}{label}"
-        colored = f"{CYAN}▸ {done}/{len(todo_snap)}{RESET}: {DIM}{label}{RESET}"
-        if len(plain) > width:
-            plain = _truncate_line(plain, width)
-            colored = f"{CYAN}{plain}{RESET}"
-        items.append((plain, colored))
+    with JOBS.lock:
+        running = [j for j in sorted(JOBS.jobs.values(), key=lambda x: x["id"]) if j["t1"] is None]
+    for j in running:
+        job_items.append(_format_job_row(j, now, width))
+
+    bottom_items = sched_items + job_items
+    if todo_items and bottom_items and max_rows >= len(todo_items) + 2:
+        sep_plain = "─" * width
+        items = todo_items + [(sep_plain, f"{GRAY}{sep_plain}{RESET}")] + bottom_items
+    else:
+        items = todo_items + bottom_items
 
     if len(items) > max_rows:
         kept = items[:max_rows - 1]
@@ -1212,7 +1283,7 @@ def active_tasks_lines(width: int, max_rows: int = 6) -> list[tuple[str, str]]:
 
 def active_tasks_line(width: int) -> tuple[str, str]:
     """Compatibility wrapper returning the pinned task rows joined with a separator."""
-    lines = active_tasks_lines(width)
+    lines = [(p, c) for p, c in active_tasks_lines(width) if p and set(p) != {"─"}]
     if not lines:
         return "", ""
     return "  ·  ".join(p for p, _ in lines), f"  {GRAY}·{RESET}  ".join(c for _, c in lines)
@@ -5589,7 +5660,7 @@ class Chat:
                 except (EOFError, KeyboardInterrupt):
                     pass
             if keep:
-                say(f"{DIM}left running; their output in {Jobs.DIR}{RESET}")
+                say(f"{DIM}left running; their output in {JOBS.DIR}{RESET}")
             else:
                 for j in run:                   # not left behind with no one to read them
                     JOBS.stop(j["id"])
