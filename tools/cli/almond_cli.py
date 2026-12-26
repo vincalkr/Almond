@@ -1111,6 +1111,7 @@ class Api:
                 msg = data[:300].decode(errors="replace")
             raise RuntimeError(msg)
         self.live = c
+        got_any = False
         for raw in r:
             line = raw.strip()
             if not line.startswith(b"data:"):
@@ -1119,16 +1120,25 @@ class Api:
             if data == b"[DONE]":
                 break
             ev = json.loads(data)
+            if ev.get("error"):
+                err = ev["error"]
+                raise RuntimeError(err.get("message", str(err)) if isinstance(err, dict) else str(err))
             for ch in ev.get("choices") or []:
                 d = ch.get("delta") or {}
                 if d.get("reasoning_content"):
+                    got_any = True
                     yield "reasoning", d["reasoning_content"]
                 if d.get("content"):
+                    got_any = True
                     yield "content", d["content"]
                 for tc in d.get("tool_calls") or []:
+                    got_any = True
                     yield "tool", tc
                 if ch.get("finish_reason"):
+                    got_any = True
                     yield "end", {"finish": ch["finish_reason"], "usage": ev.get("usage"), "timings": ev.get("timings")}
+        if not got_any:
+            raise RuntimeError("empty response from server")
 
 
 TASKS_REFRESH = None                            # callback to wake Bar's task-row watcher immediately

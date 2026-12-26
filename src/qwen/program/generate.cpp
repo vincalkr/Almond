@@ -13550,8 +13550,15 @@ int qwen_main(int argc, char** argv) {
             }
             if (vis_lent && (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0)) {   // a request takes it back first
                 std::string verr;
-                if (vram_command("VRAM 0", verr) && xcache.mapped_bytes() >= xcache.full_bytes()) vis_lent = false;
-                else {
+                if (vram_command("VRAM 0", verr)) {
+                    if (xcache.mapped_bytes() < xcache.full_bytes())
+                        std::fprintf(stderr, "qwen serve: WARNING: only %.2f of %.2f GiB (%lld of %lld slots) "
+                                             "reclaimed after the image encoder; proceeding with the smaller cache\n",
+                                     (double) xcache.mapped_bytes() / 1073741824.0,
+                                     (double) xcache.full_bytes() / 1073741824.0,
+                                     (long long) xcache.slots(), (long long) xcache.full_slots());
+                    vis_lent = false;
+                } else {
                     std::printf("ERR the expert cache lent to the image encoder is not back yet%s%s\n",
                                 verr.empty() ? "" : ": ", verr.c_str());
                     std::fflush(stdout);
