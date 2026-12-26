@@ -1311,6 +1311,7 @@ class Bar:
         self.task_row = 0                       # N: dedicated rows above the line hold active jobs/tasks/TODO
         self.gap = 0                            # 1: blank separator row between the session text and the CLI block
         self.task_drawn = 0                     # max columns the task rows took when last drawn
+        self.right = ""                         # right-aligned text on the status line (context usage)
         self._task_stop = None
         self._task_wake = None
 
@@ -1439,12 +1440,14 @@ class Bar:
             sys.stdout.flush()
         signal.signal(signal.SIGWINCH, signal.SIG_DFL)
 
-    def draw(self, text: str | None = None):
+    def draw(self, text: str | None = None, right: str | None = None):
         if not self.on:
             return
         with self.lock:
             if text is not None:
                 self.text = text
+            if right is not None:
+                self.right = right
             self.depth += 1
             try:
                 h, w = self.rows()
@@ -1456,7 +1459,8 @@ class Bar:
                 want_task = len(task_lines)
                 # the typing row stays until the answer ends (no jumping per key); the task rows stay while active
                 self._reserve_layout(want_extra, want_task, h)
-                line = self.text[:max(0, w - 1 - len(pre_p))]
+                avail = max(0, w - 1 - len(pre_p))
+                line = _format_bar_line(self.text, self.right, avail)
                 self.drawn = len(pre_p) + len(line)
                 shown = task_lines[:self.task_row]
                 self.task_drawn = max((len(p) for p, _ in shown), default=0)
@@ -1484,20 +1488,22 @@ class Bar:
             self._after()
 
     # ---- while a request runs
-    def run(self, model: str, base: int = 0):
+    def run(self, model: str, base: int = 0, max_ctx: int | None = None):
         """base: the tokens the server likely reuses (the conversation so far), where the prompt's estimate starts."""
         if not self.on:
             return
         self.busy, self.phase, t0 = threading.Event(), "thinking", time.time()
+        self.right = _ctx_label(base, max_ctx)
 
         def poll(busy):
             seen, at = None, t0                 # the engine's last progress (it comes once a chunk) and when
             samples = []                        # (time, tokens generated) for the shown speed
             while not busy.is_set():
                 try:
-                    live = self.api.get("/metrics", timeout=2).get("live") or {}
+                    m = self.api.get("/metrics", timeout=2)
                 except (OSError, RuntimeError, ValueError, http.client.HTTPException):
-                    live = {}
+                    m = {}
+                live = m.get("live") or {}
                 if live.get("state") == "reading":
                     read = live.get("prompt_read")
                     if read is not None and read != seen:
@@ -1525,7 +1531,16 @@ class Bar:
                 else:
                     samples.clear()
                 if not busy.is_set():
-                    self.draw(live_text(live, model, self.phase, time.time() - t0, self.rows()[1]))
+                    m_max = max_ctx or (m.get("engine") or {}).get("max_context")
+                    if live.get("state") == "generating" and live.get("prompt_tokens") is not None:
+                        ctx_now = int(live["prompt_tokens"]) + int(live.get("generated") or 0)
+                    elif live.get("state") == "reading" and (live.get("prompt_total") or live.get("prompt_tokens")):
+                        ctx_now = int(live.get("prompt_total") or live.get("prompt_tokens"))
+                    else:
+                        ctx_now = base
+                    right = _ctx_label(ctx_now, m_max)
+                    w_left = max(20, self.rows()[1] - (len(right) + 3 if right else 0))
+                    self.draw(live_text(live, model, self.phase, time.time() - t0, w_left), right=right)
                 busy.wait(0.25)
         threading.Thread(target=poll, args=(self.busy,), daemon=True).start()
 
@@ -1535,11 +1550,11 @@ class Bar:
             self.busy = None
 
     def idle(self, chat):
-        """The context, the conversation's cache hit and its reused tokens, the thinking level, the model.  What one
-        request did (prompt / reused / output / tok/s) is /tokens: the line has to stay short."""
+        """The conversation's cache hit and its reused tokens, the thinking level, the model, and the context on the
+        far right.  What one request did (prompt / reused / output / tok/s) is /tokens: the line has to stay short."""
         if not self.on:
             return
-        parts = [f"context {_f(chat.ctx_used)} / {_f(chat.model.get('max_context'))}"]
+        parts = []
         modes = []
         if chat.agent and chat.agent.plan:
             modes.append("PLAN")
@@ -1553,7 +1568,23 @@ class Bar:
         if used:                                # which is the model's name
             parts.append(used)
         parts += [f"thinking {chat.level_text()}", chat.model["id"]]
-        self.draw("  ".join(parts))
+        self.draw("  ".join(parts), right=_ctx_label(chat.ctx_used, chat.model.get("max_context")))
+
+
+def _ctx_label(used: int | None, max_ctx: int | None) -> str:
+    return f"context {_f(used)} / {_f(max_ctx)}"
+
+
+def _format_bar_line(left: str, right: str, avail: int) -> str:
+    """Join left status text and right-aligned context within avail columns."""
+    if avail <= 0:
+        return ""
+    if not right or avail < len(right) + 12:
+        return left[:avail]
+    if len(left) + 2 + len(right) <= avail:
+        return left + (" " * (avail - len(left) - len(right))) + right
+    keep = avail - len(right) - 2
+    return left[:keep] + "  " + right
 
 
 def live_text(live: dict, model: str, phase: str, secs: float, width: int) -> str:
@@ -4109,7 +4140,8 @@ class Chat:
                         "computer use: " + gui_what(c["name"], c.get("arguments")) + ": running"
                         if c["name"] in GUI_NAMES
                         else "tool ask_user: waiting for your answer" if c["name"] == "ask_user"
-                        else f"tool {c['name']}: running"))
+                        else f"tool {c['name']}: running"),
+                        right=_ctx_label(self.ctx_used, self.model.get("max_context")))
                     results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
             except KeyboardInterrupt:
                 TYPEAHEAD.stop()
@@ -4188,7 +4220,7 @@ class Chat:
         def end_blocks():
             for k in list(blocks):
                 blocks.pop(k).end()
-        bar.run(self.model["id"], self.ctx_used)
+        bar.run(self.model["id"], self.ctx_used, self.model.get("max_context"))
         if pretty:
             gap(out)
             TYPEAHEAD.start(bar.draw, on_now=lambda: os.kill(os.getpid(), signal.SIGINT))
@@ -4450,7 +4482,7 @@ class Chat:
         cur_b = body.get("reasoning_budget_tokens")
         body["reasoning_budget_tokens"] = min(int(cur_b), COMPACT_THINK_MAX) if cur_b else COMPACT_THINK_MAX
         summary, t0 = [], time.time()
-        self.bar.run(self.model["id"], self.ctx_used)
+        self.bar.run(self.model["id"], self.ctx_used, self.model.get("max_context"))
         try:
             # a model in the middle of agent work may answer the request with a tool call (seen: Qwen3.8 writing a
             # todo_write, the summary then empty): asked again with the call refused (same tools, so the cached
