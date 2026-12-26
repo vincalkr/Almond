@@ -167,9 +167,16 @@ def format_tool_call(name: str, args) -> tuple[str, str]:
     if name == "glob":
         return label, str(a.get("pattern") or a.get("path") or "")
     if name == "web_search":
-        return label, f'"{a.get("query", "")}"'
+        q = a.get("query") or ""
+        if not q and isinstance(a.get("queries"), list) and a["queries"]:
+            qs = a["queries"]
+            q = f'{qs[0]}' + (f" (+{len(qs) - 1} more)" if len(qs) > 1 else "")
+        extra = f" [top {a['fetch_top']}]" if a.get("fetch_top") else ""
+        return label, f'"{q}"{extra}'
     if name == "web_fetch":
-        return label, _short_arg_val(str(a.get("url") or ""), 72)
+        u = _short_arg_val(str(a.get("url") or ""), 64)
+        q = a.get("query")
+        return label, f'{u} · "{_short_arg_val(str(q), 28)}"' if q else u
     if name == "subagent":
         return label, _short_arg_val(str(a.get("task") or ""), 72)
     if name == "git":

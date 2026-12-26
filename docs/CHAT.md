@@ -49,11 +49,47 @@ two-line chat batch answered "4" and "Roma".
   write, edit and command asks first; `--auto-approve` does not, and also allows `/tmp` for temporary scripts such as
   Playwright checks while still protecting other paths outside the working directory; `--allow-tmp` enables `/tmp`
   without `--auto-approve`, and `/allow DIR` allows one trusted directory for the session), and `web_search` and `web_fetch` (each asks before it runs
-  too; `--no-web` leaves them out). The search goes to a SearXNG instance when `ALMOND_SEARXNG_URL` is set (its JSON API on;
-  private, no key), to the Brave Search API with `BRAVE_API_KEY`, else to DuckDuckGo's HTML page (no key; it can slow
-  down or refuse a client that searches a lot); `web_fetch` reads a page as text. Pages are given to the model as
-  data, never as instructions. Checked with Qwen3.8-27B: "what is llama.cpp's latest release and what changes"
-  searched, read the release page and the compare view, and answered from them.
+  too; `--no-web` leaves them out; implementation in `tools/cli/web_tools.py`, stdlib-only). Search providers are
+  configured in `local/web.json` (gitignored) or environment variables and tried in order with automatic fallback:
+  `searxng` (`ALMOND_SEARXNG_URL`, JSON API on; private, no key), `tavily` (`TAVILY_API_KEY`), `exa` (`EXA_API_KEY`),
+  `brave` (`BRAVE_API_KEY`), `serper` (`SERPER_API_KEY`), `kagi` (`KAGI_API_KEY`), then the free fallbacks
+  `duckduckgo` (HTML) and `duckduckgo_lite`. `web_search` supports parallel `queries` (up to 6) fused with URL
+  canonicalization and Reciprocal Rank Fusion (RRF), filters (`time_range`, `domains`, `exclude_domains`, `topic`,
+  `lang`), and `fetch_top` (0-5) to read the top pages in parallel and extract BM25-lite passages with numbered
+  citations. `web_fetch` decompresses gzip/deflate, converts HTML to Markdown with Readability-style boilerplate
+  scoring, extracts metadata (title, author, date), rewrites GitHub blob URLs to raw, extracts PDFs via `pdftotext`,
+  supports optional `query`-focused passage extraction, blocks private/loopback IPs (SSRF guard, including redirects),
+  strips invisible Unicode characters, and caches results on disk (`~/.cache/almond/web/`, 15 min search / 1 h fetch;
+  `refresh: true` bypasses it). Set `"jina_reader": true` (`ALMOND_JINA_READER=1` or `JINA_API_KEY`) to opt into
+  Jina Reader as a fallback for sparse JS-rendered pages. Pages are given to the model as data, never as instructions.
+
+  Optional `local/web.json` (environment variables override file values):
+
+  ```json
+  {
+    "providers": ["searxng", "tavily", "exa", "brave", "serper", "kagi", "duckduckgo", "duckduckgo_lite"],
+    "searxng_url": "http://127.0.0.1:8888",
+    "tavily_api_key": "",
+    "exa_api_key": "",
+    "brave_api_key": "",
+    "serper_api_key": "",
+    "kagi_api_key": "",
+    "jina_reader": false,
+    "jina_api_key": "",
+    "cache_enabled": true,
+    "cache_dir": "~/.cache/almond/web",
+    "search_ttl": 900,
+    "fetch_ttl": 3600,
+    "timeout": 20,
+    "allow_private_fetch": false,
+    "user_agent": ""
+  }
+  ```
+
+  Corresponding env vars: `ALMOND_WEB_PROVIDERS` (comma-separated), `ALMOND_SEARXNG_URL`, `TAVILY_API_KEY`,
+  `EXA_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`, `KAGI_API_KEY`, `ALMOND_JINA_READER`, `JINA_API_KEY`,
+  `ALMOND_WEB_CACHE`, `ALMOND_WEB_CACHE_DIR`, `ALMOND_WEB_SEARCH_TTL`, `ALMOND_WEB_FETCH_TTL`,
+  `ALMOND_WEB_TIMEOUT`, `ALMOND_WEB_ALLOW_PRIVATE`, `ALMOND_WEB_UA`.
 - `--gui-use`, or `/gui on` in the chat (both turn the agent on; `/gui off` takes the tools away and ends the
   screen sharing; `/status` says `gui use`), gives the model the screen, the mouse and the keyboard: `gui_screenshot`,
   `gui_click` (left / right / middle, double), `gui_drag`, `gui_type`, `gui_key` (`ctrl+l`, `alt+F4`, `Return`),

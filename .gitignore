@@ -141,6 +141,7 @@ local/session-log/
 local/chats/
 local/telegram.json
 local/voice.json
+local/web.json
 local/jobs/
 # measurement outputs and their inputs, made by the tools (the documents they come from are tracked)
 local/glm-ref/*.log
