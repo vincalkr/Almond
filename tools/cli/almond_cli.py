@@ -1309,8 +1309,10 @@ class Bar:
         self.phase = "thinking"                 # what the stream shows: thinking / answer
         self.extra = 0                          # 1: the row above the line holds what you type while it answers
         self.task_row = 0                       # N: dedicated rows above the line hold active jobs/tasks/TODO
+        self.sep_row = 0                        # 1: separator between active jobs/tasks and the bottom status/typing block
         self.gap = 0                            # 1: blank separator row between the session text and the CLI block
         self.task_drawn = 0                     # max columns the task rows took when last drawn
+        self.model = ""                         # highlighted model badge on the far left
         self.right = ""                         # right-aligned text on the status line (context usage)
         self._task_stop = None
         self._task_wake = None
@@ -1379,7 +1381,7 @@ class Bar:
             for k in range(1, min(4, -(-max(self.drawn, self.task_drawn) // max(1, w)))):
                 if h - k >= 1:
                     seq += f"\x1b[{h - k};1H\x1b[2K"
-            old_tot = self.gap + self.extra + self.task_row
+            old_tot = self.gap + self.extra + self.sep_row + self.task_row
             if old_tot and old and old != h:
                 for k in range(1, old_tot + 1):
                     seq += f"\x1b[{max(1, old - k)};1H\x1b[2K"
@@ -1387,18 +1389,25 @@ class Bar:
             self.draw()
 
     def _reserve_layout(self, want_extra: int, want_task: int, h: int):
-        """Reserve rows above the bottom status line: typing row at h-1 (when extra=1), active-task rows directly
-        above it (one per job / scheduled task / active TODO), and 1 blank gap row above the whole CLI block.
+        """Reserve rows above the bottom status line: typing row at h-1 (when extra=1), a horizontal separator
+        between the active-task block and the status/typing block (when task rows exist), active-task rows above
+        it (one per job / scheduled task / active TODO), and 1 blank gap row above the whole CLI block.
         Scrolls up first when growing so nothing is covered."""
         want_gap = 1 if h >= 5 else 0
         if h < 4:
             want_extra = 0
             want_task = 0
+            want_sep = 0
         else:
-            want_task = max(0, min(want_task, h - 3 - want_gap - want_extra))
-        old_tot = self.gap + self.extra + self.task_row
-        new_tot = want_gap + want_extra + want_task
-        if want_gap == self.gap and want_extra == self.extra and want_task == self.task_row:
+            room = h - 3 - want_gap - want_extra
+            want_sep = 1 if want_task > 0 and room >= 2 else 0
+            want_task = max(0, min(want_task, room - want_sep))
+            if want_task == 0:
+                want_sep = 0
+        old_tot = self.gap + self.extra + self.sep_row + self.task_row
+        new_tot = want_gap + want_extra + want_sep + want_task
+        if (want_gap == self.gap and want_extra == self.extra
+                and want_sep == self.sep_row and want_task == self.task_row):
             return
         seq = ""
         if new_tot > old_tot:
@@ -1412,6 +1421,7 @@ class Bar:
             seq += f"\x1b[1;{max(1, h - 1 - new_tot)}r\x1b8"
         self.gap = want_gap
         self.extra = want_extra
+        self.sep_row = want_sep
         self.task_row = want_task
         if seq:
             sys.stdout.write(seq)
@@ -1430,17 +1440,19 @@ class Bar:
             self.on = False
             h, _ = self.rows()
             clear_rows = "".join(
-                f"\x1b[{max(1, h - k)};1H\x1b[2K" for k in range(1, self.gap + self.extra + self.task_row + 1)
+                f"\x1b[{max(1, h - k)};1H\x1b[2K"
+                for k in range(1, self.gap + self.extra + self.sep_row + self.task_row + 1)
             )
             self.gap = 0
             self.extra = 0
+            self.sep_row = 0
             self.task_row = 0
             self.task_drawn = 0
             sys.stdout.write(f"\x1b7\x1b[r{clear_rows}\x1b[{h};1H\x1b[2K\x1b8")
             sys.stdout.flush()
         signal.signal(signal.SIGWINCH, signal.SIG_DFL)
 
-    def draw(self, text: str | None = None, right: str | None = None):
+    def draw(self, text: str | None = None, right: str | None = None, model: str | None = None):
         if not self.on:
             return
         with self.lock:
@@ -1448,6 +1460,8 @@ class Bar:
                 self.text = text
             if right is not None:
                 self.right = right
+            if model is not None:
+                self.model = model
             self.depth += 1
             try:
                 h, w = self.rows()
@@ -1455,20 +1469,24 @@ class Bar:
                 typed = TYPEAHEAD.typing(w - 1)
                 want_extra = 1 if typed is not None and (typed[0] or self.extra) else 0
                 want_gap = 1 if h >= 5 else 0
-                task_lines = active_tasks_lines(w - 1, max_rows=max(0, min(6, h - 3 - want_gap - want_extra)))
+                room = h - 3 - want_gap - want_extra
+                max_tasks = max(0, min(6, room - (1 if room >= 2 else 0)))
+                task_lines = active_tasks_lines(w - 1, max_rows=max_tasks)
                 want_task = len(task_lines)
                 # the typing row stays until the answer ends (no jumping per key); the task rows stay while active
                 self._reserve_layout(want_extra, want_task, h)
                 avail = max(0, w - 1 - len(pre_p))
-                line = _format_bar_line(self.text, self.right, avail)
-                self.drawn = len(pre_p) + len(line)
+                plain, colored = _format_bar_rendered(self.model, self.text, self.right, avail)
+                self.drawn = len(pre_p) + len(plain)
                 shown = task_lines[:self.task_row]
                 self.task_drawn = max((len(p) for p, _ in shown), default=0)
-                top_task = h - self.extra - self.task_row
+                top_task = h - self.extra - self.sep_row - self.task_row
                 gap_out = f"\x1b[{top_task - 1};1H\x1b[2K" if self.gap else ""
                 task_out = "".join(f"\x1b[{top_task + i};1H\x1b[2K{c}{RESET}" for i, (_, c) in enumerate(shown))
+                sep_out = (f"\x1b[{h - self.extra - 1};1H\x1b[2K{GRAY}{'─' * max(0, w - 1)}{RESET}"
+                           if self.sep_row else "")
                 row = f"\x1b[{h - 1};1H\x1b[2K{typed[1]}" if self.extra and typed else ""
-                sys.stdout.write(f"\x1b7{gap_out}{task_out}{row}\x1b[{h};1H\x1b[2K{pre_c}{DIM}{line}{RESET}\x1b8")
+                sys.stdout.write(f"\x1b7{gap_out}{task_out}{sep_out}{row}\x1b[{h};1H\x1b[2K{pre_c}{colored}\x1b8")
                 sys.stdout.flush()
             finally:
                 self.depth -= 1
@@ -1493,6 +1511,7 @@ class Bar:
         if not self.on:
             return
         self.busy, self.phase, t0 = threading.Event(), "thinking", time.time()
+        self.model = model
         self.right = _ctx_label(base, max_ctx)
 
         def poll(busy):
@@ -1539,8 +1558,10 @@ class Bar:
                     else:
                         ctx_now = base
                     right = _ctx_label(ctx_now, m_max)
-                    w_left = max(20, self.rows()[1] - (len(right) + 3 if right else 0))
-                    self.draw(live_text(live, model, self.phase, time.time() - t0, w_left), right=right)
+                    badge_p, _ = _model_prefix(model)
+                    reserve = (len(badge_p) + 2 if badge_p else 0) + (len(right) + 3 if right else 0)
+                    w_left = max(20, self.rows()[1] - reserve)
+                    self.draw(live_text(live, "", self.phase, time.time() - t0, w_left), right=right, model=model)
                 busy.wait(0.25)
         threading.Thread(target=poll, args=(self.busy,), daemon=True).start()
 
@@ -1550,8 +1571,8 @@ class Bar:
             self.busy = None
 
     def idle(self, chat):
-        """The conversation's cache hit and its reused tokens, the thinking level, the model, and the context on the
-        far right.  What one request did (prompt / reused / output / tok/s) is /tokens: the line has to stay short."""
+        """Highlighted model on the far left, cache hit / reused / thinking level, and context on the far right.
+        What one request did (prompt / reused / output / tok/s) is /tokens: the line has to stay short."""
         if not self.on:
             return
         parts = []
@@ -1564,11 +1585,23 @@ class Bar:
             modes.append("GOAL")
         if modes:
             parts.append(" ".join(modes))
-        used = chat.usage_line()                # cache hit and reused; a narrow terminal cuts the line's end,
-        if used:                                # which is the model's name
+        used = chat.usage_line()                # cache hit and reused; a narrow terminal cuts the line's end
+        if used:
             parts.append(used)
-        parts += [f"thinking {chat.level_text()}", chat.model["id"]]
-        self.draw("  ".join(parts), right=_ctx_label(chat.ctx_used, chat.model.get("max_context")))
+        parts.append(f"thinking {chat.level_text()}")
+        self.draw("  ".join(parts), right=_ctx_label(chat.ctx_used, chat.model.get("max_context")),
+                  model=chat.model["id"])
+
+
+MODEL_ICON = "◆"
+
+
+def _model_prefix(model: str) -> tuple[str, str]:
+    """(plain, colored) model badge for the far left of the status bar."""
+    if not model:
+        return "", ""
+    plain = f"{MODEL_ICON} {model}"
+    return plain, f"{CYAN}{BOLD}{plain}{RESET}"
 
 
 def _ctx_label(used: int | None, max_ctx: int | None) -> str:
@@ -1587,9 +1620,22 @@ def _format_bar_line(left: str, right: str, avail: int) -> str:
     return left[:keep] + "  " + right
 
 
+def _format_bar_rendered(model: str, body: str, right: str, avail: int) -> tuple[str, str]:
+    """Format (plain, colored) status line with highlighted model on the left and context on the right."""
+    if avail <= 0:
+        return "", ""
+    badge_p, badge_c = _model_prefix(model)
+    left_p = f"{badge_p}  {body}" if badge_p and body else (badge_p or body)
+    plain = _format_bar_line(left_p, right, avail)
+    if badge_p and plain.startswith(badge_p):
+        return plain, f"{badge_c}{DIM}{plain[len(badge_p):]}{RESET}"
+    return plain, f"{DIM}{plain}{RESET}"
+
+
 def live_text(live: dict, model: str, phase: str, secs: float, width: int) -> str:
     """The bottom line while a request runs, from /metrics' live state."""
     state = live.get("state")
+    lead = f"{model}  " if model else ""
     if state == "reading":
         read = live.get("prompt_read") or 0
         total = live.get("prompt_total") or live.get("prompt_tokens") or 0
@@ -1602,21 +1648,21 @@ def live_text(live: dict, model: str, phase: str, secs: float, width: int) -> st
             tok_txt = f" {est}{_f(total)} tokens" if total else ""
             rate_txt = f"  {_f(rate, 0)} tok/s" if rate else ""
             tail = f"{tok_txt}{rate_txt}  {secs:.0f} s"
-            head = f"{frames[step % len(frames)]} {model}  reading prompt "
+            head = f"{frames[step % len(frames)]} {lead}reading prompt "
             n = max(10, min(28, width - len(head) - len(tail) - 3))
             pos = step % (n * 2)
             at = pos if pos < n else (n * 2 - pos - 1)
             bar = "".join("#" if abs(i - at) <= 1 else "." for i in range(n))
             return head + "[" + bar + "]" + tail
         tail = (f" {est}{_f(read)} / {_f(total)} tokens  {_f(rate, 0)} tok/s  {secs:.0f} s")
-        head = f"{model}  reading the prompt "
+        head = f"{lead}reading the prompt "
         n = max(10, min(40, width - len(head) - len(tail) - 3))
         k = int(n * read / total) if total else 0
         return head + "[" + "#" * k + "." * (n - k) + "]" + tail
     if state == "generating":
-        return (f"{model}  {phase}: {_f(live.get('generated'))} tokens  {_f(live.get('tok_s'), 1)} tok/s  "
+        return (f"{lead}{phase}: {_f(live.get('generated'))} tokens  {_f(live.get('tok_s'), 1)} tok/s  "
                 f"{secs:.1f} s" + (f"  ({live['queued']} queued)" if live.get("queued") else ""))
-    return f"{model}  waiting for the engine  {secs:.0f} s" + (f"  ({live['queued']} queued)" if live.get("queued") else "")
+    return f"{lead}waiting for the engine  {secs:.0f} s" + (f"  ({live['queued']} queued)" if live.get("queued") else "")
 
 
 SPEED_WINDOW = 3.0                              # seconds: the status bar's generation speed is over these
@@ -4136,12 +4182,13 @@ class Chat:
                 if self.bar.on:
                     TYPEAHEAD.start(self.bar.draw, on_now=None)
                 for c in calls:                 # the bar says what runs, not the answer that asked for it
-                    self.bar.draw(f"{self.model['id']}  " + (
+                    self.bar.draw(
                         "computer use: " + gui_what(c["name"], c.get("arguments")) + ": running"
                         if c["name"] in GUI_NAMES
                         else "tool ask_user: waiting for your answer" if c["name"] == "ask_user"
-                        else f"tool {c['name']}: running"),
-                        right=_ctx_label(self.ctx_used, self.model.get("max_context")))
+                        else f"tool {c['name']}: running",
+                        right=_ctx_label(self.ctx_used, self.model.get("max_context")),
+                        model=self.model["id"])
                     results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
             except KeyboardInterrupt:
                 TYPEAHEAD.stop()
