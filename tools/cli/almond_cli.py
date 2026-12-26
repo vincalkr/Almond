@@ -5754,6 +5754,7 @@ class Chat:
         self.pending, self.images = "", []
         if readline:
             self.complete_setup(readline)
+        self.clear_screen()
         say(f"{CYAN}{BOLD}{LOGO}{RESET}")
         self.banner()
         self.in_chat = True
