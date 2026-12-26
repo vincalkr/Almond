@@ -1314,6 +1314,7 @@ class Bar:
         self.task_drawn = 0                     # max columns the task rows took when last drawn
         self.model = ""                         # highlighted model badge on the far left
         self.right = ""                         # right-aligned text on the status line (context usage)
+        self.right_pt = ("", "")                # (plain, colored) power-tune badge shown before context when active
         self._task_stop = None
         self._task_wake = None
 
@@ -1452,7 +1453,8 @@ class Bar:
             sys.stdout.flush()
         signal.signal(signal.SIGWINCH, signal.SIG_DFL)
 
-    def draw(self, text: str | None = None, right: str | None = None, model: str | None = None):
+    def draw(self, text: str | None = None, right: str | None = None, model: str | None = None,
+             right_pt: tuple[str, str] | None = None):
         if not self.on:
             return
         with self.lock:
@@ -1462,6 +1464,8 @@ class Bar:
                 self.right = right
             if model is not None:
                 self.model = model
+            if right_pt is not None:
+                self.right_pt = right_pt
             self.depth += 1
             try:
                 h, w = self.rows()
@@ -1476,7 +1480,7 @@ class Bar:
                 # the typing row stays until the answer ends (no jumping per key); the task rows stay while active
                 self._reserve_layout(want_extra, want_task, h)
                 avail = max(0, w - 1 - len(pre_p))
-                plain, colored = _format_bar_rendered(self.model, self.text, self.right, avail)
+                plain, colored = _format_bar_rendered(self.model, self.text, self.right, avail, self.right_pt)
                 self.drawn = len(pre_p) + len(plain)
                 shown = task_lines[:self.task_row]
                 self.task_drawn = max((len(p) for p, _ in shown), default=0)
@@ -1558,10 +1562,15 @@ class Bar:
                     else:
                         ctx_now = base
                     right = _ctx_label(ctx_now, m_max)
+                    pt_badge = _power_tune_badge((m.get("hardware") or {}).get("power_tune"))
+                    pt_p = pt_badge[0]
                     badge_p, _ = _model_prefix(model)
-                    reserve = (len(badge_p) + 2 if badge_p else 0) + (len(right) + 3 if right else 0)
+                    reserve = ((len(badge_p) + 2 if badge_p else 0)
+                               + (len(pt_p) + 2 if pt_p else 0)
+                               + (len(right) + 3 if right else 0))
                     w_left = max(20, self.rows()[1] - reserve)
-                    self.draw(live_text(live, "", self.phase, time.time() - t0, w_left), right=right, model=model)
+                    self.draw(live_text(live, "", self.phase, time.time() - t0, w_left),
+                              right=right, model=model, right_pt=pt_badge)
                 busy.wait(0.25)
         threading.Thread(target=poll, args=(self.busy,), daemon=True).start()
 
@@ -1589,11 +1598,18 @@ class Bar:
         if used:
             parts.append(used)
         parts.append(f"thinking {chat.level_text()}")
+        try:
+            m = self.api.get("/metrics", timeout=0.5)
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            m = {}
+        pt_badge = _power_tune_badge(((m or {}).get("hardware") or {}).get("power_tune"))
         self.draw("  ".join(parts), right=_ctx_label(chat.ctx_used, chat.model.get("max_context")),
-                  model=chat.model["id"])
+                  model=chat.model["id"], right_pt=pt_badge)
 
 
 MODEL_ICON = "◆"
+POWER_TUNE_ICON = "↯"
+_PT_COLORS = {"full": YELLOW, "cpu": CYAN, "nvme": YELLOW, "partial": YELLOW}
 
 
 def _model_prefix(model: str) -> tuple[str, str]:
@@ -1602,6 +1618,17 @@ def _model_prefix(model: str) -> tuple[str, str]:
         return "", ""
     plain = f"{MODEL_ICON} {model}"
     return plain, f"{CYAN}{BOLD}{plain}{RESET}"
+
+
+def _power_tune_badge(pt: dict | None) -> tuple[str, str]:
+    """(plain, colored) power-tune badge when active (full/cpu/nvme/partial); empty when off or unavailable."""
+    if not isinstance(pt, dict):
+        return "", ""
+    mode = str(pt.get("mode") or "").strip().lower()
+    if mode not in _PT_COLORS:
+        return "", ""
+    plain = f"{POWER_TUNE_ICON} {mode}"
+    return plain, f"{_PT_COLORS[mode]}{plain}{RESET}"
 
 
 def _ctx_label(used: int | None, max_ctx: int | None) -> str:
@@ -1620,16 +1647,32 @@ def _format_bar_line(left: str, right: str, avail: int) -> str:
     return left[:keep] + "  " + right
 
 
-def _format_bar_rendered(model: str, body: str, right: str, avail: int) -> tuple[str, str]:
-    """Format (plain, colored) status line with highlighted model on the left and context on the right."""
+def _format_bar_rendered(
+    model: str,
+    body: str,
+    right: str,
+    avail: int,
+    right_pt: tuple[str, str] = ("", ""),
+) -> tuple[str, str]:
+    """Format (plain, colored) status line with highlighted model on the left and [power-tune] context on the right."""
     if avail <= 0:
         return "", ""
     badge_p, badge_c = _model_prefix(model)
+    pt_p, pt_c = right_pt
     left_p = f"{badge_p}  {body}" if badge_p and body else (badge_p or body)
-    plain = _format_bar_line(left_p, right, avail)
-    if badge_p and plain.startswith(badge_p):
-        return plain, f"{badge_c}{DIM}{plain[len(badge_p):]}{RESET}"
-    return plain, f"{DIM}{plain}{RESET}"
+    right_p = f"{pt_p}  {right}" if pt_p and right else (pt_p or right)
+    plain = _format_bar_line(left_p, right_p, avail)
+    if right_p and plain.endswith(right_p):
+        head_p = plain[:-len(right_p)]
+        tail_c = f"{pt_c}{DIM}  {right}{RESET}" if pt_p and right else (pt_c or f"{DIM}{right}{RESET}")
+    else:
+        head_p = plain
+        tail_c = ""
+    if badge_p and head_p.startswith(badge_p):
+        head_c = f"{badge_c}{DIM}{head_p[len(badge_p):]}{RESET}"
+    else:
+        head_c = f"{DIM}{head_p}{RESET}"
+    return plain, head_c + tail_c
 
 
 def live_text(live: dict, model: str, phase: str, secs: float, width: int) -> str:

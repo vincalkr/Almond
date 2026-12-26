@@ -51,11 +51,33 @@ class TestStatusBarRightContext(unittest.TestCase):
         self.assertEqual(cli._format_bar_line(left, "", 10), left[:10])
         self.assertEqual(cli._format_bar_line(left, right, 0), "")
 
+    def test_power_tune_badge(self):
+        self.assertEqual(cli._power_tune_badge(None), ("", ""))
+        self.assertEqual(cli._power_tune_badge({"mode": "off"}), ("", ""))
+        for mode in ("full", "cpu", "nvme", "partial"):
+            plain, colored = cli._power_tune_badge({"mode": mode})
+            self.assertEqual(plain, f"↯ {mode}")
+            self.assertEqual(cli.strip_ansi(colored), plain)
+
+    def test_format_bar_rendered_with_power_tune(self):
+        pt = cli._power_tune_badge({"mode": "cpu"})
+        plain, colored = cli._format_bar_rendered(
+            "qwen4-35b-a3b",
+            "thinking High (default)",
+            "context 56,173 / 262,144",
+            100,
+            right_pt=pt,
+        )
+        self.assertEqual(len(plain), 100)
+        self.assertTrue(plain.startswith("◆ qwen4-35b-a3b  thinking High (default)"))
+        self.assertTrue(plain.endswith("↯ cpu  context 56,173 / 262,144"))
+        self.assertEqual(cli.strip_ansi(colored), plain)
+
     def test_bar_idle_puts_model_left_and_context_right(self):
         captured = []
-        bar = cli.Bar(_FakeApi({}))
+        bar = cli.Bar(_FakeApi({"hardware": {"power_tune": {"mode": "full"}}}))
         bar.on = True
-        bar.draw = lambda text=None, right=None, model=None: captured.append((text, right, model))
+        bar.draw = lambda text=None, right=None, model=None, right_pt=None: captured.append((text, right, model, right_pt))
         chat = SimpleNamespace(
             ctx_used=4567,
             model={"id": "qwen4-35b-a3b", "max_context": 262144},
@@ -66,12 +88,13 @@ class TestStatusBarRightContext(unittest.TestCase):
         )
         bar.idle(chat)
         self.assertEqual(len(captured), 1)
-        text, right, model = captured[0]
+        text, right, model, right_pt = captured[0]
         self.assertEqual(model, "qwen4-35b-a3b")
         self.assertNotIn("context", text)
         self.assertNotIn("qwen4-35b-a3b", text)
         self.assertEqual(text, "PLAN  cache hit 92%, reused 12K  thinking high")
         self.assertEqual(right, "context 4,567 / 262,144")
+        self.assertEqual(right_pt[0], "↯ full")
 
     def test_format_bar_rendered_highlights_model_left(self):
         plain, colored = cli._format_bar_rendered(
@@ -97,8 +120,8 @@ class TestStatusBarRightContext(unittest.TestCase):
         bar.on = True
         bar.rows = lambda: (40, 120)
 
-        def fake_draw(text=None, right=None, model=None):
-            captured.append((text, right, model))
+        def fake_draw(text=None, right=None, model=None, right_pt=None):
+            captured.append((text, right, model, right_pt))
             done.set()
 
         bar.draw = fake_draw
@@ -108,6 +131,7 @@ class TestStatusBarRightContext(unittest.TestCase):
         self.assertEqual(captured[0][1], "context 10,250 / 262,144")
         self.assertEqual(captured[0][2], "qwen4-35b-a3b")
         self.assertNotIn("qwen4-35b-a3b", captured[0][0])
+        self.assertEqual(captured[0][3], ("", ""))
 
     def test_bar_run_updates_live_context_reading(self):
         done = threading.Event()
@@ -115,12 +139,13 @@ class TestStatusBarRightContext(unittest.TestCase):
         bar = cli.Bar(_FakeApi({
             "live": {"state": "reading", "prompt_read": 4000, "prompt_total": 12000, "prefill_tok_s_mean": 1000},
             "engine": {"max_context": 262144},
+            "hardware": {"power_tune": {"mode": "cpu"}},
         }))
         bar.on = True
         bar.rows = lambda: (40, 120)
 
-        def fake_draw(text=None, right=None, model=None):
-            captured.append((text, right, model))
+        def fake_draw(text=None, right=None, model=None, right_pt=None):
+            captured.append((text, right, model, right_pt))
             done.set()
 
         bar.draw = fake_draw
@@ -129,11 +154,12 @@ class TestStatusBarRightContext(unittest.TestCase):
         bar.done()
         self.assertEqual(captured[0][1], "context 12,000 / 262,144")
         self.assertEqual(captured[0][2], "qwen4-35b-a3b")
-        # Full rendered line fits within 119 cols (w - 1) with model left and context right
-        plain, _ = cli._format_bar_rendered(captured[0][2], captured[0][0], captured[0][1], 119)
+        self.assertEqual(captured[0][3][0], "↯ cpu")
+        # Full rendered line fits within 119 cols (w - 1) with model left and power-tune + context right
+        plain, _ = cli._format_bar_rendered(captured[0][2], captured[0][0], captured[0][1], 119, captured[0][3])
         self.assertEqual(len(plain), 119)
         self.assertTrue(plain.startswith("◆ qwen4-35b-a3b  "))
-        self.assertTrue(plain.endswith(captured[0][1]))
+        self.assertTrue(plain.endswith("↯ cpu  " + captured[0][1]))
 
     def test_bar_draw_adds_separator_below_jobs(self):
         import io
