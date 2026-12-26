@@ -196,9 +196,11 @@ fetch() {
                              gio trash "$M/qwen4-mtp-bf16" && echo "the 1.7 GB of BF16 tensors went to the trash";;
         qwen4-vision)        get $Q4_REPO mmproj-BF16.gguf "$Q4D/mmproj-BF16.gguf"
                              # almond-vision's text side: shard 1's metadata without tensors, pre-tokenizer qwen35 (its llama.cpp
-                             # predates "qwen4"); needs the model's shard 1 (the qwen4-q8 item)
+                             # predates "qwen4"); uses shard 1 of qwen4-q8, or qwen4-abliterated when qwen4-q8 is absent
+                             local vsrc=$(echo "$Q4_Q8_SHARDS" | head -1)
+                             [ -s "$vsrc" ] || vsrc=$(echo "$Q4AB_SHARDS" | head -1)
                              [ "$DRY_RUN" = 1 ] || [ -s "$Q4D/Qwen4-35B-A3B-vocab.gguf" ] ||
-                                 "$PY" "$R/tools/common/vocab_gguf.py" "$(echo "$Q4_Q8_SHARDS" | head -1)" "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
+                                 "$PY" "$R/tools/common/vocab_gguf.py" "$vsrc" "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
         qwen4-q8)            for f in $Q4_Q8_SHARDS; do get $Q4_REPO Q8_0/$(basename "$f") "$f"; done
                              # local/qwen4-q8-local.json reads the pack made from it; the n-gram table stays in shard 2
                              [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-q8-pack/index.txt" ] ||
@@ -236,7 +238,10 @@ for r, (l, e) in enumerate(pairs): rank[l * E + e] = r
 with open(sys.argv[1], "wb") as f:
     f.write(b"STRP" + struct.pack("<5I", 1, L, E, len(pairs), len(pairs)))
     for l, e in pairs: f.write(struct.pack("<2H", l, e))
-    f.write(struct.pack("<%di" % len(rank), *rank))' "$R/local/qwen4-abl-expert-profile.bin";;
+    f.write(struct.pack("<%di" % len(rank), *rank))' "$R/local/qwen4-abl-expert-profile.bin"
+                             # local/qwen4-abliterated-local.json requires both qwen4-mtp and qwen4-vision
+                             fetch qwen4-mtp
+                             fetch qwen4-vision;;
         qwen-mtp)            [ -s "$M/qwen38-mtp/experts.bin" ] && { echo "have   qwen38-mtp"; return; }
                              [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen3.8-Flash-Next mtp.* tensors (5.2 GB of range reads)"; return; }
                              # the checkpoint's 31 mtp.* tensors (HTTP ranges of 28 shards, SHA256-checked), packed with

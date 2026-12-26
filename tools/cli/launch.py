@@ -100,6 +100,57 @@ def server_python() -> str:
          "  or point at one: ALMOND_PY=/path/to/python ./almond serve")
 
 
+def _pack_geometry(args: list[str]) -> tuple[int, int] | None:
+    """(layers, experts) read from --pack's native_experts.txt, or None."""
+    if "--pack" not in args or args.index("--pack") + 1 >= len(args):
+        return None
+    ne = _resolve_path(args[args.index("--pack") + 1]) / "native_experts.txt"
+    if not ne.is_file():
+        return None
+    import re
+    text = ne.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"n_expert\s+(\d+)", text)
+    if not match:
+        return None
+    layers = sum(1 for ln in text.splitlines() if ln and not ln.startswith("#"))
+    experts = int(match.group(1))
+    return (layers, experts) if layers > 0 and experts > 0 else None
+
+
+def _seed_expert_profile(prof: Path, model: str, args: list[str]) -> None:
+    """Seed a missing expert profile using the shipped file when its STRP geometry matches --pack,
+    otherwise generate an expert-major STRP v1 file with the pack's geometry."""
+    import shutil
+    import struct
+    want = _pack_geometry(args) if model == "qwen" else None
+    shipped = ROOT / f"tools/models/{model}/data/expert-profile-{model}.bin"
+    if shipped.is_file():
+        if want is None:
+            prof.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(shipped, prof)
+            return
+        with open(shipped, "rb") as f:
+            hdr = f.read(24)
+        if len(hdr) == 24 and hdr[:4] == b"STRP":
+            _, s_l, s_e, _, _ = struct.unpack("<5I", hdr[4:])
+            if (s_l, s_e) == want:
+                prof.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(shipped, prof)
+                return
+    if want is not None:
+        n_l, n_e = want
+        pairs = [(l, e) for e in range(n_e) for l in range(n_l)]
+        rank = [0] * (n_l * n_e)
+        for r, (l, e) in enumerate(pairs):
+            rank[l * n_e + e] = r
+        prof.parent.mkdir(parents=True, exist_ok=True)
+        with open(prof, "wb") as f:
+            f.write(b"STRP" + struct.pack("<5I", 1, n_l, n_e, len(pairs), len(pairs)))
+            for l, e in pairs:
+                f.write(struct.pack("<2H", l, e))
+            f.write(struct.pack(f"<{len(rank)}i", *rank))
+
+
 def _resolve_path(p: str) -> Path:
     return Path(p) if os.path.isabs(p) else ROOT / p
 
@@ -232,17 +283,16 @@ def pick_config(o: dict) -> str:
         fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
     if m not in ("ds41", "qwen27", "hy4", "glimmer", "mistral"):   # the dense 27B has no experts; Hy4 places its experts by layer
         # the expert profile the engine starts its VRAM pools from and saves what it learns into: its shipped one
-        # until this machine has its own.  A configuration may name its own file (qwen-q4: the same model's experts in
-        # another quantization, so the same layers and experts): that one is seeded too, or the engine stops at start
-        profs = [ROOT / f"local/{m}-expert-profile.bin"]
-        if o["config"]:
-            a = json.loads(_resolve_path(o["config"]).read_text()).get("args", [])
-            if "--expert-profile" in a and a.index("--expert-profile") + 1 < len(a):
-                profs.append(_resolve_path(a[a.index("--expert-profile") + 1]))
+        # until this machine has its own.  A configuration may name its own file; if its --pack has a different
+        # geometry (e.g. Qwen4 40x256 vs Qwen3.8 48x512), seed an expert-major STRP v1 file of that geometry.
+        a = json.loads(_resolve_path(o["config"]).read_text()).get("args", []) if o["config"] else []
+        if "--expert-profile" in a and a.index("--expert-profile") + 1 < len(a):
+            profs = [_resolve_path(a[a.index("--expert-profile") + 1])]
+        else:
+            profs = [ROOT / f"local/{m}-expert-profile.bin"]
         for prof in profs:
             if not (prof.is_file() and prof.stat().st_size):
-                import shutil
-                shutil.copy(ROOT / f"tools/models/{m}/data/expert-profile-{m}.bin", prof)
+                _seed_expert_profile(prof, m, a)
     if o["config"]:
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
         hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
