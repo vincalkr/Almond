@@ -6,6 +6,7 @@
     {"model": "qwen", "config": "local/qwen-1m-local.json"},
     {"model": "qwen", "config": "local/qwen4-q8-local.json"},
     {"model": "qwen", "config": "local/qwen4-q8-1m-local.json"},
+    {"model": "qwen", "config": "local/qwen4-abliterated-local.json"},
     {"model": "qwen27"},
     {"model": "qwen27", "config": "local/qwen27-q8-local.json"},
     {"model": "hy4", "config": "local/hy41-local.json"},

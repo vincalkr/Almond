@@ -5,6 +5,7 @@
 #   ./local/fetch.sh glm glm-mtp   those items, no question
 #   ./local/fetch.sh qwen qwen-mtp  Qwen3.8-Flash-Next and its draft block
 #   ./local/fetch.sh qwen27-q8   the dense Qwen3.8-27B at Q8_0 (the quantization is chosen here: qwen27 or qwen27-q8)
+#   ./local/fetch.sh qwen4-abliterated  Qwen4-35B-A3B abliterated (SC117) at UD-Q4_K_XL + its pack
 #   ./local/fetch.sh hy4        Hy4.1-flash: EXL3 3.0 bpw (Xylolabs), DFly2.1 drafter, metadata GGUF, tokenizer
 #   ./local/fetch.sh hy4-vision Hy4.1-flash's image encoder (mmproj BF16, Xylolabs)
 #   ./local/fetch.sh glimmer    Muse Glimmer 1.5 UD-Q4_K_XL + DFlash2 drafter + tokenizer (one card)
@@ -34,6 +35,12 @@ Q4_REPO=unsloth/Qwen4-35B-A3B-GGUF
 Q4D=$M/qwen4-35b
 # Qwen4: Unsloth's Q8_0 alone (the UD-Q4_K_XL configuration was removed on 2026-12-14)
 Q4_Q8_SHARDS=$(for i in 1 2; do echo "$Q4D/Qwen4-35B-A3B-Q8_0-0000$i-of-00002.gguf"; done)
+# Qwen4 abliterated: SC117's UD-Q4_K_XL, a tensor transplant over Unsloth's UD (78 L8-L33 write projections
+# changed, the rest byte-identical); its shard 1 carries the official 2026-12-07 MTP blk.40.* tensors (the same
+# weights models/qwen4-mtp holds), and mmproj/tokenizer are upstream's, so qwen4-mtp and qwen4-vision serve it too
+Q4AB_REPO=SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
+Q4AB_D=$M/qwen4-35b-abl
+Q4AB_SHARDS=$(for i in 1 2; do echo "$Q4AB_D/UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000$i-of-00002.gguf"; done)
 Q27_REPO=ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF
 Q27_Q8_REPO=unsloth/Qwen3.8-27B-GGUF
 Q27=$M/qwen38-27b
@@ -52,7 +59,7 @@ MISTRAL_FLASH_REPO=antirez/mistral-5-flash-gguf
 MISTRAL_FLASH_D=$M/mistral-5-flash-iq2
 
 ITEMS=(deepseek deepseek-vision glm glm-mtp glm-vision qwen qwen-mtp qwen-vision
-       qwen4-q8 qwen4-mtp qwen4-vision qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
+       qwen4-q8 qwen4-abliterated qwen4-mtp qwen4-vision qwen27 qwen27-q8 qwen27-vision hy4 hy4-vision
        glimmer glimmer-q8 glimmer-vision mistral mistral-mtp mistral-vision mistral-flash
        gui-agent whisper tts voxtral embedding)
 desc() {
@@ -68,6 +75,7 @@ desc() {
         qwen4-mtp)           echo "Qwen4-35B-A3B MTP draft block (the BF16 checkpoint's mtp.* tensors, 1.7 GB read, kept 0.3 GB)";;
         qwen4-vision)        echo "Qwen4-35B-A3B image encoder (mmproj BF16)                                         0.9 GB";;
         qwen4-q8)            echo "Qwen4-35B-A3B Q8_0 (Unsloth) + its pack, card 0 and RAM                          60.0 GB";;
+        qwen4-abliterated)   echo "Qwen4-35B-A3B abliterated UD-Q4_K_XL (SC117) + its pack, card 0 and RAM           36.2 GB";;
         qwen27)              echo "Qwen3.8-27B dense, GSQ-RCO IQ3_S + MTP block (ISTA-DASLab), one card           12.1 GB";;
         qwen27-q8)           echo "Qwen3.8-27B dense, Q8_0 + MTP block (unsloth), two cards                       29.0 GB";;
         qwen27-vision)       echo "Qwen3.8-27B image encoder (mmproj BF16)                                          0.9 GB";;
@@ -100,6 +108,7 @@ files() {   # the files that make the item present
         qwen4-mtp)           echo "$M/qwen4-mtp/experts.bin"; echo "$M/qwen4-mtp/draft_vocab.bin";;
         qwen4-vision)        echo "$Q4D/mmproj-BF16.gguf"; echo "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
         qwen4-q8)            echo "$Q4_Q8_SHARDS"; echo "$M/qwen4-35b-q8-pack/index.txt";;
+        qwen4-abliterated)   echo "$Q4AB_SHARDS"; echo "$M/qwen4-35b-abl-pack/index.txt";;
         qwen27)              echo "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"; echo "$Q27/tokenizer";;
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
@@ -207,6 +216,25 @@ with open(sys.argv[1], "wb") as f:
     f.write(b"STRP" + struct.pack("<5I", 1, L, E, len(pairs), len(pairs)))
     for l, e in pairs: f.write(struct.pack("<2H", l, e))
     f.write(struct.pack("<%di" % len(rank), *rank))' "$R/local/qwen4-q8-expert-profile.bin";;
+        qwen4-abliterated)   for f in $Q4AB_SHARDS; do get $Q4AB_REPO UD-Q4_K_XL/$(basename "$f") "$f"; done
+                             # local/qwen4-abliterated-local.json reads the pack made from it, as qwen4-q8 does; the
+                             # MTP block stays the engine's own (models/qwen4-mtp: the official 2026-12-07 weights
+                             # SC117 grafts into shard 1) and the vision encoder is upstream's (qwen4-vision)
+                             [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-abl-pack/index.txt" ] ||
+                                 "$PY" "$R/tools/models/qwen/iq_pack.py" --gguf "$(echo "$Q4AB_SHARDS" | head -1)" \
+                                     --out "$M/qwen4-35b-abl-pack" --compat-bf16
+                             # the expert profile local/qwen4-abliterated-local.json starts from (same layout as
+                             # qwen4-q8's: STRP v1, every (layer, expert), expert-major); the server refines it as it runs
+                             [ "$DRY_RUN" = 1 ] || [ -s "$R/local/qwen4-abl-expert-profile.bin" ] || "$PY" -c '
+import struct, sys
+L, E = 40, 256
+pairs = [(l, e) for e in range(E) for l in range(L)]
+rank = [0] * (L * E)
+for r, (l, e) in enumerate(pairs): rank[l * E + e] = r
+with open(sys.argv[1], "wb") as f:
+    f.write(b"STRP" + struct.pack("<5I", 1, L, E, len(pairs), len(pairs)))
+    for l, e in pairs: f.write(struct.pack("<2H", l, e))
+    f.write(struct.pack("<%di" % len(rank), *rank))' "$R/local/qwen4-abl-expert-profile.bin";;
         qwen-mtp)            [ -s "$M/qwen38-mtp/experts.bin" ] && { echo "have   qwen38-mtp"; return; }
                              [ "$DRY_RUN" = 1 ] && { echo "get    Qwen/Qwen3.8-Flash-Next mtp.* tensors (5.2 GB of range reads)"; return; }
                              # the checkpoint's 31 mtp.* tensors (HTTP ranges of 28 shards, SHA256-checked), packed with
