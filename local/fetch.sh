@@ -108,7 +108,7 @@ files() {   # the files that make the item present
         qwen4-mtp)           echo "$M/qwen4-mtp/experts.bin"; echo "$M/qwen4-mtp/draft_vocab.bin";;
         qwen4-vision)        echo "$Q4D/mmproj-BF16.gguf"; echo "$Q4D/Qwen4-35B-A3B-vocab.gguf";;
         qwen4-q8)            echo "$Q4_Q8_SHARDS"; echo "$M/qwen4-35b-q8-pack/index.txt";;
-        qwen4-abliterated)   echo "$Q4AB_SHARDS"; echo "$M/qwen4-35b-abl-pack/index.txt";;
+        qwen4-abliterated)   echo "$Q4AB_SHARDS"; echo "$M/qwen4-35b-abl-pack/native_experts.txt";;
         qwen27)              echo "$Q27/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"; echo "$Q27/tokenizer";;
         qwen27-q8)           echo "$Q27/Qwen3.8-27B-Q8_0.gguf"; echo "$Q27/tokenizer";;
         qwen27-vision)       echo "$Q27/mmproj-Qwen3.8-27B-BF16.gguf";;
@@ -220,7 +220,9 @@ with open(sys.argv[1], "wb") as f:
                              # local/qwen4-abliterated-local.json reads the pack made from it, as qwen4-q8 does; the
                              # MTP block stays the engine's own (models/qwen4-mtp: the official 2026-12-07 weights
                              # SC117 grafts into shard 1) and the vision encoder is upstream's (qwen4-vision)
-                             [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-abl-pack/index.txt" ] ||
+                             # native_experts.txt is iq_pack's completion marker (written last): a pack stopped
+                             # part-way is rebuilt, never taken as done by its index.txt alone
+                             [ "$DRY_RUN" = 1 ] || [ -s "$M/qwen4-35b-abl-pack/native_experts.txt" ] ||
                                  "$PY" "$R/tools/models/qwen/iq_pack.py" --gguf "$(echo "$Q4AB_SHARDS" | head -1)" \
                                      --out "$M/qwen4-35b-abl-pack" --compat-bf16
                              # the expert profile local/qwen4-abliterated-local.json starts from (same layout as

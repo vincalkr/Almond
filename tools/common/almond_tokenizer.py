@@ -193,7 +193,7 @@ class Tokenizer:
     # -------------------------------------------------------------- constructors
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))   # the repo root, for tools.common.gguf_reader
         from tools.common.gguf_reader import GGUFFile
         md = GGUFFile(pathlib.Path(path)).metadata
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
@@ -400,7 +400,7 @@ def extract(gguf_path, out_dir) -> dict:
     (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     # the model's own chat template: fine-tunes change it
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))   # the repo root, for tools.common.gguf_reader
     from tools.common.gguf_reader import GGUFFile
     tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
     if tpl:

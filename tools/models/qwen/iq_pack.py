@@ -758,8 +758,8 @@ def main() -> int:
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
-        sys.path.insert(0, str(HERE.parent))   # tools/common/almond_tokenizer.py (its gguf_reader is this folder's)
-        import almond_tokenizer
+        import almond_tokenizer   # tools/common, on sys.path since the top of this file; it puts the repo root on
+                                  # itself for tools.common.gguf_reader (it used to rely on the caller's PYTHONPATH)
         almond_tokenizer.extract(str(src), str(out))   # writes <out>/tokenizer/
 
     # ---- the experts.  native_experts.txt is written to a temporary name and renamed only when every layer is
