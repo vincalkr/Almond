@@ -276,10 +276,11 @@ def pick_config(o: dict) -> str:
                    "mistral": "local/mistral-nano-local.json"}.get(m, "")
     cfg_path = _resolve_path(o["config"] or default_cfg) if (o.get("config") or default_cfg) else None
     exe = (json.loads(cfg_path.read_text()).get("exe") or "") \
-        if m in ("glimmer", "mistral") and cfg_path and cfg_path.is_file() else ""
-    if exe and not os.access(_resolve_path(exe), os.X_OK):
-        fail(f"{exe} is not built (./build.sh builds it)")
-    if m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
+        if cfg_path and cfg_path.is_file() else ""
+    if exe:
+        if not os.access(_resolve_path(exe), os.X_OK):
+            fail(f"{exe} is not built (./build.sh builds it)")
+    elif m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
         fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
     if m not in ("ds41", "qwen27", "hy4", "glimmer", "mistral"):   # the dense 27B has no experts; Hy4 places its experts by layer
         # the expert profile the engine starts its VRAM pools from and saves what it learns into: its shipped one
