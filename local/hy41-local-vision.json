@@ -65,6 +65,8 @@
     "model": "models/hy41-exl3-3.0/hy41-vocab.gguf",
     "gpu": false,
     "max_tokens": 1024,
-    "threads": 12
+    "threads": 12,
+    "cache_dir": "local/hy41-vision-cache",
+    "cache_gib": 4
   }
 }

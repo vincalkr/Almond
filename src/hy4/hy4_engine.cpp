@@ -2456,6 +2456,11 @@ struct Hy4Engine::Impl {
             for (ggml_tensor * t : in.idv) {
                 int32_t v = 0;
                 ggml_backend_tensor_get(t, &v, 0, 4);
+                if (v < 0 || v >= G.n_vocab) {
+                    std::fprintf(stderr, "hy4: DFly2 returned out-of-range draft token %d (vocab %lld), stopping draft\n",
+                                 v, (long long) G.n_vocab);
+                    break;
+                }
                 dfly_out.push_back(v);
             }
             ggml_free(c);
@@ -2822,7 +2827,7 @@ bool Hy4Engine::restore(const std::string & path, int64_t & tokens, uint64_t & b
     bool ok = std::fread(&h, sizeof h, 1, f) == 1;
     if (!ok || std::memcmp(h.magic, want.magic, 8) || h.n_embd != P.G.n_embd || h.n_alloc != P.n_alloc ||
         h.r_swa != P.r_swa || h.r_tok != P.r_tok || h.kpool != P.G.idx_kpool || h.n_past < 0 || h.n_past > P.n_ctx ||
-        h.n_hh != (P.n_alloc > P.n_trunk ? h.n_past * h.n_embd : 0)) {
+        h.n_hh != ((P.n_alloc > P.n_trunk || P.dmodel) ? h.n_past * h.n_embd : 0)) {
         std::fclose(f);
         err = "not a session of this model and layout";
         return false;

@@ -4771,6 +4771,135 @@ class VisionShutdown(unittest.TestCase):
             self.assertFalse(d.exists())
 
 
+class VisionDiskCache(unittest.TestCase):
+    """Persistent opt-in disk cache for Vision embeddings across restarts."""
+
+    def make(self, scratch: Path, cache_dir: Path, mmproj: Path, max_tokens: int = 1024, cache_gib: float = 1.0):
+        import serve.server as server
+        v = server.Vision.__new__(server.Vision)
+        v.dir, v.cache, v.lock = scratch, {}, threading.Lock()
+        v.load = lambda src: src
+        v.normalize = staticmethod(lambda data: data)
+        v.lend = None
+        v.calls = 0
+
+        class Pipe:
+            def __init__(self):
+                self.last = ""
+
+            def write(self, text):
+                self.last = text
+
+            def flush(self):
+                v.calls += 1
+                (scratch / self.last.split()[2]).write_bytes(b"embedding-bytes")
+
+            def readline(self):
+                return "OK 42\n"
+
+        pipe = Pipe()
+        v.proc = SimpleNamespace(stdin=pipe, stdout=pipe, poll=lambda: None)
+        v.disk_cache_dir = None
+        v.disk_cache_bytes = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            v._init_disk_cache({"mmproj": str(mmproj), "max_tokens": max_tokens,
+                                "cache_dir": str(cache_dir), "cache_gib": cache_gib})
+        return v
+
+    def test_persists_across_restarts_and_survives_shutdown(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            mmproj = root / "mm.gguf"
+            mmproj.write_bytes(b"weights")
+            s1, s2, cache = root / "s1", root / "s2", root / "cache"
+            s1.mkdir()
+            s2.mkdir()
+            v1 = self.make(s1, cache, mmproj)
+            p1, n1 = v1.encode(b"img-a")
+            self.assertEqual((v1.calls, n1), (1, 42))
+            self.assertTrue(p1.is_file())
+            self.assertEqual(p1.parent, v1.disk_cache_dir)
+            # scratch shutdown must keep the disk cache intact
+            v1.proc = None
+            v1.shutdown()
+            self.assertFalse(s1.exists())
+            self.assertTrue(p1.is_file())
+            # a fresh Vision instance hits the disk cache without calling the encoder
+            v2 = self.make(s2, cache, mmproj)
+            p2, n2 = v2.encode_all([b"img-a"])[0]
+            self.assertEqual((v2.calls, n2, v2.encoded_new), (0, 42, 0))
+            self.assertEqual(p2, p1)
+
+    def test_namespace_changes_with_max_tokens(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            mmproj = root / "mm.gguf"
+            mmproj.write_bytes(b"weights")
+            s1, s2, cache = root / "s1", root / "s2", root / "cache"
+            s1.mkdir()
+            s2.mkdir()
+            v1 = self.make(s1, cache, mmproj, max_tokens=1024)
+            v1.encode(b"img-a")
+            v2 = self.make(s2, cache, mmproj, max_tokens=2048)
+            v2.encode(b"img-a")
+            self.assertNotEqual(v1.disk_cache_dir, v2.disk_cache_dir)
+            self.assertEqual(v2.calls, 1)
+
+    def test_memory_eviction_does_not_delete_disk_cache(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            mmproj = root / "mm.gguf"
+            mmproj.write_bytes(b"weights")
+            s1, cache = root / "s1", root / "cache"
+            s1.mkdir()
+            v = self.make(s1, cache, mmproj)
+            first, _ = v.encode(b"first")
+            for i in range(65):
+                v.encode(f"img-{i}".encode())
+            self.assertEqual(len(v.cache), 64)
+            self.assertTrue(first.is_file())
+            # re-encoding fetches it from disk cache instead of calling the encoder
+            calls_before = v.calls
+            p, n = v.encode(b"first")
+            self.assertEqual((v.calls, p, n), (calls_before, first, 42))
+
+    def test_corrupted_meta_reencodes(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            mmproj = root / "mm.gguf"
+            mmproj.write_bytes(b"weights")
+            s1, s2, cache = root / "s1", root / "s2", root / "cache"
+            s1.mkdir()
+            s2.mkdir()
+            v1 = self.make(s1, cache, mmproj)
+            p1, _ = v1.encode(b"img-a")
+            p1.with_suffix(".json").write_text("{bad json", encoding="utf-8")
+            v2 = self.make(s2, cache, mmproj)
+            p2, n2 = v2.encode(b"img-a")
+            self.assertEqual((v2.calls, p2, n2), (1, p1, 42))
+
+    def test_disk_prune_evicts_oldest_respecting_held(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            mmproj = root / "mm.gguf"
+            mmproj.write_bytes(b"weights")
+            s1, cache = root / "s1", root / "cache"
+            s1.mkdir()
+            v = self.make(s1, cache, mmproj, cache_gib=1.0)
+            p1, _ = v.encode(b"img-1")
+            p2, _ = v.encode(b"img-2")
+            p3, _ = v.encode(b"img-3")
+            os.utime(p1, (1000, 1000))
+            os.utime(p2, (2000, 2000))
+            os.utime(p3, (3000, 3000))
+            v.disk_cache_bytes = p1.stat().st_size + p3.stat().st_size
+            v._disk_prune({str(p1)})
+            self.assertTrue(p1.is_file())
+            self.assertFalse(p2.is_file())
+            self.assertFalse(p2.with_suffix(".json").exists())
+            self.assertTrue(p3.is_file())
+
+
 class ClaudeCodeBillingStamp(unittest.TestCase):
     """Claude Code starts its system prompt with `x-anthropic-billing-header: cc_version=2.1.170.bf4;
     cc_entrypoint=sdk-cli; cch=b145e;` - cch changes on every request and the cc_version tail on every session.  Both

@@ -62,7 +62,8 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
     }
 
     if (warp_id == 0 && lane_id == 0) {
-        dst[row] = argmax;
+        // Match CPU ggml_vec_argmax_f32: never return -1 if all inputs are NaN or <= -FLT_MAX.
+        dst[row] = argmax >= 0 ? argmax : 0;
     }
 }
 

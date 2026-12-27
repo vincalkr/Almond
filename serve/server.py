@@ -1841,6 +1841,9 @@ class Vision:
         self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.disk_cache_dir: Path | None = None
+        self.disk_cache_bytes: int = 0
+        self._init_disk_cache(cfg)
         # on demand (the way, "on_demand": true in the config's "vision"): no process until a picture needs
         # encoding; the engine first empties the tail of its expert pool on the first GPU and frees it (VLEND), the
         # encoder starts in that memory, and once the request's pictures are encoded (active()) it ends and the engine
@@ -2045,6 +2048,116 @@ class Vision:
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
 
+    def _init_disk_cache(self, cfg: dict) -> None:
+        raw = cfg.get("cache_dir")
+        if not raw:
+            return
+        budget = int(float(cfg.get("cache_gib", 2.0)) * (1 << 30))
+        if budget <= 0:
+            return
+        mmproj = str(cfg.get("mmproj") or "")
+        try:
+            st = Path(mmproj).stat()
+            mmproj_id = f"{os.path.realpath(mmproj)}|{st.st_size}|{int(st.st_mtime)}"
+        except OSError:
+            mmproj_id = mmproj
+        sig = json.dumps({
+            "mmproj": mmproj_id,
+            "gpu": bool(cfg.get("gpu")),
+            "max_tokens": cfg.get("max_tokens"),
+            "min_tokens": cfg.get("min_tokens"),
+            "no_flash_attn": bool(cfg.get("no_flash_attn")),
+            "f32_matmul": bool(cfg.get("f32_matmul")),
+        }, sort_keys=True)
+        ns = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+        d = Path(raw) / f"cfg-{ns}"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"[almond] vision cache disabled ({d}): {e}", file=sys.stderr, flush=True)
+            return
+        self.disk_cache_dir = d
+        self.disk_cache_bytes = budget
+        print(f"[almond] vision cache on disk: {d} (budget {budget / (1 << 30):.1f} GiB)", flush=True)
+
+    def _is_disk_cached(self, path: Path) -> bool:
+        d = getattr(self, "disk_cache_dir", None)
+        return d is not None and path.parent == d
+
+    def _disk_lookup(self, key: str) -> tuple[Path, int] | None:
+        d = getattr(self, "disk_cache_dir", None)
+        if d is None:
+            return None
+        sve, meta = d / f"{key}.sve", d / f"{key}.json"
+        if not sve.is_file() or not meta.is_file():
+            return None
+        try:
+            info = json.loads(meta.read_text(encoding="utf-8"))
+            tokens = info.get("tokens")
+            expected = info.get("bytes")
+            if not isinstance(tokens, int) or tokens <= 0:
+                return None
+            size = sve.stat().st_size
+            if isinstance(expected, int) and expected != size:
+                return None
+            os.utime(sve, None)
+        except (OSError, ValueError):
+            return None
+        return (sve, tokens)
+
+    def _disk_prune(self, held: set[str]) -> None:
+        d = getattr(self, "disk_cache_dir", None)
+        budget = getattr(self, "disk_cache_bytes", 0)
+        if d is None or budget <= 0:
+            return
+        items = []
+        total = 0
+        try:
+            for sve in d.glob("*.sve"):
+                st = sve.stat()
+                items.append((st.st_mtime, st.st_size, sve))
+                total += st.st_size
+        except OSError:
+            return
+        if total <= budget:
+            return
+        items.sort(key=lambda x: x[0])
+        for _, size, sve in items:
+            if total <= budget:
+                break
+            if str(sve) in held:
+                continue
+            try:
+                sve.unlink(missing_ok=True)
+                sve.with_suffix(".json").unlink(missing_ok=True)
+                total -= size
+            except OSError:
+                pass
+
+    def _disk_store(self, key: str, src: Path, tokens: int, held: set[str]) -> Path | None:
+        d = getattr(self, "disk_cache_dir", None)
+        if d is None:
+            return None
+        dest, dest_tmp = d / f"{key}.sve", d / f"{key}.sve.tmp"
+        meta, meta_tmp = d / f"{key}.json", d / f"{key}.json.tmp"
+        try:
+            shutil.copyfile(src, dest_tmp)
+            os.replace(dest_tmp, dest)
+            size = dest.stat().st_size
+            meta_tmp.write_text(json.dumps({"tokens": tokens, "bytes": size, "at": time.time()}), encoding="utf-8")
+            os.replace(meta_tmp, meta)
+        except OSError as e:
+            dest_tmp.unlink(missing_ok=True)
+            meta_tmp.unlink(missing_ok=True)
+            print(f"[almond] vision cache save failed ({key}): {e}", file=sys.stderr, flush=True)
+            return None
+        try:
+            src.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._disk_prune(held | {str(dest)})
+        return dest
+
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
@@ -2052,8 +2165,24 @@ class Vision:
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
-                return self.cache[key]
+                p, tok = self.cache[key]
+                if p.exists():
+                    self.cache[key] = self.cache.pop(key)              # most recently used last
+                    return (p, tok)
+                self.cache.pop(key, None)
+            hit = self._disk_lookup(key)
+            if hit is not None:
+                self.cache[key] = hit
+                held = {str(p) for p in keep} | {str(hit[0])}
+                for old in list(self.cache):
+                    if len(self.cache) <= 64:
+                        break
+                    old_p = self.cache[old][0]
+                    if str(old_p) not in held:
+                        self.cache.pop(old)
+                        if not self._is_disk_cached(old_p):
+                            old_p.unlink(missing_ok=True)
+                return hit
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             self.encoded_new = getattr(self, "encoded_new", 0) + 1
             if self.on_demand and (self.proc is None or self.proc.poll() is not None):
@@ -2073,13 +2202,19 @@ class Vision:
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            self.cache[key] = (out, int(line.split()[1]))
+            tokens = int(line.split()[1])
             held = {str(p) for p in keep} | {str(out)}
+            stored = self._disk_store(key, out, tokens, held) or out
+            self.cache[key] = (stored, tokens)
+            held.add(str(stored))
             for old in list(self.cache):                               # oldest first, but never one still in use
                 if len(self.cache) <= 64:
                     break
-                if str(self.cache[old][0]) not in held:
-                    self.cache.pop(old)[0].unlink(missing_ok=True)
+                old_p = self.cache[old][0]
+                if str(old_p) not in held:
+                    self.cache.pop(old)
+                    if not self._is_disk_cached(old_p):
+                        old_p.unlink(missing_ok=True)
             return self.cache[key]
 
     def close(self):
@@ -6558,7 +6693,8 @@ def main() -> int:
                   "vision encoder unloaded; it starts with the model ...", flush=True)
             # relative paths are the config's cwd's, as for the engine below
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-                        if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                        if k in ("exe", "mmproj", "model", "cache_dir") and isinstance(v, str) and v
+                        and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
             on_demand = vcfg.get("on_demand") is True
             if on_demand and not LENDERS & set(cfg.get("args") or []):   # the engines that answer VLEND / VRECLAIM
