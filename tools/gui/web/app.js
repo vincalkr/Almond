@@ -32,11 +32,82 @@ class AlmondApp {
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"));
+    this.#initSidebarWidth();
     this.#applyLang(getLang(), false);
     this.#bindElements();
     this.#bindStoreListeners();
     this.#connect();
     this.#bootstrap();
+  }
+
+  #clampSidebarWidth(w) {
+    const maxW = Math.max(200, Math.min(520, Math.floor(window.innerWidth * 0.45)));
+    return Math.min(maxW, Math.max(200, Math.round(w)));
+  }
+
+  #initSidebarWidth() {
+    try {
+      const saved = Number(localStorage.getItem("almond_sidebar_w"));
+      if (Number.isFinite(saved) && saved > 0) {
+        document.documentElement.style.setProperty("--sidebar-w", `${this.#clampSidebarWidth(saved)}px`);
+      }
+    } catch {}
+  }
+
+  #initSidebarResizer() {
+    const handle = $("#sidebar-resizer");
+    if (!handle) return;
+    const DEFAULT_W = 268;
+    const app = $("#app");
+    let startX = 0;
+    let startW = DEFAULT_W;
+    let dragging = false;
+
+    const applyW = (w) => {
+      const clamped = this.#clampSidebarWidth(w);
+      document.documentElement.style.setProperty("--sidebar-w", `${clamped}px`);
+      return clamped;
+    };
+
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || app.classList.contains("no-sidebar")) return;
+      e.preventDefault();
+      dragging = true;
+      startX = e.clientX;
+      startW = $("#sidebar").getBoundingClientRect().width || DEFAULT_W;
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add("dragging");
+      app.classList.add("resizing");
+      document.body.classList.add("resizing");
+    });
+
+    handle.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      applyW(startW + (e.clientX - startX));
+    });
+
+    const endDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try { handle.releasePointerCapture(e.pointerId); } catch {}
+      handle.classList.remove("dragging");
+      app.classList.remove("resizing");
+      document.body.classList.remove("resizing");
+      const finalW = applyW(startW + (e.clientX - startX));
+      try { localStorage.setItem("almond_sidebar_w", String(finalW)); } catch {}
+    };
+    handle.addEventListener("pointerup", endDrag);
+    handle.addEventListener("pointercancel", endDrag);
+
+    handle.addEventListener("dblclick", () => {
+      document.documentElement.style.setProperty("--sidebar-w", `${DEFAULT_W}px`);
+      try { localStorage.removeItem("almond_sidebar_w"); } catch {}
+    });
+
+    window.addEventListener("resize", () => {
+      const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sidebar-w"));
+      if (Number.isFinite(cur) && cur > 0) applyW(cur);
+    });
   }
 
   #applyLang(code, rerender = true) {
@@ -178,14 +249,17 @@ class AlmondApp {
           if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "diff") {
             this.#loadDiff();
           }
-          if (d?.ok && !d?.stopped && this.#store.get("server")?.voice) {
+          if (d?.ok && !d?.stopped && !d?.is_command && this.#store.get("server")?.voice) {
             const msgs = this.#store.get("messages");
             const last = [...msgs].reverse().find((m) => m.role === "assistant" && m.text);
             if (last?.text) this.#playTts(last.text);
           }
         },
         open_tab: (d) => {
-          if (d?.tab) this.#openInspector(d.tab);
+          if (d?.tab) {
+            this.#openInspector(d.tab);
+            if (d.tab === "diff" && d.query) this.#loadHistory(d.query);
+          }
         },
         clear_view: () => {
           this.#store.set({ notices: [] }, "stream");
@@ -193,6 +267,34 @@ class AlmondApp {
         },
         play_tts: (d) => {
           if (d?.text) this.#playTts(d.text);
+        },
+        prefill_composer: (d) => {
+          const ta = $("#composer-input");
+          ta.value = d?.text || "";
+          this.#autoGrow(ta);
+          ta.focus();
+          if (d?.images?.length) {
+            this.#store.set({
+              attachments: d.images.map((u, i) => ({ kind: "image", name: `image-${i + 1}.png`, dataUrl: u })),
+            }, "attachments");
+          }
+        },
+        open_modal: (d) => {
+          if (d?.modal === "free_gpu") {
+            $("#free-gpu-modal").classList.remove("hidden");
+            $("#free-gpu-cmd")?.focus();
+          }
+        },
+        sessions_changed: async () => {
+          await this.#refreshSessions();
+        },
+        copy_text: async (d) => {
+          if (d?.text && navigator.clipboard?.writeText) {
+            try {
+              await navigator.clipboard.writeText(d.text);
+              this.#toast(t("toast_copied_msg"), "ok");
+            } catch {}
+          }
         },
         docs_changed: () => {
           if (this.#store.get("inspectorTab") === "tasks") this.#loadDocs();
@@ -246,6 +348,7 @@ class AlmondApp {
       this.#applyTheme(next);
     });
     $("#btn-toggle-sidebar").addEventListener("click", () => this.#toggleSidebar());
+    this.#initSidebarResizer();
     $("#btn-toggle-inspector").addEventListener("click", () => this.#toggleInspector());
     $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
     $("#btn-palette").addEventListener("click", () => this.#openPalette());
@@ -1216,6 +1319,13 @@ class AlmondApp {
     const sv = this.#store.get("server");
     if (sv?.busy && !sv?.generating) return;
     const isSlash = text.startsWith("/") && !images.length && !files.length;
+    if (isSlash && text.toLowerCase() === "/retry" && !modelOpts && sv?.routed && (!sv.model || sv.model_mismatch)) {
+      this.#hideSlashMenu();
+      ta.value = "";
+      this.#autoGrow(ta);
+      this.#openMismatchModal({ kind: "retry" });
+      return;
+    }
     if (!modelOpts && !isSlash && sv?.routed && (!sv.model || sv.model_mismatch)) {
       this.#openMismatchModal({ kind: "send", text, images, files, sendNow });
       return;

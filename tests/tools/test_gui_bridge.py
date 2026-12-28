@@ -615,6 +615,124 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertFalse(state["busy"])
         self.assertFalse(state["generating"])
 
+    def test_slash_commands_gui_parity(self):
+        q = self.session.bus.subscribe()
+
+        def drain():
+            out = []
+            while not q.empty():
+                _, ev, data = q.get_nowait()
+                out.append((ev, data))
+            return out
+
+        try:
+            # Seed a conversation with thinking and a last command
+            self.chat.messages = [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer", "reasoning_content": "step-by-step thought"},
+            ]
+            cli.LAST_CMD[0] = "echo hello"
+            drain()
+
+            # /thinking and /cmd emit via say()
+            self._req("POST", "/api/chat/send", {"text": "/thinking"})
+            self.assertTrue(self._wait_idle())
+            evs = drain()
+            self.assertTrue(any(e == "say" and "step-by-step thought" in str(d.get("text", "")) for e, d in evs))
+            self.assertTrue(any(e == "turn_done" and d.get("is_command") is True for e, d in evs))
+
+            self._req("POST", "/api/chat/send", {"text": "/cmd"})
+            self.assertTrue(self._wait_idle())
+            evs = drain()
+            self.assertTrue(any(e == "say" and "echo hello" in str(d.get("text", "")) for e, d in evs))
+
+            # /clear emits clear_view and does NOT re-emit messages
+            self._req("POST", "/api/chat/send", {"text": "/clear"})
+            self.assertTrue(self._wait_idle())
+            evs = drain()
+            self.assertTrue(any(e == "clear_view" for e, _ in evs))
+            self.assertFalse(any(e == "messages" for e, _ in evs))
+
+            # /free without arg opens modal (when routed and model loaded)
+            self.chat.routed = True
+            self._req("POST", "/api/chat/send", {"text": "/free"})
+            self.assertTrue(self._wait_idle())
+            evs = drain()
+            self.assertTrue(any(e == "open_modal" and d.get("modal") == "free_gpu" for e, d in evs))
+
+            # /edit pops last exchange and emits prefill_composer
+            self._req("POST", "/api/chat/send", {"text": "/edit"})
+            self.assertTrue(self._wait_idle())
+            evs = drain()
+            self.assertTrue(any(e == "prefill_composer" and d.get("text") == "first question" for e, d in evs))
+            self.assertEqual(self.chat.messages, [])
+
+            # /queue operates on GuiSession._msg_queue
+            with self.session._lock:
+                self.session._msg_queue = [
+                    {"id": "q1", "text": "alpha queued", "images": [], "attachments": []},
+                    {"id": "q2", "text": "beta queued", "images": [], "attachments": []},
+                ]
+            self.session._run_slash_command("/queue")
+            evs = drain()
+            self.assertTrue(any(e == "say" and "alpha queued" in str(d.get("text", "")) for e, d in evs))
+
+            self.session._run_slash_command("/queue edit 1")
+            evs = drain()
+            self.assertTrue(any(e == "prefill_composer" and d.get("text") == "alpha queued" for e, d in evs))
+            self.assertEqual(len(self.session._msg_queue), 1)
+
+            self.session._run_slash_command("/queue drop 1")
+            self.assertEqual(self.session._msg_queue, [])
+
+            self.session._msg_queue.append({"id": "q3", "text": "gamma", "images": [], "attachments": []})
+            self.session._run_slash_command("/queue clear")
+            self.assertEqual(self.session._msg_queue, [])
+
+            # /image attaches image that is merged into the next chat turn
+            drain()
+            with mock.patch.object(cli, "read_image", return_value=("data:image/png;base64,AAAA", "test.png")):
+                self._req("POST", "/api/chat/send", {"text": "/image test.png"})
+                self.assertTrue(self._wait_idle())
+            self.assertEqual(self.chat.images, ["data:image/png;base64,AAAA"])
+            self.api.script = [{"content": "saw image"}]
+            self._req("POST", "/api/chat/send", {"text": "describe"})
+            self.assertTrue(self._wait_idle())
+            self.assertEqual(self.chat.images, [])
+            user_content = self.api.requests[-1]["messages"][-1]["content"]
+            self.assertIsInstance(user_content, list)
+            self.assertTrue(any(p.get("type") == "image_url" for p in user_content))
+
+            # /load switches saved session without auto-loading the saved model
+            self.chats_dir.mkdir(parents=True, exist_ok=True)
+            (self.chats_dir / "saved-qwen.json").write_text(json.dumps({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "from disk"}],
+                "ctx_used": 10,
+                "agent": True,
+            }), encoding="utf-8")
+            self.api.load_calls.clear()
+            self._req("POST", "/api/chat/send", {"text": "/load saved-qwen full"})
+            self.assertTrue(self._wait_idle())
+            self.assertEqual(self.api.load_calls, [])
+            self.assertEqual(self.session._chat_saved_model, "qwen4-35b-a3b")
+        finally:
+            self.session.bus.unsubscribe(q)
+
+    def test_slash_commands_safe_when_no_model_loaded(self):
+        self.chat.model = None
+        self.chat.routed = True
+        self.chat.messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+        ]
+        for cmd in ("/model", "/status", "/ctx", "/think high", "/nothink", "/set", "/save", "/compact", "/free", "/retry"):
+            self._req("POST", "/api/chat/send", {"text": cmd})
+            self.assertTrue(self._wait_idle(), f"Timed out after {cmd}")
+        st, data = self._req("POST", "/api/models/free", {})
+        self.assertEqual(st, 400)
+        self.assertIn("no model", data.get("error", "").lower())
+
 
 if __name__ == "__main__":
     unittest.main()

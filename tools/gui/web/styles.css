@@ -173,15 +173,47 @@ button {
 .app.no-sidebar { grid-template-columns: 0 minmax(0, 1fr) var(--inspector-w); }
 .app.no-inspector { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
 .app.no-sidebar.no-inspector { grid-template-columns: 0 minmax(0, 1fr) 0; }
+.app.resizing { transition: none; }
+body.resizing { cursor: col-resize; user-select: none; }
 
 /* Sidebar */
 .sidebar {
+  position: relative;
   background: var(--bg-elev);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: hidden;
+}
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 20;
+  touch-action: none;
+}
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background var(--transition), opacity var(--transition);
+}
+.sidebar-resizer:hover::after,
+.sidebar-resizer.dragging::after {
+  background: var(--accent);
+  opacity: 0.75;
+}
+.app.no-sidebar .sidebar-resizer {
+  pointer-events: none;
+  opacity: 0;
 }
 .sidebar-top {
   display: flex;

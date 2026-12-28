@@ -703,13 +703,18 @@ class GuiSession:
             while current is not None:
                 ok = False
                 stopped = False
+                is_command = False
+                skip_emit_msgs = False
                 try:
                     self.emit_state()
                     text = str(current.get("text") or "")
                     images = current.get("images") or None
                     attachments = current.get("attachments") or []
-                    if text.startswith("/") and not images and not attachments:
-                        self._run_slash_command(text)
+                    is_command = bool(text.startswith("/") and not images and not attachments)
+                    if is_command:
+                        res = self._run_slash_command(text)
+                        if res == "cleared":
+                            skip_emit_msgs = True
                         ok = True
                     else:
                         tgt = str(current.get("target_model") or "").strip()
@@ -738,8 +743,10 @@ class GuiSession:
                             acontent = att.get("text") or ""
                             if acontent:
                                 prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
+                        merged_imgs = list(self.chat.images) + list(images or [])
+                        self.chat.images = []
                         full_text = ("\n".join(prefix_parts) + "\n" + text) if prefix_parts else text
-                        ok = bool(self.chat.ask(full_text, images=images))
+                        ok = bool(self.chat.ask(full_text, images=merged_imgs or None))
                         stopped = bool(self.chat.stopped)
                         if self.chat.messages:
                             try:
@@ -754,10 +761,12 @@ class GuiSession:
                     self.bus.publish("turn_done", {
                         "ok": ok,
                         "stopped": stopped,
+                        "is_command": is_command,
                         "messages_count": len(self.chat.messages),
                         "name": self.chat.name or "",
                     })
-                    self.emit_messages()
+                    if not skip_emit_msgs:
+                        self.emit_messages()
                 with self._lock:
                     if self._msg_queue and not self._shutdown.is_set():
                         current = self._msg_queue.pop(0)
@@ -781,7 +790,25 @@ class GuiSession:
         self._worker = threading.Thread(target=_run, daemon=True, name="almond-gui-turn")
         self._worker.start()
 
-    def _run_slash_command(self, line: str) -> bool:
+    def free_gpu(self, cmd: str = "") -> dict:
+        if not self.chat.routed:
+            self.hook.on_say("error: free GPU requires the router")
+            return {"ok": False, "error": "free GPU requires the router"}
+        if not self.chat.model:
+            self.hook.on_say("error: no model loaded")
+            return {"ok": False, "error": "no model loaded"}
+        mid = self.chat.model["id"]
+        self.chat.api.post("/models/unload", {"model": mid})
+        self.hook.on_say(f"Unloaded {mid}. GPUs and RAM are free.")
+        if cmd:
+            r = subprocess.run(["bash", "-c", cmd], cwd=self.chat.agent.root if self.chat.agent else Path.cwd(),
+                               capture_output=True, text=True)
+            tail = ((r.stdout or "") + (r.stderr or "")).strip()[-2000:]
+            self.hook.on_say(f"$ {cmd}\n{tail}\n[exit code {r.returncode}]")
+        self.cli._load_with_progress(self.chat.api, mid, f"reloading {mid}")
+        return {"ok": True}
+
+    def _run_slash_command(self, line: str) -> Any:
         cmd, _, arg = line[1:].partition(" ")
         cmd = cmd.strip().lower()
         arg = arg.strip()
@@ -793,7 +820,11 @@ class GuiSession:
             self.hook.on_say(res.get("message") or "Reverted.")
             return True
         if cmd == "history":
-            self.bus.publish("open_tab", {"tab": "diff"})
+            if arg == "drop" or arg.split()[:1] == ["add"]:
+                self.chat.command(line)
+                self.emit_state()
+            else:
+                self.bus.publish("open_tab", {"tab": "diff", "query": arg if (arg and not arg.isdigit()) else ""})
             return True
         if cmd == "stats":
             self.bus.publish("open_tab", {"tab": "monitor"})
@@ -806,6 +837,149 @@ class GuiSession:
             return True
         if cmd == "clear":
             self.bus.publish("clear_view", {})
+            return "cleared"
+        if cmd == "load":
+            words = arg.split()
+            if words and words[-1] == "full":
+                words = words[:-1]
+            target = " ".join(words)
+            f = self.chat.saved_one(target)
+            if f:
+                self.load_session(f)
+                self.bus.publish("sessions_changed", {})
+            return True
+        if cmd == "edit":
+            res = self.edit_last()
+            if res.get("ok"):
+                self.bus.publish("prefill_composer", {"text": res.get("text", ""), "images": res.get("images", [])})
+            else:
+                self.hook.on_say(res.get("error") or "No user message to edit.")
+            return True
+        if cmd == "undo":
+            res = self.undo_last()
+            self.hook.on_say("The last exchange dropped." if res.get("ok") else (res.get("error") or "Nothing to undo."))
+            return True
+        if cmd == "retry":
+            if not self.chat.model:
+                self.hook.on_say("error: no model loaded; select a model first")
+                return True
+            i = self._find_last_user_idx()
+            if i is None:
+                self.hook.on_say("No user message to retry.")
+                return True
+            text, imgs = _extract_images_and_text(self.chat.messages[i].get("content"))
+            del self.chat.messages[i:]
+            self._chat_dirty = True
+            self.emit_messages()
+            self.chat.ask(text, images=imgs or None)
+            if self.chat.messages:
+                try:
+                    self.chat.save()
+                    self._chat_dirty = False
+                except OSError:
+                    pass
+            self.emit_state()
+            return True
+        if cmd == "model":
+            if not arg:
+                self.hook.on_say(f"{self.chat.model['id']} (thinking {self.chat.level_text()})" if self.chat.model else "No model loaded.")
+            else:
+                try:
+                    self.chat.pick(arg)
+                except SystemExit as e:
+                    self.hook.on_say(f"error: {e}")
+                    return True
+                except RuntimeError as e:
+                    self.hook.on_say(f"could not load it: {e}")
+                    return True
+                self._chat_saved_model = ""
+                self._chat_saved_level = None
+                self.hook.on_say(f"Loaded {self.chat.model['id']}.")
+                self.emit_state()
+            return True
+        if cmd == "queue":
+            if not arg:
+                with self._lock:
+                    q = list(self._msg_queue)
+                if not q:
+                    self.hook.on_say("Nothing queued.")
+                else:
+                    self.hook.on_say("\n".join(f"{i}. {' '.join(x['text'].split())}" for i, x in enumerate(q, 1)))
+                return True
+            if arg == "clear":
+                with self._lock:
+                    n = len(self._msg_queue)
+                    self._msg_queue.clear()
+                self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+                self.hook.on_say(f"{n} queued message(s) dropped.")
+                return True
+            if arg.startswith("drop"):
+                ids = sorted({int(x) for x in arg[4:].split() if x.isdigit()}, reverse=True)
+                gone = []
+                with self._lock:
+                    for idx in ids:
+                        if 0 < idx <= len(self._msg_queue):
+                            gone.append(self._msg_queue.pop(idx - 1))
+                self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+                self.hook.on_say(f"Dropped {len(gone)}.")
+                return True
+            if arg == "edit" or arg.startswith("edit "):
+                rest = arg[4:].strip()
+                with self._lock:
+                    if not self._msg_queue:
+                        self.hook.on_say("Nothing queued.")
+                        return True
+                    idx = int(rest) if rest.isdigit() else len(self._msg_queue)
+                    if not (1 <= idx <= len(self._msg_queue)):
+                        self.hook.on_say(f"/queue edit [N]: 1-{len(self._msg_queue)}")
+                        return True
+                    picked = self._msg_queue.pop(idx - 1)
+                self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+                self.bus.publish("prefill_composer", {"text": picked.get("text", ""), "images": picked.get("images") or []})
+                return True
+            if arg == "now":
+                with self._lock:
+                    n = len(self._msg_queue)
+                self.hook.on_say(f"{n} queued message(s) will send next." if n else "Nothing queued.")
+                return True
+            return True
+        if cmd == "free":
+            if not self.chat.routed:
+                self.hook.on_say("error: free GPU requires the router")
+            elif not self.chat.model:
+                self.hook.on_say("error: no model loaded")
+            elif not arg:
+                self.bus.publish("open_modal", {"modal": "free_gpu"})
+            else:
+                self.free_gpu(arg)
+            return True
+        if cmd == "thinking":
+            last = next((m for m in reversed(self.chat.messages) if m.get("role") == "assistant"
+                         and m.get("reasoning_content")), None)
+            self.hook.on_say(last["reasoning_content"].strip() if last else "No thinking yet.")
+            return True
+        if cmd == "cmd":
+            if arg in ("full", "short"):
+                self.chat.command(line)
+            else:
+                self.hook.on_say(self.cli.LAST_CMD[0] or "No command yet.")
+            return True
+        if cmd == "copy":
+            if any(shutil.which(b) for b in ("wl-copy", "xclip", "xsel")):
+                self.chat.command(line)
+                return True
+            text = self._last_assistant_text()
+            if not text:
+                self.hook.on_say("No assistant answer yet.")
+                return True
+            if arg.lower() == "code":
+                blocks = re.findall(r"```[^\n]*\n(.*?)```", text, flags=re.S)
+                if not blocks:
+                    self.hook.on_say("No fenced code block in the last answer.")
+                    return True
+                text = blocks[-1].rstrip("\n")
+            self.bus.publish("copy_text", {"text": text})
+            self.hook.on_say(f"Copied last {'code block' if arg.lower() == 'code' else 'answer'} ({len(text)} chars).")
             return True
         if cmd == "voice":
             self._voice_enabled = arg != "off" if arg in ("on", "off") else not self._voice_enabled
@@ -818,6 +992,26 @@ class GuiSession:
                 self.bus.publish("play_tts", {"text": txt})
             else:
                 self.hook.on_say("No answer to read aloud yet.")
+            return True
+        if cmd in ("save", "rename", "delete"):
+            self.chat.command(line)
+            if cmd == "delete" and self.chat.name is None:
+                self._chat_saved_model = ""
+                self._chat_saved_level = None
+                self._chat_dirty = False
+            self.bus.publish("sessions_changed", {})
+            self.emit_messages()
+            self.emit_state()
+            return True
+        if cmd == "index":
+            self.chat.command(line)
+            self.bus.publish("docs_changed", {})
+            self.emit_state()
+            return True
+        if cmd == "schedule":
+            self.chat.command(line)
+            self.bus.publish("tasks_changed", self.tasks_snapshot())
+            self.emit_state()
             return True
         # Delegate directly to Chat.command for everything else!
         self.chat.command(line)
@@ -842,15 +1036,19 @@ class GuiSession:
         self.emit_state()
 
         def _worker():
+            skip_emit_msgs = False
             try:
-                fn()
+                res = fn()
+                if res == "cleared":
+                    skip_emit_msgs = True
             except Exception as e:
                 self.hook.on_say(f"error: {e}")
             finally:
                 with self._lock:
                     self._busy = False
                     self._busy_label = ""
-                self.emit_messages()
+                if not skip_emit_msgs:
+                    self.emit_messages()
                 self.emit_state()
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -897,6 +1095,7 @@ class GuiSession:
         self.chat.name = None
         self.chat.usage = self.cli.usage_new()
         self.chat.pending = ""
+        self.chat.images = []
         self._recalled_turns = []
         self._chat_dirty = False
         self._chat_saved_model = ""
@@ -1422,18 +1621,10 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     return self._send_json({"error": "busy"}, 409)
                 if not chat.routed:
                     return self._send_json({"error": "free GPU requires the router"}, 400)
+                if not chat.model:
+                    return self._send_json({"error": "no model loaded"}, 400)
                 cmd = str(body.get("command") or "").strip()
-                def _do_free():
-                    mid = chat.model["id"]
-                    chat.api.post("/models/unload", {"model": mid})
-                    session.hook.on_say(f"Unloaded {mid}. GPUs and RAM are free.")
-                    if cmd:
-                        r = subprocess.run(["bash", "-c", cmd], cwd=chat.agent.root if chat.agent else Path.cwd(),
-                                           capture_output=True, text=True)
-                        tail = ((r.stdout or "") + (r.stderr or "")).strip()[-2000:]
-                        session.hook.on_say(f"$ {cmd}\n{tail}\n[exit code {r.returncode}]")
-                    c._load_with_progress(chat.api, mid, f"reloading {mid}")
-                session.run_bg_action("free GPU", _do_free)
+                session.run_bg_action("free GPU", lambda: session.free_gpu(cmd))
                 return self._send_json({"ok": True})
 
             if path == "/api/settings":

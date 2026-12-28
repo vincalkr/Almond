@@ -60,7 +60,7 @@ All CLI flags for models, thinking levels, sampling, agent, tools, MCP, `--agent
 
 ## Features
 
-- **Left sidebar**: New Chat, session search, instant session switching (never auto-reloads the model; when you send or retry in a chat saved with a different model on a routed server, a modal lets you load that chat's model, keep the running model, or pick another model), rename/delete (to trash via `gio trash`), Markdown export, working directory picker (`/cd`), and live connection indicator.
+- **Left sidebar**: resizable by dragging its right edge (double-click to reset to default width, persisted in `localStorage`), New Chat, session search, instant session switching (never auto-reloads the model; when you send or retry in a chat saved with a different model on a routed server, a modal lets you load that chat's model, keep the running model, or pick another model), rename/delete (to trash via `gio trash`), Markdown export, working directory picker (`/cd`), and live connection indicator.
 - **Top bar**: model selector (with loaded status and live loading progress banner), thinking level selector, mode pills (`Agent`, `Plan`, `Orch`, `Auto`, `GUI`), context/cache pill, Command Palette, Dark/Light theme toggle, and Inspector toggle.
 - **Chat workspace**: streaming Markdown with collapsible thinking and compact tool cards, interactive inline cards for approvals (with plain unified diff previews), `ask_user`, `/plan`, and Orchestrator gates (`approve`, `hand_back`, `review`), pinned strip for `todo`, background `jobs`, `schedule`, and queued messages, drag-and-drop / paste images & documents, Whisper audio input/transcription, and TTS playback.
 - **Right inspector (5 tabs)**:

@@ -4141,6 +4141,9 @@ class Chat:
         return label + ("" if self.level else " (default)")
 
     def set_level(self, word: str) -> bool:
+        if not self.model:
+            say(f"{RED}no model loaded{RESET}")
+            return False
         vals = self.values()
         w = {"0": "off", "none": "off", "nothink": "off"}.get(word.lower(), word.lower())
         if w == "off" and "off" not in vals and vals:      # a model that always thinks (GLM-5.3): its lowest level
@@ -4724,6 +4727,9 @@ class Chat:
         if len(self.messages) < 2:
             say(f"{DIM}nothing to compact{RESET}")
             return False
+        if not self.model:
+            say(f"{RED}no model loaded{RESET}")
+            return False
         say(f"\n{MAGENTA}COMPACTING{RESET} {DIM}({reason}){RESET}")
         before, used = len(self.messages), self.ctx_used
         tail = self.tail_start()
@@ -4841,6 +4847,8 @@ class Chat:
     INTS = ("top_k", "seed", "max_tokens")
 
     def defaults(self) -> dict:
+        if not self.model:
+            return {}
         try:
             q = "/props?model=" + self.model["id"]
             return (self.api.get(q).get("default_generation_settings") or {}).get("params") or {}
@@ -4937,7 +4945,10 @@ class Chat:
                 say(f" {mark} {x['id']:<40} {st:<9} context {x.get('max_context') or '?':<7} thinking {lv}")
         elif cmd == "model":
             if not arg:
-                say(f"{self.model['id']} (thinking {self.level_text()})")
+                if not self.model:
+                    say(f"{DIM}no model loaded{RESET}")
+                else:
+                    say(f"{self.model['id']} (thinking {self.level_text()})")
             else:
                 try:
                     self.pick(arg)
@@ -4961,7 +4972,7 @@ class Chat:
             self.clear_screen()
             n = sum(1 for m in self.messages if m.get("role") == "user")
             say(f"{DIM}screen cleared; the conversation goes on ({n} turn{'s' if n != 1 else ''}, "
-                f"context {_f(self.ctx_used)} / {_f(self.model.get('max_context'))}; /new starts a new one){RESET}")
+                f"context {_f(self.ctx_used)} / {_f((self.model or {}).get('max_context'))}; /new starts a new one){RESET}")
         elif cmd == "new":
             saved = self.save() if self.messages else None
             self.messages, self.ctx_used, self.name = [], 0, None
@@ -5041,8 +5052,8 @@ class Chat:
             f.write_text(self.markdown(), encoding="utf-8")
             say(f"{DIM}written: {f.resolve()}{RESET}")
         elif cmd == "status":
-            say(f"{self.model['id']}, thinking {self.level_text()}\n"
-                f"context    {self.ctx_used} of {self.model.get('max_context') or '?'} tokens, {len(self.messages)} messages\n"
+            say(f"{self.model['id'] if self.model else '(no model)'}, thinking {self.level_text()}\n"
+                f"context    {self.ctx_used} of {(self.model or {}).get('max_context') or '?'} tokens, {len(self.messages)} messages\n"
                 f"sampling   {self.sampling_text()}\n"
                 f"agent      {('on in ' + str(self.agent.root)) if self.agent else 'off'}{', plan mode' if self.plan else ''}"
                 f"{', computer use' if self.agent and self.agent.gui else ''}\n"
@@ -5410,7 +5421,7 @@ class Chat:
         elif cmd == "compact":
             self.compact(arg or "asked by the user")
         elif cmd == "ctx":
-            say(f"{DIM}{self.ctx_used} of {self.model.get('max_context') or '?'} tokens in use, "
+            say(f"{DIM}{self.ctx_used} of {(self.model or {}).get('max_context') or '?'} tokens in use, "
                 f"{len(self.messages)} messages{RESET}")
         elif cmd == "agent":
             if arg in ("on", "off"):
@@ -5457,7 +5468,10 @@ class Chat:
             else:
                 self.goal = arg
                 say(f"{DIM}goal: {arg}{RESET}")
-                self.ask(f"Work toward the goal: {arg}")
+                if not self.model:
+                    say(f"{RED}no model loaded; select a model first{RESET}")
+                else:
+                    self.ask(f"Work toward the goal: {arg}")
         elif cmd in ("auto-approve", "yes"):
             self.yes = arg != "off" if arg in ("on", "off") else not self.yes
             if self.agent:
@@ -5495,7 +5509,10 @@ class Chat:
                 self.set_plan(arg != "off" if arg else not self.plan)
             else:
                 self.set_plan(True)
-                self.ask(arg)
+                if not self.model:
+                    say(f"{RED}no model loaded; select a model first{RESET}")
+                else:
+                    self.ask(arg)
         elif cmd == "orch":
             orch = self.orch
             parts = arg.split()
@@ -5630,7 +5647,7 @@ class Chat:
             words = "-".join("".join(c for c in w if c.isalnum()) for w in str(first).split()[:5]).strip("-")
             self.name = time.strftime("%Y%m%d-%H%M") + ("-" + words[:40] if words else "")
         CHATS.mkdir(parents=True, exist_ok=True)
-        data = {"model": self.model["id"], "level": self.level, "sampling": self.sampling, "system": self.system,
+        data = {"model": (self.model["id"] if self.model else ""), "level": self.level, "sampling": self.sampling, "system": self.system,
                 "cwd": str(self.agent.root if self.agent else Path.cwd()), "ctx_used": self.ctx_used,
                 "usage": self.usage,
                 "agent": bool(self.agent), "web": bool(self.agent and self.agent.web), "date": self.date,
