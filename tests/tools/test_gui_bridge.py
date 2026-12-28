@@ -557,6 +557,42 @@ class GuiBridgeTest(unittest.TestCase):
         self.session.set_startup_progress("router", "", 1.2, done=True)
         self.assertIsNone(self.session._load_progress)
 
+    def test_no_model_loaded_session_switch_and_send(self):
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        qwen_chat = self.chats_dir / "qwen-lazy.json"
+        qwen_chat.write_text(json.dumps({
+            "model": "qwen4-35b-a3b",
+            "level": "low",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ctx_used": 10,
+            "agent": True,
+        }), encoding="utf-8")
+
+        # No model loaded yet (lazy GUI startup)
+        self.chat.model = None
+        self.api.load_calls.clear()
+
+        st, res = self._req("POST", "/api/sessions/load", {"name": "qwen-lazy"})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.api.load_calls, [])
+        self.assertTrue(res["model_mismatch"])
+        self.assertEqual(res["current_model"], "")
+
+        _, state = self._req("GET", "/api/state")
+        self.assertEqual(state["model"], "")
+        self.assertFalse(state["model_loaded"])
+        self.assertTrue(state["model_mismatch"])
+
+        # Sending with explicit target_model loads qwen4-35b-a3b on demand
+        self.api.script = [{"content": "hello from lazy load"}]
+        self._req("POST", "/api/chat/send", {"text": "go", "target_model": "qwen4-35b-a3b"})
+        self.assertTrue(self._wait_idle())
+        self.assertEqual(self.api.load_calls, ["qwen4-35b-a3b"])
+        self.assertEqual(self.chat.model["id"], "qwen4-35b-a3b")
+        _, state = self._req("GET", "/api/state")
+        self.assertTrue(state["model_loaded"])
+        self.assertFalse(state["model_mismatch"])
+
 
 if __name__ == "__main__":
     unittest.main()

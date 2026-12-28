@@ -4131,11 +4131,12 @@ class Chat:
             self.level = None
 
     def values(self) -> list:
-        return [v for v, *_ in self.model.get("reasoning_levels") or []]
+        return [v for v, *_ in (self.model or {}).get("reasoning_levels") or []]
 
     def level_text(self) -> str:
-        levels = self.model.get("reasoning_levels") or []
-        v = self.level or self.model.get("reasoning_default") or (levels[-1][0] if levels else "?")
+        m = self.model or {}
+        levels = m.get("reasoning_levels") or []
+        v = self.level or m.get("reasoning_default") or (levels[-1][0] if levels else "?")
         label = next((x[1] for x in levels if x[0] == v), v)
         return label + ("" if self.level else " (default)")
 
@@ -5661,11 +5662,11 @@ class Chat:
         d = json.loads(f.read_text(encoding="utf-8"))
         if self.messages and self.name != f.stem:
             say(f"{DIM}the current one saved as {self.save()}{RESET}")
-        if d.get("model") and d["model"] != self.model["id"] and not keep_model:
+        if not keep_model and d.get("model") and (not self.model or d["model"] != self.model["id"]):
             try:
                 self.pick(d["model"])
             except (SystemExit, RuntimeError) as e:
-                say(f"{RED}{e}; it goes on with {self.model['id']}{RESET}")
+                say(f"{RED}{e}; it goes on with {(self.model or {}).get('id', 'none')}{RESET}")
         self.messages, self.system = d.get("messages") or [], d.get("system")
         TODO[:] = todo_from(self.messages)
         _notify_tasks_changed()
@@ -5705,7 +5706,7 @@ class Chat:
         user_pos = [idx for idx, (num, _) in enumerate(turns) if num]
         n_total = len(user_pos)
         say(f"{DIM}{self.name}: {n_total} turn{'s' if n_total != 1 else ''}, {self.ctx_used} tokens, "
-            f"{self.model['id']}, thinking {self.level_text()}{RESET}")
+            f"{(self.model or {}).get('id', 'none')}, thinking {self.level_text()}{RESET}")
         if not turns:
             return
         if full or n_total <= limit:

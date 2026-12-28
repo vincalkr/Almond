@@ -599,10 +599,10 @@ class GuiSession:
             "recalled_turns": list(self._recalled_turns),
             "pending_bytes": len(chat.pending or ""),
             "chat_saved_model": self._chat_saved_model,
+            "model_loaded": bool(chat.model),
             "model_mismatch": bool(
                 self._chat_saved_model
-                and chat.model
-                and self._chat_saved_model != chat.model.get("id")
+                and (not chat.model or self._chat_saved_model != chat.model.get("id"))
             ),
             "orch": {
                 "enabled": bool(orch.cfg.enabled) if orch else False,
@@ -716,6 +716,10 @@ class GuiSession:
                             self.chat.pick(tgt)
                             if tgt == self._chat_saved_model and self._chat_saved_level in self.chat.values():
                                 self.chat.level = self._chat_saved_level
+                        if not self.chat.model:
+                            self.hook.on_say("error: no model loaded; select a model first")
+                            ok = False
+                            continue
                         if tgt or keep_cur or self._chat_saved_model:
                             self._chat_saved_model = ""
                             self._chat_saved_level = None
@@ -871,7 +875,7 @@ class GuiSession:
         self._recalled_turns = []
         self.chat.pending = ""
         cur_mid = (self.chat.model or {}).get("id") or ""
-        mismatch = bool(self._chat_saved_model and cur_mid and self._chat_saved_model != cur_mid)
+        mismatch = bool(self._chat_saved_model and (not cur_mid or self._chat_saved_model != cur_mid))
         self.emit_messages()
         self.emit_state()
         return {

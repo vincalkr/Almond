@@ -187,29 +187,28 @@ def main(argv: list[str] | None = None) -> int:
                     session.hook.on_say(f"error: --mcp-config: {e}")
 
             if api.up():
-                resume_f = None
-                if a.resume is not None and not a.model:
-                    resume_f = chat.saved_one(a.resume) if a.resume else next((f for f, _ in chat.saved()), None)
-                    want = json.loads(resume_f.read_text(encoding="utf-8")).get("model") if resume_f else None
-                    try:
-                        chat.pick(want)
-                    except SystemExit:
-                        chat.pick(None)
-                elif chat.orch.active and not a.model and a.resume is None:
+                chat.refresh()
+                # Attach an already-loaded model without triggering /models/load.
+                # Only auto-load a model when the user explicitly passed -m or --orch.
+                loaded = next((x for x in chat.models if (x.get("status") or {}).get("value") == "loaded"), None)
+                if loaded is not None:
+                    chat.model = loaded
+                if a.model:
+                    chat.pick(a.model)
+                elif chat.orch.active and a.resume is None:
                     chat.pick(chat.orch.cfg.planner)
                     if not (a.nothink or a.think_max or a.think_level) and chat.orch.cfg.planner_think:
                         chat.set_level(chat.orch.cfg.planner_think)
-                else:
-                    chat.pick(a.model)
-                if a.nothink:
-                    chat.set_level("off")
-                elif a.think_max:
-                    chat.set_level(chat.values()[-1] if chat.values() else "max")
-                elif a.think_level:
-                    chat.set_level(a.think_level)
+                if chat.model is not None:
+                    if a.nothink:
+                        chat.set_level("off")
+                    elif a.think_max:
+                        chat.set_level(chat.values()[-1] if chat.values() else "max")
+                    elif a.think_level:
+                        chat.set_level(a.think_level)
                 if a.resume is not None:
-                    f = resume_f or (chat.saved_one(a.resume) if a.resume else next(
-                        (f for f, d in chat.saved() if not a.model or d.get("model") == chat.model["id"]), None))
+                    f = chat.saved_one(a.resume) if a.resume else next(
+                        (f for f, d in chat.saved() if not a.model or not chat.model or d.get("model") == chat.model["id"]), None)
                     if f:
                         session.load_session(f)
         except Exception as e:

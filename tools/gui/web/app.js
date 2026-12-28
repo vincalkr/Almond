@@ -592,13 +592,16 @@ class AlmondApp {
 
     const ms = $("#model-select");
     const models = sv.models || [];
-    const optHtml = models.map((m) =>
+    const placeholder = !sv.model
+      ? `<option value="" selected disabled>Seleziona modello…</option>`
+      : "";
+    const optHtml = placeholder + models.map((m) =>
       `<option value="${escapeHtml(m.id)}" ${m.id === sv.model ? "selected" : ""}>` +
       `${m.status === "loaded" ? "● " : ""}${escapeHtml(m.id)}${m.images ? " 👁" : ""}` +
       `</option>`
     ).join("");
     if (ms.innerHTML !== optHtml) ms.innerHTML = optHtml || `<option>${escapeHtml(sv.model || "No models")}</option>`;
-    ms.value = sv.model;
+    ms.value = sv.model || "";
 
     const ts = $("#think-select");
     const lvls = sv.model_info?.levels || [];
@@ -847,7 +850,7 @@ class AlmondApp {
         }
       } else if (act === "retry-last") {
         const sv = this.#store.get("server");
-        if (sv?.model_mismatch && sv?.routed) {
+        if (sv?.routed && (!sv.model || sv.model_mismatch)) {
           this.#openMismatchModal({ kind: "retry" });
           return;
         }
@@ -1166,7 +1169,7 @@ class AlmondApp {
 
     const sv = this.#store.get("server");
     const isSlash = text.startsWith("/") && !images.length && !files.length;
-    if (!modelOpts && !isSlash && sv?.model_mismatch && sv?.routed) {
+    if (!modelOpts && !isSlash && sv?.routed && (!sv.model || sv.model_mismatch)) {
       this.#openMismatchModal({ kind: "send", text, images, files, sendNow });
       return;
     }
@@ -1199,19 +1202,36 @@ class AlmondApp {
     const current = sv.model || "";
     const models = sv.models || [];
     const savedAvailable = models.some((m) => m.id === saved);
-
-    $("#mm-desc").textContent =
-      `Questa conversazione è stata salvata con "${saved}", ma ora è caricato "${current}". ` +
-      `Scegli con quale modello proseguire prima di inviare il messaggio:`;
-
+    const titleEl = $("#model-mismatch-modal .modal-head span");
     const btnSaved = $("#btn-mm-load-saved");
-    btnSaved.textContent = savedAvailable
-      ? `Carica ${saved} e invia`
-      : `${saved} (non disponibile)`;
-    btnSaved.disabled = !savedAvailable;
-    btnSaved.classList.toggle("hidden", !saved);
+    const btnKeep = $("#btn-mm-keep-current");
 
-    $("#btn-mm-keep-current").textContent = `Mantieni ${current} e invia`;
+    if (!current && saved) {
+      if (titleEl) titleEl.textContent = "Nessun modello avviato";
+      $("#mm-desc").textContent =
+        `Nessun modello è attualmente caricato. Questa conversazione è stata salvata con "${saved}". ` +
+        `Vuoi caricarlo o scegliere un altro modello?`;
+      btnSaved.textContent = savedAvailable ? `Carica ${saved} e invia` : `${saved} (non disponibile)`;
+      btnSaved.disabled = !savedAvailable;
+      btnSaved.classList.remove("hidden");
+      btnKeep.classList.add("hidden");
+    } else if (!current && !saved) {
+      if (titleEl) titleEl.textContent = "Nessun modello avviato";
+      $("#mm-desc").textContent =
+        `Nessun modello è attualmente caricato. Scegli quale modello avviare per inviare il messaggio:`;
+      btnSaved.classList.add("hidden");
+      btnKeep.classList.add("hidden");
+    } else {
+      if (titleEl) titleEl.textContent = "Modello diverso per questa conversazione";
+      $("#mm-desc").textContent =
+        `Questa conversazione è stata salvata con "${saved}", ma ora è caricato "${current}". ` +
+        `Scegli con quale modello proseguire prima di inviare il messaggio:`;
+      btnSaved.textContent = savedAvailable ? `Carica ${saved} e invia` : `${saved} (non disponibile)`;
+      btnSaved.disabled = !savedAvailable;
+      btnSaved.classList.toggle("hidden", !saved);
+      btnKeep.textContent = `Mantieni ${current} e invia`;
+      btnKeep.classList.remove("hidden");
+    }
 
     const sel = $("#mm-other-select");
     sel.innerHTML = models
