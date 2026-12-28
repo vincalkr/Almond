@@ -150,6 +150,8 @@ class GuiBridgeTest(unittest.TestCase):
         os.chdir(self.work_dir)
         self._orig_chats = cli.CHATS
         cli.CHATS = self.chats_dir
+        self._orig_xdg_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(self.tmp_dir / "state")
         cli.TODO.clear()
         cli.SCHEDULE.stop("all")
 
@@ -168,6 +170,10 @@ class GuiBridgeTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         cli.CHATS = self._orig_chats
+        if self._orig_xdg_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self._orig_xdg_state
         os.chdir(self._orig_cwd)
         self._tmp.cleanup()
 
@@ -912,6 +918,61 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertEqual(st, 403)
         st, _ = self._req("GET", "/api/artifact/raw?path=/etc/passwd")
         self.assertEqual(st, 403)
+
+    def test_ui_prefs_persist_across_restarts(self):
+        # Save prefs via API
+        st, saved = self._req("POST", "/api/ui-prefs", {
+            "theme": "light",
+            "lang": "fr",
+            "sidebar_w": 340,
+            "inspector_w": 460,
+            "inspector_open": True,
+            "inspector_tab": "git",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(saved["theme"], "light")
+        self.assertEqual(saved["lang"], "fr")
+        self.assertEqual(saved["sidebar_w"], 340)
+        self.assertEqual(saved["inspector_w"], 460)
+        self.assertTrue(saved["inspector_open"])
+        self.assertEqual(saved["inspector_tab"], "git")
+
+        # GET /api/ui-prefs and GET /api/state reflect saved prefs
+        st, got = self._req("GET", "/api/ui-prefs")
+        self.assertEqual(st, 200)
+        self.assertEqual(got, saved)
+        st, state = self._req("GET", "/api/state")
+        self.assertEqual(state["ui_prefs"], saved)
+
+        # Served index.html gets theme and saved column widths baked in (zero flash)
+        st, html = self._req("GET", "/", token=None)
+        self.assertEqual(st, 200)
+        self.assertIn('data-theme="light"', html)
+        self.assertIn("--sidebar-w:340px", html)
+        self.assertIn("--inspector-w:460px", html)
+
+        # Simulate a brand-new server launch on a different ephemeral port
+        srv2 = bridge.create_server(self.session, port=0)
+        port2 = srv2.server_address[1]
+        self.assertNotEqual(port2, self.port)
+        threading.Thread(target=srv2.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+            conn.request("GET", "/api/state", headers={"X-Almond-Token": self.token})
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(data["ui_prefs"], saved)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+        # Reset & clamping
+        st, upd = self._req("POST", "/api/ui-prefs", {"sidebar_w": None, "inspector_w": 9999})
+        self.assertEqual(st, 200)
+        self.assertNotIn("sidebar_w", upd)
+        self.assertEqual(upd["inspector_w"], 720)
 
 
 if __name__ == "__main__":

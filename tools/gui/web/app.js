@@ -38,13 +38,51 @@ class AlmondApp {
   #lastGatesSig = "";
 
   constructor() {
-    this.#applyTheme(this.#store.get("theme"));
+    this.#applyTheme(this.#store.get("theme"), false);
     this.#initSidebarWidth();
-    this.#applyLang(getLang(), false);
+    this.#initInspectorWidth();
+    this.#applyLang(getLang(), false, false);
     this.#bindElements();
     this.#bindStoreListeners();
     this.#connect();
     this.#bootstrap();
+  }
+
+  #savePrefs(patch) {
+    api.post("/api/ui-prefs", patch).catch(() => {});
+  }
+
+  #applyUiPrefs(prefs) {
+    if (!prefs || typeof prefs !== "object") return;
+    if (prefs.theme === "dark" || prefs.theme === "light") {
+      this.#applyTheme(prefs.theme, false);
+    }
+    if (prefs.lang && SUPPORTED_LANGS.some((l) => l.code === prefs.lang)) {
+      this.#applyLang(prefs.lang, false, false);
+    }
+    if (Number.isFinite(prefs.sidebar_w) && prefs.sidebar_w > 0) {
+      document.documentElement.style.setProperty("--sidebar-w", `${this.#clampSidebarWidth(prefs.sidebar_w)}px`);
+      try { localStorage.setItem("almond_sidebar_w", String(prefs.sidebar_w)); } catch {}
+    }
+    if (Number.isFinite(prefs.inspector_w) && prefs.inspector_w > 0) {
+      document.documentElement.style.setProperty("--inspector-w", `${this.#clampInspectorWidth(prefs.inspector_w)}px`);
+      try { localStorage.setItem("almond_inspector_w", String(prefs.inspector_w)); } catch {}
+    }
+    if (typeof prefs.sidebar_open === "boolean") {
+      this.#store.set({ sidebarOpen: prefs.sidebar_open }, "layout");
+      $("#app").classList.toggle("no-sidebar", !prefs.sidebar_open);
+    }
+    if (prefs.inspector_tab) {
+      this.#store.set({ inspectorTab: prefs.inspector_tab }, "layout");
+    }
+    if (prefs.inspector_open === true) {
+      this.#openInspector(prefs.inspector_tab || this.#store.get("inspectorTab"), false);
+    } else if (prefs.inspector_open === false) {
+      this.#store.set({ inspectorOpen: false }, "layout");
+      $("#app").classList.add("no-inspector");
+      $("#app").classList.remove("force-inspector");
+      $("#btn-toggle-inspector").classList.remove("active");
+    }
   }
 
   #clampSidebarWidth(w) {
@@ -52,11 +90,25 @@ class AlmondApp {
     return Math.min(maxW, Math.max(200, Math.round(w)));
   }
 
+  #clampInspectorWidth(w) {
+    const maxW = Math.max(300, Math.min(720, Math.floor(window.innerWidth * 0.55)));
+    return Math.min(maxW, Math.max(300, Math.round(w)));
+  }
+
   #initSidebarWidth() {
     try {
       const saved = Number(localStorage.getItem("almond_sidebar_w"));
       if (Number.isFinite(saved) && saved > 0) {
         document.documentElement.style.setProperty("--sidebar-w", `${this.#clampSidebarWidth(saved)}px`);
+      }
+    } catch {}
+  }
+
+  #initInspectorWidth() {
+    try {
+      const saved = Number(localStorage.getItem("almond_inspector_w"));
+      if (Number.isFinite(saved) && saved > 0) {
+        document.documentElement.style.setProperty("--inspector-w", `${this.#clampInspectorWidth(saved)}px`);
       }
     } catch {}
   }
@@ -102,6 +154,7 @@ class AlmondApp {
       document.body.classList.remove("resizing");
       const finalW = applyW(startW + (e.clientX - startX));
       try { localStorage.setItem("almond_sidebar_w", String(finalW)); } catch {}
+      this.#savePrefs({ sidebar_w: finalW });
     };
     handle.addEventListener("pointerup", endDrag);
     handle.addEventListener("pointercancel", endDrag);
@@ -109,6 +162,7 @@ class AlmondApp {
     handle.addEventListener("dblclick", () => {
       document.documentElement.style.setProperty("--sidebar-w", `${DEFAULT_W}px`);
       try { localStorage.removeItem("almond_sidebar_w"); } catch {}
+      this.#savePrefs({ sidebar_w: null });
     });
 
     window.addEventListener("resize", () => {
@@ -117,8 +171,67 @@ class AlmondApp {
     });
   }
 
-  #applyLang(code, rerender = true) {
+  #initInspectorResizer() {
+    const handle = $("#inspector-resizer");
+    if (!handle) return;
+    const DEFAULT_W = 392;
+    const app = $("#app");
+    let startX = 0;
+    let startW = DEFAULT_W;
+    let dragging = false;
+
+    const applyW = (w) => {
+      const clamped = this.#clampInspectorWidth(w);
+      document.documentElement.style.setProperty("--inspector-w", `${clamped}px`);
+      return clamped;
+    };
+
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || app.classList.contains("no-inspector")) return;
+      e.preventDefault();
+      dragging = true;
+      startX = e.clientX;
+      startW = $("#inspector").getBoundingClientRect().width || DEFAULT_W;
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add("dragging");
+      app.classList.add("resizing");
+      document.body.classList.add("resizing");
+    });
+
+    handle.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      applyW(startW - (e.clientX - startX));
+    });
+
+    const endDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try { handle.releasePointerCapture(e.pointerId); } catch {}
+      handle.classList.remove("dragging");
+      app.classList.remove("resizing");
+      document.body.classList.remove("resizing");
+      const finalW = applyW(startW - (e.clientX - startX));
+      try { localStorage.setItem("almond_inspector_w", String(finalW)); } catch {}
+      this.#savePrefs({ inspector_w: finalW });
+    };
+    handle.addEventListener("pointerup", endDrag);
+    handle.addEventListener("pointercancel", endDrag);
+
+    handle.addEventListener("dblclick", () => {
+      document.documentElement.style.setProperty("--inspector-w", `${DEFAULT_W}px`);
+      try { localStorage.removeItem("almond_inspector_w"); } catch {}
+      this.#savePrefs({ inspector_w: null });
+    });
+
+    window.addEventListener("resize", () => {
+      const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--inspector-w"));
+      if (Number.isFinite(cur) && cur > 0) applyW(cur);
+    });
+  }
+
+  #applyLang(code, rerender = true, persist = true) {
     setLang(code);
+    if (persist) this.#savePrefs({ lang: getLang() });
     applyI18n(document);
     const sel = $("#lang-select");
     if (sel) sel.value = getLang();
@@ -144,6 +257,7 @@ class AlmondApp {
         api.get("/api/sessions"),
       ]);
       this.#store.set({ server: st, pendingGates: st.pending_gates || [] }, "state");
+      this.#applyUiPrefs(st.ui_prefs);
       this.#store.set({ messages: msgs.messages || [] }, "messages");
       this.#store.set({ sessions: sess.sessions || [] }, "sessions");
     } catch (e) {
@@ -386,6 +500,7 @@ class AlmondApp {
     });
     $("#btn-toggle-sidebar").addEventListener("click", () => this.#toggleSidebar());
     this.#initSidebarResizer();
+    this.#initInspectorResizer();
     $("#btn-toggle-inspector").addEventListener("click", () => this.#toggleInspector());
     $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
     $("#btn-palette").addEventListener("click", () => this.#openPalette());
@@ -678,16 +793,18 @@ class AlmondApp {
     });
   }
 
-  #applyTheme(theme) {
+  #applyTheme(theme, persist = true) {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("almond_theme", theme);
     this.#store.set({ theme }, "theme");
+    if (persist) this.#savePrefs({ theme });
   }
 
   #toggleSidebar() {
     const next = !this.#store.get("sidebarOpen");
     this.#store.set({ sidebarOpen: next }, "layout");
     $("#app").classList.toggle("no-sidebar", !next);
+    this.#savePrefs({ sidebar_open: next });
   }
 
   #toggleInspector() {
@@ -697,10 +814,11 @@ class AlmondApp {
     $("#app").classList.toggle("force-inspector", next);
     $("#btn-toggle-inspector").classList.toggle("active", next);
     this.#syncMetricsPolling();
-    if (next) this.#openInspector(this.#store.get("inspectorTab"));
+    if (next) this.#openInspector(this.#store.get("inspectorTab"), true);
+    else this.#savePrefs({ inspector_open: false });
   }
 
-  #openInspector(tab) {
+  #openInspector(tab, persist = true) {
     this.#store.set({ inspectorOpen: true, inspectorTab: tab }, "layout");
     $("#app").classList.remove("no-inspector");
     $("#app").classList.add("force-inspector");
@@ -713,6 +831,7 @@ class AlmondApp {
     else if (tab === "artifacts") this.#loadArtifacts();
     else if (tab === "tasks") this.#loadDocs();
     this.#renderInspector();
+    if (persist) this.#savePrefs({ inspector_open: true, inspector_tab: tab });
   }
 
   #syncMetricsPolling() {

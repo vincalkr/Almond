@@ -17,7 +17,7 @@ export class AppStore extends EventTarget {
     inspectorTab: "monitor",
     sidebarOpen: true,
     inspectorOpen: false,
-    theme: localStorage.getItem("almond_theme") || "dark",
+    theme: localStorage.getItem("almond_theme") || document.documentElement.dataset.theme || "dark",
     metrics: null,
     metricsHistory: {
       tok_s: [],

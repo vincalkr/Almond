@@ -72,6 +72,7 @@ fi
 
 if [ "$PURGE_STATE" -eq 1 ]; then
     remove_if_exists "${XDG_STATE_HOME:-${HOME}/.local/state}/almond/gui-window.json"
+    remove_if_exists "${XDG_STATE_HOME:-${HOME}/.local/state}/almond/gui-prefs.json"
 fi
 
 if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$APP_DIR" ]; then

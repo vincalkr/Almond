@@ -606,6 +606,71 @@ def _guess_mime(p: Path) -> str:
     return _MIME_EXTRA.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
 
 
+_UI_LANGS = {"it", "en", "fr", "de", "es"}
+_UI_TABS = {"monitor", "agent", "orch", "diff", "git", "artifacts", "tasks"}
+
+
+def _ui_prefs_path() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    return base / "almond" / "gui-prefs.json"
+
+
+def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if raw.get("theme") in ("dark", "light"):
+        out["theme"] = str(raw["theme"])
+    if raw.get("lang") in _UI_LANGS:
+        out["lang"] = str(raw["lang"])
+    for key, lo, hi in (("sidebar_w", 200, 520), ("inspector_w", 300, 720)):
+        if key in raw:
+            val = raw[key]
+            if val is None:
+                out[key] = None
+            else:
+                try:
+                    n = int(round(float(val)))
+                    out[key] = max(lo, min(hi, n))
+                except (TypeError, ValueError):
+                    pass
+    for key in ("sidebar_open", "inspector_open"):
+        if isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+    if raw.get("inspector_tab") in _UI_TABS:
+        out["inspector_tab"] = str(raw["inspector_tab"])
+    return out
+
+
+def load_ui_prefs() -> dict[str, Any]:
+    p = _ui_prefs_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            cleaned = _sanitize_ui_prefs(data)
+            return {k: v for k, v in cleaned.items() if v is not None}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_ui_prefs(patch: dict[str, Any]) -> dict[str, Any]:
+    cur = load_ui_prefs()
+    san = _sanitize_ui_prefs(patch if isinstance(patch, dict) else {})
+    for k, v in san.items():
+        if v is None:
+            cur.pop(k, None)
+        else:
+            cur[k] = v
+    p = _ui_prefs_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+    return cur
+
+
 class GuiHook:
     """Implements the UI_HOOK callback contract expected by almond_cli.py and orchestrator.py."""
 
@@ -917,6 +982,7 @@ class GuiSession:
         return {
             "version": vinfo["version"],
             "version_full": vinfo["full"],
+            "ui_prefs": load_ui_prefs(),
             "model": model_id,
             "model_info": {
                 "id": model_id,
@@ -1780,6 +1846,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 except Exception as e:
                     return self._send_json({"error": str(e)}, 502)
                 return self._send_json(session.state_snapshot())
+            if path == "/api/ui-prefs":
+                return self._send_json(load_ui_prefs())
             if path == "/api/diff":
                 return self._send_json(_compute_diff_payload(session.chat))
             if path == "/api/git/status":
@@ -2197,6 +2265,9 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 n = idx.drop(Path(os.path.expanduser(folder)))
                 return self._send_json({"ok": True, "dropped": n})
 
+            if path == "/api/ui-prefs":
+                return self._send_json(save_ui_prefs(body))
+
             if path == "/api/docs/forget":
                 fp = str(body.get("path") or "").strip()
                 idx = c.AX.doc_index()
@@ -2473,7 +2544,22 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if not target.is_file():
                 return self._send_json({"error": "not found"}, 404)
             ctype = _MIME_EXTRA.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-            self._send_bytes(target.read_bytes(), ctype, 200, cache="no-cache")
+            data = target.read_bytes()
+            if rel == "index.html":
+                prefs = load_ui_prefs()
+                html = data.decode("utf-8")
+                if prefs.get("theme") == "light":
+                    html = html.replace('data-theme="dark"', 'data-theme="light"', 1)
+                css_vars = []
+                if isinstance(prefs.get("sidebar_w"), int):
+                    css_vars.append(f"--sidebar-w:{prefs['sidebar_w']}px")
+                if isinstance(prefs.get("inspector_w"), int):
+                    css_vars.append(f"--inspector-w:{prefs['inspector_w']}px")
+                if css_vars:
+                    inj = f'<style id="almond-init-prefs">:root{{{";".join(css_vars)}}}</style></head>'
+                    html = html.replace("</head>", inj, 1)
+                data = html.encode("utf-8")
+            self._send_bytes(data, ctype, 200, cache="no-cache")
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True

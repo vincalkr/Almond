@@ -1187,12 +1187,42 @@ body.resizing { cursor: col-resize; user-select: none; }
 
 /* Right Inspector */
 .inspector {
+  position: relative;
   background: var(--bg-elev);
   border-left: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: hidden;
+}
+.inspector-resizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 20;
+  touch-action: none;
+}
+.inspector-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background var(--transition), opacity var(--transition);
+}
+.inspector-resizer:hover::after,
+.inspector-resizer.dragging::after {
+  background: var(--accent);
+  opacity: 0.75;
+}
+.app.no-inspector .inspector-resizer {
+  pointer-events: none;
+  opacity: 0;
 }
 .insp-tabs {
   display: flex;
