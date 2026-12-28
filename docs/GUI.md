@@ -14,9 +14,26 @@ It shares the same saved chats (`local/chats/`), orchestrator defaults (`local/o
 ./almond-gui -c                     # resume the last saved chat
 ./almond-gui --browser              # open in browser (--app mode if available)
 ./almond-gui --no-window            # run bridge only and print localhost URL + token
-./almond-gui --install-desktop      # install ~/.local/share/applications/almond-gui.desktop
+./almond-gui --install-desktop      # same as ./tools/gui/install.sh
+./almond-gui --uninstall-desktop    # same as ./tools/gui/uninstall.sh
 ./almond-gui --devtools             # open with WebKit2 inspector enabled
 ```
+
+## Installing and uninstalling
+
+```sh
+./tools/gui/install.sh                  # per-user install (no root):
+                                        #   ~/.local/bin/almond-gui (symlink)
+                                        #   ~/.local/share/icons/hicolor/scalable/apps/almond-gui.svg
+                                        #   ~/.local/share/applications/almond-gui.desktop
+sudo ./tools/gui/install.sh --system    # system-wide (/usr/local/bin, /usr/share)
+
+./tools/gui/uninstall.sh                # remove executable, icon, and launcher
+./tools/gui/uninstall.sh --purge-state  # also remove ~/.local/state/almond/gui-window.json
+sudo ./tools/gui/uninstall.sh --system  # system-wide uninstall
+```
+
+The desktop launcher includes quick actions for **Open with Agent Mode** (`--agent`) and **Open in Browser** (`--browser`). Uninstall never touches saved chats (`local/chats/`), models (`models/`), or configs (`local/`).
 
 All CLI flags for models, thinking levels, sampling, agent, tools, MCP, `--agents-md`, `--long-task`, `--gui-use`, and orchestrator are supported.
 

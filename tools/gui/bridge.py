@@ -265,13 +265,15 @@ class GuiHook:
         self.bus.publish("tasks_changed", self.session.tasks_snapshot())
 
     def on_load_progress(self, model: str, phase: str, elapsed: float, done: bool = False, error: str | None = None):
-        self.bus.publish("load_progress", {
+        payload = {
             "model": model,
             "phase": phase,
             "elapsed": round(float(elapsed), 1),
             "done": bool(done),
             "error": error,
-        })
+        }
+        self.session._load_progress = None if (done and not error) else payload
+        self.bus.publish("load_progress", payload)
 
     def on_stream_start(self, model: str):
         orch = getattr(self.session.chat, "orch", None)
@@ -414,6 +416,7 @@ class GuiSession:
         self._chat_dirty = False
         self._chat_saved_model = ""
         self._chat_saved_level: str | None = None
+        self._load_progress: dict[str, Any] | None = None
 
         # Ensure attributes normally set inside Chat.loop() exist in GUI mode
         if not hasattr(chat, "pending"):
@@ -631,6 +634,10 @@ class GuiSession:
 
     def _has_tts(self) -> bool:
         return (ROOT / "third_party" / "piper-venv").is_dir() or (ROOT / "models" / "piper").is_dir()
+
+    def set_startup_progress(self, model: str, phase: str, elapsed: float = 0.0,
+                             done: bool = False, error: str | None = None):
+        self.hook.on_load_progress(model, phase, elapsed, done=done, error=error)
 
     def emit_state(self):
         self.bus.publish("state", self.state_snapshot())
@@ -1742,6 +1749,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             try:
                 self.wfile.write(_fmt_sse(None, "state", session.state_snapshot()))
                 self.wfile.write(_fmt_sse(None, "messages", {"messages": session.messages_snapshot()}))
+                if session._load_progress is not None:
+                    self.wfile.write(_fmt_sse(None, "load_progress", session._load_progress))
                 self.wfile.flush()
                 while not session._shutdown.is_set():
                     try:

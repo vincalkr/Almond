@@ -1,3 +1,5 @@
+<p align="center"><img src="tools/gui/assets/almond.svg" alt="Almond" width="96" height="96"></p>
+
 <h1 align="center">Almond - MoE and dense models on RX 7900 XTX</h1>
 
 <p align="center"><b>DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash, Mistral 5 Nano and Muse Glimmer 1.5 on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one card</b><br>
@@ -82,7 +84,7 @@ local/fetch.sh             # lists the models and their state, asks which to dow
 
 ```sh
 ./almond -m glm                              # a conversation; /help lists the commands
-./almond-gui                                 # native desktop GUI (full CLI parity; docs/GUI.md)
+./almond-gui                                 # native desktop GUI (./tools/gui/install.sh adds launcher; docs/GUI.md)
 ./almond -m glm -p "..."                     # one prompt, the answer on stdout
 ./almond -m deepseek --agent --tools all     # the agent: files, commands, web, grep, git, subagents...
 ./almond --planner glm --executor qwen4      # orchestrator: plan with a large model, execute with a fast one (/orch)

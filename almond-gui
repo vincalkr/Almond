@@ -1,6 +1,7 @@
 #!/bin/sh
-# almond-gui - Almond Desktop GUI (tools/gui/app.py); ./almond-gui --help
-R=$(cd "$(dirname "$0")" && pwd) || exit 1
+# almond-gui - Almond Desktop GUI (tools/gui/app.py); almond-gui --help
+SRC=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+R=$(cd "$(dirname "$SRC")" && pwd) || exit 1
 allow_root=0
 for a in "$@"; do [ "$a" = "--allow-root" ] && allow_root=1; done
 if [ "$(id -u)" = 0 ] && [ "$allow_root" = 0 ]; then

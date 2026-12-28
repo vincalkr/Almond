@@ -477,6 +477,86 @@ class GuiBridgeTest(unittest.TestCase):
         _, state = self._req("GET", "/api/state")
         self.assertFalse(state["model_mismatch"])
 
+    def test_install_and_uninstall_scripts(self):
+        import subprocess
+        fake_home = self.tmp_dir / "home"
+        fake_home.mkdir()
+        env = dict(os.environ, HOME=str(fake_home), XDG_DATA_HOME=str(fake_home / ".local" / "share"),
+                   XDG_STATE_HOME=str(fake_home / ".local" / "state"), ALMOND_ALLOW_ROOT_USER_INSTALL="1")
+        install_sh = ROOT / "tools" / "gui" / "install.sh"
+        uninstall_sh = ROOT / "tools" / "gui" / "uninstall.sh"
+
+        # Seed a legacy almond.desktop and saved window state
+        apps_dir = fake_home / ".local" / "share" / "applications"
+        apps_dir.mkdir(parents=True)
+        legacy = apps_dir / "almond.desktop"
+        legacy.write_text("[Desktop Entry]\nExec=/x/almond-gui\n", encoding="utf-8")
+        state_file = fake_home / ".local" / "state" / "almond" / "gui-window.json"
+        state_file.parent.mkdir(parents=True)
+        state_file.write_text("{}", encoding="utf-8")
+
+        r = subprocess.run([str(install_sh)], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        bin_link = fake_home / ".local" / "bin" / "almond-gui"
+        icon_file = fake_home / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "almond-gui.svg"
+        png_file = fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "almond-gui.png"
+        desktop_file = apps_dir / "almond-gui.desktop"
+        self.assertTrue(bin_link.is_symlink())
+        self.assertEqual(bin_link.resolve(), (ROOT / "almond-gui").resolve())
+        self.assertTrue(icon_file.is_file())
+        self.assertTrue(desktop_file.is_file())
+        self.assertFalse(legacy.exists())
+        dt = desktop_file.read_text(encoding="utf-8")
+        self.assertIn(f"Icon={icon_file}", dt)
+        self.assertIn("StartupWMClass=almond-gui", dt)
+        self.assertIn("[Desktop Action agent]", dt)
+
+        # Symlink works from an unrelated cwd (/tmp)
+        hr = subprocess.run([str(bin_link), "--help"], cwd="/tmp", capture_output=True, text=True)
+        self.assertEqual(hr.returncode, 0, hr.stderr)
+        self.assertIn("Almond Desktop GUI", hr.stdout)
+
+        # Uninstall without --purge-state keeps window geometry
+        ru = subprocess.run([str(uninstall_sh)], env=env, capture_output=True, text=True)
+        self.assertEqual(ru.returncode, 0, ru.stderr)
+        self.assertFalse(bin_link.exists())
+        self.assertFalse(bin_link.is_symlink())
+        self.assertFalse(icon_file.exists())
+        self.assertFalse(png_file.exists())
+        self.assertFalse(desktop_file.exists())
+        self.assertTrue(state_file.exists())
+
+        # Re-install and uninstall with --purge-state removes window geometry too
+        subprocess.run([str(install_sh)], env=env, check=True, capture_output=True)
+        ru2 = subprocess.run([str(uninstall_sh), "--purge-state"], env=env, capture_output=True, text=True)
+        self.assertEqual(ru2.returncode, 0, ru2.stderr)
+        self.assertFalse(state_file.exists())
+
+    def test_preinit_state_and_sse_load_progress_replay(self):
+        # Simulate pre-init state before background startup finishes picking a model
+        self.chat.model = None
+        st, snap = self._req("GET", "/api/state")
+        self.assertEqual(st, 200)
+        self.assertEqual(snap["model"], "")
+
+        self.session.set_startup_progress("router", "starting router…", 0.5, done=False)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        conn.request("GET", f"/api/events?token={self.token}")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        chunk = b""
+        deadline = time.time() + 2.0
+        while time.time() < deadline and b"event: load_progress" not in chunk:
+            chunk += resp.read1(4096)
+        conn.close()
+        text = chunk.decode("utf-8", "replace")
+        self.assertIn("event: load_progress", text)
+        self.assertIn("starting router", text)
+
+        self.session.set_startup_progress("router", "", 1.2, done=True)
+        self.assertIsNone(self.session._load_progress)
+
 
 if __name__ == "__main__":
     unittest.main()
