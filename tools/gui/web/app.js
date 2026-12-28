@@ -3,7 +3,7 @@
 import { api, connectSSE } from "./api.js";
 import { AppStore, fmtNum, fmtRelTime, fmtTok } from "./store.js";
 import { escapeHtml } from "./markdown.js";
-import { applyI18n, getLang, setLang, t } from "./i18n.js";
+import { SUPPORTED_LANGS, applyI18n, getLang, setLang, t } from "./i18n.js";
 import { renderGateCard, renderMessageList, renderStreamingDraft } from "./components.js";
 import {
   renderAgentTab,
@@ -42,8 +42,8 @@ class AlmondApp {
   #applyLang(code, rerender = true) {
     setLang(code);
     applyI18n(document);
-    const btn = $("#btn-lang");
-    if (btn) btn.textContent = getLang().toUpperCase();
+    const sel = $("#lang-select");
+    if (sel) sel.value = getLang();
     if (rerender) {
       this.#renderConn();
       this.#renderTopbar();
@@ -55,10 +55,6 @@ class AlmondApp {
       if (this.#store.get("inspectorOpen")) this.#renderInspector();
       if (!$("#palette-modal").classList.contains("hidden")) this.#renderPaletteList();
     }
-  }
-
-  #toggleLang() {
-    this.#applyLang(getLang() === "it" ? "en" : "it", true);
   }
 
   async #bootstrap() {
@@ -237,7 +233,14 @@ class AlmondApp {
 
   #bindElements() {
     // Theme, language & layout
-    $("#btn-lang").addEventListener("click", () => this.#toggleLang());
+    const langSel = $("#lang-select");
+    if (langSel) {
+      langSel.innerHTML = SUPPORTED_LANGS
+        .map((l) => `<option value="${escapeHtml(l.code)}" title="${escapeHtml(l.label)}">${escapeHtml(l.short)}</option>`)
+        .join("");
+      langSel.value = getLang();
+      langSel.addEventListener("change", (e) => this.#applyLang(e.target.value, true));
+    }
     $("#btn-theme").addEventListener("click", () => {
       const next = this.#store.get("theme") === "dark" ? "light" : "dark";
       this.#applyTheme(next);
@@ -1439,7 +1442,11 @@ class AlmondApp {
     const items = [
       { label: t("pal_new_chat"), group: t("pal_grp_action"), run: () => this.#newChat() },
       { label: t("pal_toggle_theme"), group: t("pal_grp_view"), run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
-      { label: t("pal_toggle_lang"), group: t("pal_grp_view"), run: () => this.#toggleLang() },
+      ...SUPPORTED_LANGS.map((l) => ({
+        label: `${t("pal_toggle_lang")} → ${l.label}`,
+        group: t("pal_grp_view"),
+        run: () => this.#applyLang(l.code, true),
+      })),
       { label: t("pal_toggle_sidebar"), group: t("pal_grp_view"), run: () => this.#toggleSidebar() },
       { label: t("pal_open_monitor"), group: t("pal_grp_inspector"), run: () => this.#openInspector("monitor") },
       { label: t("pal_open_agent"), group: t("pal_grp_inspector"), run: () => this.#openInspector("agent") },

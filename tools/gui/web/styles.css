@@ -366,6 +366,8 @@ button {
   padding: 0 12px;
   background: var(--bg-elev);
   flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 .icon-btn {
   display: inline-flex;
@@ -394,10 +396,23 @@ button {
   outline: none;
   cursor: pointer;
   max-width: 240px;
+  min-width: 0;
+  flex-shrink: 1;
+  text-overflow: ellipsis;
   transition: border-color var(--transition);
 }
 .select-pill:hover, .select-pill:focus { border-color: var(--border-strong); }
 .select-pill.compact { max-width: 150px; }
+.select-pill.lang-select {
+  width: 56px;
+  min-width: 56px;
+  flex-shrink: 0;
+  padding: 0 18px 0 8px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  background-position: right 5px center;
+}
 
 .topbar-modes {
   display: flex;
@@ -410,6 +425,10 @@ button {
 /* Hide inline mode pills cleanly when center pane is narrow (no mid-word slicing) */
 @container (max-width: 860px) {
   .topbar-modes { display: none; }
+}
+@container (max-width: 740px) {
+  .topbar { gap: 5px; padding: 0 8px; }
+  .ctx-bar-mini { display: none; }
 }
 
 .mode-pill {
