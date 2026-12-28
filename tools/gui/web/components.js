@@ -20,6 +20,8 @@ export function renderSparkline(values, color = "var(--accent)", maxHint = 0) {
   );
 }
 
+const _PREVIEWABLE_RE = /\.(html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)$/i;
+
 export function renderToolCard({ id, name, args, label, detail, is_gui, output, is_error, done = true, open = false }) {
   const cls = ["tool-card", is_gui ? "gui" : "", is_error ? "error" : "", open ? "open" : ""].filter(Boolean).join(" ");
   const badgeText = is_gui ? "🖥 computer use" : (label || name);
@@ -28,6 +30,17 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     : is_error
       ? `<span class="tool-status err">${escapeHtml(t("tool_error"))}</span>`
       : `<span class="tool-status ok">${escapeHtml(t("tool_done"))}</span>`;
+  let argsObj = args;
+  if (typeof args === "string") {
+    try { argsObj = JSON.parse(args); } catch { argsObj = null; }
+  }
+  const rawPath = (argsObj && typeof argsObj.path === "string") ? argsObj.path.trim() : "";
+  const canPreview = done && !is_error && rawPath &&
+    ["write_file", "edit_file", "view_image", "read_file"].includes(name) &&
+    _PREVIEWABLE_RE.test(rawPath);
+  const previewBtn = canPreview
+    ? `<span class="tool-preview-btn" role="button" tabindex="0" data-preview-path="${escapeHtml(rawPath)}" title="${escapeHtml(t("tool_preview"))}">👁 ${escapeHtml(t("tool_preview"))}</span>`
+    : "";
   const argsStr = typeof args === "string" ? args : JSON.stringify(args ?? {}, null, 2);
   const outBlock = output != null
     ? `<div class="tool-section-label">${escapeHtml(t("tool_output"))}</div><div>${escapeHtml(output)}</div>`
@@ -37,7 +50,7 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     `<button class="tool-head" type="button" data-action="toggle-tool">` +
     `<span class="tool-badge">${escapeHtml(badgeText)}</span>` +
     `<span class="tool-detail">${escapeHtml(detail || name)}</span>` +
-    `${statusHtml}` +
+    `${previewBtn}${statusHtml}` +
     `</button>` +
     `<div class="tool-body">` +
     `<div class="tool-section-label">${escapeHtml(t("tool_args", { name }))}</div>` +

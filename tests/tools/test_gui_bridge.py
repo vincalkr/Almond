@@ -813,6 +813,106 @@ class GuiBridgeTest(unittest.TestCase):
         finally:
             self.session.bus.unsubscribe(q)
 
+    def test_git_status_and_diff_endpoints(self):
+        import subprocess
+        # Initially not a git repo
+        st, data = self._req("GET", "/api/git/status")
+        self.assertEqual(st, 200)
+        self.assertFalse(data["is_repo"])
+
+        # Init temp repo
+        subprocess.run(["git", "-C", str(self.work_dir), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.work_dir), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(self.work_dir), "config", "user.name", "Tester"], check=True)
+        a_file = self.work_dir / "a.txt"
+        a_file.write_text("one\ntwo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.work_dir), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.work_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+        # Unstaged modification, staged addition, untracked html
+        a_file.write_text("one\ntwo modified\n", encoding="utf-8")
+        s_file = self.work_dir / "staged.txt"
+        s_file.write_text("staged line\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.work_dir), "add", "staged.txt"], check=True)
+        (self.work_dir / "new.html").write_text("<h1>Hi</h1>\n", encoding="utf-8")
+
+        st, gs = self._req("GET", "/api/git/status")
+        self.assertEqual(st, 200)
+        self.assertTrue(gs["is_repo"])
+        self.assertEqual(gs["branch"], "main")
+        self.assertEqual([x["path"] for x in gs["staged"]], ["staged.txt"])
+        self.assertEqual([x["path"] for x in gs["unstaged"]], ["a.txt"])
+        self.assertEqual(gs["unstaged"][0]["additions"], 1)
+        self.assertEqual(gs["unstaged"][0]["deletions"], 1)
+        self.assertEqual([x["path"] for x in gs["untracked"]], ["new.html"])
+        self.assertTrue(gs["untracked"][0]["previewable"])
+        self.assertEqual(len(gs["recent_commits"]), 1)
+
+        # Diffs for all 3 scopes + traversal rejection
+        st, d1 = self._req("GET", "/api/git/diff?path=a.txt&scope=unstaged")
+        self.assertEqual(st, 200)
+        self.assertIn("+two modified", d1["diff"])
+        st, d2 = self._req("GET", "/api/git/diff?path=staged.txt&scope=staged")
+        self.assertEqual(st, 200)
+        self.assertIn("+staged line", d2["diff"])
+        st, d3 = self._req("GET", "/api/git/diff?path=new.html&scope=untracked")
+        self.assertEqual(st, 200)
+        self.assertIn("+<h1>Hi</h1>", d3["diff"])
+        st, _ = self._req("GET", "/api/git/diff?path=../secret.txt&scope=unstaged")
+        self.assertEqual(st, 403)
+
+    def test_artifacts_discovery_and_secure_serving(self):
+        # 1x1 PNG
+        png_bytes = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+            "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+        )
+        html_file = self.work_dir / "landing.html"
+        html_file.write_text("<!doctype html><html><body><h1>Hello Artifact</h1></body></html>", encoding="utf-8")
+        img_file = self.work_dir / "logo.png"
+        img_file.write_bytes(png_bytes)
+        md_file = self.work_dir / "notes.md"
+        md_file.write_text("# Notes\n\nSome text.", encoding="utf-8")
+
+        # Mark landing.html as created in current chat
+        self.chat.messages.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "tc1", "function": {"name": "write_file", "arguments": json.dumps({"path": "landing.html", "content": "..."})}}],
+        })
+
+        st, arts = self._req("GET", "/api/artifacts")
+        self.assertEqual(st, 200)
+        names = [x["name"] for x in arts["items"]]
+        self.assertEqual(names[0], "landing.html")
+        self.assertTrue(arts["items"][0]["from_chat"])
+        self.assertEqual(arts["items"][0]["kind"], "html")
+        self.assertIn("logo.png", names)
+        self.assertIn("notes.md", names)
+
+        # Authenticated workspace iframe route + security checks
+        st, body = self._req("GET", f"/api/workspace/{self.token}/landing.html", token=None)
+        self.assertEqual(st, 200)
+        self.assertIn("Hello Artifact", body)
+        st, _ = self._req("GET", "/api/workspace/wrong-tok/landing.html", token=None)
+        self.assertEqual(st, 401)
+        st, _ = self._req("GET", f"/api/workspace/{self.token}/../etc/passwd", token=None)
+        self.assertEqual(st, 403)
+
+        # Raw & text endpoints + outside-workspace rejection
+        st, txt_data = self._req("GET", f"/api/artifact/text?path={html_file}")
+        self.assertEqual(st, 200)
+        self.assertEqual(txt_data["kind"], "html")
+        self.assertIn("Hello Artifact", txt_data["text"])
+
+        st, raw_data = self._req("GET", f"/api/artifact/raw?path={img_file}")
+        self.assertEqual(st, 200)
+
+        st, _ = self._req("GET", "/api/artifact/text?path=/etc/passwd")
+        self.assertEqual(st, 403)
+        st, _ = self._req("GET", "/api/artifact/raw?path=/etc/passwd")
+        self.assertEqual(st, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

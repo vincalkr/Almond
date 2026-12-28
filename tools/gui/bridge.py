@@ -249,6 +249,363 @@ def _compute_diff_payload(chat) -> dict[str, Any]:
     return {"label": str(label), "files": files}
 
 
+# ---------------------------------------------------------------------------
+# Git worktree inspection & Artifacts discovery / secure serving
+# ---------------------------------------------------------------------------
+
+_ARTIFACT_KINDS: dict[str, str] = {
+    ".html": "html", ".htm": "html",
+    ".svg": "svg",
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
+    ".gif": "image", ".bmp": "image", ".ico": "image",
+    ".md": "markdown", ".markdown": "markdown",
+    ".pdf": "pdf",
+    ".json": "code", ".css": "code", ".js": "code", ".mjs": "code",
+    ".ts": "code", ".tsx": "code", ".jsx": "code", ".py": "code",
+    ".sh": "code", ".yaml": "code", ".yml": "code", ".toml": "code",
+    ".xml": "code", ".sql": "code", ".csv": "code",
+    ".txt": "text", ".log": "text",
+}
+
+_SKIP_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "__pycache__",
+    "models", "third_party", "dist", "target", ".next", ".cache",
+}
+
+
+def _workspace_root(chat) -> Path:
+    return (chat.agent.root if chat.agent else Path.cwd()).resolve()
+
+
+def _resolve_allowed_artifact(chat, raw_path: str) -> Path | None:
+    if not raw_path:
+        return None
+    cwd = _workspace_root(chat)
+    p = Path(os.path.expanduser(raw_path))
+    if not p.is_absolute():
+        p = cwd / p
+    try:
+        resolved = p.resolve()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    if resolved == cwd or cwd in resolved.parents:
+        return resolved
+    for d in getattr(chat, "allowed_dirs", None) or ():
+        try:
+            rd = Path(d).resolve()
+            if resolved == rd or rd in resolved.parents:
+                return resolved
+        except OSError:
+            continue
+    tmp_dir = Path(tempfile.gettempdir()).resolve()
+    if (getattr(chat, "allow_tmp", False) or getattr(chat, "yes", False)) and (
+        resolved == tmp_dir or tmp_dir in resolved.parents
+    ):
+        return resolved
+    return None
+
+
+def _run_git(cwd: Path, *args: str, timeout: float = 3.0) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _parse_numstat(output: str) -> dict[str, tuple[int | None, int | None]]:
+    stats: dict[str, tuple[int | None, int | None]] = {}
+    for line in output.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        a_s, d_s, fp = parts
+        adds = None if a_s == "-" else int(a_s) if a_s.isdigit() else 0
+        dels = None if d_s == "-" else int(d_s) if d_s.isdigit() else 0
+        stats[fp] = (adds, dels)
+    return stats
+
+
+def git_status_payload(chat) -> dict[str, Any]:
+    cwd = _workspace_root(chat)
+    top = _run_git(cwd, "rev-parse", "--show-toplevel")
+    if top is None or top.returncode != 0 or not top.stdout.strip():
+        return {"is_repo": False, "cwd": str(cwd)}
+    root = Path(top.stdout.strip()).resolve()
+    st = _run_git(root, "status", "--porcelain=v1", "-b")
+    if st is None or st.returncode != 0:
+        return {"is_repo": False, "cwd": str(cwd)}
+    unstaged_stats = _parse_numstat((_run_git(root, "diff", "--numstat") or subprocess.CompletedProcess([], 0, "")).stdout)
+    staged_stats = _parse_numstat((_run_git(root, "diff", "--cached", "--numstat") or subprocess.CompletedProcess([], 0, "")).stdout)
+
+    branch = ""
+    ahead = 0
+    behind = 0
+    staged: list[dict[str, Any]] = []
+    unstaged: list[dict[str, Any]] = []
+    untracked: list[dict[str, Any]] = []
+
+    for line in st.stdout.splitlines():
+        if line.startswith("## "):
+            hdr = line[3:]
+            m_ab = re.search(r"\[([^\]]+)\]", hdr)
+            if m_ab:
+                ab_txt = m_ab.group(1)
+                ma = re.search(r"ahead (\d+)", ab_txt)
+                mb = re.search(r"behind (\d+)", ab_txt)
+                ahead = int(ma.group(1)) if ma else 0
+                behind = int(mb.group(1)) if mb else 0
+            branch = hdr.split("...", 1)[0].split(" [", 1)[0].strip()
+            continue
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        raw_path = line[3:]
+        if " -> " in raw_path:
+            raw_path = raw_path.split(" -> ", 1)[1]
+        raw_path = raw_path.strip('"')
+        abs_p = (root / raw_path).resolve()
+        ext = abs_p.suffix.lower()
+        previewable = ext in _ARTIFACT_KINDS and abs_p.is_file()
+        x, y = xy[0], xy[1]
+        if xy == "??":
+            untracked.append({
+                "path": raw_path,
+                "status": "?",
+                "additions": None,
+                "deletions": None,
+                "previewable": previewable,
+                "abs_path": str(abs_p) if previewable else "",
+            })
+            continue
+        if x not in (" ", "?"):
+            adds, dels = staged_stats.get(raw_path, (0, 0))
+            staged.append({
+                "path": raw_path,
+                "status": x,
+                "additions": adds,
+                "deletions": dels,
+                "previewable": previewable,
+                "abs_path": str(abs_p) if previewable else "",
+            })
+        if y not in (" ", "?"):
+            adds, dels = unstaged_stats.get(raw_path, (0, 0))
+            unstaged.append({
+                "path": raw_path,
+                "status": y,
+                "additions": adds,
+                "deletions": dels,
+                "previewable": previewable,
+                "abs_path": str(abs_p) if previewable else "",
+            })
+
+    log_r = _run_git(root, "log", "-n", "5", "--format=%h%x09%s")
+    commits = []
+    if log_r and log_r.returncode == 0:
+        for line in log_r.stdout.splitlines():
+            if "\t" in line:
+                h, msg = line.split("\t", 1)
+                commits.append({"hash": h, "subject": msg})
+
+    return {
+        "is_repo": True,
+        "root": str(root),
+        "cwd": str(cwd),
+        "branch": branch or "HEAD",
+        "ahead": ahead,
+        "behind": behind,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
+        "recent_commits": commits,
+    }
+
+
+def git_file_diff_payload(chat, rel_path: str, scope: str = "unstaged") -> tuple[int, dict[str, Any]]:
+    cwd = _workspace_root(chat)
+    top = _run_git(cwd, "rev-parse", "--show-toplevel")
+    if top is None or top.returncode != 0 or not top.stdout.strip():
+        return 400, {"error": "not a git repository"}
+    root = Path(top.stdout.strip()).resolve()
+    if not rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+        return 403, {"error": "forbidden path"}
+    try:
+        target = (root / rel_path).resolve()
+    except OSError:
+        return 403, {"error": "forbidden path"}
+    if not (target == root or root in target.parents):
+        return 403, {"error": "forbidden path"}
+
+    scope = scope if scope in ("staged", "unstaged", "untracked") else "unstaged"
+    diff_text = ""
+    is_binary = False
+    if scope == "untracked":
+        if not target.is_file():
+            return 404, {"error": "file not found"}
+        try:
+            raw = target.read_bytes()
+        except OSError as e:
+            return 500, {"error": str(e)}
+        if b"\0" in raw[:8192]:
+            is_binary = True
+        else:
+            txt = raw[:65536].decode("utf-8", errors="replace")
+            lines = txt.splitlines()
+            body = "".join(f"+{ln}\n" for ln in lines)
+            diff_text = f"--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+            if len(raw) > 65536:
+                diff_text += "\n... (truncated at 64 KB)\n"
+    else:
+        cmd = ["diff", "--cached", "--", rel_path] if scope == "staged" else ["diff", "--", rel_path]
+        r = _run_git(root, *cmd)
+        if r is not None and r.returncode == 0:
+            diff_text = r.stdout
+            if "Binary files " in diff_text and "@@" not in diff_text:
+                is_binary = True
+    if len(diff_text) > 120_000:
+        diff_text = diff_text[:120_000] + "\n... (truncated at 120 KB)\n"
+    return 200, {"path": rel_path, "scope": scope, "binary": is_binary, "diff": diff_text}
+
+
+def _extract_chat_artifact_paths(chat) -> set[str]:
+    paths: set[str] = set()
+    cwd = _workspace_root(chat)
+    tool_names = {"write_file", "edit_file", "edit_files", "apply_patch", "view_image"}
+    for m in getattr(chat, "messages", None) or []:
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            if name not in tool_names:
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args)
+                except ValueError:
+                    continue
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                continue
+            if not isinstance(args, dict):
+                continue
+            p_val = args.get("path")
+            if isinstance(p_val, str) and p_val.strip():
+                paths.add(p_val.strip())
+            if isinstance(args.get("edits"), list):
+                for ed in args["edits"]:
+                    if isinstance(ed, dict) and isinstance(ed.get("path"), str):
+                        paths.add(ed["path"].strip())
+    ag = getattr(chat, "agent", None)
+    last = ag.ckpt.last() if ag and getattr(ag, "ckpt", None) else None
+    if last:
+        _, saved = last
+        for fp in saved:
+            paths.add(str(fp))
+    out: set[str] = set()
+    for p_str in paths:
+        p = Path(os.path.expanduser(p_str))
+        if not p.is_absolute():
+            p = cwd / p
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp.is_file() and rp.suffix.lower() in _ARTIFACT_KINDS:
+            out.add(str(rp))
+    return out
+
+
+def artifacts_payload(chat) -> dict[str, Any]:
+    cwd = _workspace_root(chat)
+    from_chat_set = _extract_chat_artifact_paths(chat)
+    seen: dict[str, dict[str, Any]] = {}
+
+    def add_file(p: Path, from_chat: bool):
+        try:
+            rp = p.resolve()
+            if not rp.is_file():
+                return
+            ext = rp.suffix.lower()
+            kind = _ARTIFACT_KINDS.get(ext)
+            if not kind:
+                return
+            key = str(rp)
+            if key in seen:
+                if from_chat:
+                    seen[key]["from_chat"] = True
+                return
+            st = rp.stat()
+            in_cwd = rp == cwd or cwd in rp.parents
+            rel = str(rp.relative_to(cwd)) if in_cwd else str(rp)
+            seen[key] = {
+                "path": key,
+                "rel": rel,
+                "name": rp.name,
+                "kind": kind,
+                "ext": ext,
+                "size": int(st.st_size),
+                "mtime": int(st.st_mtime),
+                "from_chat": from_chat,
+                "in_cwd": in_cwd,
+            }
+        except OSError:
+            pass
+
+    for fp_str in from_chat_set:
+        resolved = _resolve_allowed_artifact(chat, fp_str)
+        if resolved is not None:
+            add_file(resolved, from_chat=True)
+
+    cap = 200
+    if cwd.is_dir():
+        for dirpath, dirnames, filenames in os.walk(cwd):
+            dp = Path(dirpath)
+            try:
+                rel_parts = dp.resolve().relative_to(cwd).parts
+            except (OSError, ValueError):
+                dirnames[:] = []
+                continue
+            if len(rel_parts) >= 3:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [
+                    d for d in sorted(dirnames)
+                    if d not in _SKIP_DIRS and not d.startswith(".") and not d.startswith("build")
+                ]
+            for fn in sorted(filenames):
+                if len(seen) >= cap:
+                    break
+                if fn.startswith("."):
+                    continue
+                fp = dp / fn
+                if fp.suffix.lower() not in _ARTIFACT_KINDS:
+                    continue
+                try:
+                    rp = fp.resolve()
+                except OSError:
+                    continue
+                if not (rp == cwd or cwd in rp.parents):
+                    continue
+                add_file(rp, from_chat=(str(rp) in from_chat_set))
+            if len(seen) >= cap:
+                break
+
+    items = sorted(seen.values(), key=lambda x: (not x["from_chat"], -x["mtime"], x["rel"]))
+    return {"cwd": str(cwd), "items": items}
+
+
+def _guess_mime(p: Path) -> str:
+    return _MIME_EXTRA.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+
+
 class GuiHook:
     """Implements the UI_HOOK callback contract expected by almond_cli.py and orchestrator.py."""
 
@@ -1372,6 +1729,37 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             path = unquote(parsed.path)
             query = parse_qs(parsed.query)
 
+            # Authenticated workspace static serving for HTML iframe previews (relative CSS/JS/images work)
+            if path.startswith("/api/workspace/"):
+                rest = path[len("/api/workspace/"):]
+                seg_tok, sep, rel_str = rest.partition("/")
+                if not seg_tok or not hmac.compare_digest(seg_tok, token):
+                    return self._send_json({"error": "unauthorized"}, 401)
+                if not sep or not rel_str or rel_str.startswith("/") or ".." in Path(rel_str).parts:
+                    return self._send_json({"error": "forbidden"}, 403)
+                cwd = _workspace_root(session.chat)
+                try:
+                    target = (cwd / rel_str).resolve()
+                except OSError:
+                    return self._send_json({"error": "forbidden"}, 403)
+                if not (target == cwd or cwd in target.parents):
+                    return self._send_json({"error": "forbidden"}, 403)
+                if not target.is_file():
+                    return self._send_json({"error": "not found"}, 404)
+                try:
+                    data = target.read_bytes()
+                except OSError as e:
+                    return self._send_json({"error": str(e)}, 500)
+                ctype = _guess_mime(target)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
             if not path.startswith("/api/"):
                 return self._serve_static(path)
 
@@ -1394,6 +1782,72 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(session.state_snapshot())
             if path == "/api/diff":
                 return self._send_json(_compute_diff_payload(session.chat))
+            if path == "/api/git/status":
+                return self._send_json(git_status_payload(session.chat))
+            if path == "/api/git/diff":
+                rel = (query.get("path") or [""])[0]
+                scope = (query.get("scope") or ["unstaged"])[0]
+                st_code, payload = git_file_diff_payload(session.chat, rel, scope)
+                return self._send_json(payload, st_code)
+            if path == "/api/artifacts":
+                return self._send_json(artifacts_payload(session.chat))
+            if path == "/api/artifact/raw":
+                raw_p = (query.get("path") or [""])[0]
+                target = _resolve_allowed_artifact(session.chat, raw_p)
+                if target is None:
+                    # Distinguish missing vs forbidden cleanly
+                    p_check = Path(os.path.expanduser(raw_p)) if raw_p else None
+                    if p_check and not p_check.is_absolute():
+                        p_check = _workspace_root(session.chat) / p_check
+                    if p_check is not None and not p_check.exists():
+                        return self._send_json({"error": "not found"}, 404)
+                    return self._send_json({"error": "forbidden"}, 403)
+                try:
+                    data = target.read_bytes()
+                except OSError as e:
+                    return self._send_json({"error": str(e)}, 500)
+                self.send_response(200)
+                self.send_header("Content-Type", _guess_mime(target))
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if path == "/api/artifact/text":
+                raw_p = (query.get("path") or [""])[0]
+                target = _resolve_allowed_artifact(session.chat, raw_p)
+                if target is None:
+                    p_check = Path(os.path.expanduser(raw_p)) if raw_p else None
+                    if p_check and not p_check.is_absolute():
+                        p_check = _workspace_root(session.chat) / p_check
+                    if p_check is not None and not p_check.exists():
+                        return self._send_json({"error": "not found"}, 404)
+                    return self._send_json({"error": "forbidden"}, 403)
+                cwd = _workspace_root(session.chat)
+                in_cwd = target == cwd or cwd in target.parents
+                rel = str(target.relative_to(cwd)) if in_cwd else str(target)
+                ext = target.suffix.lower()
+                kind = _ARTIFACT_KINDS.get(ext, "text")
+                st_info = target.stat()
+                text_out = None
+                if kind not in ("image", "pdf"):
+                    try:
+                        raw_b = target.read_bytes()[:524_288]
+                        if b"\0" not in raw_b[:8192]:
+                            text_out = raw_b.decode("utf-8", errors="replace")
+                    except OSError as e:
+                        return self._send_json({"error": str(e)}, 500)
+                return self._send_json({
+                    "path": str(target),
+                    "rel": rel,
+                    "name": target.name,
+                    "kind": kind,
+                    "ext": ext,
+                    "size": int(st_info.st_size),
+                    "in_cwd": in_cwd,
+                    "text": text_out,
+                })
             if path == "/api/history":
                 q = (query.get("q") or [""])[0]
                 return self._send_json(session.history_payload(q))
@@ -1748,6 +2202,17 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 idx = c.AX.doc_index()
                 ok = idx.forget(fp)
                 return self._send_json({"ok": bool(ok)})
+
+            if path == "/api/artifact/open-external":
+                raw_p = str(body.get("path") or "").strip()
+                target = _resolve_allowed_artifact(session.chat, raw_p)
+                if target is None:
+                    return self._send_json({"error": "forbidden or not found"}, 403)
+                try:
+                    subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return self._send_json({"ok": True})
+                except OSError as e:
+                    return self._send_json({"error": str(e)}, 500)
 
             if path == "/api/attachments/read":
                 name = str(body.get("name") or "file").strip()

@@ -141,6 +141,8 @@
         <button class="insp-tab" data-tab="agent" data-i18n="tab_agent">Agent</button>
         <button class="insp-tab" data-tab="orch" data-i18n="tab_orch">Orch</button>
         <button class="insp-tab" data-tab="diff" data-i18n="tab_diff">Diff</button>
+        <button class="insp-tab" data-tab="git" data-i18n="tab_git">Git</button>
+        <button class="insp-tab" data-tab="artifacts" data-i18n="tab_artifacts">Artifacts</button>
         <button class="insp-tab" data-tab="tasks" data-i18n="tab_tasks">Tasks</button>
       </nav>
       <div class="insp-body" id="insp-body"></div>
@@ -216,6 +218,21 @@
       <div class="modal-foot">
         <button class="btn" data-close-modal="model-mismatch-modal" data-i18n="cancel_btn">Cancel</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Artifact Viewer Modal -->
+  <div class="modal-backdrop hidden" id="artifact-modal" style="align-items:center;padding-top:0">
+    <div class="modal modal-wide artifact-modal">
+      <div class="modal-head artifact-modal-head">
+        <div class="artifact-modal-title">
+          <strong id="art-title"></strong>
+          <span class="dim mono" id="art-sub"></span>
+        </div>
+        <div class="row-gap" id="art-controls"></div>
+        <button class="icon-btn" data-close-modal="artifact-modal">×</button>
+      </div>
+      <div class="artifact-modal-body" id="art-body"></div>
     </div>
   </div>
 

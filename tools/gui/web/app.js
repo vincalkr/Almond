@@ -1,13 +1,15 @@
 // tools/gui/web/app.js — Modern ES2022 Almond Desktop GUI controller.
 
-import { api, connectSSE } from "./api.js";
-import { AppStore, fmtNum, fmtRelTime, fmtTok } from "./store.js";
+import { api, connectSSE, getToken } from "./api.js";
+import { AppStore, fmtBytes, fmtNum, fmtRelTime, fmtTok } from "./store.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { SUPPORTED_LANGS, applyI18n, getLang, setLang, t } from "./i18n.js";
 import { renderGateCard, renderMessageList, renderStreamingDraft, renderToolCard } from "./components.js";
 import {
   renderAgentTab,
+  renderArtifactsTab,
   renderDiffTab,
+  renderGitTab,
   renderMonitorTab,
   renderOrchTab,
   renderTasksTab,
@@ -253,8 +255,11 @@ class AlmondApp {
         turn_done: async (d) => {
           this.#store.resetTurnStreams();
           await this.#refreshSessions();
-          if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "diff") {
-            this.#loadDiff();
+          if (this.#store.get("inspectorOpen")) {
+            const tab = this.#store.get("inspectorTab");
+            if (tab === "diff") this.#loadDiff();
+            else if (tab === "git") this.#loadGit();
+            else if (tab === "artifacts") this.#loadArtifacts();
           }
           if (d?.ok && !d?.stopped && !d?.is_command && this.#store.get("server")?.voice) {
             const msgs = this.#store.get("messages");
@@ -394,6 +399,10 @@ class AlmondApp {
       if (r.path) {
         await api.post("/api/settings", { cwd: r.path });
         this.#toast(t("toast_cwd_changed", { path: r.path }), "ok");
+        this.#store.set({ gitDiffs: new Map() }, "change");
+        const tab = this.#store.get("inspectorTab");
+        if (this.#store.get("inspectorOpen") && tab === "git") this.#loadGit();
+        else if (this.#store.get("inspectorOpen") && tab === "artifacts") this.#loadArtifacts();
       }
     });
 
@@ -582,6 +591,17 @@ class AlmondApp {
     });
     $("#insp-body").addEventListener("click", (e) => this.#handleInspectorClick(e));
     $("#insp-body").addEventListener("change", (e) => this.#handleInspectorChange(e));
+    $("#insp-body").addEventListener("input", (e) => {
+      if (e.target.id === "art-search") {
+        const val = e.target.value;
+        const pos = e.target.selectionStart;
+        this.#store.set({ artifactSearch: val }, "change");
+        this.#renderInspector();
+        const inp = $("#art-search");
+        if (inp) { inp.focus(); try { inp.setSelectionRange(pos, pos); } catch {} }
+      }
+    });
+    $("#art-controls")?.addEventListener("click", (e) => this.#handleArtifactControl(e));
 
     // Modals & Command Palette
     $$("[data-close-modal]").forEach((btn) =>
@@ -689,6 +709,8 @@ class AlmondApp {
     this.#syncMetricsPolling();
     if (tab === "monitor") this.#pollMetrics();
     else if (tab === "diff") { this.#loadDiff(); this.#loadHistory(); }
+    else if (tab === "git") this.#loadGit();
+    else if (tab === "artifacts") this.#loadArtifacts();
     else if (tab === "tasks") this.#loadDocs();
     this.#renderInspector();
   }
@@ -720,6 +742,133 @@ class AlmondApp {
       this.#store.set({ diff }, "change");
       this.#renderInspector();
     } catch {}
+  }
+
+  async #loadGit() {
+    try {
+      const git = await api.get("/api/git/status");
+      this.#store.set({ git }, "change");
+      this.#renderInspector();
+    } catch {}
+  }
+
+  async #loadArtifacts() {
+    try {
+      const artifacts = await api.get("/api/artifacts");
+      this.#store.set({ artifacts }, "change");
+      this.#renderInspector();
+    } catch {}
+  }
+
+  async #openArtifactViewer(rawPath, keepView = false) {
+    try {
+      const data = await api.get(`/api/artifact/text?path=${encodeURIComponent(rawPath)}`);
+      const prev = keepView ? this.#store.get("viewer") : null;
+      const defaultMode = ["html", "svg", "image", "markdown", "pdf"].includes(data.kind) ? "preview" : "source";
+      const viewer = {
+        ...data,
+        mode: prev?.mode || defaultMode,
+        viewport: prev?.viewport || "desktop",
+        cacheBust: Date.now(),
+      };
+      this.#store.set({ viewer }, "change");
+      $("#artifact-modal").classList.remove("hidden");
+      this.#renderArtifactViewer();
+    } catch (err) {
+      this.#toast(err.message, "err");
+    }
+  }
+
+  #renderArtifactViewer() {
+    const v = this.#store.get("viewer");
+    if (!v) return;
+    $("#art-title").textContent = v.name || v.path;
+    $("#art-sub").textContent = `${v.rel || v.path} · ${fmtBytes(v.size)}`;
+
+    const controls = [];
+    if (["html", "svg", "markdown"].includes(v.kind)) {
+      controls.push(
+        `<button class="btn sm ${v.mode === "preview" ? "primary" : ""}" data-art-mode="preview">${escapeHtml(t("art_preview"))}</button>`,
+        `<button class="btn sm ${v.mode === "source" ? "primary" : ""}" data-art-mode="source">${escapeHtml(t("art_source"))}</button>`,
+      );
+    }
+    if (v.kind === "html" && v.mode === "preview") {
+      controls.push(
+        `<button class="btn sm ${v.viewport === "desktop" ? "primary" : ""}" data-art-vp="desktop">${escapeHtml(t("art_desktop"))}</button>`,
+        `<button class="btn sm ${v.viewport === "tablet" ? "primary" : ""}" data-art-vp="tablet">${escapeHtml(t("art_tablet"))}</button>`,
+        `<button class="btn sm ${v.viewport === "mobile" ? "primary" : ""}" data-art-vp="mobile">${escapeHtml(t("art_mobile"))}</button>`,
+      );
+    }
+    if (v.text != null) {
+      controls.push(`<button class="btn sm" data-art-act="copy">${escapeHtml(t("act_copy"))}</button>`);
+    }
+    controls.push(
+      `<button class="btn sm" data-art-act="refresh">${escapeHtml(t("art_refresh"))}</button>`,
+      `<button class="btn sm" data-art-act="open-ext">${escapeHtml(t("art_open_ext"))}</button>`,
+    );
+    $("#art-controls").innerHTML = controls.join("");
+
+    const body = $("#art-body");
+    const tok = encodeURIComponent(getToken());
+    if (v.mode === "source" || v.kind === "code" || v.kind === "text") {
+      body.innerHTML = `<pre class="art-code-view"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
+    } else if (v.kind === "html") {
+      const vpCls = `vp-${v.viewport || "desktop"}`;
+      if (v.in_cwd) {
+        const encRel = v.rel.split("/").map(encodeURIComponent).join("/");
+        body.innerHTML =
+          `<div class="art-iframe-wrap">` +
+          `<iframe class="art-iframe ${vpCls}" sandbox="allow-scripts" src="/api/workspace/${tok}/${encRel}?v=${v.cacheBust}"></iframe>` +
+          `</div>`;
+      } else {
+        body.innerHTML = `<div class="art-iframe-wrap"><iframe class="art-iframe ${vpCls}" sandbox="allow-scripts" id="art-srcdoc-frame"></iframe></div>`;
+        const fr = $("#art-srcdoc-frame");
+        if (fr) fr.srcdoc = v.text || "";
+      }
+    } else if (v.kind === "image" || v.kind === "svg") {
+      body.innerHTML = `<div class="art-img-stage"><img alt="${escapeHtml(v.name)}" src="/api/artifact/raw?path=${encodeURIComponent(v.path)}&token=${tok}&v=${v.cacheBust}"></div>`;
+    } else if (v.kind === "markdown") {
+      body.innerHTML = `<div class="art-md-view md">${renderMarkdown(v.text || "")}</div>`;
+    } else if (v.kind === "pdf") {
+      body.innerHTML = `<iframe class="art-pdf" src="/api/artifact/raw?path=${encodeURIComponent(v.path)}&token=${tok}&v=${v.cacheBust}"></iframe>`;
+    } else {
+      body.innerHTML = `<pre class="art-code-view"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
+    }
+  }
+
+  async #handleArtifactControl(e) {
+    const v = this.#store.get("viewer");
+    if (!v) return;
+    const modeBtn = e.target.closest("[data-art-mode]");
+    if (modeBtn) {
+      this.#store.set({ viewer: { ...v, mode: modeBtn.dataset.artMode } }, "change");
+      this.#renderArtifactViewer();
+      return;
+    }
+    const vpBtn = e.target.closest("[data-art-vp]");
+    if (vpBtn) {
+      this.#store.set({ viewer: { ...v, viewport: vpBtn.dataset.artVp } }, "change");
+      this.#renderArtifactViewer();
+      return;
+    }
+    const actBtn = e.target.closest("[data-art-act]");
+    if (!actBtn) return;
+    const act = actBtn.dataset.artAct;
+    if (act === "refresh") {
+      await this.#openArtifactViewer(v.path, true);
+    } else if (act === "copy" && v.text != null) {
+      try {
+        await navigator.clipboard.writeText(v.text);
+        this.#toast(t("toast_copied_msg"), "ok");
+      } catch {}
+    } else if (act === "open-ext") {
+      try {
+        await api.post("/api/artifact/open-external", { path: v.path });
+        this.#toast(t("art_opened_ext"), "ok");
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    }
   }
 
   async #loadHistory(q = "") {
@@ -1113,6 +1262,8 @@ class AlmondApp {
     else if (tab === "agent") body.innerHTML = renderAgentTab(this.#store);
     else if (tab === "orch") body.innerHTML = renderOrchTab(this.#store);
     else if (tab === "diff") body.innerHTML = renderDiffTab(this.#store);
+    else if (tab === "git") body.innerHTML = renderGitTab(this.#store);
+    else if (tab === "artifacts") body.innerHTML = renderArtifactsTab(this.#store);
     else if (tab === "tasks") body.innerHTML = renderTasksTab(this.#store);
   }
 
@@ -1153,6 +1304,14 @@ class AlmondApp {
         await navigator.clipboard.writeText(text);
         this.#toast(t("toast_copied_code"), "ok");
       } catch {}
+      return;
+    }
+
+    const previewEl = e.target.closest("[data-preview-path]");
+    if (previewEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.#openArtifactViewer(previewEl.dataset.previewPath);
       return;
     }
 
@@ -1299,6 +1458,43 @@ class AlmondApp {
       return;
     }
 
+    const previewBtn = e.target.closest("[data-preview-path]");
+    if (previewBtn) {
+      e.stopPropagation();
+      await this.#openArtifactViewer(previewBtn.dataset.previewPath);
+      return;
+    }
+
+    const gitDiffRow = e.target.closest("[data-git-diff-path]");
+    if (gitDiffRow) {
+      const gpath = gitDiffRow.dataset.gitDiffPath;
+      const gscope = gitDiffRow.dataset.gitDiffScope;
+      const key = `${gscope}:${gpath}`;
+      const curMap = new Map(this.#store.get("gitDiffs"));
+      if (curMap.has(key)) {
+        curMap.delete(key);
+        this.#store.set({ gitDiffs: curMap }, "change");
+        this.#renderInspector();
+      } else {
+        try {
+          const data = await api.get(`/api/git/diff?path=${encodeURIComponent(gpath)}&scope=${encodeURIComponent(gscope)}`);
+          curMap.set(key, data);
+          this.#store.set({ gitDiffs: curMap }, "change");
+          this.#renderInspector();
+        } catch (err) {
+          this.#toast(err.message, "err");
+        }
+      }
+      return;
+    }
+
+    const artFilter = e.target.closest("[data-art-filter]");
+    if (artFilter) {
+      this.#store.set({ artifactFilter: artFilter.dataset.artFilter }, "change");
+      this.#renderInspector();
+      return;
+    }
+
     const recallBtn = e.target.closest("[data-recall-turn]");
     if (recallBtn) {
       const num = Number(recallBtn.dataset.recallTurn);
@@ -1386,6 +1582,14 @@ class AlmondApp {
         $("#sched-spec").value = "";
         this.#toast(t("toast_schedule_added"), "ok");
       } catch (err) { this.#toast(err.message, "err"); }
+    } else if (act === "git-refresh") {
+      this.#store.set({ gitDiffs: new Map() }, "change");
+      this.#loadGit();
+    } else if (act === "art-refresh") {
+      this.#loadArtifacts();
+    } else if (act === "art-pick-file") {
+      const r = await api.post("/api/fs/pick-file", { title: t("dlg_open_artifact") });
+      if (r.path) await this.#openArtifactViewer(r.path);
     } else if (act === "doc-index-pick") {
       const r = await api.post("/api/fs/pick-dir", { title: t("dlg_index_dir") });
       if (r.path) {
@@ -1749,6 +1953,8 @@ class AlmondApp {
       { label: t("pal_open_agent"), group: t("pal_grp_inspector"), run: () => this.#openInspector("agent") },
       { label: t("pal_open_orch"), group: t("pal_grp_inspector"), run: () => this.#openInspector("orch") },
       { label: t("pal_open_diff"), group: t("pal_grp_inspector"), run: () => this.#openInspector("diff") },
+      { label: t("pal_open_git"), group: t("pal_grp_inspector"), run: () => this.#openInspector("git") },
+      { label: t("pal_open_artifacts"), group: t("pal_grp_inspector"), run: () => this.#openInspector("artifacts") },
       { label: t("pal_open_tasks"), group: t("pal_grp_inspector"), run: () => this.#openInspector("tasks") },
       { label: t("pal_compact"), group: t("pal_grp_action"), run: () => api.post("/api/chat/compact") },
       { label: t("pal_forget"), group: t("pal_grp_action"), run: () => api.post("/api/chat/forget").then(() => this.#toast(t("toast_cache_cleared", { pool: "?", disk: "?" }), "ok")) },

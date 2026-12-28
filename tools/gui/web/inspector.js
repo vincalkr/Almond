@@ -2,7 +2,8 @@
 
 import { escapeHtml, renderUnifiedDiff } from "./markdown.js";
 import { renderSparkline } from "./components.js";
-import { fmtNum, fmtTok } from "./store.js";
+import { fmtBytes, fmtNum, fmtTok } from "./store.js";
+import { getToken } from "./api.js";
 import { t } from "./i18n.js";
 
 function toggleRow(label, sub, on, attr) {
@@ -447,6 +448,142 @@ export function renderTasksTab(store) {
     `<div class="panel-title"><span>${escapeHtml(t("tasks_sys_title"))}</span></div>` +
     `<div class="field"><textarea id="system-prompt-input" rows="4" placeholder="${escapeHtml(t("tasks_sys_ph"))}">${escapeHtml(s.system || "")}</textarea></div>` +
     `<button class="btn sm primary" data-action="system-save">${escapeHtml(t("tasks_sys_save"))}</button>` +
+    `</div>`
+  );
+}
+
+export function renderGitTab(store) {
+  const s = store.snapshot;
+  const g = s.git;
+  const diffs = s.gitDiffs || new Map();
+
+  if (!g) {
+    return `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("git_title"))}</span></div><div class="dim">${escapeHtml(t("loading"))}</div></div>`;
+  }
+  if (!g.is_repo) {
+    return (
+      `<div class="panel-card">` +
+      `<div class="panel-title"><span>${escapeHtml(t("git_title"))}</span><button class="btn sm" data-action="git-refresh">${escapeHtml(t("art_refresh"))}</button></div>` +
+      `<div class="dim" style="font-size:12px">${escapeHtml(t("git_not_repo"))}</div>` +
+      `</div>`
+    );
+  }
+
+  const ab = (g.ahead || g.behind)
+    ? `<span class="dim mono" style="font-size:11px">${escapeHtml(t("git_ahead_behind", { ahead: g.ahead || 0, behind: g.behind || 0 }))}</span>`
+    : "";
+
+  const renderGroup = (title, items, scope) => {
+    if (!items?.length) return "";
+    const rows = items.map((it) => {
+      const key = `${scope}:${it.path}`;
+      const diffData = diffs.get(key);
+      const stCls = it.status === "?" ? "st-Q" : `st-${it.status}`;
+      const stats = (it.additions != null || it.deletions != null)
+        ? `<span class="mono" style="font-size:10.5px;flex-shrink:0"><span style="color:var(--ok)">+${it.additions ?? 0}</span> <span style="color:var(--danger)">-${it.deletions ?? 0}</span></span>`
+        : "";
+      const prevBtn = it.previewable && it.abs_path
+        ? `<button class="tool-preview-btn" type="button" style="margin:0" data-preview-path="${escapeHtml(it.abs_path)}" title="${escapeHtml(t("git_preview"))}">👁</button>`
+        : "";
+      let inlineDiff = "";
+      if (diffData) {
+        if (diffData.binary) {
+          inlineDiff = `<div class="git-diff-inline dim" style="padding:7px 9px;font-size:11.5px">${escapeHtml(t("git_binary"))}</div>`;
+        } else if (diffData.diff) {
+          inlineDiff = `<div class="git-diff-inline">${renderUnifiedDiff(diffData.diff)}</div>`;
+        }
+      }
+      return (
+        `<div class="git-file-block">` +
+        `<div class="git-file-row" data-git-diff-path="${escapeHtml(it.path)}" data-git-diff-scope="${scope}">` +
+        `<span class="git-badge ${stCls}">${escapeHtml(it.status)}</span>` +
+        `<span class="git-file-path" title="${escapeHtml(it.path)}">${escapeHtml(it.path)}</span>` +
+        `${stats}${prevBtn}` +
+        `</div>${inlineDiff}</div>`
+      );
+    }).join("");
+    return `<div class="git-section-label">${escapeHtml(title)} (${items.length})</div>${rows}`;
+  };
+
+  const anyChanges = (g.staged?.length || 0) + (g.unstaged?.length || 0) + (g.untracked?.length || 0) > 0;
+  const body = anyChanges
+    ? renderGroup(t("git_staged"), g.staged, "staged") +
+      renderGroup(t("git_unstaged"), g.unstaged, "unstaged") +
+      renderGroup(t("git_untracked"), g.untracked, "untracked")
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("git_clean"))}</div>`;
+
+  const commits = (g.recent_commits || []).map((c) =>
+    `<div class="git-commit-row"><span class="git-commit-hash">${escapeHtml(c.hash)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(c.subject)}</span></div>`
+  ).join("");
+
+  return (
+    `<div class="panel-card">` +
+    `<div class="panel-title"><span>${escapeHtml(t("git_title"))}</span><button class="btn sm" data-action="git-refresh">${escapeHtml(t("art_refresh"))}</button></div>` +
+    `<div class="git-branch-row"><span>⎇ ${escapeHtml(g.branch || "HEAD")}</span>${ab}</div>` +
+    body +
+    `</div>` +
+    (commits
+      ? `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("git_recent"))}</span></div>${commits}</div>`
+      : "")
+  );
+}
+
+export function renderArtifactsTab(store) {
+  const s = store.snapshot;
+  const data = s.artifacts;
+  const filter = s.artifactFilter || "all";
+  const search = (s.artifactSearch || "").trim().toLowerCase();
+  const tok = encodeURIComponent(getToken());
+
+  const chips = [
+    ["all", t("art_filter_all")],
+    ["chat", t("art_filter_chat")],
+    ["html", t("art_filter_html")],
+    ["images", t("art_filter_images")],
+    ["docs", t("art_filter_docs")],
+  ].map(([k, lbl]) =>
+    `<button type="button" class="art-chip ${filter === k ? "active" : ""}" data-art-filter="${k}">${escapeHtml(lbl)}</button>`
+  ).join("");
+
+  const items = (data?.items || []).filter((it) => {
+    if (filter === "chat" && !it.from_chat) return false;
+    if (filter === "html" && it.kind !== "html") return false;
+    if (filter === "images" && it.kind !== "image" && it.kind !== "svg") return false;
+    if (filter === "docs" && !["markdown", "pdf", "code", "text"].includes(it.kind)) return false;
+    if (search && !it.name.toLowerCase().includes(search) && !it.rel.toLowerCase().includes(search)) return false;
+    return true;
+  });
+
+  const rows = items.length
+    ? `<div class="art-list">` + items.map((it) => {
+        const isImg = it.kind === "image" || it.kind === "svg";
+        const thumb = isImg
+          ? `<div class="art-thumb"><img loading="lazy" alt="" src="/api/artifact/raw?path=${encodeURIComponent(it.path)}&token=${tok}"></div>`
+          : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
+        const chatTag = it.from_chat
+          ? `<span class="tool-badge" style="font-size:9.5px;padding:0 5px">${escapeHtml(t("art_from_chat"))}</span>`
+          : "";
+        return (
+          `<button type="button" class="art-item" data-preview-path="${escapeHtml(it.path)}">` +
+          `${thumb}` +
+          `<div class="art-meta">` +
+          `<div class="row-gap" style="gap:5px"><span class="art-name">${escapeHtml(it.name)}</span>${chatTag}</div>` +
+          `<div class="art-sub">${escapeHtml(it.rel)} · ${fmtBytes(it.size)}</div>` +
+          `</div></button>`
+        );
+      }).join("") + `</div>`
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("art_none"))}</div>`;
+
+  return (
+    `<div class="panel-card">` +
+    `<div class="panel-title"><span>${escapeHtml(t("art_title"))}</span>` +
+    `<div class="row-gap">` +
+    `<button class="btn sm" data-action="art-pick-file">${escapeHtml(t("art_open_file"))}</button>` +
+    `<button class="btn sm" data-action="art-refresh">${escapeHtml(t("art_refresh"))}</button>` +
+    `</div></div>` +
+    `<div class="field"><input type="text" id="art-search" value="${escapeHtml(s.artifactSearch || "")}" placeholder="${escapeHtml(t("art_search_ph"))}"></div>` +
+    `<div class="art-filters">${chips}</div>` +
+    `${rows}` +
     `</div>`
   );
 }

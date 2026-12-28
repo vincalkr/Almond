@@ -26,6 +26,12 @@ export class AppStore extends EventTarget {
       cpu: [],
     },
     diff: null,
+    git: null,
+    gitDiffs: new Map(),       // "${scope}:${path}" -> { path, scope, binary, diff }
+    artifacts: null,
+    artifactFilter: "all",
+    artifactSearch: "",
+    viewer: null,              // active artifact viewer modal state
     history: null,
     historyRecalls: new Map(), // num -> "text" | "full"
     docs: null,
