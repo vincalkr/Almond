@@ -2,9 +2,9 @@
 
 import { api, connectSSE } from "./api.js";
 import { AppStore, fmtNum, fmtRelTime, fmtTok } from "./store.js";
-import { escapeHtml } from "./markdown.js";
+import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { SUPPORTED_LANGS, applyI18n, getLang, setLang, t } from "./i18n.js";
-import { renderGateCard, renderMessageList, renderStreamingDraft } from "./components.js";
+import { renderGateCard, renderMessageList, renderStreamingDraft, renderToolCard } from "./components.js";
 import {
   renderAgentTab,
   renderDiffTab,
@@ -29,6 +29,10 @@ class AlmondApp {
   #recChunks = [];
   #disconnectSSE = null;
   #pendingMismatchAction = null;
+  #lastStreamReasoning = "";
+  #lastStreamContent = "";
+  #lastStreamToolsSig = "";
+  #lastMsgOptsSig = "";
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"));
@@ -262,8 +266,14 @@ class AlmondApp {
           }
         },
         clear_view: () => {
-          this.#store.set({ notices: [] }, "stream");
-          $("#chat-inner").innerHTML = "";
+          this.#lastStreamReasoning = "";
+          this.#lastStreamContent = "";
+          this.#lastStreamToolsSig = "";
+          this.#store.set({ notices: [] }, "notices");
+          for (const id of ["chat-welcome", "chat-messages", "chat-stream", "chat-gates", "chat-notices"]) {
+            const el = document.getElementById(id);
+            if (el) el.innerHTML = "";
+          }
         },
         play_tts: (d) => {
           if (d?.text) this.#playTts(d.text);
@@ -311,12 +321,28 @@ class AlmondApp {
       this.#renderSidebarFooter();
       this.#renderTasksStrip();
       this.#renderComposerState();
+      const sv = this.#store.get("server");
+      const optsSig = `${sv?.show_thinking ?? true}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}`;
+      if (this.#lastMsgOptsSig && optsSig !== this.#lastMsgOptsSig) {
+        this.#renderMessages();
+      }
+      this.#lastMsgOptsSig = optsSig;
       if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") !== "monitor") {
         this.#renderInspector();
       }
     });
-    this.#store.on("messages", () => this.#renderChat());
-    this.#store.on("stream", () => this.#renderChat());
+    this.#store.on("messages", () => {
+      this.#renderMessages();
+      this.#renderWelcome();
+      if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
+    });
+    this.#store.on("stream", () => {
+      this.#renderStream();
+      this.#renderGates();
+      this.#renderNotices();
+      this.#renderWelcome();
+    });
+    this.#store.on("notices", () => this.#renderNotices());
     this.#store.on("sessions", () => this.#renderSessions());
     this.#store.on("load", () => this.#renderLoadBanner());
     this.#store.on("tasks", () => {
@@ -829,46 +855,174 @@ class AlmondApp {
     this.#rafPending = true;
     requestAnimationFrame(() => {
       this.#rafPending = false;
-      this.#renderChat();
+      this.#renderStream();
     });
   }
 
-  #renderChat() {
+  #msgOpts() {
     const sv = this.#store.get("server");
+    return {
+      showThinking: sv?.show_thinking ?? true,
+      verbose: sv?.verbose ?? false,
+      hasTts: sv?.has_tts ?? false,
+    };
+  }
+
+  #liveToolsSig(liveTools) {
+    if (!liveTools?.length) return "";
+    return JSON.stringify(liveTools.map((x) => [x.id, x.name, x.label, x.detail, x.done, x.is_error, x.open, (x.output || "").length]));
+  }
+
+  #renderWelcome() {
+    const el = $("#chat-welcome");
+    if (!el) return;
     const msgs = this.#store.get("messages") || [];
     const stream = this.#store.get("stream");
     const liveTools = this.#store.get("liveTools") || [];
     const gates = this.#store.get("pendingGates") || [];
     const notices = this.#store.get("notices") || [];
-    const inner = $("#chat-inner");
+    if (msgs.length || stream || liveTools.length || gates.length || notices.length) {
+      if (el.innerHTML) el.innerHTML = "";
+      return;
+    }
+    el.innerHTML =
+      `<div class="welcome">` +
+      `<svg class="welcome-logo" viewBox="0 0 128 128"><rect x="6" y="6" width="116" height="116" rx="28" fill="#1b1f29" stroke="#2e3545" stroke-width="4"/><path d="M64 24 C82 40, 96 62, 92 84 C88 99, 76 106, 64 106 C52 106, 40 99, 36 84 C32 62, 46 40, 64 24 Z" fill="#e5a158"/><path d="M64 36 C60 52, 60 76, 64 98" stroke="#6e3c11" stroke-opacity="0.45" stroke-width="4" fill="none" stroke-linecap="round"/></svg>` +
+      `<h1>${escapeHtml(t("welcome_title"))}</h1>` +
+      `<p>${escapeHtml(t("welcome_sub"))}</p>` +
+      `<div class="welcome-grid">` +
+      `<button class="welcome-card" data-preset="${escapeHtml(t("preset_explore_prompt"))}"><strong>${escapeHtml(t("preset_explore_title"))}</strong><span>${escapeHtml(t("preset_explore_sub"))}</span></button>` +
+      `<button class="welcome-card" data-preset="/plan "><strong>${escapeHtml(t("preset_plan_title"))}</strong><span>${escapeHtml(t("preset_plan_sub"))}</span></button>` +
+      `<button class="welcome-card" data-preset-tab="orch"><strong>${escapeHtml(t("preset_orch_title"))}</strong><span>${escapeHtml(t("preset_orch_sub"))}</span></button>` +
+      `<button class="welcome-card" data-preset-tab="monitor"><strong>${escapeHtml(t("preset_mon_title"))}</strong><span>${escapeHtml(t("preset_mon_sub"))}</span></button>` +
+      `</div></div>`;
+  }
 
-    if (!msgs.length && !stream && !liveTools.length && !gates.length) {
-      inner.innerHTML =
-        `<div class="welcome">` +
-        `<svg class="welcome-logo" viewBox="0 0 128 128"><rect x="6" y="6" width="116" height="116" rx="28" fill="#1b1f29" stroke="#2e3545" stroke-width="4"/><path d="M64 24 C82 40, 96 62, 92 84 C88 99, 76 106, 64 106 C52 106, 40 99, 36 84 C32 62, 46 40, 64 24 Z" fill="#e5a158"/><path d="M64 36 C60 52, 60 76, 64 98" stroke="#6e3c11" stroke-opacity="0.45" stroke-width="4" fill="none" stroke-linecap="round"/></svg>` +
-        `<h1>${escapeHtml(t("welcome_title"))}</h1>` +
-        `<p>${escapeHtml(t("welcome_sub"))}</p>` +
-        `<div class="welcome-grid">` +
-        `<button class="welcome-card" data-preset="${escapeHtml(t("preset_explore_prompt"))}"><strong>${escapeHtml(t("preset_explore_title"))}</strong><span>${escapeHtml(t("preset_explore_sub"))}</span></button>` +
-        `<button class="welcome-card" data-preset="/plan "><strong>${escapeHtml(t("preset_plan_title"))}</strong><span>${escapeHtml(t("preset_plan_sub"))}</span></button>` +
-        `<button class="welcome-card" data-preset-tab="orch"><strong>${escapeHtml(t("preset_orch_title"))}</strong><span>${escapeHtml(t("preset_orch_sub"))}</span></button>` +
-        `<button class="welcome-card" data-preset-tab="monitor"><strong>${escapeHtml(t("preset_mon_title"))}</strong><span>${escapeHtml(t("preset_mon_sub"))}</span></button>` +
-        `</div></div>`;
+  #renderMessages() {
+    const el = $("#chat-messages");
+    if (!el) return;
+    const msgs = this.#store.get("messages") || [];
+    const opts = this.#msgOpts();
+    this.#lastMsgOptsSig = `${opts.showThinking}|${opts.verbose}|${opts.hasTts}`;
+    el.innerHTML = msgs.length ? renderMessageList(msgs, opts) : "";
+  }
+
+  #renderStream() {
+    const slot = $("#chat-stream");
+    if (!slot) return;
+    const stream = this.#store.get("stream");
+    const liveTools = this.#store.get("liveTools") || [];
+    const opts = this.#msgOpts();
+
+    if (!stream && !liveTools.length) {
+      if (slot.innerHTML) slot.innerHTML = "";
+      this.#lastStreamReasoning = "";
+      this.#lastStreamContent = "";
+      this.#lastStreamToolsSig = "";
+      this.#renderWelcome();
       return;
     }
 
-    const opts = {
-      showThinking: sv?.show_thinking ?? true,
-      verbose: sv?.verbose ?? false,
-      hasTts: sv?.has_tts ?? false,
-    };
-    const parts = [
-      renderMessageList(msgs, opts),
-      renderStreamingDraft(stream, liveTools, opts),
-      gates.map(renderGateCard).join(""),
-      notices.map((n) => `<div class="msg-system-note">${escapeHtml(n.text)}</div>`).join(""),
-    ];
-    inner.innerHTML = parts.join("");
+    const welcome = $("#chat-welcome");
+    if (welcome && welcome.innerHTML) welcome.innerHTML = "";
+
+    const draft = $("#streaming-draft");
+    if (!draft) {
+      slot.innerHTML = renderStreamingDraft(stream, liveTools, opts);
+      this.#lastStreamReasoning = stream?.reasoning || "";
+      this.#lastStreamContent = stream?.content || "";
+      this.#lastStreamToolsSig = this.#liveToolsSig(liveTools);
+      if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
+      return;
+    }
+
+    // In-place updates: keep #streaming-draft DOM node, CSS animations, spinner, scrollTop, and toggle state intact.
+    const modelEl = $("#stream-model");
+    if (modelEl) {
+      const mText = stream?.model || "assistant";
+      if (modelEl.textContent !== mText) modelEl.textContent = mText;
+    }
+    const phaseEl = $("#stream-phase");
+    if (phaseEl) {
+      const pText = stream?.orch_phase || "";
+      phaseEl.classList.toggle("hidden", !pText);
+      if (phaseEl.textContent !== pText) phaseEl.textContent = pText;
+    }
+    const noteEl = $("#stream-tool-note");
+    if (noteEl) {
+      const nText = stream?.toolNote || "";
+      noteEl.classList.toggle("hidden", !nText);
+      if (noteEl.textContent !== nText) noteEl.textContent = nText;
+    }
+
+    const reasoning = stream?.reasoning || "";
+    if (reasoning !== this.#lastStreamReasoning) {
+      this.#lastStreamReasoning = reasoning;
+      const box = $("#stream-think-box");
+      const lbl = $("#stream-think-label");
+      const tc = $("#stream-think-content");
+      if (box && lbl && tc) {
+        if (reasoning) {
+          box.classList.remove("hidden");
+          lbl.textContent = t("thinking_stream", { tok: fmtTok(reasoning.length / 4) });
+          const atBottom = tc.scrollHeight - tc.scrollTop - tc.clientHeight < 32;
+          tc.textContent = reasoning.trimStart();
+          if (atBottom) tc.scrollTop = tc.scrollHeight;
+        } else {
+          box.classList.add("hidden");
+          lbl.textContent = "";
+          tc.textContent = "";
+        }
+      }
+    }
+
+    const content = stream?.content || "";
+    if (content !== this.#lastStreamContent) {
+      this.#lastStreamContent = content;
+      const bodyEl = $("#stream-body");
+      if (bodyEl) {
+        if (content) {
+          bodyEl.classList.remove("hidden");
+          bodyEl.innerHTML = renderMarkdown(content);
+        } else {
+          bodyEl.classList.add("hidden");
+          bodyEl.innerHTML = "";
+        }
+      }
+    }
+
+    const toolsSig = this.#liveToolsSig(liveTools);
+    if (toolsSig !== this.#lastStreamToolsSig) {
+      this.#lastStreamToolsSig = toolsSig;
+      const toolsEl = $("#stream-live-tools");
+      if (toolsEl) {
+        toolsEl.innerHTML = liveTools.map((tItem) => renderToolCard(tItem)).join("");
+      }
+    }
+
+    if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
+  }
+
+  #renderGates() {
+    const el = $("#chat-gates");
+    if (!el) return;
+    const gates = this.#store.get("pendingGates") || [];
+    el.innerHTML = gates.map(renderGateCard).join("");
+  }
+
+  #renderNotices() {
+    const el = $("#chat-notices");
+    if (!el) return;
+    const notices = this.#store.get("notices") || [];
+    el.innerHTML = notices.map((n) => `<div class="msg-system-note">${escapeHtml(n.text)}</div>`).join("");
+  }
+
+  #renderChat() {
+    this.#renderMessages();
+    this.#renderStream();
+    this.#renderGates();
+    this.#renderNotices();
+    this.#renderWelcome();
     if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
   }
 

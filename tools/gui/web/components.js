@@ -172,21 +172,27 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
 
 export function renderStreamingDraft(stream, liveTools, { showThinking = true } = {}) {
   if (!stream && !liveTools?.length) return "";
-  const phaseTag = stream?.orch_phase ? `<span class="msg-phase-tag">${escapeHtml(stream.orch_phase)}</span>` : "";
+  const phase = stream?.orch_phase || "";
+  const toolNote = stream?.toolNote || "";
+  const reasoning = stream?.reasoning || "";
+  const content = stream?.content || "";
   const head =
     `<div class="msg-head">` +
     `<span class="spinner" style="width:11px;height:11px;color:var(--accent)"></span>` +
-    `<span class="msg-model-tag">${escapeHtml(stream?.model || "assistant")}</span>` +
-    `${phaseTag}` +
-    (stream?.toolNote ? `<span class="dim">${escapeHtml(stream.toolNote)}</span>` : "") +
+    `<span class="msg-model-tag" id="stream-model">${escapeHtml(stream?.model || "assistant")}</span>` +
+    `<span class="msg-phase-tag ${phase ? "" : "hidden"}" id="stream-phase">${escapeHtml(phase)}</span>` +
+    `<span class="dim ${toolNote ? "" : "hidden"}" id="stream-tool-note">${escapeHtml(toolNote)}</span>` +
     `</div>`;
-  const think = stream?.reasoning
-    ? renderThinkingBox(stream.reasoning, { open: showThinking, streaming: true })
-    : "";
-  const body = stream?.content
-    ? `<div class="msg-body">${renderMarkdown(stream.content)}</div>`
-    : "";
-  const tools = (liveTools || []).map((tItem) => renderToolCard(tItem)).join("");
+  const thinkLabel = reasoning ? t("thinking_stream", { tok: fmtTok(reasoning.length / 4) }) : "";
+  const think =
+    `<div class="think-box ${showThinking ? "open" : ""} ${reasoning ? "" : "hidden"}" id="stream-think-box">` +
+    `<button class="think-toggle" type="button" data-action="toggle-think">` +
+    `<span class="chev">▸</span><span id="stream-think-label">${escapeHtml(thinkLabel)}</span>` +
+    `</button>` +
+    `<div class="think-content" id="stream-think-content">${escapeHtml(reasoning.trimStart())}</div>` +
+    `</div>`;
+  const body = `<div class="msg-body ${content ? "" : "hidden"}" id="stream-body">${content ? renderMarkdown(content) : ""}</div>`;
+  const tools = `<div class="chat-slot" id="stream-live-tools">${(liveTools || []).map((tItem) => renderToolCard(tItem)).join("")}</div>`;
   return `<div class="msg msg-assistant" id="streaming-draft">${head}${think}${body}${tools}</div>`;
 }
 

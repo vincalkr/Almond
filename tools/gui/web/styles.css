@@ -564,6 +564,13 @@ body.resizing { cursor: col-resize; user-select: none; }
   flex-direction: column;
   gap: 16px;
 }
+.chat-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.chat-slot:empty { display: none; }
+#streaming-draft { animation: none; }
 
 /* Welcome */
 .welcome {
