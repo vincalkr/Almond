@@ -75,6 +75,26 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("0.1.0", r2.stdout)
 
+    def test_release_shorthand_dry_run(self):
+        import io
+        from contextlib import redirect_stdout
+
+        for argv, want in (
+            (["minor", "--dry-run"], "0.2.0"),
+            (["0.2.0", "--dry-run"], "0.2.0"),
+            (["--dry-run", "patch"], "0.1.1"),
+            (["cut", "major", "--dry-run"], "1.0.0"),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = release.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertIn(want, buf.getvalue())
+
+        r = subprocess.run([str(ROOT / "almond"), "release", "patch", "--dry-run"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("0.1.1", r.stdout)
+
     def test_gui_bridge_state_includes_version(self):
         import almond_cli as cli
         import bridge

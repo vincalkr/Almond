@@ -133,6 +133,7 @@ Use `./tools/release.py` (or `./almond release`):
 
 ```sh
 ./almond release show              # current version, branch, latest tag, next bumps
+./almond release minor             # start + finish + local tag vX.Y.Z (never pushes; also patch/major/X.Y.Z)
 ./almond release bump patch        # update VERSION, CHANGELOG.md, and README.md only
 ./almond release start minor       # git flow release start X.Y.Z + bump + commit
 ./almond release finish            # git flow release finish + local tag vX.Y.Z (never pushes)
