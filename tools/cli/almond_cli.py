@@ -3050,18 +3050,15 @@ class Agent:
 
     def t_edit_file(self, path, old, new, all=False):
         p = self.path(path)
-        text = p.read_text(encoding="utf-8")
+        with p.open("r", encoding="utf-8", newline="") as f:
+            text = f.read()
         if not old:
             return "error: `old` is empty (write_file writes a whole file)"
-        n = text.count(old)
-        if n == 0:                              # read_file's line numbers copied into `old`: without them
-            bare = re.sub(r"(?m)^ *\d+\t", "", old)
-            if bare != old and text.count(bare) == 1:
-                old, n = bare, 1
-        if n == 0 or (n > 1 and not all):
+        every = flag(all)
+        after, n, note = _resolve_edit(text, old, new, every)
+        if after is None:
             return (f"error: `old` occurs {n} times in {p}; it must occur exactly once (or all: true)"
                     + (near_lines(text, old) if n == 0 else ""))
-        after = text.replace(old, new)
         if UI_HOOK[0] is None:
             if VERBOSE[0]:
                 say(diff_text(text, after, str(p)))
@@ -3074,8 +3071,10 @@ class Agent:
         if not self.allow("edit_file", f"edit {p}{where}", p, preview=preview):
             return "denied by the user"
         self.ckpt.note(p)
-        p.write_text(after, encoding="utf-8")
-        return f"edited {p}" + (f" ({n} places)" if n > 1 else "")
+        with p.open("w", encoding="utf-8", newline="") as f:
+            f.write(after)
+        parts = ([f"{n} places"] if n > 1 else []) + ([note] if note else [])
+        return f"edited {p}" + (f" ({', '.join(parts)})" if parts else "")
 
     # ---- the optional tools (--tools; agent_extra.py)
     def _readable(self, p: Path, name: str, what: str) -> bool:
@@ -3524,17 +3523,14 @@ class Agent:
             if p not in texts:
                 if not p.is_file():
                     return f"error: edit {i}: no file {p}; nothing written"
-                texts[p] = orig[p] = p.read_text(encoding="utf-8")
+                with p.open("r", encoding="utf-8", newline="") as f:
+                    texts[p] = orig[p] = f.read()
             old, new, every = e["old"], e.get("new", ""), flag(e.get("all"))
-            n = texts[p].count(old)
-            if n == 0:
-                bare = re.sub(r"(?m)^ *\d+\t", "", old)
-                if bare != old and texts[p].count(bare) == 1:
-                    old, n = bare, 1
-            if n == 0 or (n > 1 and not every):
+            after, n, _note = _resolve_edit(texts[p], old, new, every)
+            if after is None:
                 return (f"error: edit {i}: `old` occurs {n} times in {p}; it must occur exactly once (or all: true); "
                         "nothing written" + (near_lines(texts[p], old) if n == 0 else ""))
-            texts[p] = texts[p].replace(old, new) if every else texts[p].replace(old, new, 1)
+            texts[p] = after
         if UI_HOOK[0] is None:
             for p, t in texts.items():
                 if VERBOSE[0]:
@@ -3555,7 +3551,8 @@ class Agent:
                 return "denied by the user; nothing written"
         for p, t in texts.items():
             self.ckpt.note(p)
-            p.write_text(t, encoding="utf-8")
+            with p.open("w", encoding="utf-8", newline="") as f:
+                f.write(t)
         return f"edited {', '.join(str(p) for p in texts)} ({len(edits)} edits)"
 
     def t_symbols(self, action, name=None, path=".", max=100):
@@ -3828,15 +3825,186 @@ def seconds(timeout) -> float:
     return min(900.0, max(10.0, v))
 
 
+def _norm_inline_body(line: str) -> tuple[str, str]:
+    """Return (exact_leading_indent, normalized_body) preserving spaces between word characters."""
+    stripped = line.lstrip(" \t")
+    if not stripped:
+        return ("", "")
+    indent = line[:len(line) - len(stripped)]
+    body = stripped.rstrip(" \t")
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r" *([^\w\s]) *", r"\1", body)
+    return (indent, body)
+
+
+def _line_spans(text: str) -> list[tuple[int, int, int, str, str]]:
+    """Return (start, end_no_eol, end_with_eol, content_no_eol, eol) for each line in text."""
+    spans: list[tuple[int, int, int, str, str]] = []
+    pos = 0
+    for chunk in text.splitlines(keepends=True):
+        body = chunk.rstrip("\r\n")
+        eol = chunk[len(body):]
+        end_with_eol = pos + len(chunk)
+        end_no_eol = pos + len(body)
+        spans.append((pos, end_no_eol, end_with_eol, body, eol))
+        pos = end_with_eol
+    return spans
+
+
+def _apply_spans(text: str, spans: list[tuple[int, int, bool]], new: str) -> str:
+    """Replace non-overlapping (start, end, uses_crlf) spans in text, preserving CRLF when needed."""
+    out = text
+    for start, end, uses_crlf in reversed(spans):
+        rep = new.replace("\n", "\r\n") if (uses_crlf and "\r\n" not in new and "\n" in new) else new
+        out = out[:start] + rep + out[end:]
+    return out
+
+
+def _resolve_edit(text: str, old: str, new: str, every: bool) -> tuple[str | None, int, str | None]:
+    """Resolve an edit with safe tiered matching: exact, read_file line numbers, trailing/CRLF, inline punct-space."""
+    # Tier 0: exact match
+    n = text.count(old)
+    if n == 1 or (n > 1 and every):
+        return (text.replace(old, new) if every else text.replace(old, new, 1), n, None)
+    if n > 1:
+        return (None, n, None)
+
+    # Tier 1: strip read_file line-number prefixes
+    bare = re.sub(r"(?m)^ *\d+\t", "", old)
+    if bare != old:
+        n = text.count(bare)
+        if n == 1 or (n > 1 and every):
+            return (text.replace(bare, new) if every else text.replace(bare, new, 1), n, None)
+        if n > 1:
+            return (None, n, None)
+
+    # Prepare line-based Tiers 2 & 3
+    old_lines = [line.rstrip("\r\n") for line in old.splitlines(keepends=True)]
+    if not old_lines:
+        return (None, 0, None)
+    old_trail_nl = old.endswith(("\n", "\r"))
+    new_lines = [line.rstrip("\r\n") for line in new.splitlines(keepends=True)]
+    new_trail_nl = new.endswith(("\n", "\r"))
+    fspans = _line_spans(text)
+    k = len(old_lines)
+
+    # Tier 2: trailing whitespace & CRLF normalization (exact leading indent preserved)
+    old_rt = [line.rstrip(" \t") for line in old_lines]
+    new_rt = [line.rstrip(" \t") for line in new_lines]
+    if not (old_rt == new_rt and old_trail_nl == new_trail_nl):
+        spans: list[tuple[int, int, bool]] = []
+        i = 0
+        while i <= len(fspans) - k:
+            if all(fspans[i + j][3].rstrip(" \t") == old_rt[j] for j in range(k)):
+                start = fspans[i][0]
+                end = fspans[i + k - 1][2 if old_trail_nl else 1]
+                uses_crlf = any(fspans[i + j][4] == "\r\n" for j in range(k))
+                spans.append((start, end, uses_crlf))
+                i += k
+            else:
+                i += 1
+        if len(spans) == 1 or (len(spans) > 1 and every):
+            after = _apply_spans(text, spans, new)
+            if after != text:
+                return (after, len(spans), "matched ignoring trailing whitespace")
+        if len(spans) > 1:
+            return (None, len(spans), None)
+
+    # Tier 3: inline punctuation-whitespace normalization (safe unique fallback)
+    if not every and len(re.sub(r"\s+", "", old)) >= 6 and any(line.strip() for line in old_lines):
+        old_keys = [_norm_inline_body(line) for line in old_lines]
+        new_keys = [_norm_inline_body(line) for line in new_lines]
+        if not (old_keys == new_keys and old_trail_nl == new_trail_nl):
+            file_keys = [_norm_inline_body(s[3]) for s in fspans]
+            # Rule 3A: whole-line spans with exact leading indentation match
+            hits = [i for i in range(len(file_keys) - k + 1) if file_keys[i:i + k] == old_keys]
+            if len(hits) == 1:
+                i = hits[0]
+                start = fspans[i][0]
+                end = fspans[i + k - 1][2 if old_trail_nl else 1]
+                uses_crlf = any(fspans[i + j][4] == "\r\n" for j in range(k))
+                after = _apply_spans(text, [(start, end, uses_crlf)], new)
+                if after != text:
+                    return (after, 1, "matched ignoring inline spacing")
+            if len(hits) > 1:
+                return (None, len(hits), None)
+            # Rule 3B: single-line unindented old + single-line new preserving file's leading indent
+            if (k == 1 and not old_trail_nl and not old_lines[0].startswith((" ", "\t"))
+                    and "\n" not in new and "\r" not in new):
+                _, old_body = old_keys[0]
+                hits = [i for i, fk in enumerate(file_keys) if fk[1] == old_body]
+                if len(hits) == 1:
+                    i = hits[0]
+                    indent_len = len(fspans[i][3]) - len(fspans[i][3].lstrip(" \t"))
+                    start = fspans[i][0] + indent_len
+                    end = fspans[i][1]
+                    after = text[:start] + new + text[end:]
+                    if after != text:
+                        return (after, 1, "matched ignoring inline spacing")
+                if len(hits) > 1:
+                    return (None, len(hits), None)
+
+    return (None, 0, None)
+
+
+def _first_diff_hint(old_line: str, file_line: str, lineno: int) -> str:
+    """Point to the exact first differing column between old_line and file_line."""
+    limit = min(len(old_line), len(file_line))
+    col = next((i for i in range(limit) if old_line[i] != file_line[i]), limit)
+    lo = max(0, col - 18)
+    hi = col + 32
+
+    def _snip(s: str) -> str:
+        out = s[lo:hi]
+        if lo > 0:
+            out = "..." + out
+        if hi < len(s):
+            out = out + "..."
+        return repr(out)
+
+    return (f"\nFirst difference on line {lineno} col {col + 1}:\n"
+            f"  old : {_snip(old_line)}\n"
+            f"  file: {_snip(file_line)}")
+
+
 def near_lines(text: str, old: str) -> str:
-    """For an edit whose `old` is not in the file: the file's lines closest to its first line, as they are."""
-    first = next((x for x in old.splitlines() if x.strip()), "")
+    """For an edit whose `old` is not in the file: the closest lines as they are, plus the first diff."""
+    old_lines = old.splitlines()
+    first_idx, first = next(((i, x) for i, x in enumerate(old_lines) if x.strip()), (None, ""))
     lines = text.splitlines()
+    if first_idx is None or not lines:
+        return " (read_file shows the file as it is)"
+
+    # Multi-line divergence check: when the first non-empty line matches, pinpoint the first differing line.
+    if len(old_lines) > 1:
+        start_line = next((i for i, x in enumerate(lines) if x == first), None)
+        if start_line is None:
+            start_line = next((i for i, x in enumerate(lines) if x.strip() == first.strip()), None)
+        if start_line is not None:
+            for j in range(len(old_lines) - first_idx):
+                if start_line + j >= len(lines):
+                    break
+                ol = old_lines[first_idx + j]
+                fl = lines[start_line + j]
+                if ol != fl:
+                    lo = max(0, start_line + j - 1)
+                    hi = min(len(lines), lo + 3)
+                    rows = [f"{idx + 1:6}\t{lines[idx]}" for idx in range(lo, hi)]
+                    return (". The lines around the first mismatch, exactly as the file has them "
+                            "(without the number and tab):\n" + "\n".join(rows)
+                            + _first_diff_hint(ol, fl, start_line + j + 1))
+
     hits = difflib.get_close_matches(first, lines, n=3, cutoff=0.5)
     if not hits:
         return " (read_file shows the file as it is)"
-    rows = [f"{i + 1:6}\t{x}" for i, x in enumerate(lines) if x in hits][:3]
-    return ". The lines closest to its first line, exactly as the file has them (without the number and tab):\n" + "\n".join(rows)
+    hit_set = set(hits)
+    matches = [(i, x) for i, x in enumerate(lines) if x in hit_set]
+    matches.sort(key=lambda item: (-difflib.SequenceMatcher(None, first, item[1]).ratio(), item[0]))
+    top3 = matches[:3]
+    rows = [f"{i + 1:6}\t{x}" for i, x in top3]
+    hint = _first_diff_hint(first, top3[0][1], top3[0][0] + 1) if first != top3[0][1] else ""
+    return (". The lines closest to its first line, exactly as the file has them (without the number and tab):\n"
+            + "\n".join(rows) + hint)
 
 
 def diff_summary(old: str, new: str) -> str:
