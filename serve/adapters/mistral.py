@@ -335,7 +335,7 @@ def _translate_call(name: str, args_text: str) -> str:
 class MistralRewriter:
     """Rewrites Mistral v15 [THINK]/[/THINK] and [TOOL_CALLS]NAME[ARGS]{json} into Almond OutputParser tags."""
 
-    def __init__(self, parser=None):
+    def __init__(self, parser=None, stream_tools: bool = False):
         self.hold = ""
         self.mode = "text"   # "think", "text", "call_name", "call_args"
         self.call_name = ""
@@ -343,6 +343,9 @@ class MistralRewriter:
         self.saw_args = False
         self._in_str = False
         self._esc = False
+        self._scall = None
+        self._args_started = False
+        self.stream_tools = bool(stream_tools)
         self.parser = parser
         self.reasoning = parser is not None and getattr(parser, "state", "content") == "reasoning"
         # Mistral v15 always starts output with [THINK] (or directly text if no thinking)
@@ -354,8 +357,15 @@ class MistralRewriter:
         self.saw_args = False
         self._in_str = False
         self._esc = False
+        self._scall = None
+        self._args_started = False
 
-    def _append_args(self, text: str):
+    @staticmethod
+    def _emit_text(items, s: str):
+        if s:
+            items.append(("text", s))
+
+    def _append_args(self, text: str, items=None):
         self.call_args += text
         for ch in text:
             if self._in_str:
@@ -367,13 +377,35 @@ class MistralRewriter:
                     self._in_str = False
             elif ch == '"':
                 self._in_str = True
+        if items is not None and self._scall is not None and text:
+            if not self._args_started:
+                trimmed = text.lstrip()
+                if trimmed:
+                    self._args_started = True
+                    items.append(("event", F.Event("tool_args", trimmed, call=self._scall)))
+            else:
+                items.append(("event", F.Event("tool_args", text, call=self._scall)))
 
-    def _leave_reasoning(self, out):
+    def _leave_reasoning(self, items):
         if self.reasoning:
-            out.append("</think>\n\n")
+            self._emit_text(items, "</think>\n\n")
             self.reasoning = False
 
-    def _flush_call(self, out):
+    def _flush_call(self, items):
+        if self._scall is not None:
+            args_s = self.call_args.strip()
+            try:
+                obj = json.loads(args_s) if args_s else {}
+            except ValueError:
+                # Truncated JSON: leave incomplete without emitting final tool_call (matches server.py #211).
+                self._reset_call()
+                return
+            if not isinstance(obj, dict):
+                obj = {"value": obj}
+            call = F.ToolCall(name=self._scall.name, arguments=obj, id=self._scall.id)
+            items.append(("event", F.Event("tool_call", call=call)))
+            self._reset_call()
+            return
         name = self.call_name.strip()
         if not name and not self.call_args.strip():
             self._reset_call()
@@ -381,32 +413,32 @@ class MistralRewriter:
         # Valid Mistral v15 calls always carry [ARGS]; without it, only accept clean tool identifiers so echoed
         # tool outputs or stray "{}" after [TOOL_CALLS] are kept as text instead of becoming bogus tool calls.
         if not self.saw_args and not _VALID_TOOL_NAME.match(name):
-            out.append(self.call_name)
+            self._emit_text(items, self.call_name)
             self._reset_call()
             return
-        out.append(_translate_call(self.call_name, self.call_args))
+        self._emit_text(items, _translate_call(self.call_name, self.call_args))
         self._reset_call()
 
-    def feed(self, delta: str, final: bool) -> str:
+    def feed_items(self, delta: str, final: bool) -> list[tuple[str, object]]:
         buf = self.hold + delta
         self.hold = ""
-        out = []
+        items: list[tuple[str, object]] = []
 
         while buf:
             if not self.started and not buf.startswith("["):
                 # Model started directly with answer text (no [THINK])
                 self.started = True
                 if self.reasoning:
-                    self._leave_reasoning(out)
+                    self._leave_reasoning(items)
 
             i = buf.find("[")
             if i < 0:
                 if self.mode == "call_name":
                     self.call_name += buf
                 elif self.mode == "call_args":
-                    self._append_args(buf)
+                    self._append_args(buf, items)
                 else:
-                    out.append(buf)
+                    self._emit_text(items, buf)
                 buf = ""
                 break
 
@@ -415,13 +447,13 @@ class MistralRewriter:
                 if self.mode == "call_name":
                     self.call_name += chunk
                 elif self.mode == "call_args":
-                    self._append_args(chunk)
+                    self._append_args(chunk, items)
                 else:
-                    out.append(chunk)
+                    self._emit_text(items, chunk)
 
             # Inside a JSON string literal in call_args, '[' sequences are literal content, never control tags.
             if self.mode == "call_args" and self._in_str:
-                self._append_args("[")
+                self._append_args("[", items)
                 buf = buf[1:]
                 continue
 
@@ -434,18 +466,18 @@ class MistralRewriter:
             if matched is None:
                 if not final and any(tag.startswith(buf) for tag in (THINK_OPEN, THINK_CLOSE, TOOL_CALLS, ARGS_TAG)):
                     self.hold = buf
-                    return "".join(out)
+                    return items
                 # Literal '[' not starting a special tag
                 if not self.started:
                     self.started = True
                     if self.reasoning:
-                        self._leave_reasoning(out)
+                        self._leave_reasoning(items)
                 if self.mode == "call_name":
                     self.call_name += "["
                 elif self.mode == "call_args":
-                    self._append_args("[")
+                    self._append_args("[", items)
                 else:
-                    out.append("[")
+                    self._emit_text(items, "[")
                 buf = buf[1:]
                 continue
 
@@ -457,47 +489,63 @@ class MistralRewriter:
                     self.parser.state = "reasoning"
                 self.reasoning = True
             elif matched == THINK_CLOSE:
-                self._leave_reasoning(out)
+                self._leave_reasoning(items)
                 self.mode = "text"
             elif matched == TOOL_CALLS:
-                self._leave_reasoning(out)
+                self._leave_reasoning(items)
                 if self.mode in ("call_name", "call_args"):
-                    self._flush_call(out)
+                    self._flush_call(items)
                 self.mode = "call_name"
                 self._reset_call()
             elif matched == ARGS_TAG:
                 if self.mode == "call_name":
                     self.mode = "call_args"
                     self.saw_args = True
+                    cname = self.call_name.strip()
+                    if self.stream_tools and _VALID_TOOL_NAME.match(cname):
+                        self._scall = F.ToolCall(name=cname, arguments={})
+                        items.append(("event", F.Event("tool_start", call=self._scall)))
                 else:
-                    out.append(ARGS_TAG)
+                    self._emit_text(items, ARGS_TAG)
 
         if final:
             if self.mode in ("call_name", "call_args"):
-                self._flush_call(out)
+                self._flush_call(items)
             elif self.mode == "think":
-                self._leave_reasoning(out)
+                self._leave_reasoning(items)
             self.mode = "text"
-        return "".join(out)
+        return items
+
+    def feed(self, delta: str, final: bool) -> str:
+        return "".join(v for kind, v in self.feed_items(delta, final) if kind == "text")
 
 
 _op_init, _op_feed, _op_finish = F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish
 
 
 def _op_init_mistral(self, *a, **k):
+    want_stream = bool(k.get("stream_tools", False))
     _op_init(self, *a, **k)
     self.stream_tools = False
-    self.mistral_rw = MistralRewriter(self)
+    self.mistral_rw = MistralRewriter(self, stream_tools=want_stream)
+
+
+def _run_mistral_items(self, items):
+    out = []
+    for kind, v in items:
+        if kind == "text":
+            out.extend(_op_feed(self, v))
+        else:
+            out.append(v)
+    return out
 
 
 def _op_feed_mistral(self, delta: str):
-    text = self.mistral_rw.feed(delta, False)
-    return _op_feed(self, text) if text else []
+    return _run_mistral_items(self, self.mistral_rw.feed_items(delta, False))
 
 
 def _op_finish_mistral(self, reason=None):
-    text = self.mistral_rw.feed("", True)
-    return (_op_feed(self, text) if text else []) + _op_finish(self, reason)
+    return _run_mistral_items(self, self.mistral_rw.feed_items("", True)) + _op_finish(self, reason)
 
 
 F.OutputParser.__init__ = _op_init_mistral

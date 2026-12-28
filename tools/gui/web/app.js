@@ -202,9 +202,10 @@ class AlmondApp {
         stream_tool_delta: (d) => {
           const cur = this.#store.get("stream");
           if (cur) {
+            const name = d.name || "tool";
             cur.toolNote = d.bytes >= 1024
-              ? `writing ${d.name || "tool"} (${(d.bytes / 1024).toFixed(1)} KB)`
-              : `writing ${d.name || "tool"}`;
+              ? t("writing_tool_kb", { name, kb: (d.bytes / 1024).toFixed(1) })
+              : t("writing_tool", { name });
             this.#scheduleStreamRender();
           }
         },
@@ -948,14 +949,15 @@ class AlmondApp {
       phaseEl.classList.toggle("hidden", !pText);
       if (phaseEl.textContent !== pText) phaseEl.textContent = pText;
     }
+    const reasoning = stream?.reasoning || "";
+    const content = stream?.content || "";
     const noteEl = $("#stream-tool-note");
     if (noteEl) {
-      const nText = stream?.toolNote || "";
+      const nText = stream?.toolNote || (!reasoning && !content && !liveTools.length ? t("stream_working") : "");
       noteEl.classList.toggle("hidden", !nText);
       if (noteEl.textContent !== nText) noteEl.textContent = nText;
     }
 
-    const reasoning = stream?.reasoning || "";
     if (reasoning !== this.#lastStreamReasoning) {
       this.#lastStreamReasoning = reasoning;
       const box = $("#stream-think-box");
@@ -976,7 +978,6 @@ class AlmondApp {
       }
     }
 
-    const content = stream?.content || "";
     if (content !== this.#lastStreamContent) {
       this.#lastStreamContent = content;
       const bodyEl = $("#stream-body");

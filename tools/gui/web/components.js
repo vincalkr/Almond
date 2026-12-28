@@ -173,9 +173,9 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
 export function renderStreamingDraft(stream, liveTools, { showThinking = true } = {}) {
   if (!stream && !liveTools?.length) return "";
   const phase = stream?.orch_phase || "";
-  const toolNote = stream?.toolNote || "";
   const reasoning = stream?.reasoning || "";
   const content = stream?.content || "";
+  const toolNote = stream?.toolNote || (!reasoning && !content && !liveTools?.length ? t("stream_working") : "");
   const head =
     `<div class="msg-head">` +
     `<span class="spinner" style="width:11px;height:11px;color:var(--accent)"></span>` +

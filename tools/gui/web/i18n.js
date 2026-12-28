@@ -93,6 +93,9 @@ export const LOCALES = {
 
     // Messages, thinking, tools & gates
     thinking_stream: "Thinking… ({tok} tok)",
+    stream_working: "Working…",
+    writing_tool: "Writing {name}…",
+    writing_tool_kb: "Writing {name} ({kb} KB)…",
     thought_process: "Thought process ({n} line)",
     thought_lines: "Thought process ({n} lines)",
     tool_running: "running",
@@ -447,6 +450,9 @@ export const LOCALES = {
 
     // Messages, thinking, tools & gates
     thinking_stream: "Ragionamento… ({tok} tok)",
+    stream_working: "Elaborazione…",
+    writing_tool: "Scrittura {name}…",
+    writing_tool_kb: "Scrittura {name} ({kb} KB)…",
     thought_process: "Ragionamento ({n} riga)",
     thought_lines: "Ragionamento ({n} righe)",
     tool_running: "in corso",
@@ -801,6 +807,9 @@ export const LOCALES = {
 
     // Messages, thinking, tools & gates
     thinking_stream: "Réflexion… ({tok} tok)",
+    stream_working: "Traitement…",
+    writing_tool: "Écriture de {name}…",
+    writing_tool_kb: "Écriture de {name} ({kb} Ko)…",
     thought_process: "Réflexion ({n} ligne)",
     thought_lines: "Réflexion ({n} lignes)",
     tool_running: "en cours",
@@ -1155,6 +1164,9 @@ export const LOCALES = {
 
     // Messages, thinking, tools & gates
     thinking_stream: "Denkt nach… ({tok} tok)",
+    stream_working: "Arbeitet…",
+    writing_tool: "Schreibt {name}…",
+    writing_tool_kb: "Schreibt {name} ({kb} KB)…",
     thought_process: "Gedankengang ({n} Zeile)",
     thought_lines: "Gedankengang ({n} Zeilen)",
     tool_running: "läuft",
@@ -1509,6 +1521,9 @@ export const LOCALES = {
 
     // Messages, thinking, tools & gates
     thinking_stream: "Razonando… ({tok} tok)",
+    stream_working: "Procesando…",
+    writing_tool: "Escribiendo {name}…",
+    writing_tool_kb: "Escribiendo {name} ({kb} KB)…",
     thought_process: "Razonamiento ({n} línea)",
     thought_lines: "Razonamiento ({n} líneas)",
     tool_running: "en curso",
