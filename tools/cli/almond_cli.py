@@ -182,6 +182,8 @@ from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit, pars
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import version as _ver  # noqa: E402
 TTY = sys.stdout.isatty()
 DIM, BOLD, CYAN, RED, RESET = (("\x1b[2m", "\x1b[1m", "\x1b[36m", "\x1b[31m", "\x1b[0m") if TTY else ("",) * 5)
 MAGENTA = "\x1b[1;95m" if TTY else ""   # COMPACTING
@@ -5052,7 +5054,8 @@ class Chat:
             f.write_text(self.markdown(), encoding="utf-8")
             say(f"{DIM}written: {f.resolve()}{RESET}")
         elif cmd == "status":
-            say(f"{self.model['id'] if self.model else '(no model)'}, thinking {self.level_text()}\n"
+            say(f"almond     {_ver.read_version()}\n"
+                f"{self.model['id'] if self.model else '(no model)'}, thinking {self.level_text()}\n"
                 f"context    {self.ctx_used} of {(self.model or {}).get('max_context') or '?'} tokens, {len(self.messages)} messages\n"
                 f"sampling   {self.sampling_text()}\n"
                 f"agent      {('on in ' + str(self.agent.root)) if self.agent else 'off'}{', plan mode' if self.plan else ''}"
@@ -7223,6 +7226,12 @@ def main() -> int:
         sys.exit("almond: refusing to run as root (uid 0 detected).\n"
                  "Start it as your user; use pkexec only for the individual commands that need root.\n"
                  "(--allow-root overrides this)")
+    if sys.argv[1:2] in (["--version"], ["-V"]):
+        print(_ver.format_version("almond"))
+        return 0
+    if sys.argv[1:2] == ["release"]:         # SemVer & Git Flow helper (tools/release.py)
+        import release
+        return release.main(sys.argv[2:])
     if sys.argv[1:2] == ["serve"]:
         if sys.argv[2:3] in (["-h"], ["--help"]):
             print(launch.__doc__)
@@ -7388,6 +7397,8 @@ def main() -> int:
                     help="on a terminal, the thinking as a window of its last N lines (0: all of it; /show full)")
     g5.add_argument("--no-start", action="store_true", help="never start the router")
     g5.add_argument("--keep", action="store_true", help="leave a router this started running on exit")
+    g6.add_argument("-V", "--version", action="version", version=_ver.format_version("almond"),
+                    help="show version and exit")
     g6.add_argument("--allow-root", action="store_true",
                     help="run as root (sudo/pkexec): by default almond refuses uid 0, because the state files it "
                          "writes (local/, history, venv) would be left root-owned")

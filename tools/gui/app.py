@@ -23,7 +23,7 @@ WINDOW_SCRIPT = GUI_DIR / "window.py"
 
 
 def _ensure_paths():
-    for d in (str(CLI_DIR), str(GUI_DIR)):
+    for d in (str(CLI_DIR), str(GUI_DIR), str(ROOT / "tools")):
         if d not in sys.path:
             sys.path.insert(0, d)
 
@@ -61,6 +61,8 @@ def build_parser(cli) -> argparse.ArgumentParser:
         description="Almond Desktop GUI (native WebKitGTK window + local Python bridge with full CLI parity)",
     )
     g_gui = ap.add_argument_group("Desktop GUI")
+    from version import format_version
+    g_gui.add_argument("-V", "--version", action="version", version=format_version("almond-gui"))
     g_gui.add_argument("--browser", action="store_true", help="open in browser (--app mode if available) instead of GTK window")
     g_gui.add_argument("--no-window", action="store_true", help="run bridge server only and print URL (for remote/debug)")
     g_gui.add_argument("--port", type=int, default=0, help="bind bridge to localhost port (default: 0, ephemeral)")

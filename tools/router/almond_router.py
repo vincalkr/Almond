@@ -34,6 +34,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+try:
+    from tools.version import read_version as _read_version
+    ALMOND_VERSION = _read_version(ROOT / "VERSION")
+except Exception:
+    ALMOND_VERSION = "0.0.0"
 LAUNCH = ROOT / "tools/cli/launch.py"      # what ./almond serve runs: one model's server
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 # GET endpoints that only look (the monitor, llama.cpp's props / slots): with no model loaded they say so instead of
@@ -310,7 +317,7 @@ def make_handler(models: Models, api_keys: list, autoload: bool):
                     self._json(200, models.listing())
                 return
             if u.path == "/router/health" or (u.path in ("/health", "/api/health") and not models.alive()):
-                self._json(200, {"status": "ok", "service": "almond-router", "loaded": models.alive(),
+                self._json(200, {"status": "ok", "version": ALMOND_VERSION, "service": "almond-router", "loaded": models.alive(),
                                  "model": models.current, "models": list(models.models)})
                 return
             if u.path in LOOKS and not models.alive():  # a look loads nothing
