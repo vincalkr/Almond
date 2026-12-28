@@ -459,6 +459,9 @@ class AlmondApp {
     this.#store.on("messages", () => {
       this.#renderMessages();
       this.#renderWelcome();
+      if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "artifacts") {
+        this.#loadArtifacts();
+      }
       if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
     });
     this.#store.on("stream", () => {

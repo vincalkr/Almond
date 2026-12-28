@@ -477,13 +477,26 @@ def git_file_diff_payload(chat, rel_path: str, scope: str = "unstaged") -> tuple
 def _extract_chat_artifact_paths(chat) -> set[str]:
     paths: set[str] = set()
     cwd = _workspace_root(chat)
-    tool_names = {"write_file", "edit_file", "edit_files", "apply_patch", "view_image"}
-    for m in getattr(chat, "messages", None) or []:
+    tool_names = {"write_file", "edit_file", "edit_files", "apply_patch"}
+    try:
+        msgs = chat.full_history() if hasattr(chat, "full_history") else (getattr(chat, "messages", None) or [])
+    except Exception:
+        msgs = getattr(chat, "messages", None) or []
+    tool_results: dict[str, str] = {}
+    for m in msgs:
+        if m.get("role") == "tool" and m.get("tool_call_id"):
+            tool_results[str(m["tool_call_id"])] = str(m.get("content") or "")
+    for m in msgs:
         for tc in m.get("tool_calls") or []:
             fn = tc.get("function") or {}
             name = fn.get("name") or ""
             if name not in tool_names:
                 continue
+            tc_id = str(tc.get("id") or "")
+            if tc_id and tc_id in tool_results:
+                res_txt = tool_results[tc_id].lstrip().lower()
+                if res_txt.startswith("denied") or res_txt.startswith("error:"):
+                    continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
                 try:
@@ -496,6 +509,12 @@ def _extract_chat_artifact_paths(chat) -> set[str]:
                 continue
             if not isinstance(args, dict):
                 continue
+            if name == "apply_patch":
+                for fp_match in re.findall(r"^\*\*\* (?:Add|Update) File:\s*(.+)$", str(args.get("patch") or ""), flags=re.M):
+                    fp_clean = fp_match.strip()
+                    if fp_clean:
+                        paths.add(fp_clean)
+                continue
             p_val = args.get("path")
             if isinstance(p_val, str) and p_val.strip():
                 paths.add(p_val.strip())
@@ -503,12 +522,6 @@ def _extract_chat_artifact_paths(chat) -> set[str]:
                 for ed in args["edits"]:
                     if isinstance(ed, dict) and isinstance(ed.get("path"), str):
                         paths.add(ed["path"].strip())
-    ag = getattr(chat, "agent", None)
-    last = ag.ckpt.last() if ag and getattr(ag, "ckpt", None) else None
-    if last:
-        _, saved = last
-        for fp in saved:
-            paths.add(str(fp))
     out: set[str] = set()
     for p_str in paths:
         p = Path(os.path.expanduser(p_str))
@@ -528,20 +541,21 @@ def artifacts_payload(chat) -> dict[str, Any]:
     from_chat_set = _extract_chat_artifact_paths(chat)
     seen: dict[str, dict[str, Any]] = {}
 
-    def add_file(p: Path, from_chat: bool):
+    for fp_str in from_chat_set:
+        resolved = _resolve_allowed_artifact(chat, fp_str)
+        if resolved is None:
+            continue
         try:
-            rp = p.resolve()
+            rp = resolved.resolve()
             if not rp.is_file():
-                return
+                continue
             ext = rp.suffix.lower()
             kind = _ARTIFACT_KINDS.get(ext)
             if not kind:
-                return
+                continue
             key = str(rp)
             if key in seen:
-                if from_chat:
-                    seen[key]["from_chat"] = True
-                return
+                continue
             st = rp.stat()
             in_cwd = rp == cwd or cwd in rp.parents
             rel = str(rp.relative_to(cwd)) if in_cwd else str(rp)
@@ -553,52 +567,13 @@ def artifacts_payload(chat) -> dict[str, Any]:
                 "ext": ext,
                 "size": int(st.st_size),
                 "mtime": int(st.st_mtime),
-                "from_chat": from_chat,
+                "from_chat": True,
                 "in_cwd": in_cwd,
             }
         except OSError:
-            pass
+            continue
 
-    for fp_str in from_chat_set:
-        resolved = _resolve_allowed_artifact(chat, fp_str)
-        if resolved is not None:
-            add_file(resolved, from_chat=True)
-
-    cap = 200
-    if cwd.is_dir():
-        for dirpath, dirnames, filenames in os.walk(cwd):
-            dp = Path(dirpath)
-            try:
-                rel_parts = dp.resolve().relative_to(cwd).parts
-            except (OSError, ValueError):
-                dirnames[:] = []
-                continue
-            if len(rel_parts) >= 3:
-                dirnames[:] = []
-            else:
-                dirnames[:] = [
-                    d for d in sorted(dirnames)
-                    if d not in _SKIP_DIRS and not d.startswith(".") and not d.startswith("build")
-                ]
-            for fn in sorted(filenames):
-                if len(seen) >= cap:
-                    break
-                if fn.startswith("."):
-                    continue
-                fp = dp / fn
-                if fp.suffix.lower() not in _ARTIFACT_KINDS:
-                    continue
-                try:
-                    rp = fp.resolve()
-                except OSError:
-                    continue
-                if not (rp == cwd or cwd in rp.parents):
-                    continue
-                add_file(rp, from_chat=(str(rp) in from_chat_set))
-            if len(seen) >= cap:
-                break
-
-    items = sorted(seen.values(), key=lambda x: (not x["from_chat"], -x["mtime"], x["rel"]))
+    items = sorted(seen.values(), key=lambda x: (-x["mtime"], x["rel"]))
     return {"cwd": str(cwd), "items": items}
 
 

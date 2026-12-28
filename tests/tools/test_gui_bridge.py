@@ -880,21 +880,32 @@ class GuiBridgeTest(unittest.TestCase):
         md_file = self.work_dir / "notes.md"
         md_file.write_text("# Notes\n\nSome text.", encoding="utf-8")
 
-        # Mark landing.html as created in current chat
-        self.chat.messages.append({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [{"id": "tc1", "function": {"name": "write_file", "arguments": json.dumps({"path": "landing.html", "content": "..."})}}],
-        })
+        denied_file = self.work_dir / "denied.html"
+        denied_file.write_text("<h1>Denied</h1>", encoding="utf-8")
+
+        # Mark landing.html as created (succeeded) and denied.html as denied in current chat
+        self.chat.messages.extend([
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc1", "function": {"name": "write_file", "arguments": json.dumps({"path": "landing.html", "content": "..."})}},
+                    {"id": "tc2", "function": {"name": "write_file", "arguments": json.dumps({"path": "denied.html", "content": "..."})}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tc1", "name": "write_file", "content": "wrote landing.html"},
+            {"role": "tool", "tool_call_id": "tc2", "name": "write_file", "content": "denied by the user"},
+        ])
 
         st, arts = self._req("GET", "/api/artifacts")
         self.assertEqual(st, 200)
         names = [x["name"] for x in arts["items"]]
-        self.assertEqual(names[0], "landing.html")
+        self.assertEqual(names, ["landing.html"])
         self.assertTrue(arts["items"][0]["from_chat"])
         self.assertEqual(arts["items"][0]["kind"], "html")
-        self.assertIn("logo.png", names)
-        self.assertIn("notes.md", names)
+        self.assertNotIn("logo.png", names)
+        self.assertNotIn("notes.md", names)
+        self.assertNotIn("denied.html", names)
 
         # Authenticated workspace iframe route + security checks
         st, body = self._req("GET", f"/api/workspace/{self.token}/landing.html", token=None)

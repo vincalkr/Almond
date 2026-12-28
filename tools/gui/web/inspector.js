@@ -537,7 +537,6 @@ export function renderArtifactsTab(store) {
 
   const chips = [
     ["all", t("art_filter_all")],
-    ["chat", t("art_filter_chat")],
     ["html", t("art_filter_html")],
     ["images", t("art_filter_images")],
     ["docs", t("art_filter_docs")],
@@ -546,7 +545,6 @@ export function renderArtifactsTab(store) {
   ).join("");
 
   const items = (data?.items || []).filter((it) => {
-    if (filter === "chat" && !it.from_chat) return false;
     if (filter === "html" && it.kind !== "html") return false;
     if (filter === "images" && it.kind !== "image" && it.kind !== "svg") return false;
     if (filter === "docs" && !["markdown", "pdf", "code", "text"].includes(it.kind)) return false;
@@ -560,14 +558,11 @@ export function renderArtifactsTab(store) {
         const thumb = isImg
           ? `<div class="art-thumb"><img loading="lazy" alt="" src="/api/artifact/raw?path=${encodeURIComponent(it.path)}&token=${tok}"></div>`
           : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
-        const chatTag = it.from_chat
-          ? `<span class="tool-badge" style="font-size:9.5px;padding:0 5px">${escapeHtml(t("art_from_chat"))}</span>`
-          : "";
         return (
           `<button type="button" class="art-item" data-preview-path="${escapeHtml(it.path)}">` +
           `${thumb}` +
           `<div class="art-meta">` +
-          `<div class="row-gap" style="gap:5px"><span class="art-name">${escapeHtml(it.name)}</span>${chatTag}</div>` +
+          `<div class="row-gap" style="gap:5px"><span class="art-name">${escapeHtml(it.name)}</span></div>` +
           `<div class="art-sub">${escapeHtml(it.rel)} · ${fmtBytes(it.size)}</div>` +
           `</div></button>`
         );
