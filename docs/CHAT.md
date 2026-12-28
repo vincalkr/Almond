@@ -264,7 +264,7 @@ two-line chat batch answered "4" and "Roma".
   their share), the rest read, what was written, and the two speeds. `/forget` clears the conversation cache.
 - on a terminal the last line is a status bar (a scroll region the chat scrolls above): reading the
   prompt a bar with tokens read / total and tok/s, writing the tokens, tok/s, the time and thinking or answer, idle the
-  context in use, active mode badges (`PLAN`, `AUTO`, `GOAL`), this conversation's cache hit and reused tokens
+  context in use, active mode badges (`PLAN`, `AUTO`, `GOAL`, `ORCH`, `ORCH:PLAN`, `ORCH:EXEC`, `ORCH:REVIEW`), this conversation's cache hit and reused tokens
   (`cache hit 97%, reused 18.9M`), the thinking level and the model - one request's own numbers are in `/tokens`, so
   the line stays short; `-p` and piped output have none. When background jobs (`JOBS`), scheduled tasks (`SCHEDULE`),
   or an `in_progress` `TODO` step exist, each one stays on its own pinned row above the status bar (up to 6 rows,
@@ -356,6 +356,34 @@ two-line chat batch answered "4" and "Roma".
   conversation the engine still keeps is not read again.
 - `/retry`, `/undo`, `/edit` (your own last exchange - never a compaction's summary or Almond's notes: again,
   dropped, your message back to edit), `/export [FILE]` (Markdown), `/status`, `/cd DIR` (the agent's directory).
+- Orchestrator (`--planner MODEL --executor MODEL`, `--orch`, `/orch`; full guide: [docs/ORCHESTRATOR.md](ORCHESTRATOR.md)):
+  plans read-only with a larger model on the main conversation (preserving its history and disk KV cache), then
+  switches sequentially through the router to a smaller, faster model to execute the approved plan in a clean
+  isolated context (sharing `cwd`, approvals and `/revert` checkpoints). The executor gets
+  `hand_back(reason, completed, remaining)` to return control when the codebase diverges or checks fail
+  unexpectedly. The planner ends with `ORCH: DIRECT` when no edits are needed (no switch), `ORCH: DONE` after
+  review, or `ORCH: REPLAN` for another round up to `--orch-rounds` (default 3). At the manual approval prompt: `y`
+  executes on the executor, `s` runs on the planner itself, `n` (or a free-text reply) sends notes to revise the
+  plan, and `o`/Enter stops. `--orch-auto` runs plan -> execute -> review automatically (`--orch-review
+  ask|always|never`; defaults to `ask` in manual mode and `always` with `--orch-auto`). Optional thinking levels per
+  role: `--planner-think`, `--executor-think`. Subcommands: `/orch PLANNER EXECUTOR`, `/orch on|off`,
+  `/orch auto [on|off]`, `/orch review [ask|always|never]`, `/orch rounds [1-10]`,
+  `/orch think planner|executor [LEVEL|default]`, `/orch save` (writes `local/orchestrator.json`, gitignored):
+
+  ```json
+  {
+    "planner": "glm-5.3-flash",
+    "executor": "qwen4-35b-a3b",
+    "planner_think": "max",
+    "executor_think": "low",
+    "auto": false,
+    "review": "ask",
+    "max_rounds": 3
+  }
+  ```
+
+  When an executor is configured on a routed session, regular `/plan` also offers `e: execute with <executor>` at
+  approval. `/tokens` breaks down usage by `planner` and `executor` when used.
 - `/history`: the conversation in a full-screen viewer inside the chat, with the turns `/compact` replaced (read from
   `local/chats/compacted/`): a band per turn, each answer's model and time (recorded since 2026-12-13, never sent to
   the server), a band where each compaction cut followed by the summary the model got, and a bottom line with the turn
@@ -385,7 +413,7 @@ two-line chat batch answered "4" and "Roma".
   and sends the queued message immediately; a line left unfinished comes back on the prompt. `/queue` lists them,
   `/queue edit [N]` loads one into the prompt, `/queue clear` or `/queue drop N` drops them. Tab completes arguments for `model`,
   `think`, `set`, `load`, `delete`, `jobs` (`log`/`stop` + ids), `queue` (`now`/`edit`/`drop`/`clear` + ids), `schedule`
-  (`stop` + ids), `tools`, `copy`, `read`, `cd`, `export`, `image`, `audio` and `index`. Only while an answer streams:
+  (`stop` + ids), `orch`, `tools`, `copy`, `read`, `cd`, `export`, `image`, `audio` and `index`. Only while an answer streams:
   a tool's y / n / a reads the terminal as before.
   Checked in a pty against a stub server: two messages typed during an answer went in order, the third half-written
   came back on the prompt.

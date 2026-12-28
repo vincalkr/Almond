@@ -116,6 +116,9 @@ CHAT_HELP = """  /help  /quit  /models  /model NAME  /think [LEVEL]  /nothink  /
                      --auto-approve; writes and edits are refused) and ends with a plan; you approve it (y), keep planning (n,
                      then your notes) or leave plan mode (o).  /plan TASK turns it on and sends TASK.  The tools and the
                      system prompt stay the same, so the engine's conversation cache is kept
+  /orch [PLANNER EXECUTOR|on|off|auto|review|rounds|think|save]
+                     orchestrator: plan read-only with a larger model, switch sequentially via the router, and execute
+                     the approved plan in a clean context with a faster model (with hand_back and optional review)
   /goal [CONDITION|clear]
                      a goal: after each answer the model says whether CONDITION holds (its answer ends with
                      "GOAL: DONE" or "GOAL: NOT DONE"); while it does not, Almond sends it back to work, at most
@@ -274,7 +277,7 @@ class Tail:
 LOCAL_KEYS = ("model", "time")   # what a message keeps for /history only: never sent to the server
 
 
-ALMOND_NOTES = ("[Almond, not the user]", "[Almond] ", "[Almond, goal] ", "[background job ")   # user turns the chat wrote, not the user
+ALMOND_NOTES = ("[Almond, not the user]", "[Almond] ", "[Almond, goal] ", "[Almond, orchestrator]", "[background job ")   # user turns the chat wrote, not the user
 
 
 def is_almond_note(m: dict) -> bool:
@@ -866,6 +869,7 @@ def strip_ansi(t: str) -> str:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import launch  # noqa: E402  (./almond serve)
 import agent_extra as AX  # noqa: E402  (the agent's optional tools: --tools)
+import orchestrator as ORCH  # noqa: E402  (sequential planner/executor orchestration: --planner/--executor/--orch)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
 import almond_notify  # noqa: E402  (ALMOND_NOTIFY: Telegram / desktop when something long ends)
 import client as _client  # noqa: E402  (shared ALMOND_URL / ALMOND_API_KEY defaults)
@@ -898,6 +902,7 @@ COMMANDS = [    # (name, arguments, what it does): /help's order, Tab's suggesti
     ("allow", "[DIR|clear]", "allow reads/writes inside DIR for this session (other paths outside still ask)"),
     ("goal", "[CONDITION|clear]", "work until CONDITION holds"),
     ("plan", "[on|off|TASK]", "plan mode: read only, then a plan to approve"),
+    ("orch", "[PLANNER EXECUTOR|on|off|auto|review|rounds|think|save]", "orchestrator: plan with a large model, execute with a fast one"),
     ("tools", "[all|none|NAMES]", "the agent's optional tools (grep, glob, edit_files, git, symbols, ...)"),
     ("revert", "", "put back the files the agent changed in the last turn"),
     ("diff", "", "unified diff of the files the agent changed in the last turn"),
@@ -1596,7 +1601,11 @@ class Bar:
             return
         parts = []
         modes = []
-        if chat.agent and chat.agent.plan:
+        orch = getattr(chat, "orch", None)
+        orch_badge = orch.badge() if orch is not None else ""
+        if orch_badge:
+            modes.append(orch_badge)
+        if chat.agent and chat.agent.plan and orch_badge != "ORCH:PLAN":
             modes.append("PLAN")
         if chat.agent and chat.agent.yes:
             modes.append("AUTO")
@@ -2625,6 +2634,8 @@ class Agent:
         self.allowed_dirs: set[Path] = {Path(d).expanduser().resolve() for d in allowed_dirs}
         self.plan = False                       # plan mode (Chat sets it): read only
         self.extra = set(extra)                 # the optional tools (--tools; agent_extra.py)
+        self.extra_tools: list = []             # turn-scoped tools (e.g. orchestrator's hand_back)
+        self.hand_back_data: dict | None = None
         self.ckpt = AX.Checkpoints()            # what the files were before this turn's writes (/revert)
         self.images = []                        # view_image's pictures, sent after this step's results
         self.chat = None                        # the conversation (Chat sets it), for subagent
@@ -2643,7 +2654,21 @@ class Agent:
 
     def tools(self) -> list:
         return (TOOLS + AX.tool_list(self.on()) + (WEB_TOOLS if self.web else []) + (GUI_TOOLS if self.gui else [])
-                + MCP["tools"])
+                + MCP["tools"] + self.extra_tools)
+
+    def t_hand_back(self, reason="", completed="", remaining="") -> str:
+        """Orchestrator executor escape hatch: stop and hand control back to the Planner."""
+        names = {t.get("function", {}).get("name") for t in self.extra_tools}
+        if "hand_back" not in names:
+            return "error: no tool hand_back"
+        self.hand_back_data = {
+            "reason": str(reason).strip(),
+            "completed": str(completed).strip(),
+            "remaining": str(remaining).strip(),
+        }
+        if self.chat is not None:
+            self.chat.stopped = True
+        return "Handed back to the Planner."
 
     def t_mcp(self, name: str, args: dict) -> str:
         """An MCP server's tool: it may change things outside (a calendar, a database), so it asks like a command
@@ -3870,7 +3895,8 @@ class Chat:
         self.yes, self.stopped = a.yes, False
         self.allow_tmp = bool(getattr(a, "allow_tmp", False))
         self.allowed_dirs: set[Path] = set()
-        self.agent = self.new_agent() if a.agent or self.gui else None
+        self.orch = ORCH.Orchestrator.from_args(a)
+        self.agent = self.new_agent() if a.agent or self.gui or self.orch.active else None
         self.name = None                        # the conversation's name in local/chats/ once saved
         self.prefill = ""                       # /edit: the text the next prompt starts with
         self.plan = False                       # /plan: the agent reads only, then a plan to approve
@@ -4059,13 +4085,20 @@ class Chat:
 
     def _ask(self, text: str, out=None, images: list | None = None) -> bool:
         self.begin_turn(text)
+        orch = getattr(self, "orch", None)
+        if orch is not None and orch.active:
+            return orch.run_turn(self, text, out=out, images=images)
         if self.plan and self.agent:
+            orig_text = text
             self.agent.plan = True
             text = PLAN_NOTE + text
             ok = self.ask_goal(text, out, images)
             while ok and self.plan and TTY and not self.stopped:
+                exec_id = orch.cfg.executor if (orch is not None and getattr(self, "routed", False) and orch.cfg.executor) else ""
+                opts = (f"[y: yes / e: execute with {exec_id} / n: notes / o: off / or reply] "
+                        if exec_id else "[y: yes / n: notes / o: off / or reply] ")
                 try:
-                    raw = input(f"{BOLD}carry out the plan?{RESET} [y: yes / n: notes / o: off / or reply] ").strip()
+                    raw = input(f"{BOLD}carry out the plan?{RESET} {opts}").strip()
                 except (EOFError, KeyboardInterrupt):
                     say("")
                     return ok
@@ -4075,6 +4108,10 @@ class Chat:
                 if a in ("y", "yes", "s", "si", "sì"):
                     self.set_plan(False)
                     return self.ask_goal(PLAN_GO, out)
+                if exec_id and a in ("e", "exec", "execute"):
+                    self.set_plan(False)
+                    plan_text = ORCH._last_assistant_text(self.messages)
+                    return orch.execute_plan_once(self, orig_text, plan_text, out=out)
                 if a in ("o", "off"):
                     self.set_plan(False)
                     return ok
@@ -4091,7 +4128,9 @@ class Chat:
                 if len(raw) >= 2:
                     ok = self.ask_goal(PLAN_MORE + raw, out)
                     continue
-                say(f"{DIM}  y: carry out · n: notes · o: leave plan · type a reply · Enter: back to prompt{RESET}")
+                hint = (f"  y: carry out · e: execute with {exec_id} · n: notes · o: leave plan · type a reply · Enter: back to prompt"
+                        if exec_id else "  y: carry out · n: notes · o: leave plan · type a reply · Enter: back to prompt")
+                say(f"{DIM}{hint}{RESET}")
             return ok
         if self.agent:
             self.agent.plan = False
@@ -4163,6 +4202,9 @@ class Chat:
                 if self.bar.on:
                     TYPEAHEAD.start(self.bar.draw, on_now=None)
                 for c in calls:                 # the bar says what runs, not the answer that asked for it
+                    if self.stopped:
+                        results.append({"role": "tool", "tool_call_id": c["id"], "content": "skipped: stopped"})
+                        continue
                     self.bar.draw(
                         "computer use: " + gui_what(c["name"], c.get("arguments")) + ": running"
                         if c["name"] in GUI_NAMES
@@ -4190,6 +4232,8 @@ class Chat:
             if self.should_compact(self.est_tokens(results), hard=True):
                 self.compact("a tool result does not leave room for the answer")
             self.messages += results
+            if self.stopped:                    # e.g. orchestrator executor called hand_back
+                return True
             if self.agent.images:               # view_image: the pictures after the results, as a user message
                 pics, self.agent.images = self.agent.images, []
                 self.messages.append({"role": "user", "content": [
@@ -4413,6 +4457,18 @@ class Chat:
                                 s["read"] or None, s["output"] or None,
                                 1000 * s["read"] / s["prompt_ms"] if s["prompt_ms"] else None,
                                 1000 * s["output"] / s["decode_ms"] if s["decode_ms"] else None)]
+        orch = getattr(self, "orch", None)
+        if orch is not None:
+            for role in ("planner", "executor"):
+                rs = orch.usage_by_role.get(role) or {}
+                if rs.get("requests"):
+                    lines.append(self.token_row(
+                        f"  {role}",
+                        rs["requests"] or None, rs["prompt_tokens"] or None, rs["cached"] or None,
+                        rs["read"] or None, rs["output"] or None,
+                        1000 * rs["read"] / rs["prompt_ms"] if rs["prompt_ms"] else None,
+                        1000 * rs["output"] / rs["decode_ms"] if rs["decode_ms"] else None,
+                    ))
         if last:
             l_read = max(0, (last.get("prompt_tokens") or 0) - (last.get("reused") or 0))
             lines.append(self.token_row("the last request", 1, last.get("prompt_tokens"), last.get("reused"),
@@ -4815,6 +4871,7 @@ class Chat:
                 f"agent      {('on in ' + str(self.agent.root)) if self.agent else 'off'}{', plan mode' if self.plan else ''}"
                 f"{', computer use' if self.agent and self.agent.gui else ''}\n"
                 f"goal       {self.goal or '-'}\n"
+                f"orch       {self.orch.short_summary() if getattr(self, 'orch', None) is not None else '-'}\n"
                 f"saved as   {self.name or '-'}")
         elif cmd == "cd":
             d = Path(os.path.expanduser(arg or "~")).resolve()
@@ -5263,6 +5320,94 @@ class Chat:
             else:
                 self.set_plan(True)
                 self.ask(arg)
+        elif cmd == "orch":
+            orch = self.orch
+            parts = arg.split()
+            if not parts:
+                say(orch.status_text(self))
+            elif parts[0] == "off":
+                orch.cfg.enabled = False
+                orch.phase = ""
+                say(f"{DIM}orchestrator off{RESET}")
+            elif parts[0] == "on":
+                if not (orch.cfg.planner and orch.cfg.executor):
+                    saved = ORCH.load_config()
+                    orch.cfg.planner = orch.cfg.planner or saved.get("planner") or ""
+                    orch.cfg.executor = orch.cfg.executor or saved.get("executor") or ""
+                if not (orch.cfg.planner and orch.cfg.executor):
+                    say(f"{RED}/orch needs a planner and executor (/orch PLANNER EXECUTOR){RESET}")
+                    return True
+                try:
+                    p_m, e_m = orch.validate(self)
+                except RuntimeError as e:
+                    say(f"{RED}{e}{RESET}")
+                    return True
+                orch.cfg.planner, orch.cfg.executor = p_m["id"], e_m["id"]
+                orch.cfg.enabled = True
+                if not self.agent:
+                    self.agent = self.new_agent()
+                    say(f"{DIM}agent on in {self.agent.root}{RESET}")
+                say(orch.status_text(self))
+            elif parts[0] == "auto":
+                if len(parts) >= 2 and parts[1] in ("on", "off"):
+                    orch.cfg.auto = parts[1] == "on"
+                elif len(parts) == 1:
+                    orch.cfg.auto = not orch.cfg.auto
+                else:
+                    say(f"{RED}/orch auto [on|off]{RESET}")
+                    return True
+                say(f"{DIM}orchestrator mode: {'auto' if orch.cfg.auto else 'manual'} (review={orch.cfg.review}){RESET}")
+            elif parts[0] == "review":
+                if len(parts) == 1:
+                    say(f"{DIM}orchestrator review: {orch.cfg.review} ({', '.join(ORCH.REVIEW_MODES)}){RESET}")
+                elif parts[1] in ORCH.REVIEW_MODES:
+                    orch.cfg.review = parts[1]
+                    say(f"{DIM}orchestrator review: {orch.cfg.review}{RESET}")
+                else:
+                    say(f"{RED}/orch review [ask|always|never]{RESET}")
+            elif parts[0] == "rounds":
+                if len(parts) == 1:
+                    say(f"{DIM}orchestrator max rounds: {orch.cfg.max_rounds}{RESET}")
+                elif parts[1].isdigit() and 1 <= int(parts[1]) <= 10:
+                    orch.cfg.max_rounds = int(parts[1])
+                    say(f"{DIM}orchestrator max rounds: {orch.cfg.max_rounds}{RESET}")
+                else:
+                    say(f"{RED}/orch rounds [1-10]{RESET}")
+            elif parts[0] == "think":
+                if len(parts) < 2 or parts[1] not in ("planner", "executor"):
+                    say(f"{RED}/orch think planner|executor [LEVEL|default]{RESET}")
+                    return True
+                role = parts[1]
+                attr = "planner_think" if role == "planner" else "executor_think"
+                if len(parts) == 2:
+                    say(f"{DIM}orchestrator {role} think: {getattr(orch.cfg, attr) or 'default'}{RESET}")
+                else:
+                    lvl = parts[2].lower()
+                    setattr(orch.cfg, attr, None if lvl in ("default", "none") else lvl)
+                    say(f"{DIM}orchestrator {role} think: {getattr(orch.cfg, attr) or 'default'}{RESET}")
+            elif parts[0] == "save":
+                fp = ORCH.save_config(orch.cfg)
+                say(f"{DIM}saved orchestrator config to {fp}{RESET}")
+            elif len(parts) == 2:
+                self.refresh()
+                p_m, e_m = self.find(parts[0]), self.find(parts[1])
+                avail = ", ".join(m["id"] for m in self.models) or "(none)"
+                if p_m is None:
+                    say(f"{RED}unknown planner model {parts[0]!r}; available: {avail}{RESET}")
+                    return True
+                if e_m is None:
+                    say(f"{RED}unknown executor model {parts[1]!r}; available: {avail}{RESET}")
+                    return True
+                orch.cfg.planner, orch.cfg.executor = p_m["id"], e_m["id"]
+                orch.cfg.enabled = True
+                if not self.agent:
+                    self.agent = self.new_agent()
+                    say(f"{DIM}agent on in {self.agent.root}{RESET}")
+                if not self.routed:
+                    say(f"{YELLOW}warning: single-model server; orchestrator needs the router (./almond serve) to switch models{RESET}")
+                say(orch.status_text(self))
+            else:
+                say(f"{RED}/orch [PLANNER EXECUTOR|on|off|auto|review|rounds|think|save]{RESET}")
         elif cmd in ("hide", "show"):
             self.show = cmd == "show"
             if self.show and arg:
@@ -5596,6 +5741,28 @@ class Chat:
                 def _saved():
                     return [f.stem for f, _ in self.saved()]
 
+                def _orch_opts():
+                    sub = ["on", "off", "auto", "review", "rounds", "think", "save"]
+                    mids = [m["id"] for m in self.models]
+                    if first_arg:
+                        return sub + mids
+                    if len(words) == 2:
+                        if words[1] == "auto":
+                            return ["on", "off"]
+                        if words[1] == "review":
+                            return list(ORCH.REVIEW_MODES)
+                        if words[1] == "think":
+                            return ["planner", "executor"]
+                        if words[1] not in sub:
+                            return mids
+                    if len(words) == 3 and words[1] == "think" and words[2] in ("planner", "executor"):
+                        orch = getattr(self, "orch", None)
+                        ref = (orch.cfg.planner if words[2] == "planner" else orch.cfg.executor) if orch else ""
+                        tm = self.find(ref) if ref else None
+                        lvls = [v for v, *_ in (tm or {}).get("reasoning_levels") or []]
+                        return ["default"] + (lvls or ["off", "low", "medium", "high", "max"])
+                    return []
+
                 opts = {
                     "model": lambda: [m["id"] for m in self.models] if first_arg else [],
                     "think": lambda: (self.values() if self.model else []) if first_arg else [],
@@ -5603,6 +5770,7 @@ class Chat:
                     "gui": lambda: ["on", "off"] if first_arg else [],
                     "voice": lambda: ["on", "off"] if first_arg else [],
                     "plan": lambda: ["on", "off"] if first_arg else [],
+                    "orch": _orch_opts,
                     "long": lambda: ["on", "off"] if first_arg else [],
                     "auto-approve": lambda: ["on", "off"] if first_arg else [],
                     "verbose": lambda: ["on", "off"] if first_arg else [],
@@ -6921,6 +7089,7 @@ def main() -> int:
     g1 = ap.add_argument_group("Thinking")
     g2 = ap.add_argument_group("Sampling (default: the model's own)")
     g3 = ap.add_argument_group("Agent")
+    g_orch = ap.add_argument_group("Orchestrator (plan with a large model, execute with a fast one)")
     g4 = ap.add_argument_group("Saved chats and engine sessions")
     g5 = ap.add_argument_group("Server")
     g6 = ap.add_argument_group("Other")
@@ -6990,6 +7159,22 @@ def main() -> int:
                          "env ALMOND_LONG_TASK=1)")
     g3.add_argument("--auto-approve", "--yes", dest="yes", action="store_true", help="with --agent (--yes: the old name): do not ask before a write, an edit, a command or /tmp (other paths outside still ask)")
     g3.add_argument("--allow-tmp", dest="allow_tmp", action="store_true", help="with --agent: allow reads/writes inside /tmp without asking even without --auto-approve")
+    g_orch.add_argument("--orch", action="store_true",
+                        help="enable the orchestrator using local/orchestrator.json (and any --planner/--executor overrides)")
+    g_orch.add_argument("--planner", metavar="MODEL", default=None,
+                        help="planner model for orchestration (implies --agent)")
+    g_orch.add_argument("--executor", metavar="MODEL", default=None,
+                        help="executor model for orchestration (implies --agent)")
+    g_orch.add_argument("--planner-think", metavar="LEVEL", default=None,
+                        help="thinking level for the planner model")
+    g_orch.add_argument("--executor-think", metavar="LEVEL", default=None,
+                        help="thinking level for the executor model")
+    g_orch.add_argument("--orch-auto", action="store_true",
+                        help="execute approved plans and re-plan on hand_back without manual confirmation")
+    g_orch.add_argument("--orch-review", choices=ORCH.REVIEW_MODES, default=None,
+                        help="review behavior after execution (ask / always / never)")
+    g_orch.add_argument("--orch-rounds", type=int, default=None, metavar="N",
+                        help="maximum plan/execute/review rounds per turn (default: 3)")
     g0.add_argument("-c", "--resume", nargs="?", const="", default=None, metavar="NAME",
                     help="resume the last saved conversation, or NAME (from --chats or /sessions), with its own model; "
                          "with -m: that model's last, or NAME going on with that model")
@@ -7018,6 +7203,11 @@ def main() -> int:
         tools_arg(a.tools)
     except ValueError as e:
         raise SystemExit(f"almond: --tools: {e}")
+
+    if a.orch or a.planner or a.executor:
+        _o = ORCH.Orchestrator.from_args(a)
+        if not (_o.cfg.planner and _o.cfg.executor):
+            raise SystemExit("almond: orchestrator needs both --planner and --executor (or save defaults with /orch save)")
 
     if a.cwd:
         wd = Path(a.cwd).expanduser()
@@ -7077,8 +7267,15 @@ def main() -> int:
             except SystemExit as e:                     # its model is not served any more: the default
                 say(f"{DIM}{e}; the default model{RESET}")
                 chat.pick(None)
+        elif chat.orch.active and not a.model and a.resume is None:
+            chat.pick(chat.orch.cfg.planner)
+            if not (a.nothink or a.think_max or a.think_level) and chat.orch.cfg.planner_think:
+                chat.set_level(chat.orch.cfg.planner_think)
+            say(f"{DIM}orchestrator: {chat.orch.short_summary()}{RESET}")
         else:
             chat.pick(a.model)
+            if chat.orch.active:
+                say(f"{DIM}orchestrator: {chat.orch.short_summary()}{RESET}")
         if chat.gui:
             say(f"{DIM}gui use on: the model sees the screen and drives the mouse and keyboard"
                 + ("" if chat.takes_images() else f" - {(chat.model or {}).get('id', 'this model')} takes no images: "
@@ -7131,6 +7328,7 @@ class _Here:                                    # this module, also when loaded 
 
 
 AX.cli = _Here()
+ORCH.cli = _Here()
 
 if __name__ == "__main__":
     sys.exit(main())

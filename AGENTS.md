@@ -92,6 +92,11 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   `gui_do` delegate visual grounding and loops to `MAI-UI-8B` on free GPU 1 or `MAI-UI-2B` on CPU
   (`tools/cli/gui_agent.py`, `local/fetch.sh gui-agent`, `local/gui-agent.json`, auto GPU release on router switch);
   docs/CHAT.md, docs/GUI_AGENT.md.
+- `./almond --planner MODEL --executor MODEL` (`--orch`, `/orch` in the chat): sequential CLI orchestrator
+  (`tools/cli/orchestrator.py`, saved defaults in gitignored `local/orchestrator.json`, opt-in, requires the router):
+  plans read-only on the main conversation with a larger model, switches via the router to execute in a clean context
+  with a faster model (sharing `cwd`, approvals and `/revert` checkpoints, with `hand_back` and optional review /
+  re-plan up to `--orch-rounds`); docs/ORCHESTRATOR.md, docs/CHAT.md.
 - `./almond --monitor`: the running server's state, hardware, a minute of history, the last requests, the kernel's
   hardware errors since the start and (opt-in, `ALMOND_EXPERT_MAP` in a configuration's `env`) the map of where each
   layer's experts were served from (VRAM, the other card, RAM, file, CPU) and (`ALMOND_H2D_COUNTER`) the host -> card

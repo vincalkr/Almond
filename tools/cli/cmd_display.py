@@ -24,7 +24,7 @@ TOOL_LABELS = {
     "view_image": "View", "read_document": "ReadDoc", "python": "Python",
     "subagent": "Agent", "git": "Git", "symbols": "Symbols", "search_docs": "SearchDocs",
     "memory": "Memory", "recall": "Recall", "schedule": "Schedule", "schedule_stop": "Schedule",
-    "job_output": "Job", "job_stop": "Job", "jobs": "Jobs",
+    "job_output": "Job", "job_stop": "Job", "jobs": "Jobs", "hand_back": "HandBack",
 }
 
 
@@ -179,6 +179,8 @@ def format_tool_call(name: str, args) -> tuple[str, str]:
         return label, f'{u} · "{_short_arg_val(str(q), 28)}"' if q else u
     if name == "subagent":
         return label, _short_arg_val(str(a.get("task") or ""), 72)
+    if name == "hand_back":
+        return label, _short_arg_val(str(a.get("reason") or ""), 72)
     if name == "git":
         return label, _short_arg_val(str(a.get("args") or ""), 72)
     if name == "symbols":

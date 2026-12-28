@@ -84,6 +84,7 @@ local/fetch.sh             # lists the models and their state, asks which to dow
 ./almond -m glm                              # a conversation; /help lists the commands
 ./almond -m glm -p "..."                     # one prompt, the answer on stdout
 ./almond -m deepseek --agent --tools all     # the agent: files, commands, web, grep, git, subagents...
+./almond --planner glm --executor qwen4      # orchestrator: plan with a large model, execute with a fast one (/orch)
 ./almond -m qwen27 --gui-use                # the agent sees the screen, drives the mouse and keyboard (/gui)
 ./almond -c [NAME]                           # resume a saved conversation (-m another model)
 ./almond telegram                            # the same chat on a Telegram bot
@@ -91,7 +92,8 @@ local/fetch.sh             # lists the models and their state, asks which to dow
 ```
 
 All the details in [docs/CHAT.md](docs/CHAT.md): the router and the server's APIs (tokenize, completions, batches),
-the chat's commands, thinking levels and sampling per model, the agent and its tools, MCP, document search,
+the chat's commands, thinking levels and sampling per model, the agent and its tools, the sequential
+planner/executor orchestrator ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)), MCP, document search,
 compaction, Telegram, images, speech to text, text to speech, embeddings and the conversation caches.
 
 Other tools: `./almond-bench` quality benchmarks ([docs/BENCH.md](docs/BENCH.md)), `./almond-quant` quantization
