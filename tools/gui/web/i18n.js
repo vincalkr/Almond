@@ -50,8 +50,8 @@ export const LOCALES = {
     mode_gui: "GUI",
 
     // Load banner
-    starting_router: "Starting router… ({s}s)",
-    failed_router: "Failed starting router: {err}",
+    starting_router: "Starting server… ({s}s)",
+    failed_router: "Failed starting server: {err}",
     loading_model: "Loading {model}{phase} ({s}s)…",
     failed_model: "Failed loading {model}: {err}",
 
@@ -403,8 +403,8 @@ export const LOCALES = {
     mode_gui: "GUI",
 
     // Load banner
-    starting_router: "Avvio router… ({s}s)",
-    failed_router: "Avvio router fallito: {err}",
+    starting_router: "Avvio server… ({s}s)",
+    failed_router: "Avvio server fallito: {err}",
     loading_model: "Caricamento {model}{phase} ({s}s)…",
     failed_model: "Caricamento {model} fallito: {err}",
 
@@ -756,8 +756,8 @@ export const LOCALES = {
     mode_gui: "GUI",
 
     // Load banner
-    starting_router: "Démarrage du routeur… ({s}s)",
-    failed_router: "Échec du démarrage du routeur : {err}",
+    starting_router: "Démarrage du serveur… ({s}s)",
+    failed_router: "Échec du démarrage du serveur : {err}",
     loading_model: "Chargement de {model}{phase} ({s}s)…",
     failed_model: "Échec du chargement de {model} : {err}",
 
@@ -1109,8 +1109,8 @@ export const LOCALES = {
     mode_gui: "GUI",
 
     // Load banner
-    starting_router: "Router startet… ({s}s)",
-    failed_router: "Router-Start fehlgeschlagen: {err}",
+    starting_router: "Server startet… ({s}s)",
+    failed_router: "Server-Start fehlgeschlagen: {err}",
     loading_model: "Lade {model}{phase} ({s}s)…",
     failed_model: "Laden von {model} fehlgeschlagen: {err}",
 
@@ -1462,8 +1462,8 @@ export const LOCALES = {
     mode_gui: "GUI",
 
     // Load banner
-    starting_router: "Iniciando router… ({s}s)",
-    failed_router: "Error al iniciar router: {err}",
+    starting_router: "Iniciando servidor… ({s}s)",
+    failed_router: "Error al iniciar el servidor: {err}",
     loading_model: "Cargando {model}{phase} ({s}s)…",
     failed_model: "Error al cargar {model}: {err}",
 
