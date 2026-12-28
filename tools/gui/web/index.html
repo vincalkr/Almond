@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Almond</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app no-inspector" id="app">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Conversations">
+      <div class="sidebar-top">
+        <div class="brand">
+          <svg viewBox="0 0 128 128" aria-hidden="true">
+            <rect x="6" y="6" width="116" height="116" rx="28" fill="#1b1f29" stroke="#2e3545" stroke-width="4"/>
+            <path d="M64 24 C82 40, 96 62, 92 84 C88 99, 76 106, 64 106 C52 106, 40 99, 36 84 C32 62, 46 40, 64 24 Z" fill="#e5a158"/>
+            <path d="M64 36 C60 52, 60 76, 64 98" stroke="#6e3c11" stroke-opacity="0.45" stroke-width="4" fill="none" stroke-linecap="round"/>
+          </svg>
+          <span>Almond</span>
+        </div>
+        <button class="icon-btn" id="btn-export-chat" title="Export conversation as Markdown">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </button>
+      </div>
+
+      <button class="btn-new-chat" id="btn-new-chat" type="button">
+        <span>+ New Chat</span>
+        <span class="dim" style="font-size:11px;font-weight:400">Ctrl+N</span>
+      </button>
+
+      <div class="sidebar-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="text" id="session-search" placeholder="Search chats…" autocomplete="off">
+      </div>
+
+      <div class="session-list" id="session-list"></div>
+
+      <div class="sidebar-footer">
+        <button class="cwd-row" id="btn-pick-cwd" type="button" title="Change working directory (/cd)">
+          <span style="color:var(--accent)">⌂</span>
+          <span class="cwd-path" id="cwd-label">-</span>
+        </button>
+        <div class="conn-row">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-label">Connecting…</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Workspace -->
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn" id="btn-toggle-sidebar" title="Toggle sidebar (Ctrl+B)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+
+        <select class="select-pill" id="model-select" title="Select model"></select>
+        <select class="select-pill compact" id="think-select" title="Thinking level"></select>
+
+        <div class="topbar-modes" id="mode-pills">
+          <button class="mode-pill" data-pill="agent" title="Toggle Agent tools">Agent</button>
+          <button class="mode-pill plan" data-pill="plan" title="Toggle read-only Plan mode">Plan</button>
+          <button class="mode-pill orch" data-pill="orch" title="Toggle Orchestrator">Orch</button>
+          <button class="mode-pill auto" data-pill="auto_approve" title="Toggle Auto-Approve">Auto</button>
+          <button class="mode-pill gui" data-pill="gui_use" title="Toggle Computer Use">GUI</button>
+        </div>
+        <div class="topbar-spacer"></div>
+
+        <button class="ctx-pill" id="ctx-pill" title="Open Monitor & Token Usage">
+          <div class="ctx-bar-mini"><div id="ctx-bar-fill" style="width:0%"></div></div>
+          <span id="ctx-label">0 / 0</span>
+        </button>
+
+        <button class="icon-btn" id="btn-palette" title="Command Palette (Ctrl+K)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
+
+        <button class="icon-btn" id="btn-theme" title="Toggle Dark/Light theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+
+        <button class="icon-btn" id="btn-toggle-inspector" title="Toggle Inspector (Ctrl+I)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        </button>
+      </header>
+
+      <div class="load-banner hidden" id="load-banner">
+        <span class="spinner"></span>
+        <span id="load-banner-text">Loading model…</span>
+      </div>
+
+      <section class="chat-scroll" id="chat-scroll">
+        <div class="chat-inner" id="chat-inner"></div>
+      </section>
+
+      <button class="jump-bottom hidden" id="btn-jump-bottom" type="button">↓ Jump to bottom</button>
+
+      <div class="tasks-strip hidden" id="tasks-strip"></div>
+
+      <footer class="composer-wrap">
+        <div class="composer" id="composer">
+          <div class="slash-menu hidden" id="slash-menu"></div>
+          <div class="attachments-row hidden" id="attachments-row"></div>
+          <textarea id="composer-input" rows="1" placeholder="Message Almond… (/ for commands, Ctrl+K palette, paste or drop images/files)"></textarea>
+          <div class="composer-bar">
+            <input type="file" id="file-picker" multiple class="hidden">
+            <input type="file" id="audio-picker" accept="audio/*" class="hidden">
+            <button class="icon-btn" id="btn-attach" type="button" title="Attach files or images">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            </button>
+            <button class="icon-btn" id="btn-mic" type="button" title="Voice input (Whisper)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            </button>
+            <button class="icon-btn hidden" id="btn-stop-audio" type="button" title="Stop audio playback">■</button>
+            <span class="spacer"></span>
+            <span class="composer-hint" id="composer-hint">Enter send · Shift+Enter newline</span>
+            <button class="btn danger hidden" id="btn-stop" type="button">Stop</button>
+            <button class="btn purple hidden" id="btn-send-now" type="button" title="Interrupt and send now (Ctrl+Enter)">Send now</button>
+            <button class="btn primary" id="btn-send" type="button">Send</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Inspector -->
+    <aside class="inspector" id="inspector" aria-label="Inspector">
+      <nav class="insp-tabs" id="insp-tabs">
+        <button class="insp-tab active" data-tab="monitor">Monitor</button>
+        <button class="insp-tab" data-tab="agent">Agent</button>
+        <button class="insp-tab" data-tab="orch">Orch</button>
+        <button class="insp-tab" data-tab="diff">Diff</button>
+        <button class="insp-tab" data-tab="tasks">Tasks</button>
+      </nav>
+      <div class="insp-body" id="insp-body"></div>
+    </aside>
+  </div>
+
+  <!-- Command Palette Modal -->
+  <div class="modal-backdrop hidden" id="palette-modal">
+    <div class="modal">
+      <input class="palette-input" id="palette-input" placeholder="Search commands, models, actions…" autocomplete="off">
+      <div class="palette-list" id="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Revert Confirm Modal -->
+  <div class="modal-backdrop hidden" id="revert-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <span>Revert last turn changes?</span>
+        <button class="icon-btn" data-close-modal="revert-modal">×</button>
+      </div>
+      <div class="modal-body" id="revert-modal-body"></div>
+      <div class="modal-foot">
+        <button class="btn" data-close-modal="revert-modal">Cancel</button>
+        <button class="btn danger" id="btn-confirm-revert">Revert Files</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Free GPU Modal -->
+  <div class="modal-backdrop hidden" id="free-gpu-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <span>Free GPUs (/free)</span>
+        <button class="icon-btn" data-close-modal="free-gpu-modal">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted" style="font-size:13px">Unloads the current model through the router so GPUs and RAM are free, optionally runs a shell command, then reloads the model.</div>
+        <div class="field">
+          <label>Optional command</label>
+          <input type="text" id="free-gpu-cmd" placeholder="e.g. python train.py">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close-modal="free-gpu-modal">Cancel</button>
+        <button class="btn primary" id="btn-confirm-free-gpu">Unload & Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Model Mismatch Modal -->
+  <div class="modal-backdrop hidden" id="model-mismatch-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <span>Modello diverso per questa conversazione</span>
+        <button class="icon-btn" data-close-modal="model-mismatch-modal">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted" id="mm-desc" style="font-size:13px"></div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
+          <button class="btn primary" id="btn-mm-load-saved" type="button"></button>
+          <button class="btn" id="btn-mm-keep-current" type="button"></button>
+        </div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:8px 0">
+        <div class="field">
+          <label for="mm-other-select">Oppure scegli un altro modello da avviare</label>
+          <div class="row-gap">
+            <select id="mm-other-select" style="flex:1"></select>
+            <button class="btn" id="btn-mm-load-other" type="button">Avvia &amp; invia</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close-modal="model-mismatch-modal">Annulla</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div class="modal-backdrop hidden" id="lightbox-modal" style="align-items:center;padding-top:0">
+    <div class="lightbox">
+      <img id="lightbox-img" alt="Preview">
+    </div>
+  </div>
+
+  <!-- Toasts -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

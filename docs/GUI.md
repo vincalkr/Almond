@@ -1,0 +1,72 @@
+# Almond Desktop GUI
+
+A native desktop application (`./almond-gui` or `./almond gui`) wrapping the full CLI engine (`tools/cli/`) in a GTK 3 + WebKit2GTK 4.1 window, with a zero-build modular ES2022 web frontend and a localhost-only HTTP/SSE bridge.
+
+It shares the same saved chats (`local/chats/`), orchestrator defaults (`local/orchestrator.json`), document index (`local/doc-index.sqlite`), and router/server backend as `./almond`.
+
+## Running it
+
+```sh
+./almond-gui                        # native GTK3 / WebKit2GTK window (starts router if needed)
+./almond gui                        # same launcher via ./almond
+./almond-gui -m glm --agent         # start with a model and agent mode enabled
+./almond-gui --planner glm --executor qwen4
+./almond-gui -c                     # resume the last saved chat
+./almond-gui --browser              # open in browser (--app mode if available)
+./almond-gui --no-window            # run bridge only and print localhost URL + token
+./almond-gui --install-desktop      # install ~/.local/share/applications/almond-gui.desktop
+./almond-gui --devtools             # open with WebKit2 inspector enabled
+```
+
+All CLI flags for models, thinking levels, sampling, agent, tools, MCP, `--agents-md`, `--long-task`, `--gui-use`, and orchestrator are supported.
+
+## Architecture
+
+- **Bridge (`tools/gui/bridge.py`)**: stdlib `ThreadingHTTPServer` bound strictly to `127.0.0.1` (ephemeral port by default). Reuses `almond_cli.Chat`, `Agent`, `Orchestrator`, `doc_index`, `scheduler`, `gui_portal`, and `gui_agent` directly through opt-in `UI_HOOK[0]` callbacks. When running the terminal CLI, `UI_HOOK[0]` is `None` and terminal behavior is unchanged.
+- **Native window (`tools/gui/window.py`)**: executed with `/usr/bin/python3` (using system `gi`, `Gtk 3.0`, and `WebKit2 4.1`), persists window size/maximized state to `~/.local/state/almond/gui-window.json`, opens external links in the default browser via `xdg-open`, and also provides `--pick-dir` / `--pick-file` native GNOME dialogs. Falls back to `--browser` if GTK3/WebKit2GTK is unavailable.
+- **Frontend (`tools/gui/web/`)**: zero `node_modules`, zero build step, ES2022 modules:
+  - `api.js`: auth token handling + REST helpers + auto-reconnecting SSE client.
+  - `store.js`: `EventTarget`-based reactive state store with private `#state` field, metric ring buffer, and formatters.
+  - `markdown.js`: XSS-safe Markdown renderer, lightweight syntax highlighter, and unified diff renderer.
+  - `components.js`: message bubbles, thinking accordions, collapsible tool cards, interactive approval/ask_user/plan/orchestrator gates, and SVG sparklines.
+  - `inspector.js`: right inspector tabs (`Monitor`, `Agent`, `Orch`, `Diff`, `Tasks`).
+  - `app.js`: main `AlmondApp` controller, slash command autocomplete, Command Palette, attachments, Whisper recording, TTS playback, and keyboard shortcuts.
+
+## Security model
+
+- The HTTP/SSE bridge binds only to `127.0.0.1`.
+- Each launch generates a random session token (`secrets.token_urlsafe(32)`). All `/api/*` endpoints require `X-Almond-Token` (or `?token=` for `EventSource` SSE).
+- The browser removes `?token=` from the URL bar immediately after load via `history.replaceState`.
+- Static file serving blocks path traversal outside `tools/gui/web/`.
+- Markdown rendering escapes all raw HTML before formatting and allows only `http://`, `https://`, `file://`, and `mailto:` links.
+
+## Features
+
+- **Left sidebar**: New Chat, session search, instant session switching (never auto-reloads the model; when you send or retry in a chat saved with a different model on a routed server, a modal lets you load that chat's model, keep the running model, or pick another model), rename/delete (to trash via `gio trash`), Markdown export, working directory picker (`/cd`), and live connection indicator.
+- **Top bar**: model selector (with loaded status and live loading progress banner), thinking level selector, mode pills (`Agent`, `Plan`, `Orch`, `Auto`, `GUI`), context/cache pill, Command Palette, Dark/Light theme toggle, and Inspector toggle.
+- **Chat workspace**: streaming Markdown with collapsible thinking and compact tool cards, interactive inline cards for approvals (with plain unified diff previews), `ask_user`, `/plan`, and Orchestrator gates (`approve`, `hand_back`, `review`), pinned strip for `todo`, background `jobs`, `schedule`, and queued messages, drag-and-drop / paste images & documents, Whisper audio input/transcription, and TTS playback.
+- **Right inspector (5 tabs)**:
+  - **Monitor**: live `/metrics` polled only while open (1.2 s), GPU/VRAM/temp/power/PCIe cards, sparklines, host CPU/RAM/disk, expert placement map (when reported), `/tokens` breakdown, Clear KV Cache, and Free GPU (`/free`).
+  - **Agent**: toggles (Agent, Auto-Approve, Plan, Long-Task, Web, Thinking, Verbose, Voice, Computer Use), optional tools checkboxes, Goal loop editor, outside allowed directories (`/allow`, `/tmp`), and MCP config loader.
+  - **Orch**: Planner/Executor models and thinking levels, manual/auto mode, review policy (`ask`/`always`/`never`), max rounds (1–10), Save Defaults (`local/orchestrator.json`), and per-role token usage.
+  - **Diff**: last-turn unified diff viewer + Revert Last Turn confirmation modal, full history & compaction browser, search, turn recall (`Recall` / `+Tools`), and Compact Now.
+  - **Tasks**: Todo list, background jobs with live log viewer & Stop, scheduled prompts, document index (`/index` with native folder picker), sampling overrides (`/set`), and system prompt editor.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+K` | Open Command Palette |
+| `Ctrl+N` | New chat |
+| `Ctrl+B` | Toggle left sidebar |
+| `Ctrl+I` | Toggle right inspector |
+| `Enter` / `Shift+Enter` | Send (or queue while busy) / newline |
+| `Ctrl+Enter` | Interrupt and send immediately while busy |
+| `Escape` | Close modal, hide slash menu, or stop generation |
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest tests.tools.test_gui_bridge
+node --check tools/gui/web/*.js
+```

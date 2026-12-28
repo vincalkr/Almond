@@ -82,6 +82,7 @@ local/fetch.sh             # lists the models and their state, asks which to dow
 
 ```sh
 ./almond -m glm                              # a conversation; /help lists the commands
+./almond-gui                                 # native desktop GUI (full CLI parity; docs/GUI.md)
 ./almond -m glm -p "..."                     # one prompt, the answer on stdout
 ./almond -m deepseek --agent --tools all     # the agent: files, commands, web, grep, git, subagents...
 ./almond --planner glm --executor qwen4      # orchestrator: plan with a large model, execute with a fast one (/orch)

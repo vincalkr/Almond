@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Unit tests for the Almond Desktop GUI bridge (tools/gui/bridge.py) and opt-in UI hooks."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+for d in (str(ROOT / "tools" / "cli"), str(ROOT / "tools" / "gui")):
+    if d not in sys.path:
+        sys.path.insert(0, d)
+
+import almond_cli as cli  # noqa: E402
+import bridge  # noqa: E402
+
+
+MODELS_LIST = [
+    {
+        "id": "glm-5.3-flash",
+        "max_context": 262144,
+        "status": {"value": "loaded"},
+        "reasoning_levels": [["low", "Low"], ["high", "High"], ["max", "Max"]],
+        "reasoning_default": "max",
+        "architecture": {"input_modalities": ["text", "image"]},
+    },
+    {
+        "id": "qwen4-35b-a3b",
+        "max_context": 262144,
+        "status": {"value": "unloaded"},
+        "reasoning_levels": [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["xhigh", "XHigh"]],
+        "reasoning_default": "xhigh",
+        "architecture": {"input_modalities": ["text"]},
+    },
+]
+
+
+class _CloseableLive:
+    def __init__(self, ev: threading.Event):
+        self.ev = ev
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        self.ev.set()
+
+
+class _FakeApi:
+    def __init__(self, script: list[dict] | None = None):
+        self.script = list(script or [])
+        self.loaded = "glm-5.3-flash"
+        self.host = "127.0.0.1"
+        self.port = 8150
+        self.url = "http://127.0.0.1:8150"
+        self.live = None
+        self.load_calls: list[str] = []
+        self.requests: list[dict] = []
+
+    def get(self, path: str, timeout: float = 2):
+        if path == "/v1/models":
+            data = []
+            for m in MODELS_LIST:
+                entry = dict(m)
+                entry["status"] = {"value": "loaded" if m["id"] == self.loaded else "unloaded"}
+                data.append(entry)
+            return {"data": data}
+        if path == "/health":
+            return {"loaded": True, "max_context": 262144, "reasoning_levels": [["low", "Low"], ["max", "Max"]], "reasoning_default": "max"}
+        if path == "/metrics":
+            return {
+                "live": {"state": "idle", "tok_s": 42.5, "generated": 0},
+                "engine": {"model": self.loaded, "max_context": 262144, "expert_slots": 1200},
+                "gpus": [{"name": "RX 7900 XTX", "busy_pct": 12, "vram_used_mib": 18000, "vram_total_mib": 24576, "temp_c": 48, "power_w": 55}],
+                "system": {"cpu_pct": 15, "ram_used": 30_000_000_000, "ram_total": 128_000_000_000},
+                "totals": {"requests": 3, "prompt_tokens": 500, "reused": 200, "output_tokens": 120, "decode_ms": 3000.0},
+                "requests": [{"prompt_tokens": 100, "cache_n": 50, "output_tokens": 20, "prompt_tok_s": 900.0, "decode_tok_s": 45.0}],
+            }
+        return {}
+
+    def post(self, path: str, body: dict, timeout: float = 30):
+        if path == "/models/load":
+            self.load_calls.append(body["model"])
+            self.loaded = body["model"]
+            return {"success": True}
+        if path == "/conversation-cache/clear":
+            return {"pool": 2, "disk": 1}
+        return {}
+
+    def stream(self, body: dict):
+        self.requests.append(json.loads(json.dumps(body)))
+        if not self.script:
+            yield ("content", "ok")
+            yield ("end", {"usage": {"prompt_tokens": 10, "completion_tokens": 2}, "timings": {}, "finish": "stop"})
+            return
+        step = self.script.pop(0)
+        if step.get("wait_event") is not None:
+            ev = step["wait_event"]
+            self.live = _CloseableLive(ev)
+            ev.wait(timeout=5)
+            return
+        if step.get("delay"):
+            time.sleep(step["delay"])
+        if step.get("reasoning"):
+            yield ("reasoning", step["reasoning"])
+        if step.get("content"):
+            yield ("content", step["content"])
+        for idx, tc in enumerate(step.get("tool_calls") or []):
+            yield ("tool", {
+                "index": idx,
+                "id": tc.get("id", f"call_{idx}"),
+                "function": {"name": tc["name"], "arguments": json.dumps(tc.get("arguments", {}))},
+            })
+        yield ("end", {
+            "usage": {"prompt_tokens": 80, "completion_tokens": 15},
+            "timings": {"cache_n": 20, "prompt_ms": 40.0, "predicted_ms": 150.0},
+            "finish": "tool_calls" if step.get("tool_calls") else "stop",
+        })
+
+
+def _make_args(**overrides):
+    defaults = dict(
+        system=None, hide_thinking=False, think_lines=0,
+        temp=None, top_p=None, top_k=None, min_p=None,
+        repeat_penalty=None, presence_penalty=None, seed=None, max_tokens=None,
+        no_web=False, gui_use=False, tools=None, agents_md=False,
+        yes=False, allow_tmp=False, agent=True, long_task=False,
+        orch=False, planner=None, executor=None, planner_think=None,
+        executor_think=None, orch_auto=False, orch_review=None, orch_rounds=None,
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+class GuiBridgeTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.chats_dir = self.tmp_dir / "chats"
+        self.work_dir = self.tmp_dir / "work"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self._orig_cwd = os.getcwd()
+        os.chdir(self.work_dir)
+        self._orig_chats = cli.CHATS
+        cli.CHATS = self.chats_dir
+        cli.TODO.clear()
+        cli.SCHEDULE.stop("all")
+
+        self.api = _FakeApi()
+        self.chat = cli.Chat(self.api, _make_args())
+        self.chat.pick("glm-5.3-flash")
+        self.token = "test-secret-token-123"
+        self.session = bridge.GuiSession(self.chat, cli, self.token)
+        self.server = bridge.create_server(self.session, port=0)
+        self.port = self.server.server_address[1]
+        self._srv_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._srv_thread.start()
+
+    def tearDown(self):
+        self.session.close()
+        self.server.shutdown()
+        self.server.server_close()
+        cli.CHATS = self._orig_chats
+        os.chdir(self._orig_cwd)
+        self._tmp.cleanup()
+
+    def _req(self, method: str, path: str, body=None, token: str | None = "AUTO"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        if token == "AUTO":
+            headers["X-Almond-Token"] = self.token
+        elif token is not None:
+            headers["X-Almond-Token"] = token
+        payload = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body).encode("utf-8")
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        ct = resp.getheader("Content-Type") or ""
+        data = json.loads(raw.decode("utf-8")) if "application/json" in ct else raw.decode("utf-8", "replace")
+        conn.close()
+        return resp.status, data
+
+    def _wait_idle(self, timeout: float = 5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.session.busy:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def _wait_gate(self, gate_type: str | None = None, timeout: float = 5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            gates = self.session.hook.pending_gates()
+            for g in gates:
+                if gate_type is None or g["gate_type"] == gate_type:
+                    return g
+            time.sleep(0.02)
+        raise AssertionError(f"Timed out waiting for gate {gate_type!r}")
+
+    def test_auth_and_path_traversal(self):
+        st, _ = self._req("GET", "/api/state", token=None)
+        self.assertEqual(st, 401)
+        st, _ = self._req("GET", "/api/state", token="wrong")
+        self.assertEqual(st, 401)
+        st, data = self._req("GET", "/api/state")
+        self.assertEqual(st, 200)
+        self.assertEqual(data["model"], "glm-5.3-flash")
+        self.assertTrue(data["agent"])
+        st, _ = self._req("GET", "/../../etc/passwd", token=None)
+        self.assertIn(st, (403, 404))
+        st, html = self._req("GET", "/", token=None)
+        self.assertEqual(st, 200)
+        self.assertIn("Almond", html)
+
+    def test_initial_messages_and_sessions(self):
+        st, m = self._req("GET", "/api/messages")
+        self.assertEqual(st, 200)
+        self.assertEqual(m["messages"], [])
+        st, s = self._req("GET", "/api/sessions")
+        self.assertEqual(st, 200)
+        self.assertEqual(s["sessions"], [])
+
+    def test_streaming_turn_and_autosave(self):
+        q = self.session.bus.subscribe()
+        self.api.script = [{"reasoning": "hmm let me think", "content": "Hello from Almond!"}]
+        st, res = self._req("POST", "/api/chat/send", {"text": "Hi"})
+        self.assertEqual(st, 200)
+        self.assertEqual(res["status"], "started")
+        self.assertTrue(self._wait_idle())
+
+        events = []
+        while not q.empty():
+            _, ev, data = q.get_nowait()
+            events.append((ev, data))
+        names = [e for e, _ in events]
+        self.assertIn("stream_start", names)
+        self.assertIn("stream_delta", names)
+        self.assertIn("stream_end", names)
+        self.assertIn("turn_done", names)
+        self.session.bus.unsubscribe(q)
+
+        # Auto-saved to temp chats dir
+        saved_files = list(self.chats_dir.glob("*.json"))
+        self.assertEqual(len(saved_files), 1)
+        st, msgs = self._req("GET", "/api/messages")
+        self.assertEqual(st, 200)
+        self.assertEqual(msgs["messages"][-1]["text"], "Hello from Almond!")
+        self.assertEqual(msgs["messages"][-1]["reasoning"], "hmm let me think")
+
+    def test_cancel_active_stream(self):
+        ev = threading.Event()
+        self.api.script = [{"wait_event": ev}]
+        st, _ = self._req("POST", "/api/chat/send", {"text": "Wait forever"})
+        self.assertEqual(st, 200)
+        time.sleep(0.1)
+        st, _ = self._req("POST", "/api/chat/stop", {})
+        self.assertEqual(st, 200)
+        self.assertTrue(self._wait_idle())
+        self.assertTrue(self.chat.stopped)
+
+    def test_approval_gate_diff_and_revert(self):
+        target = self.work_dir / "note.txt"
+        target.write_text("line1\nline2\n", encoding="utf-8")
+        self.api.script = [
+            {"tool_calls": [{"id": "c1", "name": "edit_file", "arguments": {"path": "note.txt", "old": "line2", "new": "lineTWO"}}]},
+            {"content": "Updated note.txt."},
+        ]
+        self._req("POST", "/api/chat/send", {"text": "Edit note.txt"})
+        gate = self._wait_gate("approval")
+        self.assertIn("-line2", gate["preview"])
+        self.assertIn("+lineTWO", gate["preview"])
+        st, _ = self._req("POST", "/api/gate/respond", {"gate_id": gate["gate_id"], "decision": "y"})
+        self.assertEqual(st, 200)
+        self.assertTrue(self._wait_idle())
+        self.assertEqual(target.read_text(encoding="utf-8"), "line1\nlineTWO\n")
+
+        # Check diff endpoint
+        st, diff = self._req("GET", "/api/diff")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(diff["files"]), 1)
+        self.assertEqual(diff["files"][0]["additions"], 1)
+        self.assertEqual(diff["files"][0]["deletions"], 1)
+
+        # Revert
+        st, rev = self._req("POST", "/api/revert", {})
+        self.assertEqual(st, 200)
+        self.assertTrue(rev["ok"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "line1\nline2\n")
+
+    def test_ask_user_gate(self):
+        self.api.script = [
+            {"tool_calls": [{"id": "q1", "name": "ask_user", "arguments": {"question": "Pick one?", "options": ["Alpha", "Beta"]}}]},
+            {"content": "You chose Beta."},
+        ]
+        self._req("POST", "/api/chat/send", {"text": "Ask me"})
+        gate = self._wait_gate("ask_user")
+        self.assertEqual(gate["options"], ["Alpha", "Beta"])
+        self._req("POST", "/api/gate/respond", {"gate_id": gate["gate_id"], "answer": "Beta"})
+        self.assertTrue(self._wait_idle())
+        tool_msg = next(m for m in self.chat.messages if m.get("role") == "tool")
+        self.assertIn("Beta", tool_msg["content"])
+
+    def test_plan_mode_gate(self):
+        self._req("POST", "/api/settings", {"plan": True})
+        self.api.script = [
+            {"content": "Plan: step 1 edit a.py"},
+            {"content": "Plan executed!"},
+        ]
+        self._req("POST", "/api/chat/send", {"text": "Change a.py"})
+        gate = self._wait_gate("plan")
+        self._req("POST", "/api/gate/respond", {"gate_id": gate["gate_id"], "decision": "y"})
+        self.assertTrue(self._wait_idle())
+        self.assertFalse(self.chat.plan)
+        self.assertEqual(self.chat.messages[-1]["content"], "Plan executed!")
+
+    def test_orchestrator_full_flow_with_handback(self):
+        st, _ = self._req("POST", "/api/orch", {
+            "planner": "glm-5.3-flash",
+            "executor": "qwen4-35b-a3b",
+            "enabled": True,
+            "auto": False,
+            "review": "ask",
+        })
+        self.assertEqual(st, 200)
+        self.api.script = [
+            {"content": "Plan:\n1. Modify foo.py"},
+            {"tool_calls": [{"id": "hb1", "name": "hand_back", "arguments": {"reason": "missing foo.py", "completed": "none", "remaining": "create foo.py"}}]},
+            {"content": "All good after review.\nORCH: DONE"},
+        ]
+        self._req("POST", "/api/chat/send", {"text": "Fix foo.py"})
+        g1 = self._wait_gate("orch_approve")
+        self.assertEqual(g1["executor_id"], "qwen4-35b-a3b")
+        self._req("POST", "/api/gate/respond", {"gate_id": g1["gate_id"], "decision": "y"})
+
+        g2 = self._wait_gate("orch_handback")
+        self.assertIn("missing foo.py", g2["reason"])
+        self._req("POST", "/api/gate/respond", {"gate_id": g2["gate_id"], "decision": "y"})
+
+        self.assertTrue(self._wait_idle())
+        self.assertEqual(self.api.load_calls, ["qwen4-35b-a3b", "glm-5.3-flash"])
+        self.assertIn("ORCH: DONE", self.chat.messages[-1]["content"])
+
+    def test_queue_while_busy(self):
+        self.api.script = [
+            {"delay": 0.2, "content": "First reply"},
+            {"content": "Second reply"},
+        ]
+        st1, r1 = self._req("POST", "/api/chat/send", {"text": "Msg 1"})
+        self.assertEqual(st1, 200)
+        self.assertEqual(r1["status"], "started")
+
+        st2, r2 = self._req("POST", "/api/chat/send", {"text": "Msg drop"})
+        self.assertEqual(r2["status"], "queued")
+        st3, r3 = self._req("POST", "/api/chat/send", {"text": "Msg 2"})
+        self.assertEqual(r3["status"], "queued")
+
+        st, dq = self._req("POST", "/api/queue/drop", {"id": r2["id"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(dq["queue"]), 1)
+
+        self.assertTrue(self._wait_idle())
+        texts = [m["content"] for m in self.chat.messages if m.get("role") == "assistant"]
+        self.assertEqual(texts, ["First reply", "Second reply"])
+
+    def test_settings_schedule_todo_history_metrics(self):
+        st, _ = self._req("POST", "/api/settings", {
+            "sampling": {"temperature": 0.25, "max_tokens": 512},
+            "system": "Be concise.",
+            "long_task": True,
+            "extra_tools": ["grep", "glob"],
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(self.chat.sampling["temperature"], 0.25)
+        self.assertEqual(self.chat.system, "Be concise.")
+        self.assertTrue(self.chat.long)
+        self.assertEqual(sorted(self.chat.extra), ["glob", "grep"])
+
+        cli.TODO.append({"content": "test item", "status": "in_progress"})
+        st, _ = self._req("POST", "/api/todo/clear", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(cli.TODO, [])
+
+        st, sch = self._req("POST", "/api/schedule/add", {"spec": "30m Ping"})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(sch["tasks"]["schedule"]), 1)
+        st, _ = self._req("POST", "/api/schedule/stop", {"target": "all"})
+        self.assertEqual(st, 200)
+
+        # History & recall
+        self.chat.messages.append({"role": "user", "content": "alpha question"})
+        self.chat.messages.append({"role": "assistant", "content": "alpha answer"})
+        st, hist = self._req("GET", "/api/history?q=alpha")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(hist["turns"]), 1)
+        st, _ = self._req("POST", "/api/history/recall", {"turns": {"1": "text"}})
+        self.assertEqual(st, 200)
+        self.assertIn("alpha question", self.chat.pending)
+
+        # Metrics proxy
+        st, met = self._req("GET", "/api/metrics")
+        self.assertEqual(st, 200)
+        self.assertEqual(met["metrics"]["live"]["tok_s"], 42.5)
+        self.assertTrue(len(met["tokens_rows"]) >= 2)
+
+    def test_session_switch_does_not_autoload_and_switches_on_send(self):
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        qwen_chat = self.chats_dir / "qwen-chat.json"
+        other_chat = self.chats_dir / "other-chat.json"
+        qwen_chat.write_text(json.dumps({
+            "model": "qwen4-35b-a3b",
+            "level": "low",
+            "messages": [{"role": "user", "content": "hi qwen"}, {"role": "assistant", "content": "hello", "model": "qwen4-35b-a3b"}],
+            "ctx_used": 25,
+            "agent": True,
+        }), encoding="utf-8")
+        other_chat.write_text(json.dumps({
+            "model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "hi glm"}, {"role": "assistant", "content": "hey", "model": "glm-5.3-flash"}],
+            "ctx_used": 20,
+            "agent": True,
+        }), encoding="utf-8")
+
+        # 1. Switch to qwen-chat while glm-5.3-flash is loaded -> NO model load!
+        st, res = self._req("POST", "/api/sessions/load", {"name": "qwen-chat"})
+        self.assertEqual(st, 200)
+        self.assertTrue(res["model_mismatch"])
+        self.assertEqual(res["chat_model"], "qwen4-35b-a3b")
+        self.assertEqual(res["current_model"], "glm-5.3-flash")
+        self.assertEqual(self.api.load_calls, [])
+
+        _, state = self._req("GET", "/api/state")
+        self.assertEqual(state["model"], "glm-5.3-flash")
+        self.assertEqual(state["chat_saved_model"], "qwen4-35b-a3b")
+        self.assertTrue(state["model_mismatch"])
+
+        # 2. Switch away without sending -> qwen-chat JSON must NOT have its model overwritten!
+        st, res2 = self._req("POST", "/api/sessions/load", {"name": "other-chat"})
+        self.assertEqual(st, 200)
+        self.assertFalse(res2["model_mismatch"])
+        self.assertEqual(json.loads(qwen_chat.read_text(encoding="utf-8"))["model"], "qwen4-35b-a3b")
+
+        # 3. Reload qwen-chat and send keeping current model -> zero loads, mismatch clears
+        self._req("POST", "/api/sessions/load", {"name": "qwen-chat"})
+        self.api.script = [{"content": "continuing on glm"}]
+        self._req("POST", "/api/chat/send", {"text": "keep glm", "keep_current_model": True})
+        self.assertTrue(self._wait_idle())
+        self.assertEqual(self.api.load_calls, [])
+        _, state = self._req("GET", "/api/state")
+        self.assertFalse(state["model_mismatch"])
+
+        # 4. Write fresh qwen-chat and send with target_model -> switches & loads qwen4-35b-a3b
+        qwen_chat.write_text(json.dumps({
+            "model": "qwen4-35b-a3b",
+            "level": "low",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ctx_used": 10,
+            "agent": True,
+        }), encoding="utf-8")
+        self._req("POST", "/api/sessions/load", {"name": "qwen-chat"})
+        self.assertEqual(self.api.load_calls, [])
+        self.api.script = [{"content": "now on qwen"}]
+        self._req("POST", "/api/chat/send", {"text": "use qwen", "target_model": "qwen4-35b-a3b"})
+        self.assertTrue(self._wait_idle())
+        self.assertEqual(self.api.load_calls, ["qwen4-35b-a3b"])
+        self.assertEqual(self.chat.model["id"], "qwen4-35b-a3b")
+        _, state = self._req("GET", "/api/state")
+        self.assertFalse(state["model_mismatch"])
+
+
+if __name__ == "__main__":
+    unittest.main()

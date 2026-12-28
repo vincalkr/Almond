@@ -1147,6 +1147,7 @@ class Api:
 
 
 TASKS_REFRESH = None                            # callback to wake Bar's task-row watcher immediately
+UI_HOOK = [None]                                # opt-in desktop GUI callback object (None in terminal CLI)
 
 
 def _notify_tasks_changed():
@@ -1154,6 +1155,12 @@ def _notify_tasks_changed():
     if cb is not None:
         try:
             cb()
+        except Exception:
+            pass
+    hook = UI_HOOK[0]
+    if hook is not None:
+        try:
+            hook.on_tasks_changed()
         except Exception:
             pass
 
@@ -2692,7 +2699,7 @@ class Agent:
             return True
         return any(p == d or d in p.parents for d in self.allowed_dirs)
 
-    def allow(self, name: str, what: str, path: Path | None = None) -> bool:
+    def allow(self, name: str, what: str, path: Path | None = None, preview: str | None = None) -> bool:
         outside = path is not None and not self.inside(path)
         if outside and (path in self.allowed_paths or self.in_allowed_dir(path)):
             return True
@@ -2701,6 +2708,22 @@ class Agent:
         key = "plan:run_command" if self.plan and name == "run_command" else name
         if not outside and (key in self.always or (key == name and self.yes)):
             return True
+        hook = UI_HOOK[0]
+        if hook is not None:
+            a = str(hook.request_approval(
+                name=name, what=what, path=str(path) if path is not None else None,
+                outside=outside, preview=preview,
+            ) or "n").strip().lower()
+            if a in ("y", "yes", "s", "si", "sì"):
+                return True
+            if a in ("a", "always"):
+                if outside:
+                    self.allowed_paths.add(path)
+                    say(f"allowed from now on (this session): only {path}")
+                else:
+                    self.always.add(key)
+                return True
+            return False
         while True:
             # outside the working directory, "always" allows that one path only (never the whole tool: it would
             # open the whole disk); inside, it is for the tool
@@ -2728,6 +2751,17 @@ class Agent:
         """free_gpu asks even with --auto-approve ("a": no more for this session): unloading costs a reload."""
         if "free_gpu" in self.always:
             return True
+        hook = UI_HOOK[0]
+        if hook is not None:
+            a = str(hook.request_approval(
+                name="free_gpu",
+                what="Unload the model while the command runs, reload it after",
+                path=None, outside=False, preview=None,
+            ) or "n").strip().lower()
+            if a in ("a", "always"):
+                self.always.add("free_gpu")
+                return True
+            return a in ("y", "yes", "s", "si", "sì")
         while True:
             try:
                 with TYPEAHEAD.paused():
@@ -2788,12 +2822,16 @@ class Agent:
             fn = lambda **kw: self.t_mcp(name, kw)  # noqa: E731
         if VERBOSE[0]:
             gap()
+        hook = UI_HOOK[0]
+        ui_label, ui_detail = "", ""
         if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
-            say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {gui_what(name, args)}")
+            ui_label, ui_detail = "computer use", gui_what(name, args)
+            say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {ui_detail}")
         else:
             label, detail = format_tool_call(name, args)
             if name in ("read_file", "write_file", "edit_file", "view_image", "read_document", "list_dir") and detail:
                 detail = self._short(detail)
+            ui_label, ui_detail = label, detail
             room = max(12, term_width() - len(label) - 6)
             detail_line = detail.splitlines()[0] if detail else ""
             if len(detail_line) > room:
@@ -2802,14 +2840,25 @@ class Agent:
                 say(f"  {CYAN}{BOLD}● {label}{RESET} {DIM}{detail_line}{RESET}")
             else:
                 say(f"  {CYAN}{BOLD}● {label}{RESET}")
+        if hook is not None:
+            hook.on_tool_start(call.get("id") or "", name, args, ui_label, ui_detail)
         if fn is None:
-            return f"error: no tool {name}"
+            text = f"error: no tool {name}"
+            if hook is not None:
+                hook.on_tool_end(call.get("id") or "", name, text, True)
+            return text
         if self.plan and name in PLAN_TOOLS_REFUSED:
             say(f"    {DIM}refused: plan mode{RESET}")
-            return f"error: plan mode, {name} is refused until the user approves the plan; finish the plan instead"
+            text = f"error: plan mode, {name} is refused until the user approves the plan; finish the plan instead"
+            if hook is not None:
+                hook.on_tool_end(call.get("id") or "", name, text, True)
+            return text
         if self.plan and name == "run_command" and (flag(args.get("background")) or flag(args.get("free_gpu"))):
             say(f"    {DIM}refused: plan mode{RESET}")
-            return "error: plan mode, no background or free_gpu commands; run only short commands that change nothing"
+            text = "error: plan mode, no background or free_gpu commands; run only short commands that change nothing"
+            if hook is not None:
+                hook.on_tool_end(call.get("id") or "", name, text, True)
+            return text
         try:
             text = fn(**args)
         except (TypeError, OSError, ValueError) as e:      # (ValueError: UnicodeDecodeError, a bad number)
@@ -2820,12 +2869,16 @@ class Agent:
         first = lines[0] if lines else ""
         last = lines[-1] if len(lines) > 1 and lines[-1].startswith("[") else ""   # the exit code or the timeout
         tail = f" {last}" if last and (len(lines) <= 3 or "exit code 0" not in last) else ""
+        is_error = (text.startswith(("error:", "denied"))
+                    or (name == "run_command" and bool(last) and "exit code 0" not in last))
         is_notable = (text.startswith(("error:", "denied", "free_gpu:", "started as background job"))
                       or (name == "run_command" and bool(last) and "exit code 0" not in last))
         if VERBOSE[0] or is_notable:
             more = " …" if len(lines) > 1 else ""
             first = first[:max(10, term_width() - 8 - len(more) - len(tail))]
             say(f"    {GRAY}⎿{RESET} {DIM}{first}{more}{tail}{RESET}")
+        if hook is not None:
+            hook.on_tool_end(call.get("id") or "", name, text, is_error)
         return text
 
     def t_todo_write(self, items):
@@ -2871,6 +2924,11 @@ class Agent:
                     values.append(s)
             if len(opts) >= 9:
                 break
+        hook = UI_HOOK[0]
+        if hook is not None:
+            ans = hook.request_user_input(question=question, options=opts, values=values)
+            ans = str(ans).strip() if ans is not None else ""
+            return f"the user answered: {ans}" if ans else "the user gave no answer"
         r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", first=f"  {MAGENTA}?{RESET} ",
                    base="\x1b[1m", md=False) if TTY else None
         if r:
@@ -2977,7 +3035,10 @@ class Agent:
             say(f"  {DIM}({diff_summary(old, content)} · /diff){RESET}" if old is not None else
                 f"  {DIM}(new file, {len(content.splitlines())} lines){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
-        if not self.allow("write_file", f"write {p}{where}", p):
+        preview = None
+        if UI_HOOK[0] is not None and self._will_ask("write_file", p):
+            preview = _plain_diff(old or "", content, str(p))
+        if not self.allow("write_file", f"write {p}{where}", p, preview=preview):
             return "denied by the user"
         self.ckpt.note(p)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -3003,7 +3064,10 @@ class Agent:
         elif self._will_ask("edit_file", p):
             say(f"  {DIM}({diff_summary(text, after)} · /diff){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
-        if not self.allow("edit_file", f"edit {p}{where}", p):
+        preview = None
+        if UI_HOOK[0] is not None and self._will_ask("edit_file", p):
+            preview = _plain_diff(text, after, str(p))
+        if not self.allow("edit_file", f"edit {p}{where}", p, preview=preview):
             return "denied by the user"
         self.ckpt.note(p)
         p.write_text(after, encoding="utf-8")
@@ -3474,11 +3538,16 @@ class Agent:
                 say(f"  {DIM}{self._short(str(p))}: {diff_summary(orig[p], t)}{RESET}")
         out = [p for p in texts if not self.inside(p)]
         what = f"edit {len(texts)} file(s)" + (f" ({len(out)} outside {self.root})" if out else "")
+        has_hook = UI_HOOK[0] is not None
         for p in out:                           # a path outside asks for itself, as edit_file does
-            if not self.allow("edit_file", f"edit {p} (outside {self.root})", p):
+            pv = _plain_diff(orig[p], texts[p], str(p)) if has_hook and self._will_ask("edit_file", p) else None
+            if not self.allow("edit_file", f"edit {p} (outside {self.root})", p, preview=pv):
                 return "denied by the user; nothing written"
-        if not out and not self.allow("edit_file", what):
-            return "denied by the user; nothing written"
+        if not out:
+            pv = ("\n".join(_plain_diff(orig[p], texts[p], str(p)) for p in texts)
+                  if has_hook and self._will_ask("edit_file") else None)
+            if not self.allow("edit_file", what, preview=pv):
+                return "denied by the user; nothing written"
         for p, t in texts.items():
             self.ckpt.note(p)
             p.write_text(t, encoding="utf-8")
@@ -3516,11 +3585,17 @@ class Agent:
         dels = sum(1 for x in plan if x[2] is None)
         what = f"patch {len(plan)} file(s)" + (f", deleting {dels}" if dels else "") + (
             f" ({len(out)} outside {self.root})" if out else "")
-        for p in out:
-            if not self.allow("edit_file", f"patch {p} (outside {self.root})", p):
+        has_hook = UI_HOOK[0] is not None
+        for p, old, new, _ in [x for x in plan if x[0] in out]:
+            pv = (_plain_diff(old or "", new or "", str(p))
+                  if has_hook and self._will_ask("edit_file", p) else None)
+            if not self.allow("edit_file", f"patch {p} (outside {self.root})", p, preview=pv):
                 return "denied by the user; nothing written"
-        if not out and not self.allow("edit_file", what):
-            return "denied by the user; nothing written"
+        if not out:
+            pv = ("\n".join(_plain_diff(old or "", new or "", str(p)) for p, old, new, _ in plan)
+                  if has_hook and self._will_ask("edit_file") else None)
+            if not self.allow("edit_file", what, preview=pv):
+                return "denied by the user; nothing written"
         done = []
         for p, old, new, notes in plan:
             self.ckpt.note(p)
@@ -3801,6 +3876,16 @@ def _latest_load_phase(log_path: Path, start_pos: int) -> str:
     return ""
 
 
+def _plain_diff(before: str, after: str, path: str = "") -> str:
+    """Plain unified diff text without ANSI escapes (for GUI approval cards)."""
+    return "".join(difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile=f"a/{path}" if path else "a",
+        tofile=f"b/{path}" if path else "b",
+    ))
+
+
 def _load_with_progress(api: Api, mid: str, label: str | None = None) -> float:
     """Call POST /models/load with an animated spinner + progress bar + elapsed time + live phase on TTY."""
     msg = label or f"loading {mid}"
@@ -3813,6 +3898,39 @@ def _load_with_progress(api: Api, mid: str, label: str | None = None) -> float:
             start_pos = log_path.stat().st_size
         except OSError:
             pass
+    hook = UI_HOOK[0]
+    if hook is not None:
+        done = threading.Event()
+        err: list[BaseException] = []
+
+        def _worker():
+            try:
+                api.post("/models/load", {"model": mid})
+            except BaseException as e:
+                err.append(e)
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        phase = ""
+        hook.on_load_progress(mid, phase, 0.0, done=False, error=None)
+        try:
+            while not done.wait(0.3):
+                if is_local:
+                    p = _latest_load_phase(log_path, start_pos)
+                    if p:
+                        phase = p
+                hook.on_load_progress(mid, phase, time.time() - t0, done=False, error=None)
+        finally:
+            th.join(timeout=1)
+        dt = time.time() - t0
+        if err:
+            hook.on_load_progress(mid, phase, dt, done=True, error=str(err[0]))
+            raise err[0]
+        hook.on_load_progress(mid, "", dt, done=True, error=None)
+        say(f"{mid} loaded in {dt:.0f} s")
+        return dt
     if not TTY:
         say(f"{msg} ...")
         api.post("/models/load", {"model": mid})
@@ -3893,6 +4011,7 @@ class Chat:
         self.agents_md = getattr(a, "agents_md", False)       # --agents-md: the project's instructions in the prompt
         self.instr = None                       # (the instruction files read for this conversation, once)
         self.yes, self.stopped = a.yes, False
+        self._cancel_requested = False
         self.allow_tmp = bool(getattr(a, "allow_tmp", False))
         self.allowed_dirs: set[Path] = set()
         self.orch = ORCH.Orchestrator.from_args(a)
@@ -3902,6 +4021,17 @@ class Chat:
         self.plan = False                       # /plan: the agent reads only, then a plan to approve
         self.long = getattr(a, "long_task", False)   # --long-task / /long: LONG_STEPS per turn
         self.goal = None                        # /goal: the condition the model works toward
+
+    def cancel(self):
+        """Request immediate cooperative cancellation of the active turn/stream."""
+        self._cancel_requested = True
+        self.stopped = True
+        live = getattr(self.api, "live", None)
+        if live is not None:
+            try:
+                live.close()
+            except Exception:
+                pass
 
     def new_agent(self, web=None):
         ag = Agent(self.yes, self.web if web is None else web, self.extra, self.allow_tmp, self.allowed_dirs)
@@ -4093,8 +4223,26 @@ class Chat:
             self.agent.plan = True
             text = PLAN_NOTE + text
             ok = self.ask_goal(text, out, images)
-            while ok and self.plan and TTY and not self.stopped:
+            while ok and self.plan and (TTY or UI_HOOK[0] is not None) and not self.stopped:
                 exec_id = orch.cfg.executor if (orch is not None and getattr(self, "routed", False) and orch.cfg.executor) else ""
+                hook = UI_HOOK[0]
+                if hook is not None:
+                    action, note = hook.request_plan_gate(kind="plan", executor_id=exec_id)
+                    a = (action or "").strip().lower()
+                    if a in ("y", "yes"):
+                        self.set_plan(False)
+                        return self.ask_goal(PLAN_GO, out)
+                    if exec_id and a in ("e", "exec", "execute"):
+                        self.set_plan(False)
+                        plan_text = ORCH._last_assistant_text(self.messages)
+                        return orch.execute_plan_once(self, orig_text, plan_text, out=out)
+                    if a in ("o", "off"):
+                        self.set_plan(False)
+                        return ok
+                    if a in ("n", "no") and (note or "").strip():
+                        ok = self.ask_goal(PLAN_MORE + note.strip(), out)
+                        continue
+                    return ok
                 opts = (f"[y: yes / e: execute with {exec_id} / n: notes / o: off / or reply] "
                         if exec_id else "[y: yes / n: notes / o: off / or reply] ")
                 try:
@@ -4268,6 +4416,9 @@ class Chat:
         body.update(self.sampling)
         reasoning, content, state, end, calls = [], [], None, None, {}
         self.stopped = False
+        self._cancel_requested = False
+        hook = UI_HOOK[0]
+        emit_tty = hook is None or getattr(hook, "echo_stdout", False)
         # the thinking goes with the answer on a terminal; otherwise (-p into a pipe or a file) to stderr, so stdout
         # holds the answer alone
         think = sys.stdout if TTY else sys.stderr
@@ -4275,7 +4426,7 @@ class Chat:
         first = None
         bar = self.bar
         # on a terminal: the thinking dim behind a bar, the answer after a marker, both wrapped under a margin
-        pretty = TTY and out is sys.stdout
+        pretty = TTY and out is sys.stdout and emit_tty
         blocks = {}
 
         def block(kind):
@@ -4292,17 +4443,24 @@ class Chat:
         def end_blocks():
             for k in list(blocks):
                 blocks.pop(k).end()
-        bar.run(self.model["id"], self.ctx_used, self.model.get("max_context"))
+        if emit_tty:
+            bar.run(self.model["id"], self.ctx_used, self.model.get("max_context"))
         if pretty:
             gap(out)
             TYPEAHEAD.start(bar.draw, on_now=lambda: os.kill(os.getpid(), signal.SIGINT))
+        if hook is not None:
+            hook.on_stream_start(self.model["id"])
         try:
             for kind, v in self.api.stream(body):
+                if self._cancel_requested:
+                    raise KeyboardInterrupt()
                 if kind in ("reasoning", "content") and first is None:
                     first = time.time()
                 if kind == "reasoning":
                     reasoning.append(v)
-                    if self.show:
+                    if hook is not None:
+                        hook.on_stream_delta("reasoning", v)
+                    if emit_tty and self.show:
                         if pretty:
                             if "reasoning" in blocks:
                                 blocks["reasoning"].write(v)
@@ -4312,18 +4470,21 @@ class Chat:
                             bar.write(think, (DIM if state != "reasoning" else "") + v)
                     state = "reasoning"
                 elif kind == "content":
-                    if state == "reasoning" and self.show and not pretty:
+                    if emit_tty and state == "reasoning" and self.show and not pretty:
                         bar.write(think, f"{RESET}\n\n" if TTY else "\n")
                     state = "content"
                     bar.phase = "answer"
                     content.append(v)
-                    if pretty:
-                        if "content" in blocks:
-                            blocks["content"].write(v)
-                        elif v.strip():
-                            block("content").write(v.lstrip())
-                    else:
-                        bar.write(out, v)
+                    if hook is not None:
+                        hook.on_stream_delta("content", v)
+                    if emit_tty:
+                        if pretty:
+                            if "content" in blocks:
+                                blocks["content"].write(v)
+                            elif v.strip():
+                                block("content").write(v.lstrip())
+                        else:
+                            bar.write(out, v)
                 elif kind == "tool":            # the pieces of each call, by index
                     c = calls.setdefault(v.get("index", len(calls)), {"id": None, "name": "", "arguments": ""})
                     fn = v.get("function") or {}
@@ -4335,36 +4496,48 @@ class Chat:
                     n = len(c["arguments"])     # the status bar says the call is being written, not thought
                     bar.phase = (f"writing {c['name'] or 'tool call'} "
                                  f"({n / 1024:.1f} KB)" if n >= 1024 else f"writing {c['name'] or 'tool call'}")
+                    if hook is not None:
+                        hook.on_stream_tool_delta(c["name"], n)
                 elif kind == "end":
                     end = v
         except KeyboardInterrupt:
-            bar.done()
-            end_blocks()
+            if emit_tty:
+                bar.done()
+                end_blocks()
             try:
                 self.api.live.close()           # the server sees the client go and stops the answer
             except Exception:
                 pass
-            if TTY:
+            if emit_tty and TTY:
                 note = "stopping to send queued message" if TYPEAHEAD.take_now() else "stopped"
                 out.write(f"{RESET}\n{DIM}[{note}]{RESET}\n")
             end, self.stopped, calls = {"finish": "stopped"}, True, {}
         except (RuntimeError, OSError, http.client.HTTPException) as e:
             TYPEAHEAD.stop()
-            bar.done()
-            end_blocks()
-            say(f"{RESET}{RED}error: {e}{RESET}")
-            if isinstance(e, ConnectionRefusedError) and self.router_back():
-                say(f"{DIM}the router answers again: send the message again (↑ brings it back){RESET}")
-            return None
+            if emit_tty:
+                bar.done()
+                end_blocks()
+            if self._cancel_requested:
+                try:
+                    self.api.live.close()
+                except Exception:
+                    pass
+                end, self.stopped, calls = {"finish": "stopped"}, True, {}
+            else:
+                say(f"{RESET}{RED}error: {e}{RESET}")
+                if isinstance(e, ConnectionRefusedError) and self.router_back():
+                    say(f"{DIM}the router answers again: send the message again (↑ brings it back){RESET}")
+                return None
         finally:
             TYPEAHEAD.stop()
-        bar.done()
-        if pretty:
-            end_blocks()
-        else:
-            if state == "reasoning" and self.show:
-                think.write(RESET if TTY else "\n")
-            out.write("\n")
+        if emit_tty:
+            bar.done()
+            if pretty:
+                end_blocks()
+            else:
+                if state == "reasoning" and self.show:
+                    think.write(RESET if TTY else "\n")
+                out.write("\n")
         msg = {"role": "assistant", "content": "".join(content), "model": self.model["id"],
                "time": time.strftime("%Y-%m-%d %H:%M")}   # (/history's titles; not sent: wire())
         if reasoning:
@@ -4401,7 +4574,9 @@ class Chat:
             u = end["usage"]
             self.ctx_used = u.get("prompt_tokens", 0) + u.get("completion_tokens", 0)
             self.count(u, end.get("timings") or {})
-        if TTY and end and (VERBOSE[0] or (not calls and end.get("finish") != "tool_calls")):
+        if hook is not None:
+            hook.on_stream_end(msg, end, self.ctx_used, self.model.get("max_context"), time.time() - t0)
+        if emit_tty and TTY and end and (VERBOSE[0] or (not calls and end.get("finish") != "tool_calls")):
             t = end.get("timings") or {}
             n = (end.get("usage") or {}).get("completion_tokens")
             speed = t.get("predicted_per_second") or (n / (time.time() - first) if n and first else None)
@@ -6985,6 +7160,11 @@ def gap(out=None):
 
 
 def say(text: str):
+    hook = UI_HOOK[0]
+    if hook is not None:
+        hook.on_say(strip_ansi(str(text)))
+        if not getattr(hook, "echo_stdout", False):
+            return
     print(text, file=sys.stderr if not TTY else sys.stdout, flush=True)
     if TTY:
         _note_out(text + "\n")
@@ -7030,6 +7210,10 @@ def main() -> int:
             print(launch.__doc__)
             return 0
         return launch.serve(sys.argv[2:])
+    if sys.argv[1:2] == ["gui"]:             # the desktop GUI (tools/gui/app.py)
+        sys.path.insert(0, str(ROOT / "tools" / "gui"))
+        import app as gui_app
+        return gui_app.main(sys.argv[2:])
     if sys.argv[1:2] == ["telegram"]:         # the Telegram bot (tools/telegram/almond_telegram.py)
         sys.argv = [sys.argv[0]] + sys.argv[2:]
         sys.path.insert(0, str(ROOT / "tools" / "telegram"))

@@ -1,0 +1,1784 @@
+"""tools/gui/bridge.py - Local HTTP + SSE bridge connecting the Desktop GUI to tools/cli/.
+
+Binds strictly to 127.0.0.1 with a per-session random bearer token (X-Almond-Token header, or ?token= for SSE/audio).
+Reuses almond_cli.Chat, Agent, Orchestrator, doc_index, scheduler, gui_portal and local/chats/ directly.
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import difflib
+import hmac
+import http.client
+import json
+import mimetypes
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+ROOT = Path(__file__).resolve().parents[2]
+WINDOW_SCRIPT = Path(__file__).resolve().parent / "window.py"
+MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB (images / audio uploads)
+
+_MIME_EXTRA = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+}
+
+
+class EventBus:
+    """Thread-safe SSE event broadcaster with bounded history and per-client queues."""
+
+    def __init__(self, maxlen: int = 200):
+        self._lock = threading.Lock()
+        self._subs: list[queue.Queue] = []
+        self._seq = 0
+        self._history: collections.deque[tuple[int, str, dict]] = collections.deque(maxlen=maxlen)
+
+    def publish(self, event: str, data: dict[str, Any]):
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            item = (seq, event, data)
+            self._history.append(item)
+            dead = []
+            for q in self._subs:
+                try:
+                    q.put_nowait(item)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                try:
+                    self._subs.remove(q)
+                except ValueError:
+                    pass
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=2048)
+        with self._lock:
+            self._subs.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue):
+        with self._lock:
+            try:
+                self._subs.remove(q)
+            except ValueError:
+                pass
+
+
+def _safe_json_val(v: Any) -> Any:
+    if isinstance(v, Path):
+        return str(v)
+    if isinstance(v, (set, tuple)):
+        return list(v)
+    return v
+
+
+def _fmt_sse(seq: int | None, event: str, data: dict[str, Any]) -> bytes:
+    payload = json.dumps(data, ensure_ascii=False, default=_safe_json_val)
+    lines = []
+    if seq is not None:
+        lines.append(f"id: {seq}")
+    lines.append(f"event: {event}")
+    lines.append(f"data: {payload}")
+    return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
+def _extract_images_and_text(content: Any) -> tuple[str, list[str]]:
+    if isinstance(content, str):
+        return content, []
+    if isinstance(content, list):
+        texts, imgs = [], []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                texts.append(str(part.get("text") or ""))
+            elif part.get("type") == "image_url":
+                url = (part.get("image_url") or {}).get("url")
+                if url:
+                    imgs.append(str(url))
+        return "\n".join(texts), imgs
+    return str(content or ""), []
+
+
+def _normalize_message(m: dict, idx: int, cli) -> dict:
+    role = m.get("role") or ""
+    text, imgs = _extract_images_and_text(m.get("content"))
+    out: dict[str, Any] = {
+        "id": idx,
+        "role": role,
+        "text": text,
+        "images": imgs,
+        "time": m.get("time") or "",
+        "model": m.get("model") or "",
+        "is_note": bool(role == "user" and cli.is_almond_note(m)),
+        "is_compact": bool(role == "_compacted" or (role == "user" and cli.is_compact_notes(m))),
+    }
+    if m.get("reasoning_content"):
+        out["reasoning"] = str(m["reasoning_content"])
+    if m.get("tool_calls"):
+        tcs = []
+        for tc in m["tool_calls"]:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {"raw": raw_args}
+            except ValueError:
+                parsed_args = {"raw": raw_args}
+            name = str(fn.get("name") or "")
+            is_gui = name in cli.GUI_NAMES
+            if is_gui:
+                label, detail = "computer use", cli.gui_what(name, parsed_args)
+            else:
+                label, detail = cli.format_tool_call(name, parsed_args)
+            tcs.append({
+                "id": str(tc.get("id") or ""),
+                "name": name,
+                "args": parsed_args,
+                "label": label,
+                "detail": detail,
+                "is_gui": is_gui,
+            })
+        out["tool_calls"] = tcs
+    if role == "tool":
+        out["tool_call_id"] = str(m.get("tool_call_id") or "")
+    if m.get("when"):
+        out["when"] = str(m["when"])
+    return out
+
+
+def _pick_native_dialog(kind: str, start: str = "", title: str = "") -> str | None:
+    """Open a native GTK3 file/folder picker using /usr/bin/python3, falling back to zenity."""
+    sys_py = "/usr/bin/python3"
+    if os.path.exists(sys_py) and WINDOW_SCRIPT.is_file():
+        flag = "--pick-dir" if kind == "dir" else "--pick-file"
+        cmd = [sys_py, str(WINDOW_SCRIPT), flag]
+        if start:
+            cmd.append(start)
+        if title:
+            cmd.extend(["--title", title])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                val = r.stdout.strip()
+                return val or None
+            if r.returncode == 1:
+                return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection"]
+        if kind == "dir":
+            cmd.append("--directory")
+        if title:
+            cmd.extend(["--title", title])
+        if start:
+            cmd.extend(["--filename", start.rstrip("/") + "/"])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                return r.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _compute_diff_payload(chat) -> dict[str, Any]:
+    last = chat.agent.ckpt.last() if chat.agent else None
+    if not last:
+        return {"label": "", "files": []}
+    label, saved = last
+    files = []
+    for fp, old in saved.items():
+        fp_str = str(fp)
+        if old is False:
+            files.append({"path": fp_str, "status": "binary", "diff": "", "additions": 0, "deletions": 0})
+            continue
+        try:
+            cur = fp.read_text(encoding="utf-8") if fp.is_file() else None
+        except (OSError, UnicodeDecodeError):
+            files.append({"path": fp_str, "status": "unreadable", "diff": "", "additions": 0, "deletions": 0})
+            continue
+        if old == cur:
+            continue
+        if old is None:
+            status = "added"
+        elif cur is None:
+            status = "deleted"
+        else:
+            status = "modified"
+        old_lines = [] if old is None else old.splitlines(keepends=True)
+        cur_lines = [] if cur is None else cur.splitlines(keepends=True)
+        from_name = "/dev/null" if old is None else f"a/{fp_str}"
+        to_name = "/dev/null" if cur is None else f"b/{fp_str}"
+        udiff = list(difflib.unified_diff(old_lines, cur_lines, fromfile=from_name, tofile=to_name))
+        adds = sum(1 for l in udiff if l.startswith("+") and not l.startswith("+++"))
+        dels = sum(1 for l in udiff if l.startswith("-") and not l.startswith("---"))
+        files.append({
+            "path": fp_str,
+            "status": status,
+            "diff": "".join(udiff),
+            "additions": adds,
+            "deletions": dels,
+        })
+    return {"label": str(label), "files": files}
+
+
+class GuiHook:
+    """Implements the UI_HOOK callback contract expected by almond_cli.py and orchestrator.py."""
+
+    echo_stdout = False
+
+    def __init__(self, bus: EventBus, session: "GuiSession"):
+        self.bus = bus
+        self.session = session
+        self._gates_lock = threading.Lock()
+        self._pending_gates: dict[str, dict[str, Any]] = {}
+
+    def on_say(self, text: str):
+        clean = str(text or "").strip("\r")
+        if clean:
+            self.bus.publish("say", {"text": clean, "time": time.strftime("%H:%M:%S")})
+
+    def on_tasks_changed(self):
+        self.bus.publish("tasks_changed", self.session.tasks_snapshot())
+
+    def on_load_progress(self, model: str, phase: str, elapsed: float, done: bool = False, error: str | None = None):
+        self.bus.publish("load_progress", {
+            "model": model,
+            "phase": phase,
+            "elapsed": round(float(elapsed), 1),
+            "done": bool(done),
+            "error": error,
+        })
+
+    def on_stream_start(self, model: str):
+        orch = getattr(self.session.chat, "orch", None)
+        self.bus.publish("stream_start", {
+            "model": model,
+            "orch_phase": orch.phase if orch is not None else "",
+            "time": time.strftime("%Y-%m-%d %H:%M"),
+        })
+
+    def on_stream_delta(self, kind: str, text: str):
+        self.bus.publish("stream_delta", {"kind": kind, "text": text})
+
+    def on_stream_tool_delta(self, name: str, n_bytes: int):
+        self.bus.publish("stream_tool_delta", {"name": name, "bytes": int(n_bytes)})
+
+    def on_stream_end(self, msg: dict, end: dict | None, ctx_used: int, max_context: int | None, elapsed: float):
+        norm = _normalize_message(msg, len(self.session.chat.messages) - 1, self.session.cli)
+        self.bus.publish("stream_end", {
+            "message": norm,
+            "end": end or {},
+            "ctx_used": ctx_used,
+            "max_context": max_context,
+            "elapsed": round(float(elapsed), 2),
+            "usage": dict(self.session.chat.usage),
+        })
+
+    def on_tool_start(self, call_id: str, name: str, args: dict, label: str, detail: str):
+        self.bus.publish("tool_start", {
+            "id": call_id,
+            "name": name,
+            "args": args,
+            "label": label,
+            "detail": detail,
+            "is_gui": name in self.session.cli.GUI_NAMES,
+        })
+
+    def on_tool_end(self, call_id: str, name: str, output: str, is_error: bool):
+        self.bus.publish("tool_end", {
+            "id": call_id,
+            "name": name,
+            "output": output,
+            "is_error": bool(is_error),
+        })
+
+    def on_orch_phase(self, phase: str, detail: str = ""):
+        self.bus.publish("orch_phase", {"phase": phase, "detail": detail})
+        self.session.emit_state()
+
+    def _open_gate(self, gate_type: str, payload: dict[str, Any], default_result: Any) -> Any:
+        gate_id = uuid.uuid4().hex[:12]
+        ev = threading.Event()
+        info = {"gate_id": gate_id, "gate_type": gate_type, **payload}
+        entry = {"info": info, "event": ev, "result": default_result}
+        with self._gates_lock:
+            self._pending_gates[gate_id] = entry
+        self.bus.publish("gate_open", info)
+        self.session.emit_state()
+        try:
+            ev.wait()
+            return entry["result"]
+        finally:
+            with self._gates_lock:
+                self._pending_gates.pop(gate_id, None)
+            self.bus.publish("gate_closed", {"gate_id": gate_id})
+            self.session.emit_state()
+
+    def pending_gates(self) -> list[dict[str, Any]]:
+        with self._gates_lock:
+            return [dict(e["info"]) for e in self._pending_gates.values()]
+
+    def resolve_gate(self, gate_id: str, payload: dict[str, Any]) -> bool:
+        with self._gates_lock:
+            entry = self._pending_gates.get(gate_id)
+            if entry is None:
+                return False
+            gtype = entry["info"]["gate_type"]
+            if gtype == "approval":
+                entry["result"] = str(payload.get("decision") or "n")
+            elif gtype == "ask_user":
+                entry["result"] = str(payload.get("answer") or "")
+            else:
+                entry["result"] = (str(payload.get("decision") or "o"), str(payload.get("note") or ""))
+            entry["event"].set()
+            return True
+
+    def cancel_all_gates(self):
+        with self._gates_lock:
+            for entry in list(self._pending_gates.values()):
+                gtype = entry["info"]["gate_type"]
+                if gtype == "approval":
+                    entry["result"] = "n"
+                elif gtype == "ask_user":
+                    entry["result"] = ""
+                else:
+                    entry["result"] = ("o", "")
+                entry["event"].set()
+
+    def request_approval(self, name: str, what: str, path: str | None = None,
+                         outside: bool = False, preview: str | None = None) -> str:
+        return self._open_gate(
+            "approval",
+            {"name": name, "what": what, "path": path, "outside": bool(outside), "preview": preview},
+            default_result="n",
+        )
+
+    def request_user_input(self, question: str, options: list[str], values: list[str]) -> str:
+        return self._open_gate(
+            "ask_user",
+            {"question": question, "options": list(options or []), "values": list(values or [])},
+            default_result="",
+        )
+
+    def request_plan_gate(self, kind: str = "plan", **kwargs) -> tuple[str, str]:
+        payload = {k: v for k, v in kwargs.items()}
+        return self._open_gate(kind, payload, default_result=("o", ""))
+
+
+class GuiSession:
+    """Thread-safe controller wrapping a single almond_cli.Chat instance for the GUI."""
+
+    def __init__(self, chat, cli, token: str):
+        self.chat = chat
+        self.cli = cli
+        self.token = token
+        self.bus = EventBus()
+        self.hook = GuiHook(self.bus, self)
+        self._lock = threading.Lock()
+        self._busy = False
+        self._busy_label = ""
+        self._stop_requested = False
+        self._msg_queue: list[dict[str, Any]] = []
+        self._worker: threading.Thread | None = None
+        self._shutdown = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
+        self._indexing = False
+        self._voice_enabled = False
+        self._pending_attachments: list[dict[str, Any]] = []
+        self._last_jobs_sig = ""
+        self._recalled_turns: list[int] = []
+        self._chat_dirty = False
+        self._chat_saved_model = ""
+        self._chat_saved_level: str | None = None
+
+        # Ensure attributes normally set inside Chat.loop() exist in GUI mode
+        if not hasattr(chat, "pending"):
+            chat.pending = ""
+        if not hasattr(chat, "images"):
+            chat.images = []
+        if not hasattr(chat, "recalled"):
+            chat.recalled = []
+
+        # Hook into CLI notifications
+        self.cli.JOBS.notify = self._on_bg_notify
+        self.cli.SCHEDULE.notify = self._on_bg_notify
+        self.cli.UI_HOOK[0] = self.hook
+
+    def start_watcher(self):
+        if self._watcher_thread is not None:
+            return
+        self._watcher_thread = threading.Thread(target=self._watch_loop, daemon=True, name="almond-gui-watch")
+        self._watcher_thread.start()
+
+    def close(self):
+        self._shutdown.set()
+        self.stop()
+        self.cli.UI_HOOK[0] = None
+
+    def _on_bg_notify(self):
+        self.bus.publish("tasks_changed", self.tasks_snapshot())
+
+    def _watch_loop(self):
+        while not self._shutdown.wait(1.0):
+            try:
+                snap = self.tasks_snapshot()
+                sig = json.dumps(snap, sort_keys=True, default=str)
+                if sig != self._last_jobs_sig:
+                    self._last_jobs_sig = sig
+                    self.bus.publish("tasks_changed", snap)
+                if not self.busy:
+                    if self.cli.SCHEDULE.has_due():
+                        due = self.cli.SCHEDULE.due()
+                        if due:
+                            for task in due:
+                                tag = f"[scheduled task {task['id']}, {time.strftime('%H:%M')}] "
+                                self.enqueue_or_run(tag + task["prompt"])
+                                break
+                    elif self.cli.JOBS.has_done():
+                        notes = self.cli.JOBS.notes()
+                        if notes:
+                            self.enqueue_or_run(f"[Almond, background job] {notes}")
+            except Exception:
+                pass
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._busy
+
+    def _set_busy(self, val: bool, label: str = ""):
+        with self._lock:
+            self._busy = val
+            self._busy_label = label
+        self.emit_state()
+
+    def tasks_snapshot(self) -> dict[str, Any]:
+        c = self.cli
+        todos = [dict(x) for x in c.TODO]
+        with c.JOBS.lock:
+            job_rows = []
+            for j in sorted(c.JOBS.jobs.values(), key=lambda x: x["id"], reverse=True):
+                prog = c.JOBS.progress(j)
+                job_rows.append({
+                    "id": j["id"],
+                    "cmd": j["cmd"],
+                    "state": c.JOBS.state(j),
+                    "running": j["t1"] is None,
+                    "stopped": bool(j["stopped"]),
+                    "exit_code": None if j["t1"] is None else j["p"].returncode,
+                    "elapsed": round((j["t1"] or time.time()) - j["t0"], 1),
+                    "progress": prog,
+                })
+        with c.SCHEDULE.lock:
+            sched_rows = []
+            for t in sorted(c.SCHEDULE.tasks.values(), key=lambda x: x["at"]):
+                sched_rows.append({
+                    "id": t["id"],
+                    "prompt": t["prompt"],
+                    "when": c.SCHEDULE.when(t),
+                    "in_s": max(0, int(t["at"] - time.time())),
+                    "every": t["every"],
+                    "runs": t["runs"],
+                })
+        return {"todo": todos, "jobs": job_rows, "schedule": sched_rows}
+
+    def queue_snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "id": q["id"],
+                    "text": q["text"],
+                    "n_images": len(q.get("images") or []),
+                    "n_attachments": len(q.get("attachments") or []),
+                }
+                for q in self._msg_queue
+            ]
+
+    def state_snapshot(self) -> dict[str, Any]:
+        chat = self.chat
+        c = self.cli
+        ag = chat.agent
+        orch = getattr(chat, "orch", None)
+        model_id = (chat.model or {}).get("id") or ""
+        max_ctx = (chat.model or {}).get("max_context") or 0
+        levels = [
+            {"value": lv[0], "label": lv[1] if len(lv) > 1 else lv[0]}
+            for lv in ((chat.model or {}).get("reasoning_levels") or [])
+        ]
+        models_out = []
+        for m in chat.models:
+            st = (m.get("status") or {}).get("value", "?")
+            models_out.append({
+                "id": m["id"],
+                "status": st,
+                "max_context": m.get("max_context") or 0,
+                "images": bool(m.get("images") or (m.get("capabilities") or {}).get("images") or
+                               any(k in m["id"].lower() for k in ("vision",))),
+                "reasoning_levels": [v[0] for v in (m.get("reasoning_levels") or [])],
+            })
+        try:
+            defaults = chat.defaults() if chat.model else {}
+        except Exception:
+            defaults = {}
+        try:
+            gui_agent_status = c.GUI_AGENT.status_line() if getattr(c, "GUI_AGENT", None) else ""
+        except Exception:
+            gui_agent_status = ""
+        return {
+            "model": model_id,
+            "model_info": {
+                "id": model_id,
+                "max_context": max_ctx,
+                "images": bool(chat.takes_images()) if chat.model else False,
+                "levels": levels,
+                "default_level": (chat.model or {}).get("reasoning_default"),
+            },
+            "models": models_out,
+            "routed": bool(chat.routed),
+            "level": chat.level,
+            "level_text": chat.level_text() if chat.model else "-",
+            "sampling": dict(chat.sampling),
+            "defaults": defaults,
+            "system": chat.system or "",
+            "cwd": str(ag.root if ag else Path.cwd()),
+            "name": chat.name or "",
+            "ctx_used": chat.ctx_used,
+            "max_context": max_ctx,
+            "usage": dict(chat.usage),
+            "usage_line": chat.usage_line(),
+            "busy": self.busy,
+            "busy_label": self._busy_label,
+            "indexing": self._indexing,
+            "agent": bool(ag),
+            "web": bool(ag.web if ag else chat.web),
+            "auto_approve": bool(chat.yes),
+            "allow_tmp": bool(chat.allow_tmp),
+            "allowed_dirs": sorted(str(d) for d in chat.allowed_dirs),
+            "always_tools": sorted(ag.always) if ag else [],
+            "extra_tools_available": list(c.AX.EXTRA_NAMES),
+            "extra_tools": sorted(ag.on() if ag else chat.extra),
+            "mcp_names": sorted(c.MCP["names"]),
+            "gui_use": bool(chat.gui),
+            "gui_agent_status": gui_agent_status,
+            "plan": bool(chat.plan),
+            "goal": chat.goal or "",
+            "long_task": bool(chat.long),
+            "verbose": bool(c.VERBOSE[0]),
+            "show_thinking": bool(chat.show),
+            "voice": bool(self._voice_enabled),
+            "has_whisper": self._has_whisper(),
+            "has_tts": self._has_tts(),
+            "has_checkpoint": bool(ag and ag.ckpt.last()),
+            "recalled_turns": list(self._recalled_turns),
+            "pending_bytes": len(chat.pending or ""),
+            "chat_saved_model": self._chat_saved_model,
+            "model_mismatch": bool(
+                self._chat_saved_model
+                and chat.model
+                and self._chat_saved_model != chat.model.get("id")
+            ),
+            "orch": {
+                "enabled": bool(orch.cfg.enabled) if orch else False,
+                "active": bool(orch.active) if orch else False,
+                "planner": orch.cfg.planner if orch else "",
+                "executor": orch.cfg.executor if orch else "",
+                "planner_think": orch.cfg.planner_think if orch else None,
+                "executor_think": orch.cfg.executor_think if orch else None,
+                "auto": bool(orch.cfg.auto) if orch else False,
+                "review": orch.cfg.review if orch else "ask",
+                "max_rounds": orch.cfg.max_rounds if orch else 3,
+                "phase": orch.phase if orch else "",
+                "usage_by_role": {
+                    "planner": dict(orch.usage_by_role["planner"]),
+                    "executor": dict(orch.usage_by_role["executor"]),
+                } if orch else {"planner": {}, "executor": {}},
+            },
+            "tasks": self.tasks_snapshot(),
+            "queue": self.queue_snapshot(),
+            "pending_gates": self.hook.pending_gates(),
+            "commands": [
+                {"name": n, "args": args, "desc": desc}
+                for n, args, desc in c.COMMANDS
+            ],
+        }
+
+    def _has_whisper(self) -> bool:
+        return bool(list((ROOT / "models" / "whisper").glob("ggml-*.bin"))) if (ROOT / "models" / "whisper").is_dir() else False
+
+    def _has_tts(self) -> bool:
+        return (ROOT / "third_party" / "piper-venv").is_dir() or (ROOT / "models" / "piper").is_dir()
+
+    def emit_state(self):
+        self.bus.publish("state", self.state_snapshot())
+
+    def emit_messages(self):
+        self.bus.publish("messages", {"messages": self.messages_snapshot()})
+
+    def messages_snapshot(self) -> list[dict]:
+        return [_normalize_message(m, i, self.cli) for i, m in enumerate(self.chat.messages)]
+
+    def enqueue_or_run(self, text: str, images: list[str] | None = None,
+                       attachments: list[dict] | None = None, send_now: bool = False,
+                       target_model: str | None = None, keep_current_model: bool = False) -> dict:
+        item = {
+            "id": uuid.uuid4().hex[:8],
+            "text": text,
+            "images": list(images or []),
+            "attachments": list(attachments or []),
+            "target_model": target_model or "",
+            "keep_current_model": bool(keep_current_model),
+        }
+        with self._lock:
+            if self._busy:
+                if send_now:
+                    self._msg_queue.insert(0, item)
+                    should_stop = True
+                    start = False
+                else:
+                    self._msg_queue.append(item)
+                    should_stop = False
+                    start = False
+            else:
+                self._busy = True
+                self._busy_label = "thinking"
+                self._stop_requested = False
+                should_stop = False
+                start = True
+        if should_stop:
+            self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+            self.stop(clear_queue=False)
+            return {"status": "interrupting", "id": item["id"]}
+        if start:
+            self._spawn_turn(item)
+            return {"status": "started", "id": item["id"]}
+        self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+        return {"status": "queued", "id": item["id"]}
+
+    def stop(self, clear_queue: bool = False):
+        self._stop_requested = True
+        self.hook.cancel_all_gates()
+        self.chat.cancel()
+        if clear_queue:
+            with self._lock:
+                self._msg_queue.clear()
+            self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+
+    def _spawn_turn(self, item: dict[str, Any]):
+        def _run():
+            current = item
+            while current is not None:
+                ok = False
+                stopped = False
+                try:
+                    self.emit_state()
+                    text = str(current.get("text") or "")
+                    images = current.get("images") or None
+                    attachments = current.get("attachments") or []
+                    if text.startswith("/") and not images and not attachments:
+                        self._run_slash_command(text)
+                        ok = True
+                    else:
+                        tgt = str(current.get("target_model") or "").strip()
+                        keep_cur = bool(current.get("keep_current_model"))
+                        cur_mid = (self.chat.model or {}).get("id") or ""
+                        if tgt and tgt != cur_mid:
+                            self.chat.pick(tgt)
+                            if tgt == self._chat_saved_model and self._chat_saved_level in self.chat.values():
+                                self.chat.level = self._chat_saved_level
+                        if tgt or keep_cur or self._chat_saved_model:
+                            self._chat_saved_model = ""
+                            self._chat_saved_level = None
+                        self._chat_dirty = True
+                        self.emit_state()
+                        prefix_parts = []
+                        if self.chat.pending:
+                            prefix_parts.append(self.chat.pending)
+                            self.chat.pending = ""
+                            self._recalled_turns = []
+                        for att in attachments:
+                            aname = att.get("name") or "file"
+                            acontent = att.get("text") or ""
+                            if acontent:
+                                prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
+                        full_text = ("\n".join(prefix_parts) + "\n" + text) if prefix_parts else text
+                        ok = bool(self.chat.ask(full_text, images=images))
+                        stopped = bool(self.chat.stopped)
+                        if self.chat.messages:
+                            try:
+                                self.chat.save()
+                                self._chat_dirty = False
+                            except OSError:
+                                pass
+                except Exception as e:
+                    self.hook.on_say(f"error: {e}")
+                    ok = False
+                finally:
+                    self.bus.publish("turn_done", {
+                        "ok": ok,
+                        "stopped": stopped,
+                        "messages_count": len(self.chat.messages),
+                        "name": self.chat.name or "",
+                    })
+                    self.emit_messages()
+                with self._lock:
+                    if self._msg_queue and not self._shutdown.is_set():
+                        current = self._msg_queue.pop(0)
+                        self._stop_requested = False
+                        self._busy_label = "thinking"
+                        next_q = list(self._msg_queue)
+                    else:
+                        current = None
+                        self._busy = False
+                        self._busy_label = ""
+                        next_q = []
+                if current is not None:
+                    self.bus.publish("queue_changed", {"queue": [
+                        {"id": q["id"], "text": q["text"], "n_images": len(q.get("images") or []),
+                         "n_attachments": len(q.get("attachments") or [])}
+                        for q in next_q
+                    ]})
+            self.emit_state()
+
+        self._worker = threading.Thread(target=_run, daemon=True, name="almond-gui-turn")
+        self._worker.start()
+
+    def _run_slash_command(self, line: str) -> bool:
+        cmd, _, arg = line[1:].partition(" ")
+        cmd = cmd.strip().lower()
+        arg = arg.strip()
+        if cmd in ("quit", "exit", "q"):
+            self.hook.on_say("Close the window to exit Almond Desktop.")
+            return True
+        if cmd == "revert":
+            res = self.revert_last()
+            self.hook.on_say(res.get("message") or "Reverted.")
+            return True
+        if cmd == "history":
+            self.bus.publish("open_tab", {"tab": "diff"})
+            return True
+        if cmd == "stats":
+            self.bus.publish("open_tab", {"tab": "monitor"})
+            return True
+        if cmd == "diff":
+            self.bus.publish("open_tab", {"tab": "diff"})
+            return True
+        if cmd == "new":
+            self.new_chat()
+            return True
+        if cmd == "clear":
+            self.bus.publish("clear_view", {})
+            return True
+        if cmd == "voice":
+            self._voice_enabled = arg != "off" if arg in ("on", "off") else not self._voice_enabled
+            self.hook.on_say(f"Voice replies {'on' if self._voice_enabled else 'off'}.")
+            self.emit_state()
+            return True
+        if cmd == "say":
+            txt = arg or self._last_assistant_text()
+            if txt:
+                self.bus.publish("play_tts", {"text": txt})
+            else:
+                self.hook.on_say("No answer to read aloud yet.")
+            return True
+        # Delegate directly to Chat.command for everything else!
+        self.chat.command(line)
+        self.emit_messages()
+        self.emit_state()
+        return True
+
+    def _last_assistant_text(self) -> str:
+        for m in reversed(self.chat.messages):
+            if m.get("role") == "assistant":
+                t, _ = _extract_images_and_text(m.get("content"))
+                if t.strip():
+                    return t.strip()
+        return ""
+
+    def run_bg_action(self, label: str, fn):
+        with self._lock:
+            if self._busy:
+                raise RuntimeError("busy")
+            self._busy = True
+            self._busy_label = label
+        self.emit_state()
+
+        def _worker():
+            try:
+                fn()
+            except Exception as e:
+                self.hook.on_say(f"error: {e}")
+            finally:
+                with self._lock:
+                    self._busy = False
+                    self._busy_label = ""
+                self.emit_messages()
+                self.emit_state()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def load_session(self, f: Path) -> dict:
+        """Load a saved conversation immediately WITHOUT switching/reloading the running model.
+
+        Avoids overwriting the previously viewed conversation's saved `model` field unless the user
+        actually modified it (`_chat_dirty`).
+        """
+        if self._chat_dirty and self.chat.messages and self.chat.name != f.stem:
+            try:
+                self.chat.save()
+            except OSError:
+                pass
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"could not read session: {e}"}
+        # Prevent Chat.load() from re-saving a clean browsed conversation with the currently active model.
+        self.chat.messages = []
+        self.chat.load(f, keep_model=True)
+        self._chat_saved_model = str(d.get("model") or "")
+        self._chat_saved_level = d.get("level")
+        self._chat_dirty = False
+        self._recalled_turns = []
+        self.chat.pending = ""
+        cur_mid = (self.chat.model or {}).get("id") or ""
+        mismatch = bool(self._chat_saved_model and cur_mid and self._chat_saved_model != cur_mid)
+        self.emit_messages()
+        self.emit_state()
+        return {
+            "ok": True,
+            "name": f.stem,
+            "chat_model": self._chat_saved_model,
+            "current_model": cur_mid,
+            "model_mismatch": mismatch,
+        }
+
+    def new_chat(self) -> dict:
+        saved = self.chat.save() if (self._chat_dirty and self.chat.messages) else None
+        self.chat.messages = []
+        self.chat.ctx_used = 0
+        self.chat.name = None
+        self.chat.usage = self.cli.usage_new()
+        self.chat.pending = ""
+        self._recalled_turns = []
+        self._chat_dirty = False
+        self._chat_saved_model = ""
+        self._chat_saved_level = None
+        self.cli.TODO.clear()
+        self.cli._notify_tasks_changed()
+        self.chat.date = time.strftime("%Y-%m-%d")
+        self.emit_messages()
+        self.emit_state()
+        return {"saved": saved}
+
+    def revert_last(self) -> dict:
+        ag = self.chat.agent
+        last = ag.ckpt.last() if ag else None
+        if not last:
+            return {"ok": False, "message": "Nothing to revert: no changes in the kept turns."}
+        label, saved = last
+        lines = ag.ckpt.revert()
+        self.chat.messages.append({
+            "role": "user",
+            "content": "[Almond, not the user] The user reverted the files you changed in the turn "
+                       f"{label!r}: " + ", ".join(map(str, saved))
+                       + ". They are as they were before it; read them again before editing.",
+        })
+        self.chat.messages.append({"role": "assistant", "content": "Understood."})
+        self._chat_dirty = True
+        try:
+            if self.chat.messages:
+                self.chat.save()
+                self._chat_dirty = False
+        except OSError:
+            pass
+        self.emit_messages()
+        self.emit_state()
+        return {"ok": True, "label": label, "files": [str(p) for p in saved], "lines": lines,
+                "message": f"Reverted {len(saved)} file(s) from {label!r}."}
+
+    def retry_last(self, target_model: str | None = None, keep_current_model: bool = False):
+        i = self._find_last_user_idx()
+        if i is None:
+            return {"ok": False, "error": "No user message to retry."}
+        text, imgs = _extract_images_and_text(self.chat.messages[i].get("content"))
+        del self.chat.messages[i:]
+        self._chat_dirty = True
+        self.emit_messages()
+        return self.enqueue_or_run(
+            text, images=imgs, target_model=target_model, keep_current_model=keep_current_model,
+        )
+
+    def undo_last(self):
+        i = self._find_last_user_idx()
+        if i is None:
+            return {"ok": False, "error": "No user message to undo."}
+        del self.chat.messages[i:]
+        self._chat_dirty = True
+        self.emit_messages()
+        self.emit_state()
+        return {"ok": True}
+
+    def edit_last(self):
+        i = self._find_last_user_idx()
+        if i is None:
+            return {"ok": False, "error": "No user message to edit."}
+        text, imgs = _extract_images_and_text(self.chat.messages[i].get("content"))
+        del self.chat.messages[i:]
+        self._chat_dirty = True
+        self.emit_messages()
+        self.emit_state()
+        return {"ok": True, "text": text, "images": imgs}
+
+    def _find_last_user_idx(self) -> int | None:
+        c = self.cli
+        return next(
+            (j for j in range(len(self.chat.messages) - 1, -1, -1)
+             if self.chat.messages[j].get("role") == "user"
+             and not c.is_compact_notes(self.chat.messages[j])
+             and not c.is_almond_note(self.chat.messages[j])),
+            None,
+        )
+
+    def sessions_list(self) -> list[dict]:
+        rows = self.chat.saved()
+        out = []
+        for f, d in rows:
+            n = sum(1 for m in d.get("messages", []) if m.get("role") == "user" and not self.cli.is_almond_note(m))
+            out.append({
+                "name": f.stem,
+                "model": d.get("model", "?"),
+                "turns": n,
+                "ctx_used": d.get("ctx_used", 0),
+                "mtime": int(f.stat().st_mtime),
+                "active": f.stem == self.chat.name,
+            })
+        return out
+
+    def history_payload(self, query: str = "") -> dict:
+        c = self.cli
+        msgs = self.chat.full_history()
+        turns_raw = c.history_turns(msgs)
+        q = query.strip().lower()
+        turns = []
+        for num, group in turns_raw:
+            items = []
+            match = not q
+            for m in group:
+                nm = _normalize_message(m, 0, c)
+                if q and (q in nm["text"].lower() or q in (nm.get("reasoning") or "").lower()):
+                    match = True
+                items.append(nm)
+            if not match:
+                continue
+            first_user = next((it["text"] for it in items if it["role"] == "user" and not it["is_note"]), "")
+            first_asst = next((it["text"] for it in items if it["role"] == "assistant" and it["text"]), "")
+            n_tools = sum(len(it.get("tool_calls") or []) for it in items)
+            is_compacted = any(it["role"] == "_compacted" or it["is_compact"] for it in items)
+            when = next((it.get("when") or it.get("time") for it in items if it.get("when") or it.get("time")), "")
+            turns.append({
+                "num": num,
+                "is_compacted": is_compacted,
+                "when": when,
+                "preview_user": first_user[:240],
+                "preview_assistant": first_asst[:300],
+                "n_tools": n_tools,
+                "recalled": num in self._recalled_turns,
+                "items": items,
+            })
+        return {"turns": turns, "recalled_turns": list(self._recalled_turns)}
+
+    def metrics_payload(self) -> dict:
+        c = self.cli
+        chat = self.chat
+        raw = None
+        err = None
+        try:
+            raw = chat.api.get("/metrics", timeout=2)
+        except Exception as e:
+            err = str(e)
+        s = chat.usage
+        last_req = (raw.get("requests") or [None])[0] if isinstance(raw, dict) else None
+        totals = raw.get("totals") if isinstance(raw, dict) else None
+        orch = getattr(chat, "orch", None)
+
+        def _row(label: str, d: dict | None, prompt_ms_key="prompt_ms", dec_ms_key="decode_ms",
+                 out_key="output", cached_key="cached", read_key="read"):
+            if not d:
+                return None
+            n = d.get("requests") or 0
+            pt = d.get("prompt_tokens") or 0
+            ca = d.get(cached_key)
+            rd = d.get(read_key)
+            if rd is None and pt and ca is not None:
+                rd = max(0, pt - ca)
+            wr = d.get(out_key) or 0
+            pms = d.get(prompt_ms_key) or 0.0
+            dms = d.get(dec_ms_key) or 0.0
+            return {
+                "label": label,
+                "requests": n,
+                "prompt_tokens": pt,
+                "cached": ca,
+                "read": rd,
+                "output": wr,
+                "cache_pct": round(100 * ca / pt, 1) if pt and ca is not None else None,
+                "prompt_tok_s": round(rd / (pms / 1000), 1) if pms and rd else None,
+                "decode_tok_s": round(wr / (dms / 1000), 1) if dms and wr else None,
+            }
+
+        rows = [_row("Conversation", s)]
+        if orch and (orch.usage_by_role["planner"]["requests"] or orch.usage_by_role["executor"]["requests"]):
+            if orch.usage_by_role["planner"]["requests"]:
+                rows.append(_row("  planner", orch.usage_by_role["planner"]))
+            if orch.usage_by_role["executor"]["requests"]:
+                rows.append(_row("  executor", orch.usage_by_role["executor"]))
+        if last_req:
+            pt = last_req.get("prompt_tokens") or 0
+            ca = last_req.get("cache_n")
+            if ca is None:
+                ca = last_req.get("reused")
+            rd = max(0, pt - ca) if ca is not None else None
+            rows.append({
+                "label": "Last request",
+                "requests": 1,
+                "prompt_tokens": pt,
+                "cached": ca,
+                "read": rd,
+                "output": last_req.get("output_tokens") or 0,
+                "cache_pct": round(100 * ca / pt, 1) if pt and ca is not None else None,
+                "prompt_tok_s": round(last_req.get("prompt_tok_s"), 1) if last_req.get("prompt_tok_s") else None,
+                "decode_tok_s": round(last_req.get("decode_tok_s"), 1) if last_req.get("decode_tok_s") else None,
+            })
+        if totals:
+            rows.append(_row("Server total", totals, out_key="output_tokens", cached_key="reused", read_key=None))
+        return {"metrics": raw, "error": err, "tokens_rows": [r for r in rows if r]}
+
+
+def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
+    """Create the localhost-only ThreadingHTTPServer serving static assets + JSON/SSE API."""
+    token = session.token
+    web_root = WEB_DIR.resolve()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass  # keep terminal clean
+
+        def _send_json(self, obj: Any, status: int = 200):
+            body = json.dumps(obj, ensure_ascii=False, default=_safe_json_val).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(self, data: bytes, ctype: str, status: int = 200, cache: str = "no-store"):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_body(self) -> bytes:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return b""
+            if length < 0 or length > MAX_BODY_BYTES:
+                raise ValueError("body too large")
+            return self.rfile.read(length) if length else b""
+
+        def _read_json(self) -> dict:
+            raw = self._read_body()
+            if not raw:
+                return {}
+            obj = json.loads(raw.decode("utf-8"))
+            return obj if isinstance(obj, dict) else {}
+
+        def _check_auth(self, query: dict) -> bool:
+            hdr = self.headers.get("X-Almond-Token") or ""
+            if hdr and hmac.compare_digest(hdr, token):
+                return True
+            qtok = (query.get("token") or [""])[0]
+            if qtok and hmac.compare_digest(qtok, token):
+                return True
+            return False
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            query = parse_qs(parsed.query)
+
+            if not path.startswith("/api/"):
+                return self._serve_static(path)
+
+            if not self._check_auth(query):
+                return self._send_json({"error": "unauthorized"}, 401)
+
+            if path == "/api/events":
+                return self._handle_sse()
+            if path == "/api/state":
+                return self._send_json(session.state_snapshot())
+            if path == "/api/messages":
+                return self._send_json({"messages": session.messages_snapshot()})
+            if path == "/api/sessions":
+                return self._send_json({"sessions": session.sessions_list()})
+            if path == "/api/models":
+                try:
+                    session.chat.refresh()
+                except Exception as e:
+                    return self._send_json({"error": str(e)}, 502)
+                return self._send_json(session.state_snapshot())
+            if path == "/api/diff":
+                return self._send_json(_compute_diff_payload(session.chat))
+            if path == "/api/history":
+                q = (query.get("q") or [""])[0]
+                return self._send_json(session.history_payload(q))
+            if path == "/api/metrics":
+                return self._send_json(session.metrics_payload())
+            if path == "/api/docs":
+                idx = session.cli.AX.doc_index()
+                rows = [{"path": p, "passages": n, "vectors": v} for p, n, v in idx.files(None)]
+                return self._send_json({
+                    "files": rows,
+                    "semantic": bool(idx.embedder is not None),
+                    "indexing": session._indexing,
+                })
+            m_job = re.fullmatch(r"/api/jobs/(\d+)/log", path)
+            if m_job:
+                try:
+                    n_lines = int((query.get("lines") or ["80"])[0])
+                    n_lines = max(1, min(n_lines, 500))
+                    j = session.cli.JOBS.get(m_job.group(1))
+                    return self._send_json({
+                        "id": j["id"],
+                        "cmd": j["cmd"],
+                        "state": session.cli.JOBS.state(j),
+                        "log": session.cli.JOBS.tail(j, n_lines),
+                    })
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 404)
+            return self._send_json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            query = parse_qs(parsed.query)
+            if not path.startswith("/api/"):
+                return self._send_json({"error": "not found"}, 404)
+            if not self._check_auth(query):
+                return self._send_json({"error": "unauthorized"}, 401)
+            try:
+                if path == "/api/audio/transcribe":
+                    return self._handle_transcribe(query)
+                if path == "/api/audio/tts":
+                    return self._handle_tts()
+                body = self._read_json()
+            except ValueError as e:
+                return self._send_json({"error": f"bad request: {e}"}, 400)
+
+            return self._dispatch_post(path, body)
+
+        def _dispatch_post(self, path: str, body: dict):
+            chat = session.chat
+            c = session.cli
+
+            if path == "/api/chat/send":
+                text = str(body.get("text") or "")
+                images = body.get("images") or []
+                attachments = body.get("attachments") or []
+                send_now = bool(body.get("send_now"))
+                target_model = str(body.get("target_model") or "").strip() or None
+                keep_current_model = bool(body.get("keep_current_model"))
+                if not text.strip() and not images and not attachments:
+                    return self._send_json({"error": "empty message"}, 400)
+                return self._send_json(session.enqueue_or_run(
+                    text, images=images, attachments=attachments, send_now=send_now,
+                    target_model=target_model, keep_current_model=keep_current_model,
+                ))
+
+            if path == "/api/chat/stop":
+                session.stop(clear_queue=bool(body.get("clear_queue")))
+                return self._send_json({"ok": True})
+
+            if path == "/api/chat/command":
+                cmd = str(body.get("command") or "").strip()
+                if not cmd.startswith("/"):
+                    cmd = "/" + cmd
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                session.run_bg_action("command", lambda: session._run_slash_command(cmd))
+                return self._send_json({"ok": True})
+
+            if path == "/api/chat/retry":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                target_model = str(body.get("target_model") or "").strip() or None
+                keep_current_model = bool(body.get("keep_current_model"))
+                return self._send_json(session.retry_last(
+                    target_model=target_model, keep_current_model=keep_current_model,
+                ))
+
+            if path == "/api/chat/undo":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                return self._send_json(session.undo_last())
+
+            if path == "/api/chat/edit":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                return self._send_json(session.edit_last())
+
+            if path == "/api/chat/new":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                return self._send_json(session.new_chat())
+
+            if path == "/api/chat/clear":
+                session.bus.publish("clear_view", {})
+                return self._send_json({"ok": True})
+
+            if path == "/api/chat/compact":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                note = str(body.get("note") or "asked by the user")
+                def _do_compact():
+                    chat.compact(note)
+                    session._chat_dirty = True
+                session.run_bg_action("compacting", _do_compact)
+                return self._send_json({"ok": True})
+
+            if path == "/api/chat/forget":
+                try:
+                    r = chat.api.post("/conversation-cache/clear", {})
+                    return self._send_json({"ok": True, **r})
+                except Exception as e:
+                    return self._send_json({"error": str(e)}, 502)
+
+            if path == "/api/chat/export":
+                md = chat.markdown()
+                save_path = str(body.get("path") or "").strip()
+                if save_path:
+                    fp = Path(os.path.expanduser(save_path))
+                    fp.write_text(md, encoding="utf-8")
+                    return self._send_json({"ok": True, "path": str(fp.resolve()), "markdown": md})
+                return self._send_json({"ok": True, "markdown": md, "filename": f"{chat.name or 'chat'}.md"})
+
+            if path == "/api/gate/respond":
+                gid = str(body.get("gate_id") or "")
+                ok = session.hook.resolve_gate(gid, body)
+                return self._send_json({"ok": ok}, 200 if ok else 404)
+
+            if path == "/api/queue/drop":
+                qid = str(body.get("id") or "")
+                with session._lock:
+                    session._msg_queue = [q for q in session._msg_queue if q["id"] != qid]
+                session.bus.publish("queue_changed", {"queue": session.queue_snapshot()})
+                return self._send_json({"ok": True, "queue": session.queue_snapshot()})
+
+            if path == "/api/queue/clear":
+                with session._lock:
+                    session._msg_queue.clear()
+                session.bus.publish("queue_changed", {"queue": []})
+                return self._send_json({"ok": True})
+
+            if path == "/api/queue/edit":
+                qid = str(body.get("id") or "")
+                item = None
+                with session._lock:
+                    for i, q in enumerate(session._msg_queue):
+                        if q["id"] == qid:
+                            item = session._msg_queue.pop(i)
+                            break
+                if item is None:
+                    return self._send_json({"error": "not found"}, 404)
+                session.bus.publish("queue_changed", {"queue": session.queue_snapshot()})
+                return self._send_json({"ok": True, "item": item})
+
+            if path == "/api/queue/send-now":
+                qid = str(body.get("id") or "")
+                item = None
+                with session._lock:
+                    for i, q in enumerate(session._msg_queue):
+                        if q["id"] == qid:
+                            item = session._msg_queue.pop(i)
+                            break
+                if item is None:
+                    return self._send_json({"error": "not found"}, 404)
+                return self._send_json(session.enqueue_or_run(
+                    item["text"], images=item.get("images"), attachments=item.get("attachments"), send_now=True
+                ))
+
+            if path == "/api/sessions/load":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                name = str(body.get("name") or "")
+                f = chat.saved_one(name)
+                if f is None:
+                    return self._send_json({"error": f"session {name!r} not found"}, 404)
+                res = session.load_session(f)
+                return self._send_json(res, 200 if res.get("ok") else 400)
+
+            if path == "/api/sessions/rename":
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    return self._send_json({"error": "empty name"}, 400)
+                old = chat.name
+                chat.name = None
+                new = chat.save(name)
+                session._chat_dirty = False
+                if old and old != new:
+                    old_f = c.CHATS / f"{old}.json"
+                    if old_f.exists():
+                        old_f.unlink()
+                    for k in c.compacted_of(old):
+                        k.rename(k.with_name(new + k.name[len(old):]))
+                session.emit_state()
+                return self._send_json({"ok": True, "name": new})
+
+            if path == "/api/sessions/delete":
+                name = str(body.get("name") or "").strip()
+                f = chat.saved_one(name)
+                if f is None:
+                    return self._send_json({"error": f"session {name!r} not found"}, 404)
+                kept = c.compacted_of(f.stem)
+                if shutil.which("gio"):
+                    subprocess.run(["gio", "trash", str(f), *map(str, kept)], check=False)
+                else:
+                    f.unlink(missing_ok=True)
+                    for k in kept:
+                        k.unlink(missing_ok=True)
+                if f.stem == chat.name:
+                    chat.messages, chat.ctx_used, chat.name = [], 0, None
+                    chat.usage = c.usage_new()
+                session.emit_messages()
+                session.emit_state()
+                return self._send_json({"ok": True, "deleted": f.stem})
+
+            if path == "/api/models/pick":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                model = str(body.get("model") or "")
+                def _do_pick():
+                    chat.pick(model)
+                    session._chat_saved_model = ""
+                    session._chat_saved_level = None
+                session.run_bg_action(f"loading {model}", _do_pick)
+                return self._send_json({"ok": True})
+
+            if path == "/api/models/think":
+                lvl = body.get("level")
+                if lvl in (None, "", "default"):
+                    chat.level = None
+                else:
+                    if not chat.set_level(str(lvl)):
+                        return self._send_json({"error": f"unsupported level {lvl!r}"}, 400)
+                session.emit_state()
+                return self._send_json({"ok": True, "level": chat.level, "level_text": chat.level_text()})
+
+            if path == "/api/models/free":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                if not chat.routed:
+                    return self._send_json({"error": "free GPU requires the router"}, 400)
+                cmd = str(body.get("command") or "").strip()
+                def _do_free():
+                    mid = chat.model["id"]
+                    chat.api.post("/models/unload", {"model": mid})
+                    session.hook.on_say(f"Unloaded {mid}. GPUs and RAM are free.")
+                    if cmd:
+                        r = subprocess.run(["bash", "-c", cmd], cwd=chat.agent.root if chat.agent else Path.cwd(),
+                                           capture_output=True, text=True)
+                        tail = ((r.stdout or "") + (r.stderr or "")).strip()[-2000:]
+                        session.hook.on_say(f"$ {cmd}\n{tail}\n[exit code {r.returncode}]")
+                    c._load_with_progress(chat.api, mid, f"reloading {mid}")
+                session.run_bg_action("free GPU", _do_free)
+                return self._send_json({"ok": True})
+
+            if path == "/api/settings":
+                return self._handle_settings(body)
+
+            if path == "/api/orch":
+                return self._handle_orch(body)
+
+            if path == "/api/revert":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                return self._send_json(session.revert_last())
+
+            if path == "/api/history/recall":
+                if body.get("drop"):
+                    session._recalled_turns = []
+                    chat.pending = ""
+                    session.emit_state()
+                    return self._send_json({"ok": True, "recalled_turns": []})
+                turns_map = body.get("turns") or {}
+                msgs = chat.full_history()
+                turns = [(i, t) for i, t in c.history_turns(msgs) if i]
+                picks = {}
+                for k, mode in turns_map.items():
+                    if str(k).isdigit():
+                        picks[int(k)] = "full" if mode == "full" else "text"
+                if not picks:
+                    return self._send_json({"error": "no turns selected"}, 400)
+                chat.recall_add(turns, picks)
+                session._recalled_turns = sorted(set(session._recalled_turns) | set(picks))
+                session.emit_state()
+                return self._send_json({"ok": True, "recalled_turns": session._recalled_turns})
+
+            if path == "/api/todo/clear":
+                c.TODO.clear()
+                c._notify_tasks_changed()
+                return self._send_json({"ok": True})
+
+            m_jstop = re.fullmatch(r"/api/jobs/(\d+)/stop", path)
+            if m_jstop:
+                try:
+                    j = c.JOBS.stop(m_jstop.group(1))
+                    return self._send_json({"ok": True, "state": c.JOBS.state(j)})
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 404)
+
+            if path == "/api/schedule/add":
+                spec = str(body.get("spec") or "").strip()
+                if not spec:
+                    return self._send_json({"error": "empty schedule"}, 400)
+                try:
+                    t = c.SCHEDULE.add(spec)
+                    return self._send_json({"ok": True, "id": t["id"], "tasks": session.tasks_snapshot()})
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/schedule/stop":
+                target = str(body.get("target") or "all").strip()
+                gone = c.SCHEDULE.stop(target)
+                return self._send_json({"ok": True, "stopped": len(gone), "tasks": session.tasks_snapshot()})
+
+            if path == "/api/docs/index":
+                folder = str(body.get("path") or "").strip()
+                if not folder:
+                    return self._send_json({"error": "missing path"}, 400)
+                d = Path(os.path.expanduser(folder)).resolve()
+                if not d.is_dir():
+                    return self._send_json({"error": f"no folder {d}"}, 400)
+                if session._indexing:
+                    return self._send_json({"error": "already indexing"}, 409)
+                session._indexing = True
+                session.emit_state()
+                def _idx_work():
+                    try:
+                        idx = c.AX.doc_index()
+                        if idx.embedder is not None and idx.missing_vectors(d):
+                            idx.forget_unvectored(d)
+                        t0 = time.time()
+                        r = idx.add(d, progress=lambda n: session.bus.publish("say", {"text": f"Indexing {d.name}: {n} files..."}))
+                        session.hook.on_say(f"Indexed {d}: {r['files']} files ({r['read']} read, {r['unchanged']} unchanged) in {time.time() - t0:.1f} s.")
+                        session.bus.publish("docs_changed", {})
+                    except Exception as e:
+                        session.hook.on_say(f"index error: {e}")
+                    finally:
+                        session._indexing = False
+                        session.emit_state()
+                threading.Thread(target=_idx_work, daemon=True).start()
+                return self._send_json({"ok": True})
+
+            if path == "/api/docs/drop":
+                folder = str(body.get("path") or "").strip()
+                idx = c.AX.doc_index()
+                n = idx.drop(Path(os.path.expanduser(folder)))
+                return self._send_json({"ok": True, "dropped": n})
+
+            if path == "/api/docs/forget":
+                fp = str(body.get("path") or "").strip()
+                idx = c.AX.doc_index()
+                ok = idx.forget(fp)
+                return self._send_json({"ok": bool(ok)})
+
+            if path == "/api/attachments/read":
+                name = str(body.get("name") or "file").strip()
+                b64 = str(body.get("data_b64") or "")
+                file_path = str(body.get("path") or "").strip()
+                if file_path:
+                    p = Path(os.path.expanduser(file_path)).resolve()
+                    if not p.is_file():
+                        return self._send_json({"error": f"file not found: {p}"}, 404)
+                    if p.suffix.lower() in c.AX.DOC_EXT:
+                        text = c.AX.read_document(p, None, max_chars=200_000)
+                    else:
+                        text = p.read_text(encoding="utf-8", errors="replace")[:200_000]
+                    return self._send_json({"ok": True, "name": p.name, "text": text, "chars": len(text)})
+                if b64:
+                    raw = base64.b64decode(b64)
+                    suf = Path(name).suffix.lower()
+                    if suf in c.AX.DOC_EXT:
+                        with tempfile.NamedTemporaryFile(suffix=suf, delete=False) as tf:
+                            tf.write(raw)
+                            tmp_p = Path(tf.name)
+                        try:
+                            text = c.AX.read_document(tmp_p, None, max_chars=200_000)
+                        finally:
+                            tmp_p.unlink(missing_ok=True)
+                    else:
+                        text = raw.decode("utf-8", errors="replace")[:200_000]
+                    return self._send_json({"ok": True, "name": name, "text": text, "chars": len(text)})
+                return self._send_json({"error": "missing path or data_b64"}, 400)
+
+            if path == "/api/fs/pick-dir":
+                start = str(body.get("start") or (chat.agent.root if chat.agent else Path.cwd()))
+                title = str(body.get("title") or "Select Folder")
+                chosen = _pick_native_dialog("dir", start=start, title=title)
+                return self._send_json({"ok": True, "path": chosen})
+
+            if path == "/api/fs/pick-file":
+                start = str(body.get("start") or (chat.agent.root if chat.agent else Path.cwd()))
+                title = str(body.get("title") or "Select File")
+                chosen = _pick_native_dialog("file", start=start, title=title)
+                return self._send_json({"ok": True, "path": chosen})
+
+            return self._send_json({"error": "not found"}, 404)
+
+        def _handle_settings(self, body: dict):
+            chat = session.chat
+            c = session.cli
+            if "agent" in body:
+                want = bool(body["agent"])
+                chat.agent = chat.new_agent() if want else None
+            if "web" in body:
+                chat.web = bool(body["web"])
+                if chat.agent:
+                    chat.agent.web = chat.web
+            if "auto_approve" in body:
+                chat.yes = bool(body["auto_approve"])
+                if chat.agent:
+                    chat.agent.yes = chat.yes
+            if "allow_tmp" in body:
+                chat.allow_tmp = bool(body["allow_tmp"])
+                if chat.agent:
+                    chat.agent.allow_tmp = chat.allow_tmp
+            if "long_task" in body:
+                chat.long = bool(body["long_task"])
+            if "verbose" in body:
+                c.VERBOSE[0] = bool(body["verbose"])
+            if "show_thinking" in body:
+                chat.show = bool(body["show_thinking"])
+            if "plan" in body:
+                if body["plan"] and not chat.agent:
+                    chat.agent = chat.new_agent()
+                chat.set_plan(bool(body["plan"]))
+            if "gui_use" in body:
+                want = bool(body["gui_use"])
+                changed = want != chat.gui
+                chat.gui = want
+                if want and not chat.agent:
+                    chat.agent = chat.new_agent()
+                elif chat.agent:
+                    chat.agent.gui = want
+                if not want:
+                    c.GUI.close()
+                    c.GUI_AGENT.close()
+                elif changed:
+                    c.GUI_AGENT.prewarm_async()
+            if "voice" in body:
+                session._voice_enabled = bool(body["voice"])
+            if "goal" in body:
+                g = str(body["goal"] or "").strip()
+                chat.goal = g or None
+            if "extra_tools" in body:
+                vals = body["extra_tools"]
+                if isinstance(vals, str):
+                    chat.extra = c.tools_arg(vals)
+                else:
+                    chat.extra = {str(x) for x in vals if str(x) in c.AX.EXTRA_NAMES}
+                chat.tools_chosen = True
+                if chat.agent:
+                    chat.agent.extra = set(chat.extra)
+            if "system" in body:
+                s = str(body["system"] or "")
+                chat.system = s if s.strip() else None
+            if "sampling" in body and isinstance(body["sampling"], dict):
+                allowed = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                           "presence_penalty", "seed", "max_tokens")
+                for k, v in body["sampling"].items():
+                    if k not in allowed:
+                        continue
+                    if v is None or v == "":
+                        chat.sampling.pop(k, None)
+                    elif k in ("top_k", "seed", "max_tokens"):
+                        chat.sampling[k] = int(v)
+                    else:
+                        chat.sampling[k] = float(v)
+            if "reset_sampling" in body and body["reset_sampling"]:
+                chat.sampling.clear()
+            if "cwd" in body and body["cwd"]:
+                d = Path(os.path.expanduser(str(body["cwd"]))).resolve()
+                if not d.is_dir():
+                    return self._send_json({"error": f"no directory {d}"}, 400)
+                os.chdir(d)
+                if chat.agent:
+                    chat.agent.root = d
+            if "allow_dir" in body and body["allow_dir"]:
+                d = Path(os.path.expanduser(str(body["allow_dir"]))).resolve()
+                chat.allowed_dirs.add(d)
+                if chat.agent:
+                    chat.agent.allowed_dirs.add(d)
+            if body.get("clear_allowed_dirs"):
+                chat.allowed_dirs.clear()
+                chat.allow_tmp = False
+                if chat.agent:
+                    chat.agent.allowed_dirs.clear()
+                    chat.agent.allow_tmp = False
+            if "mcp_config" in body and body["mcp_config"]:
+                try:
+                    msg = c.mcp_start(str(body["mcp_config"]))
+                    session.hook.on_say(msg)
+                except Exception as e:
+                    return self._send_json({"error": str(e)}, 400)
+            session.emit_state()
+            return self._send_json({"ok": True, "state": session.state_snapshot()})
+
+        def _handle_orch(self, body: dict):
+            chat = session.chat
+            orch = chat.orch
+            cfg = orch.cfg
+            if "planner" in body:
+                cfg.planner = str(body["planner"] or "")
+            if "executor" in body:
+                cfg.executor = str(body["executor"] or "")
+            if "planner_think" in body:
+                v = body["planner_think"]
+                cfg.planner_think = None if v in (None, "", "default", "none") else str(v)
+            if "executor_think" in body:
+                v = body["executor_think"]
+                cfg.executor_think = None if v in (None, "", "default", "none") else str(v)
+            if "auto" in body:
+                cfg.auto = bool(body["auto"])
+            if "review" in body and body["review"] in session.cli.ORCH.REVIEW_MODES:
+                cfg.review = str(body["review"])
+            if "max_rounds" in body:
+                try:
+                    cfg.max_rounds = max(1, min(10, int(body["max_rounds"])))
+                except (TypeError, ValueError):
+                    pass
+            if "enabled" in body:
+                want = bool(body["enabled"])
+                if want and not (cfg.planner and cfg.executor):
+                    return self._send_json({"error": "Select both Planner and Executor models first."}, 400)
+                cfg.enabled = want
+                if want and not chat.agent:
+                    chat.agent = chat.new_agent()
+                if not want:
+                    orch.phase = ""
+            saved_path = None
+            if body.get("save"):
+                saved_path = str(session.cli.ORCH.save_config(cfg))
+                session.hook.on_say(f"Saved orchestrator defaults to {saved_path}")
+            session.emit_state()
+            return self._send_json({"ok": True, "saved": saved_path, "state": session.state_snapshot()})
+
+        def _handle_transcribe(self, query: dict):
+            raw = self._read_body()
+            if not raw:
+                return self._send_json({"error": "empty audio"}, 400)
+            lang = (query.get("lang") or [""])[0] or None
+            ext = (query.get("ext") or [".webm"])[0]
+            if not ext.startswith("."):
+                ext = "." + ext
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+                tf.write(raw)
+                tmp_p = Path(tf.name)
+            try:
+                text = session.cli.transcribe(session.chat.api, tmp_p, lang)
+                return self._send_json({"ok": True, "text": text})
+            except Exception as e:
+                return self._send_json({"error": str(e)}, 500)
+            finally:
+                tmp_p.unlink(missing_ok=True)
+
+        def _handle_tts(self):
+            body = self._read_json()
+            text = str(body.get("text") or "").strip()
+            if not text:
+                return self._send_json({"error": "empty text"}, 400)
+            try:
+                wav = session.cli.speak(session.chat.api, text, "wav")
+                return self._send_bytes(wav, "audio/wav")
+            except Exception as e:
+                return self._send_json({"error": str(e)}, 500)
+
+        def _handle_sse(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            q = session.bus.subscribe()
+            try:
+                self.wfile.write(_fmt_sse(None, "state", session.state_snapshot()))
+                self.wfile.write(_fmt_sse(None, "messages", {"messages": session.messages_snapshot()}))
+                self.wfile.flush()
+                while not session._shutdown.is_set():
+                    try:
+                        seq, event, data = q.get(timeout=15.0)
+                        self.wfile.write(_fmt_sse(seq, event, data))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                session.bus.unsubscribe(q)
+
+        def _serve_static(self, path: str):
+            if path in ("/favicon.svg", "/favicon.ico"):
+                icon = Path(__file__).resolve().parent / "assets" / "almond.svg"
+                if icon.is_file():
+                    return self._send_bytes(icon.read_bytes(), "image/svg+xml", 200, cache="public, max-age=86400")
+                return self._send_bytes(b"", "image/x-icon", 204)
+            rel = "index.html" if path in ("", "/") else path.lstrip("/")
+            if ".." in Path(rel).parts:
+                return self._send_json({"error": "forbidden"}, 403)
+            target = (web_root / rel).resolve()
+            try:
+                target.relative_to(web_root)
+            except ValueError:
+                return self._send_json({"error": "forbidden"}, 403)
+            if not target.is_file():
+                return self._send_json({"error": "not found"}, 404)
+            ctype = _MIME_EXTRA.get(target.suffix.lower()) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self._send_bytes(target.read_bytes(), ctype, 200, cache="no-cache")
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    return server
+
+
+def make_token() -> str:
+    return secrets.token_urlsafe(32)

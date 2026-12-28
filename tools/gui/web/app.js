@@ -1,0 +1,1480 @@
+// tools/gui/web/app.js — Modern ES2022 Almond Desktop GUI controller.
+
+import { api, connectSSE } from "./api.js";
+import { AppStore, fmtNum, fmtRelTime, fmtTok } from "./store.js";
+import { escapeHtml } from "./markdown.js";
+import { renderGateCard, renderMessageList, renderStreamingDraft } from "./components.js";
+import {
+  renderAgentTab,
+  renderDiffTab,
+  renderMonitorTab,
+  renderOrchTab,
+  renderTasksTab,
+} from "./inspector.js";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+class AlmondApp {
+  #store = new AppStore();
+  #rafPending = false;
+  #metricsTimer = null;
+  #slashActive = 0;
+  #slashMatches = [];
+  #paletteActive = 0;
+  #paletteMatches = [];
+  #audioEl = null;
+  #mediaRec = null;
+  #recChunks = [];
+  #disconnectSSE = null;
+  #pendingMismatchAction = null;
+
+  constructor() {
+    this.#applyTheme(this.#store.get("theme"));
+    this.#bindElements();
+    this.#bindStoreListeners();
+    this.#connect();
+    this.#bootstrap();
+  }
+
+  async #bootstrap() {
+    try {
+      const [st, msgs, sess] = await Promise.all([
+        api.get("/api/state"),
+        api.get("/api/messages"),
+        api.get("/api/sessions"),
+      ]);
+      this.#store.set({ server: st, pendingGates: st.pending_gates || [] }, "state");
+      this.#store.set({ messages: msgs.messages || [] }, "messages");
+      this.#store.set({ sessions: sess.sessions || [] }, "sessions");
+    } catch (e) {
+      this.#toast(`Failed to load initial state: ${e.message}`, "err");
+    }
+  }
+
+  #connect() {
+    this.#disconnectSSE = connectSSE(
+      {
+        state: (st) => {
+          this.#store.set({ server: st, pendingGates: st.pending_gates || [] }, "state");
+        },
+        messages: (d) => {
+          this.#store.set({ messages: d.messages || [] }, "messages");
+        },
+        say: (d) => {
+          if (!d?.text) return;
+          const isErr = d.text.toLowerCase().startsWith("error");
+          if (isErr || d.text.length < 180) {
+            this.#toast(d.text, isErr ? "err" : "");
+          } else {
+            const list = [...this.#store.get("notices"), d].slice(-5);
+            this.#store.set({ notices: list }, "stream");
+          }
+        },
+        load_progress: (d) => {
+          this.#store.set({ loadProgress: d?.done && !d?.error ? null : d }, "load");
+          if (d?.error) this.#toast(`Load failed: ${d.error}`, "err");
+          if (d?.done && !d?.error) this.#toast(`Loaded ${d.model} in ${Math.round(d.elapsed)}s`, "ok");
+        },
+        stream_start: (d) => {
+          this.#store.set({
+            stream: {
+              model: d.model,
+              orch_phase: d.orch_phase || "",
+              reasoning: "",
+              content: "",
+              toolNote: "",
+              startedAt: Date.now(),
+            },
+            liveTools: [],
+          }, "stream");
+        },
+        stream_delta: (d) => {
+          const cur = this.#store.get("stream") || {
+            model: this.#store.get("server")?.model || "",
+            orch_phase: "",
+            reasoning: "",
+            content: "",
+            toolNote: "",
+          };
+          if (d.kind === "reasoning") cur.reasoning += d.text;
+          else cur.content += d.text;
+          cur.toolNote = "";
+          this.#scheduleStreamRender();
+        },
+        stream_tool_delta: (d) => {
+          const cur = this.#store.get("stream");
+          if (cur) {
+            cur.toolNote = d.bytes >= 1024
+              ? `writing ${d.name || "tool"} (${(d.bytes / 1024).toFixed(1)} KB)`
+              : `writing ${d.name || "tool"}`;
+            this.#scheduleStreamRender();
+          }
+        },
+        stream_end: () => {
+          // Final message arrives in `messages` on turn_done / tool loop
+          const cur = this.#store.get("stream");
+          if (cur) {
+            this.#store.set({ stream: null }, "stream");
+          }
+        },
+        tool_start: (d) => {
+          const list = [...this.#store.get("liveTools"), { ...d, output: null, is_error: false, done: false }];
+          this.#store.set({ liveTools: list }, "stream");
+        },
+        tool_end: (d) => {
+          const list = this.#store.get("liveTools").map((t) =>
+            t.id === d.id ? { ...t, output: d.output, is_error: d.is_error, done: true } : t
+          );
+          this.#store.set({ liveTools: list }, "stream");
+        },
+        gate_open: (g) => {
+          const cur = this.#store.get("pendingGates").filter((x) => x.gate_id !== g.gate_id);
+          this.#store.set({ pendingGates: [...cur, g] }, "stream");
+          this.#scrollToBottom(true);
+        },
+        gate_closed: (d) => {
+          const cur = this.#store.get("pendingGates").filter((x) => x.gate_id !== d.gate_id);
+          this.#store.set({ pendingGates: cur }, "stream");
+        },
+        orch_phase: () => this.#scheduleStreamRender(),
+        tasks_changed: (tasks) => {
+          const sv = this.#store.get("server");
+          if (sv) {
+            this.#store.set({ server: { ...sv, tasks } }, "tasks");
+          }
+        },
+        queue_changed: (d) => {
+          const sv = this.#store.get("server");
+          if (sv) {
+            this.#store.set({ server: { ...sv, queue: d.queue || [] } }, "tasks");
+          }
+        },
+        turn_done: async (d) => {
+          this.#store.resetTurnStreams();
+          await this.#refreshSessions();
+          if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "diff") {
+            this.#loadDiff();
+          }
+          if (d?.ok && !d?.stopped && this.#store.get("server")?.voice) {
+            const msgs = this.#store.get("messages");
+            const last = [...msgs].reverse().find((m) => m.role === "assistant" && m.text);
+            if (last?.text) this.#playTts(last.text);
+          }
+        },
+        open_tab: (d) => {
+          if (d?.tab) this.#openInspector(d.tab);
+        },
+        clear_view: () => {
+          this.#store.set({ notices: [] }, "stream");
+          $("#chat-inner").innerHTML = "";
+        },
+        play_tts: (d) => {
+          if (d?.text) this.#playTts(d.text);
+        },
+        docs_changed: () => {
+          if (this.#store.get("inspectorTab") === "tasks") this.#loadDocs();
+        },
+      },
+      (status) => this.#store.set({ conn: status }, "conn"),
+    );
+  }
+
+  #bindStoreListeners() {
+    this.#store.on("conn", () => this.#renderConn());
+    this.#store.on("state", () => {
+      this.#renderTopbar();
+      this.#renderSidebarFooter();
+      this.#renderTasksStrip();
+      this.#renderComposerState();
+      if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") !== "monitor") {
+        this.#renderInspector();
+      }
+    });
+    this.#store.on("messages", () => this.#renderChat());
+    this.#store.on("stream", () => this.#renderChat());
+    this.#store.on("sessions", () => this.#renderSessions());
+    this.#store.on("load", () => this.#renderLoadBanner());
+    this.#store.on("tasks", () => {
+      this.#renderTasksStrip();
+      if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "tasks") {
+        this.#renderInspector();
+      }
+    });
+    this.#store.on("metrics", () => {
+      if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "monitor") {
+        this.#renderInspector();
+      }
+    });
+    this.#store.on("attachments", () => this.#renderAttachments());
+  }
+
+  #bindElements() {
+    // Theme & layout
+    $("#btn-theme").addEventListener("click", () => {
+      const next = this.#store.get("theme") === "dark" ? "light" : "dark";
+      this.#applyTheme(next);
+    });
+    $("#btn-toggle-sidebar").addEventListener("click", () => this.#toggleSidebar());
+    $("#btn-toggle-inspector").addEventListener("click", () => this.#toggleInspector());
+    $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
+    $("#btn-palette").addEventListener("click", () => this.#openPalette());
+
+    // Sidebar actions
+    $("#btn-new-chat").addEventListener("click", () => this.#newChat());
+    $("#btn-export-chat").addEventListener("click", () => this.#exportChat());
+    $("#session-search").addEventListener("input", () => this.#renderSessions());
+    $("#btn-pick-cwd").addEventListener("click", async () => {
+      const r = await api.post("/api/fs/pick-dir", { title: "Select Working Directory" });
+      if (r.path) {
+        await api.post("/api/settings", { cwd: r.path });
+        this.#toast(`Working directory: ${r.path}`, "ok");
+      }
+    });
+
+    $("#session-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-sess-act]");
+      const item = e.target.closest("[data-sess-name]");
+      if (!item) return;
+      const name = item.dataset.sessName;
+      if (btn) {
+        e.stopPropagation();
+        const act = btn.dataset.sessAct;
+        if (act === "delete") {
+          if (!confirm(`Move chat "${name}" to trash?`)) return;
+          await api.post("/api/sessions/delete", { name });
+          this.#refreshSessions();
+        } else if (act === "rename") {
+          const next = prompt("Rename conversation:", name);
+          if (next && next.trim()) {
+            await api.post("/api/sessions/rename", { name: next.trim() });
+            this.#refreshSessions();
+          }
+        }
+        return;
+      }
+      try {
+        await api.post("/api/sessions/load", { name });
+        await this.#refreshSessions();
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+
+    // Topbar selectors & mode pills
+    $("#model-select").addEventListener("change", async (e) => {
+      const model = e.target.value;
+      if (!model) return;
+      try {
+        await api.post("/api/models/pick", { model });
+      } catch (err) {
+        this.#toast(err.message, "err");
+        this.#renderTopbar();
+      }
+    });
+
+    $("#think-select").addEventListener("change", async (e) => {
+      const level = e.target.value || null;
+      try {
+        await api.post("/api/models/think", { level });
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+
+    $("#mode-pills").addEventListener("click", async (e) => {
+      const pill = e.target.closest("[data-pill]");
+      if (!pill) return;
+      const key = pill.dataset.pill;
+      const sv = this.#store.get("server");
+      if (!sv) return;
+      try {
+        if (key === "orch") {
+          if (!sv.orch?.planner || !sv.orch?.executor) {
+            this.#openInspector("orch");
+            this.#toast("Select Planner & Executor models first.");
+            return;
+          }
+          await api.post("/api/orch", { enabled: !sv.orch.enabled });
+        } else {
+          await api.post("/api/settings", { [key]: !sv[key] });
+        }
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+
+    // Chat scroll tracking
+    const scrollEl = $("#chat-scroll");
+    scrollEl.addEventListener("scroll", () => {
+      const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+      const near = dist < 110;
+      this.#store.set({ autoScroll: near }, "scroll-internal");
+      $("#btn-jump-bottom").classList.toggle("hidden", near);
+    });
+    $("#btn-jump-bottom").addEventListener("click", () => this.#scrollToBottom(true));
+
+    // Chat stream delegation
+    $("#chat-inner").addEventListener("click", (e) => this.#handleChatClick(e));
+    $("#chat-inner").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.dataset.gateInput) {
+        const gid = e.target.dataset.gateInput;
+        const g = this.#store.get("pendingGates").find((x) => x.gate_id === gid);
+        if (!g) return;
+        e.preventDefault();
+        if (g.gate_type === "ask_user") {
+          this.#respondGate(gid, { answer: e.target.value });
+        } else {
+          this.#respondGate(gid, { decision: "n", note: e.target.value });
+        }
+      }
+    });
+
+    // Active tasks strip
+    $("#tasks-strip").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-strip-act]");
+      if (!btn) return;
+      const act = btn.dataset.stripAct;
+      const id = btn.dataset.stripId;
+      if (act === "q-drop") await api.post("/api/queue/drop", { id });
+      else if (act === "q-now") await api.post("/api/queue/send-now", { id });
+      else if (act === "q-edit") {
+        const r = await api.post("/api/queue/edit", { id });
+        if (r.item?.text) {
+          const ta = $("#composer-input");
+          ta.value = r.item.text;
+          this.#autoGrow(ta);
+          ta.focus();
+        }
+      } else if (act === "q-clear") await api.post("/api/queue/clear");
+      else if (act === "job-stop") await api.post(`/api/jobs/${id}/stop`);
+      else if (act === "sched-stop") await api.post("/api/schedule/stop", { target: id });
+    });
+
+    // Composer
+    const ta = $("#composer-input");
+    ta.addEventListener("input", () => {
+      this.#autoGrow(ta);
+      this.#updateSlashMenu();
+    });
+    ta.addEventListener("keydown", (e) => this.#handleComposerKeydown(e));
+    ta.addEventListener("paste", (e) => this.#handlePaste(e));
+
+    const composer = $("#composer");
+    composer.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      composer.classList.add("dragover");
+    });
+    composer.addEventListener("dragleave", () => composer.classList.remove("dragover"));
+    composer.addEventListener("drop", (e) => {
+      e.preventDefault();
+      composer.classList.remove("dragover");
+      if (e.dataTransfer?.files?.length) this.#addFiles(e.dataTransfer.files);
+    });
+
+    $("#btn-send").addEventListener("click", () => this.#send(false));
+    $("#btn-send-now").addEventListener("click", () => this.#send(true));
+    $("#btn-stop").addEventListener("click", async () => {
+      await api.post("/api/chat/stop");
+    });
+    $("#btn-attach").addEventListener("click", () => $("#file-picker").click());
+    $("#file-picker").addEventListener("change", (e) => {
+      if (e.target.files?.length) this.#addFiles(e.target.files);
+      e.target.value = "";
+    });
+    $("#btn-mic").addEventListener("click", () => this.#toggleMic());
+    $("#audio-picker").addEventListener("change", (e) => {
+      const f = e.target.files?.[0];
+      if (f) this.#transcribeFile(f);
+      e.target.value = "";
+    });
+    $("#btn-stop-audio").addEventListener("click", () => this.#stopAudio());
+
+    $("#attachments-row").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-att-rm]");
+      if (!btn) return;
+      const idx = Number(btn.dataset.attRm);
+      const list = [...this.#store.get("attachments")];
+      list.splice(idx, 1);
+      this.#store.set({ attachments: list }, "attachments");
+    });
+
+    $("#slash-menu").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-slash-cmd]");
+      if (!item) return;
+      const cmd = item.dataset.slashCmd;
+      ta.value = `/${cmd} `;
+      this.#hideSlashMenu();
+      ta.focus();
+    });
+
+    // Inspector tabs & events
+    $("#insp-tabs").addEventListener("click", (e) => {
+      const tab = e.target.closest("[data-tab]");
+      if (!tab) return;
+      this.#openInspector(tab.dataset.tab);
+    });
+    $("#insp-body").addEventListener("click", (e) => this.#handleInspectorClick(e));
+    $("#insp-body").addEventListener("change", (e) => this.#handleInspectorChange(e));
+
+    // Modals & Command Palette
+    $$("[data-close-modal]").forEach((btn) =>
+      btn.addEventListener("click", () => $(`#${btn.dataset.closeModal}`).classList.add("hidden"))
+    );
+    $$(".modal-backdrop").forEach((bd) =>
+      bd.addEventListener("click", (e) => {
+        if (e.target === bd) bd.classList.add("hidden");
+      })
+    );
+    $("#btn-confirm-revert").addEventListener("click", async () => {
+      $("#revert-modal").classList.add("hidden");
+      try {
+        const r = await api.post("/api/revert");
+        this.#toast(r.message || "Reverted", r.ok ? "ok" : "err");
+        this.#loadDiff();
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+    $("#btn-confirm-free-gpu").addEventListener("click", async () => {
+      const cmd = $("#free-gpu-cmd").value.trim();
+      $("#free-gpu-modal").classList.add("hidden");
+      try {
+        await api.post("/api/models/free", { command: cmd });
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+
+    $("#btn-mm-load-saved").addEventListener("click", () => {
+      const saved = this.#store.get("server")?.chat_saved_model;
+      this.#resolveMismatch({ target_model: saved });
+    });
+    $("#btn-mm-keep-current").addEventListener("click", () => {
+      this.#resolveMismatch({ keep_current_model: true });
+    });
+    $("#btn-mm-load-other").addEventListener("click", () => {
+      const picked = $("#mm-other-select").value;
+      if (picked) this.#resolveMismatch({ target_model: picked });
+    });
+
+    $("#palette-input").addEventListener("input", () => this.#renderPaletteList());
+    $("#palette-input").addEventListener("keydown", (e) => this.#handlePaletteKey(e));
+    $("#palette-list").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-pal-idx]");
+      if (item) this.#runPaletteItem(Number(item.dataset.palIdx));
+    });
+
+    // Global keyboard shortcuts
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        this.#openPalette();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        this.#toggleSidebar();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        this.#toggleInspector();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        this.#newChat();
+      } else if (e.key === "Escape") {
+        const openModals = $$(".modal-backdrop:not(.hidden)");
+        if (openModals.length) {
+          openModals.forEach((m) => m.classList.add("hidden"));
+        } else if (!$("#slash-menu").classList.contains("hidden")) {
+          this.#hideSlashMenu();
+        } else if (this.#store.get("server")?.busy) {
+          api.post("/api/chat/stop");
+        }
+      }
+    });
+  }
+
+  #applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("almond_theme", theme);
+    this.#store.set({ theme }, "theme");
+  }
+
+  #toggleSidebar() {
+    const next = !this.#store.get("sidebarOpen");
+    this.#store.set({ sidebarOpen: next }, "layout");
+    $("#app").classList.toggle("no-sidebar", !next);
+  }
+
+  #toggleInspector() {
+    const next = !this.#store.get("inspectorOpen");
+    this.#store.set({ inspectorOpen: next }, "layout");
+    $("#app").classList.toggle("no-inspector", !next);
+    $("#app").classList.toggle("force-inspector", next);
+    $("#btn-toggle-inspector").classList.toggle("active", next);
+    this.#syncMetricsPolling();
+    if (next) this.#openInspector(this.#store.get("inspectorTab"));
+  }
+
+  #openInspector(tab) {
+    this.#store.set({ inspectorOpen: true, inspectorTab: tab }, "layout");
+    $("#app").classList.remove("no-inspector");
+    $("#app").classList.add("force-inspector");
+    $("#btn-toggle-inspector").classList.add("active");
+    $$(".insp-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    this.#syncMetricsPolling();
+    if (tab === "monitor") this.#pollMetrics();
+    else if (tab === "diff") { this.#loadDiff(); this.#loadHistory(); }
+    else if (tab === "tasks") this.#loadDocs();
+    this.#renderInspector();
+  }
+
+  #syncMetricsPolling() {
+    const active = this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "monitor";
+    if (active && !this.#metricsTimer) {
+      this.#pollMetrics();
+      this.#metricsTimer = setInterval(() => this.#pollMetrics(), 1200);
+    } else if (!active && this.#metricsTimer) {
+      clearInterval(this.#metricsTimer);
+      this.#metricsTimer = null;
+    }
+  }
+
+  async #pollMetrics() {
+    try {
+      const data = await api.get("/api/metrics");
+      if (data?.metrics) this.#store.pushMetricSample(data.metrics);
+      this.#store.set({ metrics: data }, "metrics");
+    } catch (e) {
+      this.#store.set({ metrics: { metrics: null, error: e.message } }, "metrics");
+    }
+  }
+
+  async #loadDiff() {
+    try {
+      const diff = await api.get("/api/diff");
+      this.#store.set({ diff }, "change");
+      this.#renderInspector();
+    } catch {}
+  }
+
+  async #loadHistory(q = "") {
+    try {
+      const history = await api.get(`/api/history${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+      this.#store.set({ history }, "change");
+      this.#renderInspector();
+    } catch {}
+  }
+
+  async #loadDocs() {
+    try {
+      const docs = await api.get("/api/docs");
+      this.#store.set({ docs }, "change");
+      this.#renderInspector();
+    } catch {}
+  }
+
+  async #refreshSessions() {
+    try {
+      const r = await api.get("/api/sessions");
+      this.#store.set({ sessions: r.sessions || [] }, "sessions");
+    } catch {}
+  }
+
+  #renderConn() {
+    const st = this.#store.get("conn");
+    const dot = $("#conn-dot");
+    dot.className = `dot ${st === "connected" ? "ok" : st === "connecting" ? "warn" : "err"}`;
+    $("#conn-label").textContent = st === "connected" ? "Connected" : st === "connecting" ? "Connecting…" : "Reconnecting…";
+  }
+
+  #renderTopbar() {
+    const sv = this.#store.get("server");
+    if (!sv) return;
+
+    const ms = $("#model-select");
+    const models = sv.models || [];
+    const optHtml = models.map((m) =>
+      `<option value="${escapeHtml(m.id)}" ${m.id === sv.model ? "selected" : ""}>` +
+      `${m.status === "loaded" ? "● " : ""}${escapeHtml(m.id)}${m.images ? " 👁" : ""}` +
+      `</option>`
+    ).join("");
+    if (ms.innerHTML !== optHtml) ms.innerHTML = optHtml || `<option>${escapeHtml(sv.model || "No models")}</option>`;
+    ms.value = sv.model;
+
+    const ts = $("#think-select");
+    const lvls = sv.model_info?.levels || [];
+    const thHtml = `<option value="">${escapeHtml(sv.model_info?.default_level || "auto")} (default)</option>` +
+      lvls.map((l) => `<option value="${escapeHtml(l.value)}" ${l.value === sv.level ? "selected" : ""}>${escapeHtml(l.value)}</option>`).join("");
+    if (ts.innerHTML !== thHtml) ts.innerHTML = thHtml;
+    ts.value = sv.level || "";
+
+    $$("[data-pill]").forEach((btn) => {
+      const k = btn.dataset.pill;
+      const on = k === "orch" ? Boolean(sv.orch?.active) : Boolean(sv[k]);
+      btn.classList.toggle("on", on);
+      if (k === "orch" && sv.orch?.phase) {
+        btn.textContent = `Orch: ${sv.orch.phase}`;
+      } else if (k === "orch") {
+        btn.textContent = "Orch";
+      }
+    });
+
+    const maxCtx = sv.max_context || 0;
+    const used = sv.ctx_used || 0;
+    const pct = maxCtx ? Math.min(100, (used / maxCtx) * 100) : 0;
+    $("#ctx-bar-fill").style.width = `${pct.toFixed(1)}%`;
+    const hit = sv.usage?.prompt_tokens ? ` · ${Math.round(100 * sv.usage.cached / sv.usage.prompt_tokens)}%` : "";
+    $("#ctx-label").textContent = `${fmtTok(used)} / ${fmtTok(maxCtx)}${hit}`;
+  }
+
+  #renderSidebarFooter() {
+    const sv = this.#store.get("server");
+    if (sv?.cwd) $("#cwd-label").textContent = sv.cwd;
+  }
+
+  #renderLoadBanner() {
+    const lp = this.#store.get("loadProgress");
+    const el = $("#load-banner");
+    if (!lp) {
+      el.classList.add("hidden");
+      return;
+    }
+    el.classList.remove("hidden");
+    const ph = lp.phase ? ` · ${lp.phase}` : "";
+    $("#load-banner-text").textContent = lp.error
+      ? `Failed loading ${lp.model}: ${lp.error}`
+      : `Loading ${lp.model}${ph} (${Math.round(lp.elapsed)}s)…`;
+  }
+
+  #renderSessions() {
+    const q = ($("#session-search").value || "").trim().toLowerCase();
+    const list = (this.#store.get("sessions") || []).filter(
+      (s) => !q || s.name.toLowerCase().includes(q) || (s.model || "").toLowerCase().includes(q)
+    );
+    const el = $("#session-list");
+    if (!list.length) {
+      el.innerHTML = `<div class="dim" style="padding:16px 10px;font-size:12px;text-align:center">${q ? "No matches" : "No saved chats yet"}</div>`;
+      return;
+    }
+    el.innerHTML = list.map((s) =>
+      `<div class="session-item ${s.active ? "active" : ""}" data-sess-name="${escapeHtml(s.name)}">` +
+      `<div class="session-item-title">${escapeHtml(s.name)}</div>` +
+      `<div class="session-item-meta"><span>${escapeHtml(s.model || "?")}</span><span>· ${s.turns}t</span><span>· ${fmtRelTime(s.mtime)}</span></div>` +
+      `<div class="session-actions">` +
+      `<button type="button" data-sess-act="rename" title="Rename">✎</button>` +
+      `<button type="button" class="del" data-sess-act="delete" title="Move to trash">×</button>` +
+      `</div></div>`
+    ).join("");
+  }
+
+  #scheduleStreamRender() {
+    if (this.#rafPending) return;
+    this.#rafPending = true;
+    requestAnimationFrame(() => {
+      this.#rafPending = false;
+      this.#renderChat();
+    });
+  }
+
+  #renderChat() {
+    const sv = this.#store.get("server");
+    const msgs = this.#store.get("messages") || [];
+    const stream = this.#store.get("stream");
+    const liveTools = this.#store.get("liveTools") || [];
+    const gates = this.#store.get("pendingGates") || [];
+    const notices = this.#store.get("notices") || [];
+    const inner = $("#chat-inner");
+
+    if (!msgs.length && !stream && !liveTools.length && !gates.length) {
+      inner.innerHTML =
+        `<div class="welcome">` +
+        `<svg class="welcome-logo" viewBox="0 0 128 128"><rect x="6" y="6" width="116" height="116" rx="28" fill="#1b1f29" stroke="#2e3545" stroke-width="4"/><path d="M64 24 C82 40, 96 62, 92 84 C88 99, 76 106, 64 106 C52 106, 40 99, 36 84 C32 62, 46 40, 64 24 Z" fill="#e5a158"/><path d="M64 36 C60 52, 60 76, 64 98" stroke="#6e3c11" stroke-opacity="0.45" stroke-width="4" fill="none" stroke-linecap="round"/></svg>` +
+        `<h1>Almond Desktop</h1>` +
+        `<p>Local multi-model workspace with full agent, orchestrator, monitor, voice, and document indexing.</p>` +
+        `<div class="welcome-grid">` +
+        `<button class="welcome-card" data-preset="Inspect this repository and summarize its architecture."><strong>Explore codebase</strong><span>Enable agent mode and map the project</span></button>` +
+        `<button class="welcome-card" data-preset="/plan "><strong>Start in Plan Mode</strong><span>Read-only analysis before any file edits</span></button>` +
+        `<button class="welcome-card" data-preset-tab="orch"><strong>Planner / Executor Orchestrator</strong><span>Plan on a big model, build on a fast one</span></button>` +
+        `<button class="welcome-card" data-preset-tab="monitor"><strong>Live GPU & Token Monitor</strong><span>VRAM, tok/s, expert cache & host metrics</span></button>` +
+        `</div></div>`;
+      return;
+    }
+
+    const opts = {
+      showThinking: sv?.show_thinking ?? true,
+      verbose: sv?.verbose ?? false,
+      hasTts: sv?.has_tts ?? false,
+    };
+    const parts = [
+      renderMessageList(msgs, opts),
+      renderStreamingDraft(stream, liveTools, opts),
+      gates.map(renderGateCard).join(""),
+      notices.map((n) => `<div class="msg-system-note">${escapeHtml(n.text)}</div>`).join(""),
+    ];
+    inner.innerHTML = parts.join("");
+    if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
+  }
+
+  #renderTasksStrip() {
+    const sv = this.#store.get("server");
+    const strip = $("#tasks-strip");
+    if (!sv) { strip.classList.add("hidden"); return; }
+    const rows = [];
+    const curTodo = (sv.tasks?.todo || []).find((t) => t.status === "in_progress");
+    if (curTodo) {
+      const done = sv.tasks.todo.filter((t) => t.status === "completed").length;
+      rows.push(`<div class="strip-row"><span class="tag">todo ${done}/${sv.tasks.todo.length}</span><span class="strip-text">${escapeHtml(curTodo.content)}</span></div>`);
+    }
+    for (const j of (sv.tasks?.jobs || []).filter((x) => x.running).slice(0, 2)) {
+      rows.push(`<div class="strip-row"><span class="tag job">job #${j.id}</span><span class="strip-text mono">${escapeHtml(j.cmd)} · ${escapeHtml(j.state)}</span><button class="btn sm danger" data-strip-act="job-stop" data-strip-id="${j.id}">Stop</button></div>`);
+    }
+    for (const t of (sv.tasks?.schedule || []).slice(0, 2)) {
+      rows.push(`<div class="strip-row"><span class="tag sched">sched #${t.id}</span><span class="strip-text">${escapeHtml(t.when)} · ${escapeHtml(t.prompt)}</span><button class="btn sm danger" data-strip-act="sched-stop" data-strip-id="${t.id}">Stop</button></div>`);
+    }
+    for (const q of (sv.queue || []).slice(0, 3)) {
+      rows.push(
+        `<div class="strip-row"><span class="tag queue">queued</span><span class="strip-text">${escapeHtml(q.text || "(attachments)")}</span>` +
+        `<button class="btn sm" data-strip-act="q-edit" data-strip-id="${escapeHtml(q.id)}">Edit</button>` +
+        `<button class="btn sm purple" data-strip-act="q-now" data-strip-id="${escapeHtml(q.id)}">Now</button>` +
+        `<button class="btn sm danger" data-strip-act="q-drop" data-strip-id="${escapeHtml(q.id)}">×</button></div>`
+      );
+    }
+    if (!rows.length) {
+      strip.classList.add("hidden");
+      strip.innerHTML = "";
+    } else {
+      strip.classList.remove("hidden");
+      strip.innerHTML = rows.join("");
+    }
+  }
+
+  #renderComposerState() {
+    const sv = this.#store.get("server");
+    const busy = Boolean(sv?.busy);
+    $("#btn-stop").classList.toggle("hidden", !busy);
+    $("#btn-send-now").classList.toggle("hidden", !busy);
+    $("#btn-send").textContent = busy ? "Queue" : "Send";
+    $("#composer-hint").textContent = busy
+      ? "Enter queues · Ctrl+Enter sends now · Esc stops"
+      : "Enter send · Shift+Enter newline";
+  }
+
+  #renderAttachments() {
+    const atts = this.#store.get("attachments");
+    const row = $("#attachments-row");
+    if (!atts.length) {
+      row.classList.add("hidden");
+      row.innerHTML = "";
+      return;
+    }
+    row.classList.remove("hidden");
+    row.innerHTML = atts.map((a, i) =>
+      `<div class="att-chip">` +
+      (a.kind === "image" ? `<img src="${escapeHtml(a.dataUrl)}" alt="">` : `<span>📄</span>`) +
+      `<span title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>` +
+      `<button type="button" data-att-rm="${i}">×</button>` +
+      `</div>`
+    ).join("");
+  }
+
+  #renderInspector() {
+    const body = $("#insp-body");
+    const tab = this.#store.get("inspectorTab");
+    if (tab === "monitor") body.innerHTML = renderMonitorTab(this.#store);
+    else if (tab === "agent") body.innerHTML = renderAgentTab(this.#store);
+    else if (tab === "orch") body.innerHTML = renderOrchTab(this.#store);
+    else if (tab === "diff") body.innerHTML = renderDiffTab(this.#store);
+    else if (tab === "tasks") body.innerHTML = renderTasksTab(this.#store);
+  }
+
+  async #handleChatClick(e) {
+    const preset = e.target.closest("[data-preset]");
+    if (preset) {
+      const ta = $("#composer-input");
+      ta.value = preset.dataset.preset;
+      if (!ta.value.endsWith(" ")) this.#send(false);
+      else ta.focus();
+      return;
+    }
+    const presetTab = e.target.closest("[data-preset-tab]");
+    if (presetTab) {
+      this.#openInspector(presetTab.dataset.presetTab);
+      return;
+    }
+
+    const img = e.target.closest("[data-action='lightbox']");
+    if (img) {
+      $("#lightbox-img").src = img.src;
+      $("#lightbox-modal").classList.remove("hidden");
+      return;
+    }
+
+    const copyB64 = e.target.closest("[data-copy-b64]");
+    if (copyB64) {
+      try {
+        const text = decodeURIComponent(escape(atob(copyB64.dataset.copyB64)));
+        await navigator.clipboard.writeText(text);
+        this.#toast("Copied code block", "ok");
+      } catch {}
+      return;
+    }
+
+    const toolHead = e.target.closest("[data-action='toggle-tool']");
+    if (toolHead) {
+      toolHead.closest(".tool-card").classList.toggle("open");
+      return;
+    }
+    const thinkHead = e.target.closest("[data-action='toggle-think']");
+    if (thinkHead) {
+      thinkHead.closest(".think-box").classList.toggle("open");
+      return;
+    }
+
+    const actBtn = e.target.closest("[data-action]");
+    if (actBtn) {
+      const act = actBtn.dataset.action;
+      if (act === "edit-last") {
+        const r = await api.post("/api/chat/edit");
+        if (r.ok) {
+          const ta = $("#composer-input");
+          ta.value = r.text || "";
+          this.#autoGrow(ta);
+          ta.focus();
+          if (r.images?.length) {
+            this.#store.set({
+              attachments: r.images.map((u, i) => ({ kind: "image", name: `image-${i + 1}.png`, dataUrl: u })),
+            }, "attachments");
+          }
+        }
+      } else if (act === "retry-last") {
+        const sv = this.#store.get("server");
+        if (sv?.model_mismatch && sv?.routed) {
+          this.#openMismatchModal({ kind: "retry" });
+          return;
+        }
+        await api.post("/api/chat/retry");
+      } else if (act === "undo-last") {
+        await api.post("/api/chat/undo");
+      } else if (act === "copy-text") {
+        const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
+        if (m?.text) {
+          await navigator.clipboard.writeText(m.text);
+          this.#toast("Copied message", "ok");
+        }
+      } else if (act === "copy-code") {
+        const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
+        const matches = [...(m?.text || "").matchAll(/```[^\n]*\n([\s\S]*?)```/g)];
+        if (matches.length) {
+          await navigator.clipboard.writeText(matches.at(-1)[1].trimEnd());
+          this.#toast("Copied last code block", "ok");
+        }
+      } else if (act === "speak-msg") {
+        const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
+        if (m?.text) this.#playTts(m.text);
+      }
+      return;
+    }
+
+    const gateBtn = e.target.closest("[data-gate-act]");
+    if (gateBtn) {
+      const gid = gateBtn.dataset.gateId;
+      const decision = gateBtn.dataset.gateAct;
+      const noteInput = $(`[data-gate-input="${gid}"]`);
+      const note = noteInput ? noteInput.value : "";
+      await this.#respondGate(gid, { decision, note });
+      return;
+    }
+
+    const askOpt = e.target.closest("[data-gate-ask-val]");
+    if (askOpt) {
+      await this.#respondGate(askOpt.dataset.gateId, { answer: askOpt.dataset.gateAskVal });
+      return;
+    }
+
+    const askSub = e.target.closest("[data-gate-ask-submit]");
+    if (askSub) {
+      const gid = askSub.dataset.gateAskSubmit;
+      const inp = $(`[data-gate-input="${gid}"]`);
+      await this.#respondGate(gid, { answer: inp?.value || "" });
+    }
+  }
+
+  async #respondGate(gateId, payload) {
+    try {
+      await api.post("/api/gate/respond", { gate_id: gateId, ...payload });
+    } catch (err) {
+      this.#toast(err.message, "err");
+    }
+  }
+
+  async #handleInspectorClick(e) {
+    const sw = e.target.closest("[data-setting-toggle]");
+    if (sw) {
+      const key = sw.dataset.settingToggle;
+      const sv = this.#store.get("server");
+      try {
+        await api.post("/api/settings", { [key]: !sv[key] });
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+      return;
+    }
+
+    const osw = e.target.closest("[data-orch-toggle]");
+    if (osw) {
+      const key = osw.dataset.orchToggle;
+      const o = this.#store.get("server")?.orch || {};
+      try {
+        await api.post("/api/orch", { [key]: !o[key] });
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+      return;
+    }
+
+    const jLog = e.target.closest("[data-job-log]");
+    if (jLog) {
+      const jid = Number(jLog.dataset.jobLog);
+      const r = await api.get(`/api/jobs/${jid}/log?lines=120`);
+      const logs = new Map(this.#store.get("jobLogs"));
+      logs.set(jid, r);
+      this.#store.set({ jobLogs: logs }, "change");
+      this.#renderInspector();
+      return;
+    }
+
+    const jStop = e.target.closest("[data-job-stop]");
+    if (jStop) {
+      await api.post(`/api/jobs/${jStop.dataset.jobStop}/stop`);
+      return;
+    }
+
+    const sStop = e.target.closest("[data-sched-stop]");
+    if (sStop) {
+      await api.post("/api/schedule/stop", { target: sStop.dataset.schedStop });
+      return;
+    }
+
+    const docForget = e.target.closest("[data-doc-forget]");
+    if (docForget) {
+      await api.post("/api/docs/forget", { path: docForget.dataset.docForget });
+      this.#loadDocs();
+      return;
+    }
+
+    const recallBtn = e.target.closest("[data-recall-turn]");
+    if (recallBtn) {
+      const num = Number(recallBtn.dataset.recallTurn);
+      const mode = recallBtn.dataset.recallMode;
+      const m = new Map(this.#store.get("historyRecalls"));
+      if (m.get(num) === mode) m.delete(num);
+      else m.set(num, mode);
+      this.#store.set({ historyRecalls: m }, "change");
+      this.#renderInspector();
+      return;
+    }
+
+    const actBtn = e.target.closest("[data-action]");
+    if (!actBtn) return;
+    const act = actBtn.dataset.action;
+
+    if (act === "forget-cache") {
+      try {
+        const r = await api.post("/api/chat/forget");
+        this.#toast(`Cleared cache (${r.pool ?? 0} RAM, ${r.disk ?? 0} disk)`, "ok");
+      } catch (err) { this.#toast(err.message, "err"); }
+    } else if (act === "open-free-gpu") {
+      $("#free-gpu-modal").classList.remove("hidden");
+    } else if (act === "tools-all") {
+      await api.post("/api/settings", { extra_tools: this.#store.get("server")?.extra_tools_available || [] });
+    } else if (act === "tools-none") {
+      await api.post("/api/settings", { extra_tools: [] });
+    } else if (act === "set-goal") {
+      const g = $("#goal-input")?.value?.trim() || "";
+      await api.post("/api/settings", { goal: g });
+      this.#toast(g ? `Goal set: ${g}` : "Goal cleared", "ok");
+    } else if (act === "clear-goal") {
+      await api.post("/api/settings", { goal: "" });
+      this.#toast("Goal cleared");
+    } else if (act === "allow-dir-pick") {
+      const r = await api.post("/api/fs/pick-dir", { title: "Allow Outside Folder" });
+      if (r.path) await api.post("/api/settings", { allow_dir: r.path });
+    } else if (act === "clear-allowed-dirs") {
+      await api.post("/api/settings", { clear_allowed_dirs: true });
+    } else if (act === "load-mcp-pick") {
+      const r = await api.post("/api/fs/pick-file", { title: "Select MCP Config JSON" });
+      if (r.path) {
+        try {
+          await api.post("/api/settings", { mcp_config: r.path });
+          this.#toast("MCP servers loaded", "ok");
+        } catch (err) { this.#toast(err.message, "err"); }
+      }
+    } else if (act === "orch-save") {
+      try {
+        const r = await api.post("/api/orch", { save: true });
+        this.#toast(`Saved to ${r.saved || "local/orchestrator.json"}`, "ok");
+      } catch (err) { this.#toast(err.message, "err"); }
+    } else if (act === "refresh-diff") {
+      this.#loadDiff();
+    } else if (act === "open-revert-modal") {
+      const diff = this.#store.get("diff");
+      $("#revert-modal-body").innerHTML = (diff?.files || []).map((f) =>
+        `<div class="mono" style="font-size:12px">• ${escapeHtml(f.path)} (${escapeHtml(f.status)})</div>`
+      ).join("") || `<div class="dim">No files changed.</div>`;
+      $("#revert-modal").classList.remove("hidden");
+    } else if (act === "compact-now") {
+      try {
+        await api.post("/api/chat/compact");
+        this.#toast("Compacting conversation…");
+      } catch (err) { this.#toast(err.message, "err"); }
+    } else if (act === "history-search-go") {
+      this.#loadHistory($("#history-search")?.value || "");
+    } else if (act === "history-apply-recall") {
+      const obj = Object.fromEntries(this.#store.get("historyRecalls").entries());
+      await api.post("/api/history/recall", { turns: obj });
+      this.#store.set({ historyRecalls: new Map() }, "change");
+      this.#toast("Selected turns attached to next message", "ok");
+      this.#renderInspector();
+    } else if (act === "history-drop-recall") {
+      await api.post("/api/history/recall", { drop: true });
+      this.#store.set({ historyRecalls: new Map() }, "change");
+      this.#renderInspector();
+    } else if (act === "todo-clear") {
+      await api.post("/api/todo/clear");
+    } else if (act === "sched-add") {
+      const spec = $("#sched-spec")?.value?.trim();
+      if (!spec) return;
+      try {
+        await api.post("/api/schedule/add", { spec });
+        $("#sched-spec").value = "";
+        this.#toast("Schedule added", "ok");
+      } catch (err) { this.#toast(err.message, "err"); }
+    } else if (act === "doc-index-pick") {
+      const r = await api.post("/api/fs/pick-dir", { title: "Index Folder" });
+      if (r.path) {
+        try {
+          await api.post("/api/docs/index", { path: r.path });
+          this.#toast(`Indexing ${r.path}…`);
+        } catch (err) { this.#toast(err.message, "err"); }
+      }
+    } else if (act === "doc-drop-pick") {
+      const r = await api.post("/api/fs/pick-dir", { title: "Drop Indexed Folder" });
+      if (r.path) {
+        const res = await api.post("/api/docs/drop", { path: r.path });
+        this.#toast(`Dropped ${res.dropped || 0} file(s)`);
+        this.#loadDocs();
+      }
+    } else if (act === "sampling-apply") {
+      const sampling = {};
+      $$("[data-sampling-key]").forEach((inp) => {
+        sampling[inp.dataset.samplingKey] = inp.value === "" ? null : Number(inp.value);
+      });
+      await api.post("/api/settings", { sampling });
+      this.#toast("Sampling updated", "ok");
+    } else if (act === "sampling-reset") {
+      await api.post("/api/settings", { reset_sampling: true });
+      this.#toast("Sampling reset to model defaults");
+    } else if (act === "system-save") {
+      await api.post("/api/settings", { system: $("#system-prompt-input")?.value || "" });
+      this.#toast("System prompt saved", "ok");
+    }
+  }
+
+  async #handleInspectorChange(e) {
+    if (e.target.dataset.extraTool) {
+      const chosen = $$("[data-extra-tool]:checked").map((x) => x.dataset.extraTool);
+      await api.post("/api/settings", { extra_tools: chosen });
+      return;
+    }
+    if (e.target.dataset.orchField) {
+      const f = e.target.dataset.orchField;
+      const val = f === "max_rounds" ? Number(e.target.value) : e.target.value;
+      await api.post("/api/orch", { [f]: val });
+    }
+  }
+
+  #handleComposerKeydown(e) {
+    const slashOpen = !$("#slash-menu").classList.contains("hidden");
+    if (slashOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        this.#slashActive = (this.#slashActive + 1) % this.#slashMatches.length;
+        this.#renderSlashMenu();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        this.#slashActive = (this.#slashActive - 1 + this.#slashMatches.length) % this.#slashMatches.length;
+        this.#renderSlashMenu();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && this.#slashMatches.length)) {
+        const cur = $("#composer-input").value;
+        if (/^\/[^\s]*$/.test(cur)) {
+          e.preventDefault();
+          const pick = this.#slashMatches[this.#slashActive];
+          if (pick) {
+            $("#composer-input").value = `/${pick.name} `;
+            this.#hideSlashMenu();
+          }
+          return;
+        }
+      }
+    }
+
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      this.#send(true);
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      this.#send(false);
+    }
+  }
+
+  #updateSlashMenu() {
+    const val = $("#composer-input").value;
+    const m = val.match(/^\/([^\s]*)$/);
+    if (!m) { this.#hideSlashMenu(); return; }
+    const q = m[1].toLowerCase();
+    const cmds = this.#store.get("server")?.commands || [];
+    this.#slashMatches = cmds.filter((c) => c.name.startsWith(q)).slice(0, 12);
+    this.#slashActive = 0;
+    if (!this.#slashMatches.length) { this.#hideSlashMenu(); return; }
+    this.#renderSlashMenu();
+  }
+
+  #renderSlashMenu() {
+    const menu = $("#slash-menu");
+    menu.classList.remove("hidden");
+    menu.innerHTML = this.#slashMatches.map((c, i) =>
+      `<div class="slash-item ${i === this.#slashActive ? "active" : ""}" data-slash-cmd="${escapeHtml(c.name)}">` +
+      `<code>/${escapeHtml(c.name)}${c.args ? " " + escapeHtml(c.args) : ""}</code>` +
+      `<span>${escapeHtml(c.desc)}</span></div>`
+    ).join("");
+  }
+
+  #hideSlashMenu() {
+    $("#slash-menu").classList.add("hidden");
+  }
+
+  async #send(sendNow = false, modelOpts = null) {
+    const ta = $("#composer-input");
+    const text = ta.value.trim();
+    const atts = this.#store.get("attachments");
+    const images = atts.filter((a) => a.kind === "image").map((a) => a.dataUrl);
+    const files = atts.filter((a) => a.kind === "file").map((a) => ({ name: a.name, text: a.text }));
+    if (!text && !images.length && !files.length) return;
+
+    const sv = this.#store.get("server");
+    const isSlash = text.startsWith("/") && !images.length && !files.length;
+    if (!modelOpts && !isSlash && sv?.model_mismatch && sv?.routed) {
+      this.#openMismatchModal({ kind: "send", text, images, files, sendNow });
+      return;
+    }
+
+    this.#hideSlashMenu();
+    ta.value = "";
+    this.#autoGrow(ta);
+    this.#store.set({ attachments: [], autoScroll: true }, "attachments");
+
+    try {
+      await api.post("/api/chat/send", {
+        text,
+        images,
+        attachments: files,
+        send_now: sendNow,
+        ...(modelOpts || {}),
+      });
+    } catch (err) {
+      this.#toast(err.message, "err");
+      ta.value = text;
+      this.#autoGrow(ta);
+    }
+  }
+
+  #openMismatchModal(action) {
+    const sv = this.#store.get("server");
+    if (!sv) return;
+    this.#pendingMismatchAction = action;
+    const saved = sv.chat_saved_model || "";
+    const current = sv.model || "";
+    const models = sv.models || [];
+    const savedAvailable = models.some((m) => m.id === saved);
+
+    $("#mm-desc").textContent =
+      `Questa conversazione è stata salvata con "${saved}", ma ora è caricato "${current}". ` +
+      `Scegli con quale modello proseguire prima di inviare il messaggio:`;
+
+    const btnSaved = $("#btn-mm-load-saved");
+    btnSaved.textContent = savedAvailable
+      ? `Carica ${saved} e invia`
+      : `${saved} (non disponibile)`;
+    btnSaved.disabled = !savedAvailable;
+    btnSaved.classList.toggle("hidden", !saved);
+
+    $("#btn-mm-keep-current").textContent = `Mantieni ${current} e invia`;
+
+    const sel = $("#mm-other-select");
+    sel.innerHTML = models
+      .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === saved ? "selected" : ""}>${escapeHtml(m.id)}${m.status === "loaded" ? " (attivo)" : ""}</option>`)
+      .join("");
+    $("#model-mismatch-modal").classList.remove("hidden");
+  }
+
+  async #resolveMismatch(modelOpts) {
+    const act = this.#pendingMismatchAction;
+    this.#pendingMismatchAction = null;
+    $("#model-mismatch-modal").classList.add("hidden");
+    if (!act) return;
+    if (act.kind === "retry") {
+      try {
+        await api.post("/api/chat/retry", modelOpts);
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+      return;
+    }
+    await this.#send(act.sendNow, modelOpts);
+  }
+
+  async #newChat() {
+    try {
+      await api.post("/api/chat/new");
+      this.#refreshSessions();
+    } catch (err) {
+      this.#toast(err.message, "err");
+    }
+  }
+
+  async #exportChat() {
+    try {
+      const r = await api.post("/api/chat/export");
+      const blob = new Blob([r.markdown || ""], { type: "text/markdown" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = r.filename || "almond-chat.md";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (err) {
+      this.#toast(err.message, "err");
+    }
+  }
+
+  async #handlePaste(e) {
+    const items = e.clipboardData?.items || [];
+    const files = [];
+    for (const it of items) {
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      await this.#addFiles(files);
+    }
+  }
+
+  async #addFiles(fileList) {
+    const cur = [...this.#store.get("attachments")];
+    for (const f of Array.from(fileList)) {
+      if (f.type.startsWith("image/")) {
+        const dataUrl = await new Promise((res) => {
+          const r = new FileReader();
+          r.onload = () => res(r.result);
+          r.readAsDataURL(f);
+        });
+        cur.push({ kind: "image", name: f.name || "image.png", dataUrl });
+      } else {
+        const b64 = await new Promise((res) => {
+          const r = new FileReader();
+          r.onload = () => res(String(r.result).split(",")[1] || "");
+          r.readAsDataURL(f);
+        });
+        try {
+          const out = await api.post("/api/attachments/read", { name: f.name, data_b64: b64 });
+          cur.push({ kind: "file", name: out.name, text: out.text, chars: out.chars });
+        } catch (err) {
+          this.#toast(`Could not read ${f.name}: ${err.message}`, "err");
+        }
+      }
+    }
+    this.#store.set({ attachments: cur }, "attachments");
+  }
+
+  async #toggleMic() {
+    const btn = $("#btn-mic");
+    if (this.#mediaRec && this.#mediaRec.state === "recording") {
+      this.#mediaRec.stop();
+      btn.classList.remove("active");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      $("#audio-picker").click();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      this.#recChunks = [];
+      this.#mediaRec = new MediaRecorder(stream);
+      this.#mediaRec.ondataavailable = (e) => { if (e.data.size) this.#recChunks.push(e.data); };
+      this.#mediaRec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(this.#recChunks, { type: "audio/webm" });
+        await this.#transcribeFile(blob, ".webm");
+      };
+      this.#mediaRec.start();
+      btn.classList.add("active");
+      this.#toast("Recording… click mic again to stop");
+    } catch {
+      $("#audio-picker").click();
+    }
+  }
+
+  async #transcribeFile(fileOrBlob, ext = "") {
+    const name = fileOrBlob.name || `audio${ext || ".webm"}`;
+    const dotExt = ext || (name.includes(".") ? "." + name.split(".").pop() : ".webm");
+    try {
+      this.#toast("Transcribing with Whisper…");
+      const r = await api.upload(`/api/audio/transcribe?ext=${encodeURIComponent(dotExt)}`, fileOrBlob);
+      if (r.text) {
+        const ta = $("#composer-input");
+        ta.value = (ta.value ? ta.value + " " : "") + r.text.trim();
+        this.#autoGrow(ta);
+        ta.focus();
+      }
+    } catch (err) {
+      this.#toast(`Transcribe failed: ${err.message}`, "err");
+    }
+  }
+
+  async #playTts(text) {
+    this.#stopAudio();
+    try {
+      const blob = await api.fetchBlob("/api/audio/tts", { text });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      this.#audioEl = audio;
+      $("#btn-stop-audio").classList.remove("hidden");
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        $("#btn-stop-audio").classList.add("hidden");
+        this.#audioEl = null;
+      };
+      await audio.play();
+    } catch (err) {
+      this.#toast(`TTS failed: ${err.message}`, "err");
+    }
+  }
+
+  #stopAudio() {
+    if (this.#audioEl) {
+      this.#audioEl.pause();
+      this.#audioEl = null;
+    }
+    $("#btn-stop-audio").classList.add("hidden");
+  }
+
+  // Command Palette (Ctrl+K)
+  #paletteItems() {
+    const sv = this.#store.get("server") || {};
+    const items = [
+      { label: "New Chat", group: "Action", run: () => this.#newChat() },
+      { label: "Toggle Dark / Light Theme", group: "View", run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
+      { label: "Toggle Sidebar", group: "View", run: () => this.#toggleSidebar() },
+      { label: "Open Monitor Tab", group: "Inspector", run: () => this.#openInspector("monitor") },
+      { label: "Open Agent Tab", group: "Inspector", run: () => this.#openInspector("agent") },
+      { label: "Open Orchestrator Tab", group: "Inspector", run: () => this.#openInspector("orch") },
+      { label: "Open Diff & History Tab", group: "Inspector", run: () => this.#openInspector("diff") },
+      { label: "Open Tasks, Docs & Settings", group: "Inspector", run: () => this.#openInspector("tasks") },
+      { label: "Compact Conversation", group: "Action", run: () => api.post("/api/chat/compact") },
+      { label: "Clear KV Cache (/forget)", group: "Action", run: () => api.post("/api/chat/forget").then(() => this.#toast("Cache cleared", "ok")) },
+      { label: "Export Markdown", group: "Action", run: () => this.#exportChat() },
+      ...(sv.models || []).map((m) => ({
+        label: `Switch model → ${m.id}`,
+        group: "Model",
+        run: () => api.post("/api/models/pick", { model: m.id }),
+      })),
+      ...(sv.commands || []).map((c) => ({
+        label: `/${c.name}${c.args ? " " + c.args : ""} — ${c.desc}`,
+        group: "Command",
+        run: () => {
+          const ta = $("#composer-input");
+          ta.value = `/${c.name} `;
+          ta.focus();
+        },
+      })),
+    ];
+    return items;
+  }
+
+  #openPalette() {
+    $("#palette-modal").classList.remove("hidden");
+    const inp = $("#palette-input");
+    inp.value = "";
+    this.#paletteActive = 0;
+    this.#renderPaletteList();
+    inp.focus();
+  }
+
+  #renderPaletteList() {
+    const q = ($("#palette-input").value || "").trim().toLowerCase();
+    this.#paletteMatches = this.#paletteItems().filter((x) => !q || x.label.toLowerCase().includes(q) || x.group.toLowerCase().includes(q)).slice(0, 30);
+    if (this.#paletteActive >= this.#paletteMatches.length) this.#paletteActive = 0;
+    $("#palette-list").innerHTML = this.#paletteMatches.map((it, i) =>
+      `<button class="palette-item ${i === this.#paletteActive ? "active" : ""}" data-pal-idx="${i}">` +
+      `<span>${escapeHtml(it.label)}</span><span class="grp">${escapeHtml(it.group)}</span></button>`
+    ).join("");
+  }
+
+  #handlePaletteKey(e) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      this.#paletteActive = (this.#paletteActive + 1) % Math.max(1, this.#paletteMatches.length);
+      this.#renderPaletteList();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      this.#paletteActive = (this.#paletteActive - 1 + this.#paletteMatches.length) % Math.max(1, this.#paletteMatches.length);
+      this.#renderPaletteList();
+    } else if (e.key === "Enter" && this.#paletteMatches.length) {
+      e.preventDefault();
+      this.#runPaletteItem(this.#paletteActive);
+    }
+  }
+
+  #runPaletteItem(idx) {
+    const it = this.#paletteMatches[idx];
+    $("#palette-modal").classList.add("hidden");
+    if (it?.run) Promise.resolve(it.run()).catch((err) => this.#toast(err.message, "err"));
+  }
+
+  #autoGrow(ta) {
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(220, ta.scrollHeight)}px`;
+  }
+
+  #scrollToBottom(force) {
+    const el = $("#chat-scroll");
+    if (force || this.#store.get("autoScroll")) {
+      el.scrollTop = el.scrollHeight;
+      if (force) {
+        this.#store.set({ autoScroll: true }, "scroll-internal");
+        $("#btn-jump-bottom").classList.add("hidden");
+      }
+    }
+  }
+
+  #toast(msg, kind = "") {
+    const c = $("#toast-container");
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    c.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 200ms";
+      setTimeout(() => el.remove(), 220);
+    }, kind === "err" ? 5000 : 3000);
+  }
+}
+
+new AlmondApp();

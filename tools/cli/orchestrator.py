@@ -429,6 +429,14 @@ class Orchestrator:
             raise RuntimeError(f"unknown executor model {self.cfg.executor!r}; available: {avail}")
         return planner_m, executor_m
 
+    def _notify_phase(self, detail: str = ""):
+        hook = getattr(cli, "UI_HOOK", [None])[0] if cli is not None else None
+        if hook is not None:
+            try:
+                hook.on_orch_phase(self.phase, detail)
+            except Exception:
+                pass
+
     def switch_role(self, chat, model_ref: str, think: str | None):
         target = chat.find(model_ref)
         if target is None:
@@ -437,6 +445,9 @@ class Orchestrator:
         if target is None:
             raise RuntimeError(f"unknown model {model_ref!r}")
         if chat.model is None or chat.model["id"] != target["id"]:
+            levels = [v for v, *_ in (target.get("reasoning_levels") or [])]
+            if chat.level is not None and levels and chat.level not in levels:
+                chat.level = None
             chat.pick(target["id"])
         if think is not None:
             chat.set_level(think)
@@ -451,6 +462,7 @@ class Orchestrator:
 
     def _run_executor_once(self, chat, user_request: str, plan_text: str, executor_id: str, out=None) -> dict:
         self.phase = "EXEC"
+        self._notify_phase(executor_id)
         self.switch_role(chat, executor_id, self.cfg.executor_think)
         c = cli
         c.say(f"\n  {c.MAGENTA}▶ orchestrator · execute ({executor_id}){c.RESET} "
@@ -537,6 +549,7 @@ class Orchestrator:
             return report["status"] == "completed"
         finally:
             self.phase = ""
+            self._notify_phase("")
 
     def run_turn(self, chat, text: str, out=None, images: list | None = None) -> bool:
         """Run one full orchestrated turn: PLAN -> APPROVE -> EXECUTE -> optional REVIEW/REPLAN."""
@@ -555,6 +568,7 @@ class Orchestrator:
         try:
             # Phase 1: PLAN
             self.phase = "PLAN"
+            self._notify_phase(planner_id)
             self.switch_role(chat, planner_id, self.cfg.planner_think)
             chat.agent.plan = True
             c.say(f"\n  {c.CYAN}▶ orchestrator · plan ({planner_id}){c.RESET}")
@@ -570,9 +584,34 @@ class Orchestrator:
             for round_num in range(1, max_rounds + 1):
                 # Approval gate (manual mode only)
                 if not self.cfg.auto:
-                    if not c.TTY:
+                    hook = getattr(c, "UI_HOOK", [None])[0]
+                    if not c.TTY and hook is None:
                         return True
                     while True:
+                        if hook is not None:
+                            action, note = hook.request_plan_gate(kind="orch_approve", executor_id=executor_id)
+                            a = (action or "").strip().lower()
+                            if not a or a in ("o", "off"):
+                                return True
+                            if a in ("y", "yes", "sì", "si"):
+                                break
+                            if a in ("s", "same"):
+                                chat.agent.plan = False
+                                self.phase = ""
+                                self._notify_phase("")
+                                before = dict(chat.usage)
+                                ok = chat.ask_goal(c.PLAN_GO, out)
+                                add_usage(self.usage_by_role["planner"], diff_usage(chat.usage, before))
+                                return ok
+                            if a in ("n", "no") and (note or "").strip():
+                                ok = self._run_planner_call(chat, ORCH_PLAN_MORE + note.strip(), out=out)
+                                if not ok or chat.stopped:
+                                    return ok
+                                plan_text = _last_assistant_text(chat.messages)
+                                if parse_marker(plan_text) == "direct":
+                                    return True
+                                continue
+                            return True
                         try:
                             raw = input(
                                 f"{c.BOLD}execute plan with {executor_id}?{c.RESET} "
@@ -589,6 +628,7 @@ class Orchestrator:
                         if a in ("s", "same"):
                             chat.agent.plan = False
                             self.phase = ""
+                            self._notify_phase("")
                             before = dict(chat.usage)
                             ok = chat.ask_goal(c.PLAN_GO, out)
                             add_usage(self.usage_by_role["planner"], diff_usage(chat.usage, before))
@@ -633,6 +673,14 @@ class Orchestrator:
                         return True
                     if self.cfg.auto:
                         want_review = True
+                    elif c.UI_HOOK[0] is not None:
+                        hb_reason = (report.get("hand_back") or {}).get("reason") or "blocked"
+                        action, _ = c.UI_HOOK[0].request_plan_gate(
+                            kind="orch_handback", planner_id=planner_id,
+                            executor_id=executor_id, reason=hb_reason,
+                            hand_back=report.get("hand_back"),
+                        )
+                        want_review = (action or "").strip().lower() not in ("n", "no", "stop", "o")
                     elif c.TTY:
                         hb_reason = (report.get("hand_back") or {}).get("reason") or "blocked"
                         try:
@@ -648,6 +696,12 @@ class Orchestrator:
                 else:
                     if self.cfg.review == "always" and round_num <= max_rounds:
                         want_review = True
+                    elif self.cfg.review == "ask" and c.UI_HOOK[0] is not None:
+                        action, _ = c.UI_HOOK[0].request_plan_gate(
+                            kind="orch_review", planner_id=planner_id,
+                            executor_id=executor_id, status=report.get("status"),
+                        )
+                        want_review = (action or "").strip().lower() in ("y", "yes", "s", "si", "sì")
                     elif self.cfg.review == "ask" and c.TTY:
                         try:
                             ans = input(
@@ -665,6 +719,7 @@ class Orchestrator:
 
                 # Phase 3: REVIEW / RE-PLAN
                 self.phase = "REVIEW"
+                self._notify_phase(planner_id)
                 self.switch_role(chat, planner_id, self.cfg.planner_think)
                 chat.agent.plan = True
                 c.say(f"\n  {c.CYAN}▶ orchestrator · review ({planner_id}, round {round_num}/{max_rounds}){c.RESET}")
@@ -685,5 +740,6 @@ class Orchestrator:
             return True
         finally:
             self.phase = ""
+            self._notify_phase("")
             if chat.agent is not None:
                 chat.agent.plan = prev_plan

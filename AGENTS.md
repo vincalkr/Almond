@@ -97,6 +97,10 @@ the terminal chat and agent (`./almond`, `tools/cli/almond_cli.py`); configurati
   plans read-only on the main conversation with a larger model, switches via the router to execute in a clean context
   with a faster model (sharing `cwd`, approvals and `/revert` checkpoints, with `hand_back` and optional review /
   re-plan up to `--orch-rounds`); docs/ORCHESTRATOR.md, docs/CHAT.md.
+- `./almond-gui` (`./almond gui`, `tools/gui/`): native GTK3 + WebKit2GTK 4.1 desktop GUI over a localhost-only
+  HTTP/SSE bridge (`tools/gui/bridge.py`, per-session random `X-Almond-Token`) reusing `tools/cli/` directly via
+  opt-in `UI_HOOK[0]` callbacks (zero `node_modules`, ES2022 modular frontend in `tools/gui/web/`, Dark/Light,
+  3 collapsible panels, full CLI parity; `--browser`, `--no-window`, `--install-desktop`); docs/GUI.md.
 - `./almond --monitor`: the running server's state, hardware, a minute of history, the last requests, the kernel's
   hardware errors since the start and (opt-in, `ALMOND_EXPERT_MAP` in a configuration's `env`) the map of where each
   layer's experts were served from (VRAM, the other card, RAM, file, CPU) and (`ALMOND_H2D_COUNTER`) the host -> card

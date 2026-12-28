@@ -21,6 +21,7 @@ Overview of the repository layout and every guide, note, and plan in `docs/`.
 ## Guides & Tools
 
 - [CHAT.md](CHAT.md) — Server, router, terminal chat, agent, MCP, images, speech, embeddings, and conversation caches.
+- [GUI.md](GUI.md) — Native desktop GUI (`./almond-gui`, `./almond gui`) with full CLI parity.
 - [ORCHESTRATOR.md](ORCHESTRATOR.md) — Sequential planner/executor CLI orchestration (`--planner`, `--executor`, `/orch`).
 - [ASSISTANT.md](ASSISTANT.md) — Assistant features (audio transcription, TTS/Voxtral, document search, memory, scheduling).
 - [GUI_AGENT.md](GUI_AGENT.md) — Desktop portal GUI use and visual grounding sub-agent.
