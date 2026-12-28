@@ -642,10 +642,17 @@ class AlmondApp {
       return;
     }
     el.classList.remove("hidden");
-    const ph = lp.phase ? ` · ${lp.phase}` : "";
-    $("#load-banner-text").textContent = lp.error
-      ? `Failed loading ${lp.model}: ${lp.error}`
-      : `Loading ${lp.model}${ph} (${Math.round(lp.elapsed)}s)…`;
+    const elapsed = Math.round(lp.elapsed);
+    if (lp.error) {
+      $("#load-banner-text").textContent = lp.model === "router"
+        ? `Failed starting router: ${lp.error}`
+        : `Failed loading ${lp.model}: ${lp.error}`;
+    } else if (lp.model === "router") {
+      $("#load-banner-text").textContent = `Starting router… (${elapsed}s)`;
+    } else {
+      const ph = lp.phase ? ` · ${lp.phase}` : "";
+      $("#load-banner-text").textContent = `Loading ${lp.model}${ph} (${elapsed}s)…`;
+    }
   }
 
   #renderSessions() {
@@ -752,13 +759,18 @@ class AlmondApp {
 
   #renderComposerState() {
     const sv = this.#store.get("server");
-    const busy = Boolean(sv?.busy);
-    $("#btn-stop").classList.toggle("hidden", !busy);
-    $("#btn-send-now").classList.toggle("hidden", !busy);
-    $("#btn-send").textContent = busy ? "Queue" : "Send";
-    $("#composer-hint").textContent = busy
+    const generating = Boolean(sv?.generating);
+    const loading = Boolean(sv?.busy && !generating);
+    $("#btn-stop").classList.toggle("hidden", !generating);
+    $("#btn-send-now").classList.toggle("hidden", !generating);
+    const sendBtn = $("#btn-send");
+    sendBtn.disabled = loading;
+    sendBtn.textContent = generating ? "Queue" : loading ? "Loading…" : "Send";
+    $("#composer-hint").textContent = generating
       ? "Enter queues · Ctrl+Enter sends now · Esc stops"
-      : "Enter send · Shift+Enter newline";
+      : loading
+        ? `${sv.busy_label || "Loading"}…`
+        : "Enter send · Shift+Enter newline";
   }
 
   #renderAttachments() {
@@ -1168,6 +1180,7 @@ class AlmondApp {
     if (!text && !images.length && !files.length) return;
 
     const sv = this.#store.get("server");
+    if (sv?.busy && !sv?.generating) return;
     const isSlash = text.startsWith("/") && !images.length && !files.length;
     if (!modelOpts && !isSlash && sv?.routed && (!sv.model || sv.model_mismatch)) {
       this.#openMismatchModal({ kind: "send", text, images, files, sendNow });

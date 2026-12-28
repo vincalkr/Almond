@@ -402,6 +402,7 @@ class GuiSession:
         self.hook = GuiHook(self.bus, self)
         self._lock = threading.Lock()
         self._busy = False
+        self._generating = False
         self._busy_label = ""
         self._stop_requested = False
         self._msg_queue: list[dict[str, Any]] = []
@@ -574,6 +575,7 @@ class GuiSession:
             "usage": dict(chat.usage),
             "usage_line": chat.usage_line(),
             "busy": self.busy,
+            "generating": bool(self._generating),
             "busy_label": self._busy_label,
             "indexing": self._indexing,
             "agent": bool(ag),
@@ -671,6 +673,7 @@ class GuiSession:
                     start = False
             else:
                 self._busy = True
+                self._generating = True
                 self._busy_label = "thinking"
                 self._stop_requested = False
                 should_stop = False
@@ -764,6 +767,7 @@ class GuiSession:
                     else:
                         current = None
                         self._busy = False
+                        self._generating = False
                         self._busy_label = ""
                         next_q = []
                 if current is not None:

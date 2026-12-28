@@ -593,6 +593,28 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertTrue(state["model_loaded"])
         self.assertFalse(state["model_mismatch"])
 
+    def test_generating_flag_distinguished_from_busy(self):
+        # During non-turn background activity (startup / model load), busy=True and generating=False
+        self.session._set_busy(True, "loading model")
+        _, state = self._req("GET", "/api/state")
+        self.assertTrue(state["busy"])
+        self.assertFalse(state["generating"])
+        self.session._set_busy(False, "")
+
+        # During an active chat generation, both busy=True and generating=True
+        ev = threading.Event()
+        self.api.script = [{"wait_event": ev}]
+        self._req("POST", "/api/chat/send", {"text": "Wait"})
+        time.sleep(0.08)
+        _, state = self._req("GET", "/api/state")
+        self.assertTrue(state["busy"])
+        self.assertTrue(state["generating"])
+        self._req("POST", "/api/chat/stop", {})
+        self.assertTrue(self._wait_idle())
+        _, state = self._req("GET", "/api/state")
+        self.assertFalse(state["busy"])
+        self.assertFalse(state["generating"])
+
 
 if __name__ == "__main__":
     unittest.main()
