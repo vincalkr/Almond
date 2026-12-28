@@ -42,6 +42,7 @@ All CLI flags for models, thinking levels, sampling, agent, tools, MCP, `--agent
 - **Bridge (`tools/gui/bridge.py`)**: stdlib `ThreadingHTTPServer` bound strictly to `127.0.0.1` (ephemeral port by default). Reuses `almond_cli.Chat`, `Agent`, `Orchestrator`, `doc_index`, `scheduler`, `gui_portal`, and `gui_agent` directly through opt-in `UI_HOOK[0]` callbacks. When running the terminal CLI, `UI_HOOK[0]` is `None` and terminal behavior is unchanged.
 - **Native window (`tools/gui/window.py`)**: executed with `/usr/bin/python3` (using system `gi`, `Gtk 3.0`, and `WebKit2 4.1`), persists window size/maximized state to `~/.local/state/almond/gui-window.json`, opens external links in the default browser via `xdg-open`, and also provides `--pick-dir` / `--pick-file` native GNOME dialogs. Falls back to `--browser` if GTK3/WebKit2GTK is unavailable.
 - **Frontend (`tools/gui/web/`)**: zero `node_modules`, zero build step, ES2022 modules:
+  - `i18n.js`: multilingual UI strings (`it` / `en`), auto-detected from `navigator.language`, persisted in `localStorage` (`almond_lang`), switchable live from the topbar `IT`/`EN` button or Command Palette.
   - `api.js`: auth token handling + REST helpers + auto-reconnecting SSE client.
   - `store.js`: `EventTarget`-based reactive state store with private `#state` field, metric ring buffer, and formatters.
   - `markdown.js`: XSS-safe Markdown renderer, lightweight syntax highlighter, and unified diff renderer.

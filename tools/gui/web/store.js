@@ -1,5 +1,7 @@
 // tools/gui/web/store.js — Reactive client state store (ES2022 EventTarget with private #state).
 
+import { getLang, t } from "./i18n.js";
+
 export class AppStore extends EventTarget {
   #state = {
     conn: "connecting",
@@ -103,8 +105,8 @@ export function fmtRelTime(epochSec) {
   if (!epochSec) return "";
   const d = new Date(epochSec * 1000);
   const diff = (Date.now() - d.getTime()) / 1000;
-  if (diff < 60) return "just now";
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  if (diff < 60) return t("just_now");
+  if (diff < 3600) return t("mins_ago", { n: Math.floor(diff / 60) });
+  if (diff < 86400) return t("hours_ago", { n: Math.floor(diff / 3600) });
+  return d.toLocaleDateString(getLang(), { month: "short", day: "numeric" });
 }

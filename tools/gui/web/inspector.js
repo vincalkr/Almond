@@ -3,6 +3,7 @@
 import { escapeHtml, renderUnifiedDiff } from "./markdown.js";
 import { renderSparkline } from "./components.js";
 import { fmtNum, fmtTok } from "./store.js";
+import { t } from "./i18n.js";
 
 function toggleRow(label, sub, on, attr) {
   return (
@@ -23,8 +24,8 @@ export function renderMonitorTab(store) {
   if (!m) {
     const err = payload?.error ? ` (${escapeHtml(payload.error)})` : "";
     return (
-      `<div class="panel-card"><div class="panel-title"><span>Server Monitor</span></div>` +
-      `<div class="muted">Waiting for /metrics…${err}</div></div>`
+      `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("mon_title"))}</span></div>` +
+      `<div class="muted">${escapeHtml(t("mon_waiting"))}${err}</div></div>`
     );
   }
 
@@ -40,7 +41,7 @@ export function renderMonitorTab(store) {
   const normStyle = "text-transform:none;letter-spacing:0;font-weight:600";
   let liveBadge = `<span class="dim" style="${normStyle}">${escapeHtml(state)}</span>`;
   if (state === "reading") {
-    liveBadge = `<span style="color:var(--warn);${normStyle}">Reading ${fmtNum(live.prompt_read)} / ${fmtNum(live.prompt_total)}</span>`;
+    liveBadge = `<span style="color:var(--warn);${normStyle}">${escapeHtml(t("mon_reading", { read: fmtNum(live.prompt_read), total: fmtNum(live.prompt_total) }))}</span>`;
   } else if (state === "generating") {
     liveBadge = `<span style="color:var(--ok);${normStyle}">${fmtNum(live.tok_s, 1)} tok/s · ${fmtNum(live.generated)} tok</span>`;
   }
@@ -78,8 +79,8 @@ export function renderMonitorTab(store) {
       `<div class="panel-card">` +
       `<div class="panel-title"><span>GPU ${idx} · ${escapeHtml(g.name || "RX 7900 XTX")}</span><span class="mono" style="${normStyle}">${fmtNum(load, 0)}%</span></div>` +
       `<div class="stat-grid">` +
-      `<div class="stat-box"><div class="stat-label">VRAM</div><div class="stat-val">${vramUsedGb.toFixed(1)} / ${vramTotGb.toFixed(1)}G</div></div>` +
-      `<div class="stat-box"><div class="stat-label">Temp / Power</div><div class="stat-val">${temp != null ? fmtNum(temp, 0) + "°C" : "-"} · ${power != null ? fmtNum(power, 0) + "W" : "-"}${pwrLim ? `<span class="dim" style="font-size:11px">/${fmtNum(pwrLim, 0)}</span>` : ""}</div></div>` +
+      `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_vram"))}</div><div class="stat-val">${vramUsedGb.toFixed(1)} / ${vramTotGb.toFixed(1)}G</div></div>` +
+      `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_temp_power"))}</div><div class="stat-val">${temp != null ? fmtNum(temp, 0) + "°C" : "-"} · ${power != null ? fmtNum(power, 0) + "W" : "-"}${pwrLim ? `<span class="dim" style="font-size:11px">/${fmtNum(pwrLim, 0)}</span>` : ""}</div></div>` +
       `</div>` +
       `<div class="progress-bar ${vramPct > 90 ? "" : "ok"}"><div style="width:${vramPct.toFixed(1)}%"></div></div>` +
       renderSparkline(idx === 0 ? hist.gpu0 : hist.gpu1, idx === 0 ? "var(--ok)" : "var(--info)", 100) +
@@ -92,7 +93,7 @@ export function renderMonitorTab(store) {
   let emapHtml = "";
   if (emap && typeof emap === "object" && Object.keys(emap).length) {
     const entries = Object.entries(emap).map(([k, v]) => `<div class="stat-box"><div class="stat-label">${escapeHtml(k)}</div><div class="stat-val">${fmtNum(v)}</div></div>`).join("");
-    emapHtml = `<div class="panel-card"><div class="panel-title"><span>Expert Placement</span></div><div class="stat-grid">${entries}</div></div>`;
+    emapHtml = `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("mon_expert_map"))}</span></div><div class="stat-grid">${entries}</div></div>`;
   }
 
   const tokRows = (payload.tokens_rows || []).map((r) =>
@@ -127,116 +128,117 @@ export function renderMonitorTab(store) {
   const hwErrs = m.hw_errors?.count ?? (
     Number(kErr.gpu || 0) + Number(kErr.cpu || 0) + Number(kErr.ram || 0) + Number(kErr.disk || 0) + Number(m.errors?.nan || 0)
   );
+  const hwBadge = escapeHtml(t("mon_hw_err", { n: hwErrs }));
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Engine Live</span>${liveBadge}</div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("mon_engine_live"))}</span>${liveBadge}</div>` +
     `<div class="mono" style="font-size:12.5px;font-weight:600">${escapeHtml(eng.model || server?.model || "-")}</div>` +
     renderSparkline(hist.tok_s, "var(--accent)") +
     `<div class="stat-grid">` +
-    `<div class="stat-box"><div class="stat-label">Expert Cache</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
-    `<div class="stat-box"><div class="stat-label">Conv Cache</div><div class="stat-val">${cc.requests ? `${cc.requests_reused}/${cc.requests}` : "-"}</div></div>` +
+    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_expert_cache"))}</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
+    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_conv_cache"))}</div><div class="stat-val">${cc.requests ? `${cc.requests_reused}/${cc.requests}` : "-"}</div></div>` +
     `</div>` +
     `<div class="row-gap">` +
-    `<button class="btn sm" data-action="forget-cache">Clear KV Cache</button>` +
-    (server?.routed ? `<button class="btn sm" data-action="open-free-gpu">Free GPU (/free)</button>` : "") +
+    `<button class="btn sm" data-action="forget-cache">${escapeHtml(t("mon_clear_kv"))}</button>` +
+    (server?.routed ? `<button class="btn sm" data-action="open-free-gpu">${escapeHtml(t("mon_free_gpu"))}</button>` : "") +
     `</div>` +
     `</div>` +
     gpuCards +
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Host System</span><span class="mono">${hwErrs ? `<span style="color:var(--danger)">${hwErrs} HW err</span>` : "0 HW err"}</span></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("mon_host_sys"))}</span><span class="mono" style="${normStyle}">${hwErrs ? `<span style="color:var(--danger)">${hwBadge}</span>` : hwBadge}</span></div>` +
     `<div class="stat-grid">` +
-    `<div class="stat-box"><div class="stat-label">CPU</div><div class="stat-val">${cpuPct != null ? fmtNum(cpuPct, 1) + "%" : "-"}</div></div>` +
-    `<div class="stat-box"><div class="stat-label">RAM</div><div class="stat-val">${ramUsed != null ? `${(ramUsed / 1e9).toFixed(1)}/${(ramTotal / 1e9).toFixed(0)}G` : "-"}</div></div>` +
+    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_cpu"))}</div><div class="stat-val">${cpuPct != null ? fmtNum(cpuPct, 1) + "%" : "-"}</div></div>` +
+    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_ram"))}</div><div class="stat-val">${ramUsed != null ? `${(ramUsed / 1e9).toFixed(1)}/${(ramTotal / 1e9).toFixed(0)}G` : "-"}</div></div>` +
     `</div>` +
-    ((diskRead != null || ptMode) ? `<div class="dim mono" style="font-size:11px;display:flex;justify-content:space-between"><span>${diskRead != null ? `Disk R/W ${fmtNum(diskRead, 0)}/${fmtNum(diskWrite ?? 0, 0)} MB/s` : ""}</span><span>${ptMode ? `power: ${escapeHtml(ptMode)}` : ""}</span></div>` : "") +
+    ((diskRead != null || ptMode) ? `<div class="dim mono" style="font-size:11px;display:flex;justify-content:space-between"><span>${diskRead != null ? escapeHtml(t("mon_disk_rw", { r: fmtNum(diskRead, 0), w: fmtNum(diskWrite ?? 0, 0) })) : ""}</span><span>${ptMode ? escapeHtml(t("mon_power_mode", { mode: ptMode })) : ""}</span></div>` : "") +
     `</div>` +
     emapHtml +
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Tokens (/tokens)</span></div>` +
-    `<table class="kv-table"><thead><tr><th>Scope</th><th>Prompt</th><th>Hit</th><th>Out</th><th>tok/s</th></tr></thead><tbody>${tokRows}</tbody></table>` +
+    `<div class="panel-title"><span>${escapeHtml(t("mon_tokens_title"))}</span></div>` +
+    `<table class="kv-table"><thead><tr><th>${escapeHtml(t("mon_col_scope"))}</th><th>${escapeHtml(t("mon_col_prompt"))}</th><th>${escapeHtml(t("mon_col_hit"))}</th><th>${escapeHtml(t("mon_col_out"))}</th><th>tok/s</th></tr></thead><tbody>${tokRows}</tbody></table>` +
     `</div>` +
-    (reqRows ? `<div class="panel-card"><div class="panel-title"><span>Recent Requests</span></div><table class="kv-table"><thead><tr><th>Prompt</th><th>Out</th><th>pp/s</th><th>tg/s</th></tr></thead><tbody>${reqRows}</tbody></table></div>` : "")
+    (reqRows ? `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("mon_recent_req"))}</span></div><table class="kv-table"><thead><tr><th>${escapeHtml(t("mon_col_prompt"))}</th><th>${escapeHtml(t("mon_col_out"))}</th><th>pp/s</th><th>tg/s</th></tr></thead><tbody>${reqRows}</tbody></table></div>` : "")
   );
 }
 
 export function renderAgentTab(store) {
   const s = store.snapshot.server;
-  if (!s) return `<div class="muted">Loading…</div>`;
+  if (!s) return `<div class="muted">${escapeHtml(t("loading"))}</div>`;
   const enabledTools = new Set(s.extra_tools || []);
-  const toolChecks = (s.extra_tools_available || []).map((t) =>
-    `<label class="check-item"><input type="checkbox" data-extra-tool="${escapeHtml(t)}" ${enabledTools.has(t) ? "checked" : ""}>${escapeHtml(t)}</label>`
+  const toolChecks = (s.extra_tools_available || []).map((tn) =>
+    `<label class="check-item"><input type="checkbox" data-extra-tool="${escapeHtml(tn)}" ${enabledTools.has(tn) ? "checked" : ""}>${escapeHtml(tn)}</label>`
   ).join("");
   const dirsHtml = (s.allowed_dirs || []).length
     ? s.allowed_dirs.map((d) => `<div class="mono" style="font-size:11.5px;color:var(--text-2);word-break:break-all">• ${escapeHtml(d)}</div>`).join("")
-    : `<div class="dim" style="font-size:12px">None (only workspace CWD)</div>`;
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("ag_outside_none"))}</div>`;
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Agent Controls</span></div>` +
-    toggleRow("Agent Mode", "Files, shell commands, web & tools", s.agent, `data-setting-toggle="agent"`) +
-    toggleRow("Auto-Approve (/auto-approve)", "Skip prompts inside workspace & /tmp", s.auto_approve, `data-setting-toggle="auto_approve"`) +
-    toggleRow("Plan Mode (/plan)", "Read-only exploration until approved", s.plan, `data-setting-toggle="plan"`) +
-    toggleRow("Long-Task Mode (/long)", "Up to 1,000 agent steps per turn", s.long_task, `data-setting-toggle="long_task"`) +
-    toggleRow("Web Search & Fetch", "SearXNG / Tavily / DuckDuckGo", s.web, `data-setting-toggle="web"`) +
-    toggleRow("Show Thinking", "Expand reasoning during stream", s.show_thinking, `data-setting-toggle="show_thinking"`) +
-    toggleRow("Verbose Output", "Expand tool calls & full diffs", s.verbose, `data-setting-toggle="verbose"`) +
-    toggleRow("Voice Replies (/voice)", "Read answers aloud automatically", s.voice, `data-setting-toggle="voice"`) +
+    `<div class="panel-title"><span>${escapeHtml(t("ag_controls"))}</span></div>` +
+    toggleRow(t("ag_mode"), t("ag_mode_sub"), s.agent, `data-setting-toggle="agent"`) +
+    toggleRow(t("ag_auto"), t("ag_auto_sub"), s.auto_approve, `data-setting-toggle="auto_approve"`) +
+    toggleRow(t("ag_plan"), t("ag_plan_sub"), s.plan, `data-setting-toggle="plan"`) +
+    toggleRow(t("ag_long"), t("ag_long_sub"), s.long_task, `data-setting-toggle="long_task"`) +
+    toggleRow(t("ag_web"), t("ag_web_sub"), s.web, `data-setting-toggle="web"`) +
+    toggleRow(t("ag_think"), t("ag_think_sub"), s.show_thinking, `data-setting-toggle="show_thinking"`) +
+    toggleRow(t("ag_verbose"), t("ag_verbose_sub"), s.verbose, `data-setting-toggle="verbose"`) +
+    toggleRow(t("ag_voice"), t("ag_voice_sub"), s.voice, `data-setting-toggle="voice"`) +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Computer Use (/gui)</span></div>` +
-    toggleRow("Desktop Control", s.model_info?.images ? "Wayland portal + AT-SPI + MAI-UI" : "Requires a vision model", s.gui_use, `data-setting-toggle="gui_use"`) +
+    `<div class="panel-title"><span>${escapeHtml(t("ag_gui_title"))}</span></div>` +
+    toggleRow(t("ag_gui_label"), s.model_info?.images ? t("ag_gui_vision_ok") : t("ag_gui_vision_no"), s.gui_use, `data-setting-toggle="gui_use"`) +
     (s.gui_agent_status ? `<div class="dim" style="font-size:11.5px">${escapeHtml(s.gui_agent_status)}</div>` : "") +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Optional Tools (/tools)</span>` +
-    `<div class="row-gap"><button class="btn sm" data-action="tools-all">All</button><button class="btn sm" data-action="tools-none">None</button></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("ag_tools_title"))}</span>` +
+    `<div class="row-gap"><button class="btn sm" data-action="tools-all">${escapeHtml(t("btn_all"))}</button><button class="btn sm" data-action="tools-none">${escapeHtml(t("btn_none"))}</button></div>` +
     `</div>` +
     `<div class="check-grid">${toolChecks}</div>` +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Goal Loop (/goal)</span></div>` +
-    `<div class="field"><label>Active condition (GOAL: DONE)</label>` +
-    `<input type="text" id="goal-input" value="${escapeHtml(s.goal || "")}" placeholder="e.g. all unit tests pass"></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("ag_goal_title"))}</span></div>` +
+    `<div class="field"><label>${escapeHtml(t("ag_goal_label"))}</label>` +
+    `<input type="text" id="goal-input" value="${escapeHtml(s.goal || "")}" placeholder="${escapeHtml(t("ag_goal_ph"))}"></div>` +
     `<div class="row-gap">` +
-    `<button class="btn sm primary" data-action="set-goal">Set Goal</button>` +
-    (s.goal ? `<button class="btn sm danger" data-action="clear-goal">Clear</button>` : "") +
+    `<button class="btn sm primary" data-action="set-goal">${escapeHtml(t("ag_goal_set"))}</button>` +
+    (s.goal ? `<button class="btn sm danger" data-action="clear-goal">${escapeHtml(t("ag_goal_clear"))}</button>` : "") +
     `</div></div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Outside Workspace Access</span></div>` +
-    toggleRow("Allow /tmp", "Read & write temporary scripts", s.allow_tmp, `data-setting-toggle="allow_tmp"`) +
+    `<div class="panel-title"><span>${escapeHtml(t("ag_outside_title"))}</span></div>` +
+    toggleRow(t("ag_allow_tmp"), t("ag_allow_tmp_sub"), s.allow_tmp, `data-setting-toggle="allow_tmp"`) +
     dirsHtml +
     `<div class="row-gap">` +
-    `<button class="btn sm" data-action="allow-dir-pick">+ Allow Folder</button>` +
-    `<button class="btn sm" data-action="clear-allowed-dirs">Clear</button>` +
+    `<button class="btn sm" data-action="allow-dir-pick">${escapeHtml(t("ag_allow_folder"))}</button>` +
+    `<button class="btn sm" data-action="clear-allowed-dirs">${escapeHtml(t("ag_goal_clear"))}</button>` +
     `</div></div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>MCP Servers</span></div>` +
-    `<div class="dim" style="font-size:12px">${s.mcp_names?.length ? escapeHtml(s.mcp_names.join(", ")) : "No MCP servers loaded"}</div>` +
-    `<button class="btn sm" data-action="load-mcp-pick">Load MCP Config JSON…</button>` +
+    `<div class="panel-title"><span>${escapeHtml(t("ag_mcp_title"))}</span></div>` +
+    `<div class="dim" style="font-size:12px">${s.mcp_names?.length ? escapeHtml(s.mcp_names.join(", ")) : escapeHtml(t("ag_mcp_none"))}</div>` +
+    `<button class="btn sm" data-action="load-mcp-pick">${escapeHtml(t("ag_mcp_load"))}</button>` +
     `</div>`
   );
 }
 
 export function renderOrchTab(store) {
   const s = store.snapshot.server;
-  if (!s) return `<div class="muted">Loading…</div>`;
+  if (!s) return `<div class="muted">${escapeHtml(t("loading"))}</div>`;
   const o = s.orch || {};
   const modelOpts = (cur) => {
     const list = s.models || [];
-    return `<option value="">-- select model --</option>` + list.map((m) =>
+    return `<option value="">${escapeHtml(t("orch_select_ph"))}</option>` + list.map((m) =>
       `<option value="${escapeHtml(m.id)}" ${m.id === cur ? "selected" : ""}>${escapeHtml(m.id)}</option>`
     ).join("");
   };
   const levelsFor = (mid, cur) => {
     const found = (s.models || []).find((m) => m.id === mid);
     const lvls = found?.reasoning_levels || ["off", "low", "medium", "high", "max", "xhigh"];
-    return `<option value="default" ${!cur ? "selected" : ""}>default</option>` +
+    return `<option value="default" ${!cur ? "selected" : ""}>${escapeHtml(t("orch_default_lvl"))}</option>` +
       lvls.map((l) => `<option value="${escapeHtml(l)}" ${l === cur ? "selected" : ""}>${escapeHtml(l)}</option>`).join("");
   };
 
@@ -245,30 +247,30 @@ export function renderOrchTab(store) {
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Planner / Executor Orchestrator</span>` +
+    `<div class="panel-title"><span>${escapeHtml(t("orch_title"))}</span>` +
     (o.phase ? `<span class="msg-phase-tag">${escapeHtml(o.phase)}</span>` : "") +
     `</div>` +
-    (!s.routed ? `<div style="color:var(--warn);font-size:12px">Warning: connected to single-model server. Start with router (./almond serve) to switch models.</div>` : "") +
-    toggleRow("Enable Orchestrator", "Plan read-only on large model, execute on fast model", o.enabled, `data-orch-toggle="enabled"`) +
-    `<div class="field"><label>Planner Model</label><select data-orch-field="planner">${modelOpts(o.planner)}</select></div>` +
-    `<div class="field"><label>Planner Thinking</label><select data-orch-field="planner_think">${levelsFor(o.planner, o.planner_think)}</select></div>` +
-    `<div class="field"><label>Executor Model</label><select data-orch-field="executor">${modelOpts(o.executor)}</select></div>` +
-    `<div class="field"><label>Executor Thinking</label><select data-orch-field="executor_think">${levelsFor(o.executor, o.executor_think)}</select></div>` +
-    toggleRow("Automatic Mode (--orch-auto)", "Execute plans & re-plan on hand_back without prompts", o.auto, `data-orch-toggle="auto"`) +
+    (!s.routed ? `<div style="color:var(--warn);font-size:12px">${escapeHtml(t("orch_single_warn"))}</div>` : "") +
+    toggleRow(t("orch_enable"), t("orch_enable_sub"), o.enabled, `data-orch-toggle="enabled"`) +
+    `<div class="field"><label>${escapeHtml(t("orch_planner"))}</label><select data-orch-field="planner">${modelOpts(o.planner)}</select></div>` +
+    `<div class="field"><label>${escapeHtml(t("orch_planner_think"))}</label><select data-orch-field="planner_think">${levelsFor(o.planner, o.planner_think)}</select></div>` +
+    `<div class="field"><label>${escapeHtml(t("orch_executor"))}</label><select data-orch-field="executor">${modelOpts(o.executor)}</select></div>` +
+    `<div class="field"><label>${escapeHtml(t("orch_executor_think"))}</label><select data-orch-field="executor_think">${levelsFor(o.executor, o.executor_think)}</select></div>` +
+    toggleRow(t("orch_auto"), t("orch_auto_sub"), o.auto, `data-orch-toggle="auto"`) +
     `<div class="stat-grid">` +
-    `<div class="field"><label>Review Policy</label><select data-orch-field="review">` +
+    `<div class="field"><label>${escapeHtml(t("orch_review"))}</label><select data-orch-field="review">` +
     ["ask", "always", "never"].map((r) => `<option value="${r}" ${o.review === r ? "selected" : ""}>${r}</option>`).join("") +
     `</select></div>` +
-    `<div class="field"><label>Max Rounds (1–10)</label><input type="number" min="1" max="10" value="${o.max_rounds || 3}" data-orch-field="max_rounds"></div>` +
+    `<div class="field"><label>${escapeHtml(t("orch_max_rounds"))}</label><input type="number" min="1" max="10" value="${o.max_rounds || 3}" data-orch-field="max_rounds"></div>` +
     `</div>` +
-    `<button class="btn primary" data-action="orch-save">Save Defaults (local/orchestrator.json)</button>` +
+    `<button class="btn primary" data-action="orch-save">${escapeHtml(t("orch_save"))}</button>` +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Usage by Role</span></div>` +
-    `<table class="kv-table"><thead><tr><th>Role</th><th>Req</th><th>Prompt</th><th>Out</th></tr></thead><tbody>` +
-    `<tr><td>Planner</td><td>${pUsage.requests || 0}</td><td>${fmtTok(pUsage.prompt_tokens)}</td><td>${fmtTok(pUsage.output)}</td></tr>` +
-    `<tr><td>Executor</td><td>${eUsage.requests || 0}</td><td>${fmtTok(eUsage.prompt_tokens)}</td><td>${fmtTok(eUsage.output)}</td></tr>` +
+    `<div class="panel-title"><span>${escapeHtml(t("orch_usage_title"))}</span></div>` +
+    `<table class="kv-table"><thead><tr><th>${escapeHtml(t("orch_col_role"))}</th><th>${escapeHtml(t("orch_col_req"))}</th><th>${escapeHtml(t("mon_col_prompt"))}</th><th>${escapeHtml(t("mon_col_out"))}</th></tr></thead><tbody>` +
+    `<tr><td>${escapeHtml(t("orch_role_planner"))}</td><td>${pUsage.requests || 0}</td><td>${fmtTok(pUsage.prompt_tokens)}</td><td>${fmtTok(pUsage.output)}</td></tr>` +
+    `<tr><td>${escapeHtml(t("orch_role_executor"))}</td><td>${eUsage.requests || 0}</td><td>${fmtTok(eUsage.prompt_tokens)}</td><td>${fmtTok(eUsage.output)}</td></tr>` +
     `</tbody></table></div>`
   );
 }
@@ -279,7 +281,7 @@ export function renderDiffTab(store) {
   const hist = s.history;
   const recalls = s.historyRecalls;
 
-  let diffSection = `<div class="dim" style="font-size:12px">No file changes in the last turn.</div>`;
+  let diffSection = `<div class="dim" style="font-size:12px">${escapeHtml(t("diff_none"))}</div>`;
   if (diff && diff.files?.length) {
     const fileBlocks = diff.files.map((f) =>
       `<div style="border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-top:6px">` +
@@ -292,46 +294,46 @@ export function renderDiffTab(store) {
     ).join("");
     diffSection =
       `<div class="row-gap" style="justify-content:space-between">` +
-      `<span class="dim" style="font-size:12px">Before: ${escapeHtml(diff.label || "last turn")}</span>` +
-      `<button class="btn sm danger" data-action="open-revert-modal">Revert Last Turn</button>` +
+      `<span class="dim" style="font-size:12px">${escapeHtml(t("diff_before", { label: diff.label || t("diff_last_turn") }))}</span>` +
+      `<button class="btn sm danger" data-action="open-revert-modal">${escapeHtml(t("diff_revert_btn"))}</button>` +
       `</div>${fileBlocks}`;
   }
 
   const turns = hist?.turns || [];
   const histRows = turns.length
-    ? turns.map((t) => {
-        if (t.is_compacted && !t.num) {
-          return `<div class="msg-compact-divider">Compacted ${escapeHtml(t.when || "")}</div>`;
+    ? turns.map((tn) => {
+        if (tn.is_compacted && !tn.num) {
+          return `<div class="msg-compact-divider">${escapeHtml(t("compacted_conv", { when: tn.when || "" }).trim())}</div>`;
         }
-        const picked = recalls.get(t.num);
+        const picked = recalls.get(tn.num);
         return (
           `<div style="border:1px solid var(--border);border-radius:8px;padding:7px 9px;background:var(--bg-elev);display:flex;flex-direction:column;gap:4px">` +
           `<div class="row-gap" style="justify-content:space-between">` +
-          `<strong class="mono" style="font-size:11.5px">Turn #${t.num}${t.n_tools ? ` · ${t.n_tools} tools` : ""}</strong>` +
+          `<strong class="mono" style="font-size:11.5px">${escapeHtml(t("hist_turn", { n: tn.num }))}${tn.n_tools ? ` · ${escapeHtml(t("hist_tools_n", { n: tn.n_tools }))}` : ""}</strong>` +
           `<div class="row-gap">` +
-          `<button class="btn sm ${picked === "text" ? "primary" : ""}" data-recall-turn="${t.num}" data-recall-mode="text">Recall</button>` +
-          (t.n_tools ? `<button class="btn sm ${picked === "full" ? "primary" : ""}" data-recall-turn="${t.num}" data-recall-mode="full">+Tools</button>` : "") +
+          `<button class="btn sm ${picked === "text" ? "primary" : ""}" data-recall-turn="${tn.num}" data-recall-mode="text">${escapeHtml(t("hist_recall"))}</button>` +
+          (tn.n_tools ? `<button class="btn sm ${picked === "full" ? "primary" : ""}" data-recall-turn="${tn.num}" data-recall-mode="full">${escapeHtml(t("hist_recall_tools"))}</button>` : "") +
           `</div></div>` +
-          `<div style="font-size:12px;color:var(--text)">${escapeHtml(t.preview_user || "(system)")}</div>` +
-          (t.preview_assistant ? `<div class="dim" style="font-size:11.5px">${escapeHtml(t.preview_assistant)}</div>` : "") +
+          `<div style="font-size:12px;color:var(--text)">${escapeHtml(tn.preview_user || "(system)")}</div>` +
+          (tn.preview_assistant ? `<div class="dim" style="font-size:11.5px">${escapeHtml(tn.preview_assistant)}</div>` : "") +
           `</div>`
         );
       }).join("")
-    : `<div class="dim" style="font-size:12px">No history yet.</div>`;
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("hist_none"))}</div>`;
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Last Turn Diff (/diff & /revert)</span><button class="btn sm" data-action="refresh-diff">Refresh</button></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("diff_title"))}</span><button class="btn sm" data-action="refresh-diff">${escapeHtml(t("diff_refresh"))}</button></div>` +
     diffSection +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>History & Compaction (/history)</span><button class="btn sm" data-action="compact-now">Compact Now</button></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("hist_title"))}</span><button class="btn sm" data-action="compact-now">${escapeHtml(t("hist_compact"))}</button></div>` +
     `<div class="row-gap">` +
-    `<input type="text" id="history-search" placeholder="Search turns…" style="flex:1;padding:5px 8px;background:var(--bg-input);border:1px solid var(--border);border-radius:6px;font-size:12px">` +
-    `<button class="btn sm" data-action="history-search-go">Find</button>` +
+    `<input type="text" id="history-search" placeholder="${escapeHtml(t("hist_search_ph"))}" style="flex:1;padding:5px 8px;background:var(--bg-input);border:1px solid var(--border);border-radius:6px;font-size:12px">` +
+    `<button class="btn sm" data-action="history-search-go">${escapeHtml(t("hist_find"))}</button>` +
     `</div>` +
-    (recalls.size ? `<div class="row-gap"><button class="btn sm primary" data-action="history-apply-recall">Attach ${recalls.size} turn(s) to next message</button><button class="btn sm" data-action="history-drop-recall">Drop</button></div>` : "") +
+    (recalls.size ? `<div class="row-gap"><button class="btn sm primary" data-action="history-apply-recall">${escapeHtml(t("hist_attach_n", { n: recalls.size }))}</button><button class="btn sm" data-action="history-drop-recall">${escapeHtml(t("hist_drop"))}</button></div>` : "") +
     `<div style="display:flex;flex-direction:column;gap:6px;max-height:360px;overflow-y:auto">${histRows}</div>` +
     `</div>`
   );
@@ -339,18 +341,18 @@ export function renderDiffTab(store) {
 
 export function renderTasksTab(store) {
   const s = store.snapshot.server;
-  if (!s) return `<div class="muted">Loading…</div>`;
+  if (!s) return `<div class="muted">${escapeHtml(t("loading"))}</div>`;
   const tasks = s.tasks || { todo: [], jobs: [], schedule: [] };
   const docs = store.snapshot.docs;
   const jobLogs = store.snapshot.jobLogs;
 
   const todoHtml = tasks.todo?.length
-    ? tasks.todo.map((t) => {
-        const icon = t.status === "completed" ? "✓" : t.status === "in_progress" ? "●" : "○";
-        const col = t.status === "completed" ? "var(--ok)" : t.status === "in_progress" ? "var(--accent)" : "var(--text-3)";
-        return `<div style="display:flex;gap:7px;font-size:12.5px"><span style="color:${col}">${icon}</span><span>${escapeHtml(t.content)}</span></div>`;
+    ? tasks.todo.map((it) => {
+        const icon = it.status === "completed" ? "✓" : it.status === "in_progress" ? "●" : "○";
+        const col = it.status === "completed" ? "var(--ok)" : it.status === "in_progress" ? "var(--accent)" : "var(--text-3)";
+        return `<div style="display:flex;gap:7px;font-size:12.5px"><span style="color:${col}">${icon}</span><span>${escapeHtml(it.content)}</span></div>`;
       }).join("")
-    : `<div class="dim" style="font-size:12px">No active todo list.</div>`;
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("tasks_todo_none"))}</div>`;
 
   const jobsHtml = tasks.jobs?.length
     ? tasks.jobs.map((j) => {
@@ -360,24 +362,24 @@ export function renderTasksTab(store) {
           `<div class="row-gap" style="justify-content:space-between">` +
           `<span class="mono" style="font-size:11.5px">#${j.id} · ${escapeHtml(j.state)}</span>` +
           `<div class="row-gap">` +
-          `<button class="btn sm" data-job-log="${j.id}">Log</button>` +
-          (j.running ? `<button class="btn sm danger" data-job-stop="${j.id}">Stop</button>` : "") +
+          `<button class="btn sm" data-job-log="${j.id}">${escapeHtml(t("tasks_job_log"))}</button>` +
+          (j.running ? `<button class="btn sm danger" data-job-stop="${j.id}">${escapeHtml(t("btn_stop"))}</button>` : "") +
           `</div></div>` +
           `<div class="mono dim" style="font-size:11px;word-break:break-all">$ ${escapeHtml(j.cmd)}</div>` +
-          (logObj ? `<pre style="margin:0;padding:7px;background:var(--bg-code);border-radius:6px;font-size:11px;max-height:160px;overflow:auto;white-space:pre-wrap">${escapeHtml(logObj.log || "(no output)")}</pre>` : "") +
+          (logObj ? `<pre style="margin:0;padding:7px;background:var(--bg-code);border-radius:6px;font-size:11px;max-height:160px;overflow:auto;white-space:pre-wrap">${escapeHtml(logObj.log || t("tasks_no_output"))}</pre>` : "") +
           `</div>`
         );
       }).join("")
-    : `<div class="dim" style="font-size:12px">No background jobs.</div>`;
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("tasks_jobs_none"))}</div>`;
 
   const schedHtml = tasks.schedule?.length
-    ? tasks.schedule.map((t) =>
+    ? tasks.schedule.map((it) =>
         `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;padding:5px 0;border-bottom:1px solid var(--border)">` +
-        `<div style="min-width:0"><div class="mono" style="color:var(--warn)">#${t.id} · ${escapeHtml(t.when)}</div><div class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.prompt)}</div></div>` +
-        `<button class="btn sm danger" data-sched-stop="${t.id}">Stop</button>` +
+        `<div style="min-width:0"><div class="mono" style="color:var(--warn)">#${it.id} · ${escapeHtml(it.when)}</div><div class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(it.prompt)}</div></div>` +
+        `<button class="btn sm danger" data-sched-stop="${it.id}">${escapeHtml(t("btn_stop"))}</button>` +
         `</div>`
       ).join("")
-    : `<div class="dim" style="font-size:12px">No scheduled prompts.</div>`;
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("tasks_sched_none"))}</div>`;
 
   const docFiles = docs?.files || [];
   const docsHtml = docFiles.length
@@ -388,7 +390,7 @@ export function renderTasksTab(store) {
         `<button class="btn sm" data-doc-forget="${escapeHtml(f.path)}">×</button>` +
         `</div>`
       ).join("") + `</div>`
-    : `<div class="dim" style="font-size:12px">No indexed documents.</div>`;
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("tasks_docs_none"))}</div>`;
 
   const samp = s.sampling || {};
   const defs = s.defaults || {};
@@ -408,43 +410,43 @@ export function renderTasksTab(store) {
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Todo List (/todo)</span>${tasks.todo?.length ? `<button class="btn sm" data-action="todo-clear">Clear</button>` : ""}</div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("tasks_todo_title"))}</span>${tasks.todo?.length ? `<button class="btn sm" data-action="todo-clear">${escapeHtml(t("ag_goal_clear"))}</button>` : ""}</div>` +
     todoHtml +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Background Jobs (/jobs)</span></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("tasks_jobs_title"))}</span></div>` +
     jobsHtml +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Scheduled Prompts (/schedule)</span></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("tasks_sched_title"))}</span></div>` +
     `<div class="row-gap">` +
-    `<input type="text" id="sched-spec" placeholder="e.g. 10m Check tests / every 1h Status" style="flex:1;padding:5px 8px;background:var(--bg-input);border:1px solid var(--border);border-radius:6px;font-size:12px">` +
-    `<button class="btn sm primary" data-action="sched-add">Add</button>` +
+    `<input type="text" id="sched-spec" placeholder="${escapeHtml(t("tasks_sched_ph"))}" style="flex:1;padding:5px 8px;background:var(--bg-input);border:1px solid var(--border);border-radius:6px;font-size:12px">` +
+    `<button class="btn sm primary" data-action="sched-add">${escapeHtml(t("tasks_sched_add"))}</button>` +
     `</div>` +
     schedHtml +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Document Index (/index)</span><span class="dim" style="white-space:nowrap;text-transform:none;letter-spacing:0">${docs?.semantic ? "Semantic" : "BM25"}</span></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("tasks_docs_title"))}</span><span class="dim" style="white-space:nowrap;text-transform:none;letter-spacing:0">${escapeHtml(docs?.semantic ? t("tasks_docs_semantic") : t("tasks_docs_bm25"))}</span></div>` +
     `<div class="row-gap">` +
-    `<button class="btn sm primary" data-action="doc-index-pick" ${s.indexing ? "disabled" : ""}>${s.indexing ? "Indexing…" : "+ Index Folder"}</button>` +
-    `<button class="btn sm" data-action="doc-drop-pick">Drop Folder</button>` +
+    `<button class="btn sm primary" data-action="doc-index-pick" ${s.indexing ? "disabled" : ""}>${escapeHtml(s.indexing ? t("tasks_docs_indexing") : t("tasks_docs_index_btn"))}</button>` +
+    `<button class="btn sm" data-action="doc-drop-pick">${escapeHtml(t("tasks_docs_drop_btn"))}</button>` +
     `</div>` +
     docsHtml +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>Sampling (/set)</span><button class="btn sm" data-action="sampling-reset">Reset</button></div>` +
+    `<div class="panel-title"><span>${escapeHtml(t("tasks_samp_title"))}</span><button class="btn sm" data-action="sampling-reset">${escapeHtml(t("tasks_samp_reset"))}</button></div>` +
     `<div class="stat-grid">${sampFields}</div>` +
-    `<button class="btn sm primary" data-action="sampling-apply">Apply Sampling</button>` +
+    `<button class="btn sm primary" data-action="sampling-apply">${escapeHtml(t("tasks_samp_apply"))}</button>` +
     `</div>` +
 
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>System Prompt (/system)</span></div>` +
-    `<div class="field"><textarea id="system-prompt-input" rows="4" placeholder="Default agent / model system prompt…">${escapeHtml(s.system || "")}</textarea></div>` +
-    `<button class="btn sm primary" data-action="system-save">Save System Prompt</button>` +
+    `<div class="panel-title"><span>${escapeHtml(t("tasks_sys_title"))}</span></div>` +
+    `<div class="field"><textarea id="system-prompt-input" rows="4" placeholder="${escapeHtml(t("tasks_sys_ph"))}">${escapeHtml(s.system || "")}</textarea></div>` +
+    `<button class="btn sm primary" data-action="system-save">${escapeHtml(t("tasks_sys_save"))}</button>` +
     `</div>`
   );
 }

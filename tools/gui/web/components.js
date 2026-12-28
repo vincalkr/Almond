@@ -2,6 +2,7 @@
 
 import { escapeHtml, renderMarkdown, renderUnifiedDiff } from "./markdown.js";
 import { fmtTok } from "./store.js";
+import { t } from "./i18n.js";
 
 export function renderSparkline(values, color = "var(--accent)", maxHint = 0) {
   const vals = values?.length ? values : [0];
@@ -23,13 +24,13 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
   const cls = ["tool-card", is_gui ? "gui" : "", is_error ? "error" : "", open ? "open" : ""].filter(Boolean).join(" ");
   const badgeText = is_gui ? "🖥 computer use" : (label || name);
   const statusHtml = !done
-    ? `<span class="tool-status"><span class="spinner" style="display:inline-block;width:11px;height:11px;vertical-align:-2px"></span> running</span>`
+    ? `<span class="tool-status"><span class="spinner" style="display:inline-block;width:11px;height:11px;vertical-align:-2px"></span> ${escapeHtml(t("tool_running"))}</span>`
     : is_error
-      ? `<span class="tool-status err">error</span>`
-      : `<span class="tool-status ok">done</span>`;
+      ? `<span class="tool-status err">${escapeHtml(t("tool_error"))}</span>`
+      : `<span class="tool-status ok">${escapeHtml(t("tool_done"))}</span>`;
   const argsStr = typeof args === "string" ? args : JSON.stringify(args ?? {}, null, 2);
   const outBlock = output != null
-    ? `<div class="tool-section-label">Output</div><div>${escapeHtml(output)}</div>`
+    ? `<div class="tool-section-label">${escapeHtml(t("tool_output"))}</div><div>${escapeHtml(output)}</div>`
     : "";
   return (
     `<div class="${cls}" data-tool-id="${escapeHtml(id || "")}">` +
@@ -39,7 +40,7 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     `${statusHtml}` +
     `</button>` +
     `<div class="tool-body">` +
-    `<div class="tool-section-label">Arguments (${escapeHtml(name)})</div>` +
+    `<div class="tool-section-label">${escapeHtml(t("tool_args", { name }))}</div>` +
     `<div>${escapeHtml(argsStr)}</div>` +
     `${outBlock}` +
     `</div></div>`
@@ -50,8 +51,10 @@ export function renderThinkingBox(text, { open = false, streaming = false } = {}
   if (!text) return "";
   const lines = text.split("\n").length;
   const label = streaming
-    ? `Thinking… (${fmtTok(text.length / 4)} tok)`
-    : `Thought process (${lines} line${lines === 1 ? "" : "s"})`;
+    ? t("thinking_stream", { tok: fmtTok(text.length / 4) })
+    : lines === 1
+      ? t("thought_process", { n: lines })
+      : t("thought_lines", { n: lines });
   return (
     `<div class="think-box ${open ? "open" : ""}">` +
     `<button class="think-toggle" type="button" data-action="toggle-think">` +
@@ -82,13 +85,13 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
     if (m.role === "tool") return;
 
     if (m.role === "_compacted") {
-      html.push(`<div class="msg-compact-divider">Compacted conversation ${escapeHtml(m.when || "")}</div>`);
+      html.push(`<div class="msg-compact-divider">${escapeHtml(t("compacted_conv", { when: m.when || "" }).trim())}</div>`);
       return;
     }
 
     if (m.is_compact) {
       html.push(
-        `<div class="msg-compact-divider">Summary kept in context</div>` +
+        `<div class="msg-compact-divider">${escapeHtml(t("summary_kept"))}</div>` +
         `<div class="msg-system-note">${escapeHtml(m.text)}</div>`
       );
       return;
@@ -110,12 +113,12 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
         : "";
       const actions = idx === lastUserIdx
         ? `<div class="msg-actions">` +
-          `<button class="msg-action-btn" data-action="edit-last" title="Edit and resend">Edit</button>` +
-          `<button class="msg-action-btn" data-action="retry-last" title="Retry last turn">Retry</button>` +
-          `<button class="msg-action-btn" data-action="undo-last" title="Remove last exchange">Undo</button>` +
-          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">Copy</button>` +
+          `<button class="msg-action-btn" data-action="edit-last" title="${escapeHtml(t("act_edit_tip"))}">${escapeHtml(t("act_edit"))}</button>` +
+          `<button class="msg-action-btn" data-action="retry-last" title="${escapeHtml(t("act_retry_tip"))}">${escapeHtml(t("act_retry"))}</button>` +
+          `<button class="msg-action-btn" data-action="undo-last" title="${escapeHtml(t("act_undo_tip"))}">${escapeHtml(t("act_undo"))}</button>` +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
           `</div>`
-        : `<div class="msg-actions"><button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">Copy</button></div>`;
+        : `<div class="msg-actions"><button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button></div>`;
       html.push(
         `<div class="msg msg-user">` +
         `<div class="msg-bubble">${imgsHtml}${escapeHtml(m.text)}</div>` +
@@ -151,9 +154,9 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
       const hasCode = Boolean(m.text?.includes("```"));
       const actions = (m.text || m.reasoning)
         ? `<div class="msg-footer"><div class="msg-actions" style="opacity:${isLast ? 1 : ""}">` +
-          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">Copy</button>` +
-          (hasCode ? `<button class="msg-action-btn" data-action="copy-code" data-msg-idx="${idx}">Copy code</button>` : "") +
-          (hasTts && m.text ? `<button class="msg-action-btn" data-action="speak-msg" data-msg-idx="${idx}">🔊 Speak</button>` : "") +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
+          (hasCode ? `<button class="msg-action-btn" data-action="copy-code" data-msg-idx="${idx}">${escapeHtml(t("act_copy_code"))}</button>` : "") +
+          (hasTts && m.text ? `<button class="msg-action-btn" data-action="speak-msg" data-msg-idx="${idx}">🔊 ${escapeHtml(t("act_speak"))}</button>` : "") +
           `</div></div>`
         : "";
 
@@ -183,7 +186,7 @@ export function renderStreamingDraft(stream, liveTools, { showThinking = true } 
   const body = stream?.content
     ? `<div class="msg-body">${renderMarkdown(stream.content)}</div>`
     : "";
-  const tools = (liveTools || []).map((t) => renderToolCard(t)).join("");
+  const tools = (liveTools || []).map((tItem) => renderToolCard(tItem)).join("");
   return `<div class="msg msg-assistant" id="streaming-draft">${head}${think}${body}${tools}</div>`;
 }
 
@@ -192,27 +195,27 @@ export function renderGateCard(g) {
 
   if (g.gate_type === "approval") {
     const scopeHint = g.outside
-      ? "Always (only this path)"
+      ? t("gate_always_path")
       : g.name === "gui"
-        ? "Always (all computer-use)"
+        ? t("gate_always_gui")
         : g.name === "free_gpu"
-          ? "Always (free GPU)"
-          : `Always (${g.name})`;
+          ? t("gate_always_free_gpu")
+          : t("gate_always_tool", { name: g.name });
     const diffHtml = g.preview
       ? `<div class="gate-preview">${renderUnifiedDiff(g.preview)}</div>`
       : "";
     return (
       `<div class="gate-card ${g.outside ? "outside" : ""}" data-gate-id="${gid}">` +
       `<div class="gate-title">` +
-      `<span>Approval required · <span class="mono">${escapeHtml(g.name)}</span></span>` +
-      (g.outside ? `<span class="tool-badge" style="color:var(--danger);background:var(--danger-soft)">Outside workspace</span>` : "") +
+      `<span>${escapeHtml(t("gate_approval_title"))} <span class="mono">${escapeHtml(g.name)}</span></span>` +
+      (g.outside ? `<span class="tool-badge" style="color:var(--danger);background:var(--danger-soft)">${escapeHtml(t("gate_outside"))}</span>` : "") +
       `</div>` +
       `<div class="gate-what">${escapeHtml(g.what)}</div>` +
       `${diffHtml}` +
       `<div class="gate-actions">` +
-      `<button class="btn ok" data-gate-act="y" data-gate-id="${gid}">Allow</button>` +
+      `<button class="btn ok" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_allow"))}</button>` +
       `<button class="btn" data-gate-act="a" data-gate-id="${gid}">${escapeHtml(scopeHint)}</button>` +
-      `<button class="btn danger" data-gate-act="n" data-gate-id="${gid}">Deny</button>` +
+      `<button class="btn danger" data-gate-act="n" data-gate-id="${gid}">${escapeHtml(t("gate_deny"))}</button>` +
       `</div></div>`
     );
   }
@@ -225,12 +228,12 @@ export function renderGateCard(g) {
     }).join("");
     return (
       `<div class="gate-card plan" data-gate-id="${gid}">` +
-      `<div class="gate-title">Question from agent</div>` +
+      `<div class="gate-title">${escapeHtml(t("gate_ask_title"))}</div>` +
       `<div class="md">${renderMarkdown(g.question || "")}</div>` +
       (opts ? `<div style="display:flex;flex-direction:column;gap:6px">${opts}</div>` : "") +
       `<div class="gate-actions">` +
-      `<input class="gate-note-input" style="flex:1" placeholder="Type your answer…" data-gate-input="${gid}">` +
-      `<button class="btn primary" data-gate-ask-submit="${gid}">Send</button>` +
+      `<input class="gate-note-input" style="flex:1" placeholder="${escapeHtml(t("gate_ask_placeholder"))}" data-gate-input="${gid}">` +
+      `<button class="btn primary" data-gate-ask-submit="${gid}">${escapeHtml(t("btn_send"))}</button>` +
       `</div></div>`
     );
   }
@@ -238,27 +241,28 @@ export function renderGateCard(g) {
   if (g.gate_type === "plan") {
     return (
       `<div class="gate-card plan" data-gate-id="${gid}">` +
-      `<div class="gate-title">Plan ready — carry out the plan?</div>` +
-      `<input class="gate-note-input" placeholder="Optional notes to revise the plan…" data-gate-input="${gid}">` +
+      `<div class="gate-title">${escapeHtml(t("gate_plan_title"))}</div>` +
+      `<input class="gate-note-input" placeholder="${escapeHtml(t("gate_plan_notes"))}" data-gate-input="${gid}">` +
       `<div class="gate-actions">` +
-      `<button class="btn primary" data-gate-act="y" data-gate-id="${gid}">Approve & Execute</button>` +
-      (g.executor_id ? `<button class="btn purple" data-gate-act="e" data-gate-id="${gid}">Execute with ${escapeHtml(g.executor_id)}</button>` : "") +
-      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">Revise with Notes</button>` +
-      `<button class="btn danger" data-gate-act="o" data-gate-id="${gid}">Exit Plan Mode</button>` +
+      `<button class="btn primary" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_plan_approve"))}</button>` +
+      (g.executor_id ? `<button class="btn purple" data-gate-act="e" data-gate-id="${gid}">${escapeHtml(t("gate_plan_exec_with", { id: g.executor_id }))}</button>` : "") +
+      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">${escapeHtml(t("gate_plan_revise"))}</button>` +
+      `<button class="btn danger" data-gate-act="o" data-gate-id="${gid}">${escapeHtml(t("gate_plan_exit"))}</button>` +
       `</div></div>`
     );
   }
 
   if (g.gate_type === "orch_approve") {
+    const eid = g.executor_id || "executor";
     return (
       `<div class="gate-card orch" data-gate-id="${gid}">` +
-      `<div class="gate-title">Orchestrator · Approve plan for ${escapeHtml(g.executor_id || "executor")}?</div>` +
-      `<input class="gate-note-input" placeholder="Optional notes to revise the plan…" data-gate-input="${gid}">` +
+      `<div class="gate-title">${escapeHtml(t("gate_orch_approve_title", { id: eid }))}</div>` +
+      `<input class="gate-note-input" placeholder="${escapeHtml(t("gate_plan_notes"))}" data-gate-input="${gid}">` +
       `<div class="gate-actions">` +
-      `<button class="btn primary" data-gate-act="y" data-gate-id="${gid}">Execute with ${escapeHtml(g.executor_id || "executor")}</button>` +
-      `<button class="btn" data-gate-act="s" data-gate-id="${gid}">Run on Planner</button>` +
-      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">Revise Plan</button>` +
-      `<button class="btn danger" data-gate-act="o" data-gate-id="${gid}">Stop</button>` +
+      `<button class="btn primary" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_orch_exec_with", { id: eid }))}</button>` +
+      `<button class="btn" data-gate-act="s" data-gate-id="${gid}">${escapeHtml(t("gate_orch_same"))}</button>` +
+      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">${escapeHtml(t("gate_orch_revise"))}</button>` +
+      `<button class="btn danger" data-gate-act="o" data-gate-id="${gid}">${escapeHtml(t("btn_stop"))}</button>` +
       `</div></div>`
     );
   }
@@ -267,14 +271,14 @@ export function renderGateCard(g) {
     const hb = g.hand_back || {};
     return (
       `<div class="gate-card orch" data-gate-id="${gid}">` +
-      `<div class="gate-title">Executor handed back · Return to ${escapeHtml(g.planner_id || "planner")}?</div>` +
-      `<div class="gate-what">Reason: ${escapeHtml(g.reason || hb.reason || "blocked")}` +
-      (hb.completed ? `\nCompleted: ${escapeHtml(hb.completed)}` : "") +
-      (hb.remaining ? `\nRemaining: ${escapeHtml(hb.remaining)}` : "") +
+      `<div class="gate-title">${escapeHtml(t("gate_orch_handback_title", { id: g.planner_id || "planner" }))}</div>` +
+      `<div class="gate-what">${escapeHtml(t("reason_label"))} ${escapeHtml(g.reason || hb.reason || "blocked")}` +
+      (hb.completed ? `\n${escapeHtml(t("completed_label"))} ${escapeHtml(hb.completed)}` : "") +
+      (hb.remaining ? `\n${escapeHtml(t("remaining_label"))} ${escapeHtml(hb.remaining)}` : "") +
       `</div>` +
       `<div class="gate-actions">` +
-      `<button class="btn purple" data-gate-act="y" data-gate-id="${gid}">Return to Planner & Re-plan</button>` +
-      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">Stop Here</button>` +
+      `<button class="btn purple" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_orch_return"))}</button>` +
+      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">${escapeHtml(t("gate_orch_stop_here"))}</button>` +
       `</div></div>`
     );
   }
@@ -282,10 +286,10 @@ export function renderGateCard(g) {
   if (g.gate_type === "orch_review") {
     return (
       `<div class="gate-card orch" data-gate-id="${gid}">` +
-      `<div class="gate-title">Execution finished (${escapeHtml(g.status || "done")}) · Review with ${escapeHtml(g.planner_id || "planner")}?</div>` +
+      `<div class="gate-title">${escapeHtml(t("gate_orch_review_title", { status: g.status || "done", id: g.planner_id || "planner" }))}</div>` +
       `<div class="gate-actions">` +
-      `<button class="btn purple" data-gate-act="y" data-gate-id="${gid}">Review with Planner</button>` +
-      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">Accept & Finish</button>` +
+      `<button class="btn purple" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_orch_review_btn"))}</button>` +
+      `<button class="btn" data-gate-act="n" data-gate-id="${gid}">${escapeHtml(t("gate_orch_accept_btn"))}</button>` +
       `</div></div>`
     );
   }

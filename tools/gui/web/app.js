@@ -3,6 +3,7 @@
 import { api, connectSSE } from "./api.js";
 import { AppStore, fmtNum, fmtRelTime, fmtTok } from "./store.js";
 import { escapeHtml } from "./markdown.js";
+import { applyI18n, getLang, setLang, t } from "./i18n.js";
 import { renderGateCard, renderMessageList, renderStreamingDraft } from "./components.js";
 import {
   renderAgentTab,
@@ -31,10 +32,33 @@ class AlmondApp {
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"));
+    this.#applyLang(getLang(), false);
     this.#bindElements();
     this.#bindStoreListeners();
     this.#connect();
     this.#bootstrap();
+  }
+
+  #applyLang(code, rerender = true) {
+    setLang(code);
+    applyI18n(document);
+    const btn = $("#btn-lang");
+    if (btn) btn.textContent = getLang().toUpperCase();
+    if (rerender) {
+      this.#renderConn();
+      this.#renderTopbar();
+      this.#renderLoadBanner();
+      this.#renderSessions();
+      this.#renderChat();
+      this.#renderTasksStrip();
+      this.#renderComposerState();
+      if (this.#store.get("inspectorOpen")) this.#renderInspector();
+      if (!$("#palette-modal").classList.contains("hidden")) this.#renderPaletteList();
+    }
+  }
+
+  #toggleLang() {
+    this.#applyLang(getLang() === "it" ? "en" : "it", true);
   }
 
   async #bootstrap() {
@@ -48,7 +72,7 @@ class AlmondApp {
       this.#store.set({ messages: msgs.messages || [] }, "messages");
       this.#store.set({ sessions: sess.sessions || [] }, "sessions");
     } catch (e) {
-      this.#toast(`Failed to load initial state: ${e.message}`, "err");
+      this.#toast(t("toast_init_error", { err: e.message }), "err");
     }
   }
 
@@ -73,8 +97,10 @@ class AlmondApp {
         },
         load_progress: (d) => {
           this.#store.set({ loadProgress: d?.done && !d?.error ? null : d }, "load");
-          if (d?.error) this.#toast(`Load failed: ${d.error}`, "err");
-          if (d?.done && !d?.error) this.#toast(`Loaded ${d.model} in ${Math.round(d.elapsed)}s`, "ok");
+          if (d?.error) this.#toast(t("toast_load_failed", { err: d.error }), "err");
+          if (d?.done && !d?.error && d.model !== "router") {
+            this.#toast(t("toast_loaded_model", { model: d.model, s: Math.round(d.elapsed) }), "ok");
+          }
         },
         stream_start: (d) => {
           this.#store.set({
@@ -210,7 +236,8 @@ class AlmondApp {
   }
 
   #bindElements() {
-    // Theme & layout
+    // Theme, language & layout
+    $("#btn-lang").addEventListener("click", () => this.#toggleLang());
     $("#btn-theme").addEventListener("click", () => {
       const next = this.#store.get("theme") === "dark" ? "light" : "dark";
       this.#applyTheme(next);
@@ -225,10 +252,10 @@ class AlmondApp {
     $("#btn-export-chat").addEventListener("click", () => this.#exportChat());
     $("#session-search").addEventListener("input", () => this.#renderSessions());
     $("#btn-pick-cwd").addEventListener("click", async () => {
-      const r = await api.post("/api/fs/pick-dir", { title: "Select Working Directory" });
+      const r = await api.post("/api/fs/pick-dir", { title: t("dlg_cwd") });
       if (r.path) {
         await api.post("/api/settings", { cwd: r.path });
-        this.#toast(`Working directory: ${r.path}`, "ok");
+        this.#toast(t("toast_cwd_changed", { path: r.path }), "ok");
       }
     });
 
@@ -241,11 +268,11 @@ class AlmondApp {
         e.stopPropagation();
         const act = btn.dataset.sessAct;
         if (act === "delete") {
-          if (!confirm(`Move chat "${name}" to trash?`)) return;
+          if (!confirm(t("delete_chat_confirm", { name }))) return;
           await api.post("/api/sessions/delete", { name });
           this.#refreshSessions();
         } else if (act === "rename") {
-          const next = prompt("Rename conversation:", name);
+          const next = prompt(t("rename_chat_prompt"), name);
           if (next && next.trim()) {
             await api.post("/api/sessions/rename", { name: next.trim() });
             this.#refreshSessions();
@@ -292,7 +319,7 @@ class AlmondApp {
         if (key === "orch") {
           if (!sv.orch?.planner || !sv.orch?.executor) {
             this.#openInspector("orch");
-            this.#toast("Select Planner & Executor models first.");
+            this.#toast(t("toast_select_orch_models"));
             return;
           }
           await api.post("/api/orch", { enabled: !sv.orch.enabled });
@@ -583,7 +610,11 @@ class AlmondApp {
     const st = this.#store.get("conn");
     const dot = $("#conn-dot");
     dot.className = `dot ${st === "connected" ? "ok" : st === "connecting" ? "warn" : "err"}`;
-    $("#conn-label").textContent = st === "connected" ? "Connected" : st === "connecting" ? "Connecting…" : "Reconnecting…";
+    $("#conn-label").textContent = st === "connected"
+      ? t("conn_connected")
+      : st === "connecting"
+        ? t("conn_connecting")
+        : t("conn_reconnecting");
   }
 
   #renderTopbar() {
@@ -593,19 +624,19 @@ class AlmondApp {
     const ms = $("#model-select");
     const models = sv.models || [];
     const placeholder = !sv.model
-      ? `<option value="" selected disabled>Seleziona modello…</option>`
+      ? `<option value="" selected disabled>${escapeHtml(t("select_model"))}</option>`
       : "";
     const optHtml = placeholder + models.map((m) =>
       `<option value="${escapeHtml(m.id)}" ${m.id === sv.model ? "selected" : ""}>` +
       `${m.status === "loaded" ? "● " : ""}${escapeHtml(m.id)}${m.images ? " 👁" : ""}` +
       `</option>`
     ).join("");
-    if (ms.innerHTML !== optHtml) ms.innerHTML = optHtml || `<option>${escapeHtml(sv.model || "No models")}</option>`;
+    if (ms.innerHTML !== optHtml) ms.innerHTML = optHtml || `<option>${escapeHtml(sv.model || t("no_models"))}</option>`;
     ms.value = sv.model || "";
 
     const ts = $("#think-select");
     const lvls = sv.model_info?.levels || [];
-    const thHtml = `<option value="">${escapeHtml(sv.model_info?.default_level || "auto")} (default)</option>` +
+    const thHtml = `<option value="">${escapeHtml(t("think_default", { level: sv.model_info?.default_level || "auto" }))}</option>` +
       lvls.map((l) => `<option value="${escapeHtml(l.value)}" ${l.value === sv.level ? "selected" : ""}>${escapeHtml(l.value)}</option>`).join("");
     if (ts.innerHTML !== thHtml) ts.innerHTML = thHtml;
     ts.value = sv.level || "";
@@ -615,9 +646,9 @@ class AlmondApp {
       const on = k === "orch" ? Boolean(sv.orch?.active) : Boolean(sv[k]);
       btn.classList.toggle("on", on);
       if (k === "orch" && sv.orch?.phase) {
-        btn.textContent = `Orch: ${sv.orch.phase}`;
+        btn.textContent = `${t("mode_orch")}: ${sv.orch.phase}`;
       } else if (k === "orch") {
-        btn.textContent = "Orch";
+        btn.textContent = t("mode_orch");
       }
     });
 
@@ -645,13 +676,13 @@ class AlmondApp {
     const elapsed = Math.round(lp.elapsed);
     if (lp.error) {
       $("#load-banner-text").textContent = lp.model === "router"
-        ? `Failed starting router: ${lp.error}`
-        : `Failed loading ${lp.model}: ${lp.error}`;
+        ? t("failed_router", { err: lp.error })
+        : t("failed_model", { model: lp.model, err: lp.error });
     } else if (lp.model === "router") {
-      $("#load-banner-text").textContent = `Starting router… (${elapsed}s)`;
+      $("#load-banner-text").textContent = t("starting_router", { s: elapsed });
     } else {
       const ph = lp.phase ? ` · ${lp.phase}` : "";
-      $("#load-banner-text").textContent = `Loading ${lp.model}${ph} (${elapsed}s)…`;
+      $("#load-banner-text").textContent = t("loading_model", { model: lp.model, phase: ph, s: elapsed });
     }
   }
 
@@ -662,7 +693,7 @@ class AlmondApp {
     );
     const el = $("#session-list");
     if (!list.length) {
-      el.innerHTML = `<div class="dim" style="padding:16px 10px;font-size:12px;text-align:center">${q ? "No matches" : "No saved chats yet"}</div>`;
+      el.innerHTML = `<div class="dim" style="padding:16px 10px;font-size:12px;text-align:center">${escapeHtml(q ? t("no_matches") : t("no_saved_chats"))}</div>`;
       return;
     }
     el.innerHTML = list.map((s) =>
@@ -670,8 +701,8 @@ class AlmondApp {
       `<div class="session-item-title">${escapeHtml(s.name)}</div>` +
       `<div class="session-item-meta"><span>${escapeHtml(s.model || "?")}</span><span>· ${s.turns}t</span><span>· ${fmtRelTime(s.mtime)}</span></div>` +
       `<div class="session-actions">` +
-      `<button type="button" data-sess-act="rename" title="Rename">✎</button>` +
-      `<button type="button" class="del" data-sess-act="delete" title="Move to trash">×</button>` +
+      `<button type="button" data-sess-act="rename" title="${escapeHtml(t("rename"))}">✎</button>` +
+      `<button type="button" class="del" data-sess-act="delete" title="${escapeHtml(t("delete_to_trash"))}">×</button>` +
       `</div></div>`
     ).join("");
   }
@@ -698,13 +729,13 @@ class AlmondApp {
       inner.innerHTML =
         `<div class="welcome">` +
         `<svg class="welcome-logo" viewBox="0 0 128 128"><rect x="6" y="6" width="116" height="116" rx="28" fill="#1b1f29" stroke="#2e3545" stroke-width="4"/><path d="M64 24 C82 40, 96 62, 92 84 C88 99, 76 106, 64 106 C52 106, 40 99, 36 84 C32 62, 46 40, 64 24 Z" fill="#e5a158"/><path d="M64 36 C60 52, 60 76, 64 98" stroke="#6e3c11" stroke-opacity="0.45" stroke-width="4" fill="none" stroke-linecap="round"/></svg>` +
-        `<h1>Almond Desktop</h1>` +
-        `<p>Local multi-model workspace with full agent, orchestrator, monitor, voice, and document indexing.</p>` +
+        `<h1>${escapeHtml(t("welcome_title"))}</h1>` +
+        `<p>${escapeHtml(t("welcome_sub"))}</p>` +
         `<div class="welcome-grid">` +
-        `<button class="welcome-card" data-preset="Inspect this repository and summarize its architecture."><strong>Explore codebase</strong><span>Enable agent mode and map the project</span></button>` +
-        `<button class="welcome-card" data-preset="/plan "><strong>Start in Plan Mode</strong><span>Read-only analysis before any file edits</span></button>` +
-        `<button class="welcome-card" data-preset-tab="orch"><strong>Planner / Executor Orchestrator</strong><span>Plan on a big model, build on a fast one</span></button>` +
-        `<button class="welcome-card" data-preset-tab="monitor"><strong>Live GPU & Token Monitor</strong><span>VRAM, tok/s, expert cache & host metrics</span></button>` +
+        `<button class="welcome-card" data-preset="${escapeHtml(t("preset_explore_prompt"))}"><strong>${escapeHtml(t("preset_explore_title"))}</strong><span>${escapeHtml(t("preset_explore_sub"))}</span></button>` +
+        `<button class="welcome-card" data-preset="/plan "><strong>${escapeHtml(t("preset_plan_title"))}</strong><span>${escapeHtml(t("preset_plan_sub"))}</span></button>` +
+        `<button class="welcome-card" data-preset-tab="orch"><strong>${escapeHtml(t("preset_orch_title"))}</strong><span>${escapeHtml(t("preset_orch_sub"))}</span></button>` +
+        `<button class="welcome-card" data-preset-tab="monitor"><strong>${escapeHtml(t("preset_mon_title"))}</strong><span>${escapeHtml(t("preset_mon_sub"))}</span></button>` +
         `</div></div>`;
       return;
     }
@@ -731,20 +762,20 @@ class AlmondApp {
     const rows = [];
     const curTodo = (sv.tasks?.todo || []).find((t) => t.status === "in_progress");
     if (curTodo) {
-      const done = sv.tasks.todo.filter((t) => t.status === "completed").length;
-      rows.push(`<div class="strip-row"><span class="tag">todo ${done}/${sv.tasks.todo.length}</span><span class="strip-text">${escapeHtml(curTodo.content)}</span></div>`);
+      const done = sv.tasks.todo.filter((x) => x.status === "completed").length;
+      rows.push(`<div class="strip-row"><span class="tag">${escapeHtml(t("strip_todo"))} ${done}/${sv.tasks.todo.length}</span><span class="strip-text">${escapeHtml(curTodo.content)}</span></div>`);
     }
     for (const j of (sv.tasks?.jobs || []).filter((x) => x.running).slice(0, 2)) {
-      rows.push(`<div class="strip-row"><span class="tag job">job #${j.id}</span><span class="strip-text mono">${escapeHtml(j.cmd)} · ${escapeHtml(j.state)}</span><button class="btn sm danger" data-strip-act="job-stop" data-strip-id="${j.id}">Stop</button></div>`);
+      rows.push(`<div class="strip-row"><span class="tag job">${escapeHtml(t("strip_job"))} #${j.id}</span><span class="strip-text mono">${escapeHtml(j.cmd)} · ${escapeHtml(j.state)}</span><button class="btn sm danger" data-strip-act="job-stop" data-strip-id="${j.id}">${escapeHtml(t("btn_stop"))}</button></div>`);
     }
-    for (const t of (sv.tasks?.schedule || []).slice(0, 2)) {
-      rows.push(`<div class="strip-row"><span class="tag sched">sched #${t.id}</span><span class="strip-text">${escapeHtml(t.when)} · ${escapeHtml(t.prompt)}</span><button class="btn sm danger" data-strip-act="sched-stop" data-strip-id="${t.id}">Stop</button></div>`);
+    for (const it of (sv.tasks?.schedule || []).slice(0, 2)) {
+      rows.push(`<div class="strip-row"><span class="tag sched">${escapeHtml(t("strip_sched"))} #${it.id}</span><span class="strip-text">${escapeHtml(it.when)} · ${escapeHtml(it.prompt)}</span><button class="btn sm danger" data-strip-act="sched-stop" data-strip-id="${it.id}">${escapeHtml(t("btn_stop"))}</button></div>`);
     }
     for (const q of (sv.queue || []).slice(0, 3)) {
       rows.push(
-        `<div class="strip-row"><span class="tag queue">queued</span><span class="strip-text">${escapeHtml(q.text || "(attachments)")}</span>` +
-        `<button class="btn sm" data-strip-act="q-edit" data-strip-id="${escapeHtml(q.id)}">Edit</button>` +
-        `<button class="btn sm purple" data-strip-act="q-now" data-strip-id="${escapeHtml(q.id)}">Now</button>` +
+        `<div class="strip-row"><span class="tag queue">${escapeHtml(t("strip_queued"))}</span><span class="strip-text">${escapeHtml(q.text || t("attachments_only"))}</span>` +
+        `<button class="btn sm" data-strip-act="q-edit" data-strip-id="${escapeHtml(q.id)}">${escapeHtml(t("btn_edit"))}</button>` +
+        `<button class="btn sm purple" data-strip-act="q-now" data-strip-id="${escapeHtml(q.id)}">${escapeHtml(t("btn_now"))}</button>` +
         `<button class="btn sm danger" data-strip-act="q-drop" data-strip-id="${escapeHtml(q.id)}">×</button></div>`
       );
     }
@@ -765,12 +796,12 @@ class AlmondApp {
     $("#btn-send-now").classList.toggle("hidden", !generating);
     const sendBtn = $("#btn-send");
     sendBtn.disabled = loading;
-    sendBtn.textContent = generating ? "Queue" : loading ? "Loading…" : "Send";
+    sendBtn.textContent = generating ? t("btn_queue") : loading ? t("btn_loading") : t("btn_send");
     $("#composer-hint").textContent = generating
-      ? "Enter queues · Ctrl+Enter sends now · Esc stops"
+      ? t("hint_generating")
       : loading
-        ? `${sv.busy_label || "Loading"}…`
-        : "Enter send · Shift+Enter newline";
+        ? t("btn_loading")
+        : t("hint_idle");
   }
 
   #renderAttachments() {
@@ -828,7 +859,7 @@ class AlmondApp {
       try {
         const text = decodeURIComponent(escape(atob(copyB64.dataset.copyB64)));
         await navigator.clipboard.writeText(text);
-        this.#toast("Copied code block", "ok");
+        this.#toast(t("toast_copied_code"), "ok");
       } catch {}
       return;
     }
@@ -873,14 +904,14 @@ class AlmondApp {
         const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
         if (m?.text) {
           await navigator.clipboard.writeText(m.text);
-          this.#toast("Copied message", "ok");
+          this.#toast(t("toast_copied_msg"), "ok");
         }
       } else if (act === "copy-code") {
         const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
         const matches = [...(m?.text || "").matchAll(/```[^\n]*\n([\s\S]*?)```/g)];
         if (matches.length) {
           await navigator.clipboard.writeText(matches.at(-1)[1].trimEnd());
-          this.#toast("Copied last code block", "ok");
+          this.#toast(t("toast_copied_code"), "ok");
         }
       } else if (act === "speak-msg") {
         const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
@@ -995,7 +1026,7 @@ class AlmondApp {
     if (act === "forget-cache") {
       try {
         const r = await api.post("/api/chat/forget");
-        this.#toast(`Cleared cache (${r.pool ?? 0} RAM, ${r.disk ?? 0} disk)`, "ok");
+        this.#toast(t("toast_cache_cleared", { pool: r.pool ?? 0, disk: r.disk ?? 0 }), "ok");
       } catch (err) { this.#toast(err.message, "err"); }
     } else if (act === "open-free-gpu") {
       $("#free-gpu-modal").classList.remove("hidden");
@@ -1006,27 +1037,27 @@ class AlmondApp {
     } else if (act === "set-goal") {
       const g = $("#goal-input")?.value?.trim() || "";
       await api.post("/api/settings", { goal: g });
-      this.#toast(g ? `Goal set: ${g}` : "Goal cleared", "ok");
+      this.#toast(g ? t("toast_goal_set", { goal: g }) : t("toast_goal_cleared"), "ok");
     } else if (act === "clear-goal") {
       await api.post("/api/settings", { goal: "" });
-      this.#toast("Goal cleared");
+      this.#toast(t("toast_goal_cleared"));
     } else if (act === "allow-dir-pick") {
-      const r = await api.post("/api/fs/pick-dir", { title: "Allow Outside Folder" });
+      const r = await api.post("/api/fs/pick-dir", { title: t("dlg_allow_dir") });
       if (r.path) await api.post("/api/settings", { allow_dir: r.path });
     } else if (act === "clear-allowed-dirs") {
       await api.post("/api/settings", { clear_allowed_dirs: true });
     } else if (act === "load-mcp-pick") {
-      const r = await api.post("/api/fs/pick-file", { title: "Select MCP Config JSON" });
+      const r = await api.post("/api/fs/pick-file", { title: t("dlg_mcp") });
       if (r.path) {
         try {
           await api.post("/api/settings", { mcp_config: r.path });
-          this.#toast("MCP servers loaded", "ok");
+          this.#toast(t("toast_mcp_loaded"), "ok");
         } catch (err) { this.#toast(err.message, "err"); }
       }
     } else if (act === "orch-save") {
       try {
         const r = await api.post("/api/orch", { save: true });
-        this.#toast(`Saved to ${r.saved || "local/orchestrator.json"}`, "ok");
+        this.#toast(t("toast_orch_saved", { path: r.saved || "local/orchestrator.json" }), "ok");
       } catch (err) { this.#toast(err.message, "err"); }
     } else if (act === "refresh-diff") {
       this.#loadDiff();
@@ -1034,12 +1065,12 @@ class AlmondApp {
       const diff = this.#store.get("diff");
       $("#revert-modal-body").innerHTML = (diff?.files || []).map((f) =>
         `<div class="mono" style="font-size:12px">• ${escapeHtml(f.path)} (${escapeHtml(f.status)})</div>`
-      ).join("") || `<div class="dim">No files changed.</div>`;
+      ).join("") || `<div class="dim">${escapeHtml(t("revert_none"))}</div>`;
       $("#revert-modal").classList.remove("hidden");
     } else if (act === "compact-now") {
       try {
         await api.post("/api/chat/compact");
-        this.#toast("Compacting conversation…");
+        this.#toast(t("toast_compacting"));
       } catch (err) { this.#toast(err.message, "err"); }
     } else if (act === "history-search-go") {
       this.#loadHistory($("#history-search")?.value || "");
@@ -1047,7 +1078,7 @@ class AlmondApp {
       const obj = Object.fromEntries(this.#store.get("historyRecalls").entries());
       await api.post("/api/history/recall", { turns: obj });
       this.#store.set({ historyRecalls: new Map() }, "change");
-      this.#toast("Selected turns attached to next message", "ok");
+      this.#toast(t("toast_recalled"), "ok");
       this.#renderInspector();
     } else if (act === "history-drop-recall") {
       await api.post("/api/history/recall", { drop: true });
@@ -1061,21 +1092,21 @@ class AlmondApp {
       try {
         await api.post("/api/schedule/add", { spec });
         $("#sched-spec").value = "";
-        this.#toast("Schedule added", "ok");
+        this.#toast(t("toast_schedule_added"), "ok");
       } catch (err) { this.#toast(err.message, "err"); }
     } else if (act === "doc-index-pick") {
-      const r = await api.post("/api/fs/pick-dir", { title: "Index Folder" });
+      const r = await api.post("/api/fs/pick-dir", { title: t("dlg_index_dir") });
       if (r.path) {
         try {
           await api.post("/api/docs/index", { path: r.path });
-          this.#toast(`Indexing ${r.path}…`);
+          this.#toast(t("toast_indexing", { path: r.path }));
         } catch (err) { this.#toast(err.message, "err"); }
       }
     } else if (act === "doc-drop-pick") {
-      const r = await api.post("/api/fs/pick-dir", { title: "Drop Indexed Folder" });
+      const r = await api.post("/api/fs/pick-dir", { title: t("dlg_drop_dir") });
       if (r.path) {
         const res = await api.post("/api/docs/drop", { path: r.path });
-        this.#toast(`Dropped ${res.dropped || 0} file(s)`);
+        this.#toast(t("toast_dropped_files", { n: res.dropped || 0 }));
         this.#loadDocs();
       }
     } else if (act === "sampling-apply") {
@@ -1084,13 +1115,13 @@ class AlmondApp {
         sampling[inp.dataset.samplingKey] = inp.value === "" ? null : Number(inp.value);
       });
       await api.post("/api/settings", { sampling });
-      this.#toast("Sampling updated", "ok");
+      this.#toast(t("toast_sampling_updated"), "ok");
     } else if (act === "sampling-reset") {
       await api.post("/api/settings", { reset_sampling: true });
-      this.#toast("Sampling reset to model defaults");
+      this.#toast(t("toast_sampling_reset"));
     } else if (act === "system-save") {
       await api.post("/api/settings", { system: $("#system-prompt-input")?.value || "" });
-      this.#toast("System prompt saved", "ok");
+      this.#toast(t("toast_system_saved"), "ok");
     }
   }
 
@@ -1220,35 +1251,30 @@ class AlmondApp {
     const btnKeep = $("#btn-mm-keep-current");
 
     if (!current && saved) {
-      if (titleEl) titleEl.textContent = "Nessun modello avviato";
-      $("#mm-desc").textContent =
-        `Nessun modello è attualmente caricato. Questa conversazione è stata salvata con "${saved}". ` +
-        `Vuoi caricarlo o scegliere un altro modello?`;
-      btnSaved.textContent = savedAvailable ? `Carica ${saved} e invia` : `${saved} (non disponibile)`;
+      if (titleEl) titleEl.textContent = t("mm_no_model_title");
+      $("#mm-desc").textContent = t("mm_desc_no_model_saved", { saved });
+      btnSaved.textContent = savedAvailable ? t("mm_load_saved", { model: saved }) : t("mm_not_avail", { model: saved });
       btnSaved.disabled = !savedAvailable;
       btnSaved.classList.remove("hidden");
       btnKeep.classList.add("hidden");
     } else if (!current && !saved) {
-      if (titleEl) titleEl.textContent = "Nessun modello avviato";
-      $("#mm-desc").textContent =
-        `Nessun modello è attualmente caricato. Scegli quale modello avviare per inviare il messaggio:`;
+      if (titleEl) titleEl.textContent = t("mm_no_model_title");
+      $("#mm-desc").textContent = t("mm_desc_no_model_new");
       btnSaved.classList.add("hidden");
       btnKeep.classList.add("hidden");
     } else {
-      if (titleEl) titleEl.textContent = "Modello diverso per questa conversazione";
-      $("#mm-desc").textContent =
-        `Questa conversazione è stata salvata con "${saved}", ma ora è caricato "${current}". ` +
-        `Scegli con quale modello proseguire prima di inviare il messaggio:`;
-      btnSaved.textContent = savedAvailable ? `Carica ${saved} e invia` : `${saved} (non disponibile)`;
+      if (titleEl) titleEl.textContent = t("mm_diff_title");
+      $("#mm-desc").textContent = t("mm_desc_diff", { saved, current });
+      btnSaved.textContent = savedAvailable ? t("mm_load_saved", { model: saved }) : t("mm_not_avail", { model: saved });
       btnSaved.disabled = !savedAvailable;
       btnSaved.classList.toggle("hidden", !saved);
-      btnKeep.textContent = `Mantieni ${current} e invia`;
+      btnKeep.textContent = t("mm_keep_current", { model: current });
       btnKeep.classList.remove("hidden");
     }
 
     const sel = $("#mm-other-select");
     sel.innerHTML = models
-      .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === saved ? "selected" : ""}>${escapeHtml(m.id)}${m.status === "loaded" ? " (attivo)" : ""}</option>`)
+      .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === saved ? "selected" : ""}>${escapeHtml(m.id)}${m.status === "loaded" ? " " + escapeHtml(t("active_tag")) : ""}</option>`)
       .join("");
     $("#model-mismatch-modal").classList.remove("hidden");
   }
@@ -1327,7 +1353,7 @@ class AlmondApp {
           const out = await api.post("/api/attachments/read", { name: f.name, data_b64: b64 });
           cur.push({ kind: "file", name: out.name, text: out.text, chars: out.chars });
         } catch (err) {
-          this.#toast(`Could not read ${f.name}: ${err.message}`, "err");
+          this.#toast(t("toast_read_error", { name: f.name, err: err.message }), "err");
         }
       }
     }
@@ -1357,7 +1383,7 @@ class AlmondApp {
       };
       this.#mediaRec.start();
       btn.classList.add("active");
-      this.#toast("Recording… click mic again to stop");
+      this.#toast(t("toast_recording"));
     } catch {
       $("#audio-picker").click();
     }
@@ -1367,7 +1393,7 @@ class AlmondApp {
     const name = fileOrBlob.name || `audio${ext || ".webm"}`;
     const dotExt = ext || (name.includes(".") ? "." + name.split(".").pop() : ".webm");
     try {
-      this.#toast("Transcribing with Whisper…");
+      this.#toast(t("toast_transcribing"));
       const r = await api.upload(`/api/audio/transcribe?ext=${encodeURIComponent(dotExt)}`, fileOrBlob);
       if (r.text) {
         const ta = $("#composer-input");
@@ -1376,7 +1402,7 @@ class AlmondApp {
         ta.focus();
       }
     } catch (err) {
-      this.#toast(`Transcribe failed: ${err.message}`, "err");
+      this.#toast(t("toast_transcribe_error", { err: err.message }), "err");
     }
   }
 
@@ -1395,7 +1421,7 @@ class AlmondApp {
       };
       await audio.play();
     } catch (err) {
-      this.#toast(`TTS failed: ${err.message}`, "err");
+      this.#toast(t("toast_tts_error", { err: err.message }), "err");
     }
   }
 
@@ -1411,25 +1437,26 @@ class AlmondApp {
   #paletteItems() {
     const sv = this.#store.get("server") || {};
     const items = [
-      { label: "New Chat", group: "Action", run: () => this.#newChat() },
-      { label: "Toggle Dark / Light Theme", group: "View", run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
-      { label: "Toggle Sidebar", group: "View", run: () => this.#toggleSidebar() },
-      { label: "Open Monitor Tab", group: "Inspector", run: () => this.#openInspector("monitor") },
-      { label: "Open Agent Tab", group: "Inspector", run: () => this.#openInspector("agent") },
-      { label: "Open Orchestrator Tab", group: "Inspector", run: () => this.#openInspector("orch") },
-      { label: "Open Diff & History Tab", group: "Inspector", run: () => this.#openInspector("diff") },
-      { label: "Open Tasks, Docs & Settings", group: "Inspector", run: () => this.#openInspector("tasks") },
-      { label: "Compact Conversation", group: "Action", run: () => api.post("/api/chat/compact") },
-      { label: "Clear KV Cache (/forget)", group: "Action", run: () => api.post("/api/chat/forget").then(() => this.#toast("Cache cleared", "ok")) },
-      { label: "Export Markdown", group: "Action", run: () => this.#exportChat() },
+      { label: t("pal_new_chat"), group: t("pal_grp_action"), run: () => this.#newChat() },
+      { label: t("pal_toggle_theme"), group: t("pal_grp_view"), run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
+      { label: t("pal_toggle_lang"), group: t("pal_grp_view"), run: () => this.#toggleLang() },
+      { label: t("pal_toggle_sidebar"), group: t("pal_grp_view"), run: () => this.#toggleSidebar() },
+      { label: t("pal_open_monitor"), group: t("pal_grp_inspector"), run: () => this.#openInspector("monitor") },
+      { label: t("pal_open_agent"), group: t("pal_grp_inspector"), run: () => this.#openInspector("agent") },
+      { label: t("pal_open_orch"), group: t("pal_grp_inspector"), run: () => this.#openInspector("orch") },
+      { label: t("pal_open_diff"), group: t("pal_grp_inspector"), run: () => this.#openInspector("diff") },
+      { label: t("pal_open_tasks"), group: t("pal_grp_inspector"), run: () => this.#openInspector("tasks") },
+      { label: t("pal_compact"), group: t("pal_grp_action"), run: () => api.post("/api/chat/compact") },
+      { label: t("pal_forget"), group: t("pal_grp_action"), run: () => api.post("/api/chat/forget").then(() => this.#toast(t("toast_cache_cleared", { pool: "?", disk: "?" }), "ok")) },
+      { label: t("pal_export"), group: t("pal_grp_action"), run: () => this.#exportChat() },
       ...(sv.models || []).map((m) => ({
-        label: `Switch model → ${m.id}`,
-        group: "Model",
+        label: t("pal_switch_model", { id: m.id }),
+        group: t("pal_grp_model"),
         run: () => api.post("/api/models/pick", { model: m.id }),
       })),
       ...(sv.commands || []).map((c) => ({
         label: `/${c.name}${c.args ? " " + c.args : ""} — ${c.desc}`,
-        group: "Command",
+        group: t("pal_grp_command"),
         run: () => {
           const ta = $("#composer-input");
           ta.value = `/${c.name} `;
