@@ -33,6 +33,7 @@ class AlmondApp {
   #lastStreamContent = "";
   #lastStreamToolsSig = "";
   #lastMsgOptsSig = "";
+  #lastGatesSig = "";
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"));
@@ -124,6 +125,7 @@ class AlmondApp {
       this.#renderTopbar();
       this.#renderLoadBanner();
       this.#renderSessions();
+      this.#lastGatesSig = "";
       this.#renderChat();
       this.#renderTasksStrip();
       this.#renderComposerState();
@@ -270,6 +272,7 @@ class AlmondApp {
           this.#lastStreamReasoning = "";
           this.#lastStreamContent = "";
           this.#lastStreamToolsSig = "";
+          this.#lastGatesSig = "";
           this.#store.set({ notices: [] }, "notices");
           for (const id of ["chat-welcome", "chat-messages", "chat-stream", "chat-gates", "chat-notices"]) {
             const el = document.getElementById(id);
@@ -328,6 +331,8 @@ class AlmondApp {
         this.#renderMessages();
       }
       this.#lastMsgOptsSig = optsSig;
+      this.#renderGates();
+      this.#renderWelcome();
       if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") !== "monitor") {
         this.#renderInspector();
       }
@@ -414,6 +419,7 @@ class AlmondApp {
         return;
       }
       try {
+        this.#store.set({ notices: [] }, "notices");
         await api.post("/api/sessions/load", { name });
         await this.#refreshSessions();
       } catch (err) {
@@ -1008,6 +1014,9 @@ class AlmondApp {
     const el = $("#chat-gates");
     if (!el) return;
     const gates = this.#store.get("pendingGates") || [];
+    const sig = gates.map((g) => g.gate_id).join(",");
+    if (sig === this.#lastGatesSig) return;
+    this.#lastGatesSig = sig;
     el.innerHTML = gates.map(renderGateCard).join("");
   }
 
@@ -1015,7 +1024,10 @@ class AlmondApp {
     const el = $("#chat-notices");
     if (!el) return;
     const notices = this.#store.get("notices") || [];
-    el.innerHTML = notices.map((n) => `<div class="msg-system-note">${escapeHtml(n.text)}</div>`).join("");
+    el.innerHTML = notices.map((n, idx) =>
+      `<div class="msg-system-note">${escapeHtml(n.text)}` +
+      `<button class="icon-btn note-close" type="button" data-dismiss-notice="${idx}" title="×">×</button></div>`
+    ).join("");
   }
 
   #renderChat() {
@@ -1105,6 +1117,14 @@ class AlmondApp {
   }
 
   async #handleChatClick(e) {
+    const dismissNote = e.target.closest("[data-dismiss-notice]");
+    if (dismissNote) {
+      const idx = Number(dismissNote.dataset.dismissNotice);
+      const list = [...(this.#store.get("notices") || [])];
+      list.splice(idx, 1);
+      this.#store.set({ notices: list }, "notices");
+      return;
+    }
     const preset = e.target.closest("[data-preset]");
     if (preset) {
       const ta = $("#composer-input");
@@ -1576,6 +1596,7 @@ class AlmondApp {
 
   async #newChat() {
     try {
+      this.#store.set({ notices: [] }, "notices");
       await api.post("/api/chat/new");
       this.#refreshSessions();
     } catch (err) {

@@ -207,8 +207,11 @@ export function renderGateCard(g) {
         : g.name === "free_gpu"
           ? t("gate_always_free_gpu")
           : t("gate_always_tool", { name: g.name });
-    const diffHtml = g.preview
-      ? `<div class="gate-preview">${renderUnifiedDiff(g.preview)}</div>`
+    const isDiff = g.preview && (g.name === "write_file" || g.name === "edit_file" || /^---\s/m.test(g.preview));
+    const previewHtml = g.preview
+      ? isDiff
+        ? `<div class="gate-preview">${renderUnifiedDiff(g.preview)}</div>`
+        : `<pre class="gate-preview gate-code">${escapeHtml(g.preview)}</pre>`
       : "";
     return (
       `<div class="gate-card ${g.outside ? "outside" : ""}" data-gate-id="${gid}">` +
@@ -217,7 +220,7 @@ export function renderGateCard(g) {
       (g.outside ? `<span class="tool-badge" style="color:var(--danger);background:var(--danger-soft)">${escapeHtml(t("gate_outside"))}</span>` : "") +
       `</div>` +
       `<div class="gate-what">${escapeHtml(g.what)}</div>` +
-      `${diffHtml}` +
+      `${previewHtml}` +
       `<div class="gate-actions">` +
       `<button class="btn ok" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_allow"))}</button>` +
       `<button class="btn" data-gate-act="a" data-gate-id="${gid}">${escapeHtml(scopeHint)}</button>` +

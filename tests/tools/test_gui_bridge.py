@@ -772,6 +772,47 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertFalse(st["gui_use"])
         self.assertFalse(st["orch"]["enabled"])
 
+    def test_run_command_approval_has_preview_and_no_say_leak(self):
+        long_cmd = (
+            "python3 - <<'PY'\n"
+            "from pathlib import Path\n"
+            "p = Path('index.html')\n"
+            "text = p.read_text(encoding='utf-8')\n"
+            "print('length:', len(text))\n"
+            "assert len(text) > 0, 'empty file'\n"
+            "# extra lines to ensure length > 250 chars so old code would leak to notices\n"
+            "print('validation complete - no issues found in html structure')\n"
+            "PY\n"
+            "node --check /tmp/inline.js"
+        )
+        self.assertGreater(len(long_cmd), 250)
+        q = self.session.bus.subscribe()
+        try:
+            self.api.script = [
+                {"tool_calls": [{"id": "rc1", "name": "run_command", "arguments": {"command": long_cmd}}]},
+                {"content": "Skipped."},
+            ]
+            self._req("POST", "/api/chat/send", {"text": "Run validation"})
+            gate = self._wait_gate("approval")
+            self.assertEqual(gate["name"], "run_command")
+            self.assertNotEqual(gate["what"], "run it")
+            self.assertIn(str(self.work_dir), gate["what"])
+            self.assertTrue(gate["preview"].startswith("$ python3"))
+            self.assertIn("node --check /tmp/inline.js", gate["preview"])
+
+            events = []
+            while not q.empty():
+                _, ev, data = q.get_nowait()
+                events.append((ev, data))
+            self.assertFalse(
+                any(ev == "say" and "$ python3" in str(data.get("text", "")) for ev, data in events),
+                "run_command leaked raw command into say() notice",
+            )
+            self._req("POST", "/api/gate/respond", {"gate_id": gate["gate_id"], "decision": "n"})
+            self.assertTrue(self._wait_idle())
+        finally:
+            self.session.bus.unsubscribe(q)
+
 
 if __name__ == "__main__":
     unittest.main()

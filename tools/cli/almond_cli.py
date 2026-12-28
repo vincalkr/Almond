@@ -3030,12 +3030,13 @@ class Agent:
     def t_write_file(self, path, content):
         p = self.path(path)
         old = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
-        if VERBOSE[0]:
-            say(diff_text(old or "", content, str(p)) if old is not None else
-                f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
-        elif self._will_ask("write_file", p):
-            say(f"  {DIM}({diff_summary(old, content)} · /diff){RESET}" if old is not None else
-                f"  {DIM}(new file, {len(content.splitlines())} lines){RESET}")
+        if UI_HOOK[0] is None:
+            if VERBOSE[0]:
+                say(diff_text(old or "", content, str(p)) if old is not None else
+                    f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
+            elif self._will_ask("write_file", p):
+                say(f"  {DIM}({diff_summary(old, content)} · /diff){RESET}" if old is not None else
+                    f"  {DIM}(new file, {len(content.splitlines())} lines){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         preview = None
         if UI_HOOK[0] is not None and self._will_ask("write_file", p):
@@ -3061,10 +3062,11 @@ class Agent:
             return (f"error: `old` occurs {n} times in {p}; it must occur exactly once (or all: true)"
                     + (near_lines(text, old) if n == 0 else ""))
         after = text.replace(old, new)
-        if VERBOSE[0]:
-            say(diff_text(text, after, str(p)))
-        elif self._will_ask("edit_file", p):
-            say(f"  {DIM}({diff_summary(text, after)} · /diff){RESET}")
+        if UI_HOOK[0] is None:
+            if VERBOSE[0]:
+                say(diff_text(text, after, str(p)))
+            elif self._will_ask("edit_file", p):
+                say(f"  {DIM}({diff_summary(text, after)} · /diff){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         preview = None
         if UI_HOOK[0] is not None and self._will_ask("edit_file", p):
@@ -3533,11 +3535,12 @@ class Agent:
                 return (f"error: edit {i}: `old` occurs {n} times in {p}; it must occur exactly once (or all: true); "
                         "nothing written" + (near_lines(texts[p], old) if n == 0 else ""))
             texts[p] = texts[p].replace(old, new) if every else texts[p].replace(old, new, 1)
-        for p, t in texts.items():
-            if VERBOSE[0]:
-                say(diff_text(orig[p], t, str(p)))
-            elif self._will_ask("edit_file", p):
-                say(f"  {DIM}{self._short(str(p))}: {diff_summary(orig[p], t)}{RESET}")
+        if UI_HOOK[0] is None:
+            for p, t in texts.items():
+                if VERBOSE[0]:
+                    say(diff_text(orig[p], t, str(p)))
+                elif self._will_ask("edit_file", p):
+                    say(f"  {DIM}{self._short(str(p))}: {diff_summary(orig[p], t)}{RESET}")
         out = [p for p in texts if not self.inside(p)]
         what = f"edit {len(texts)} file(s)" + (f" ({len(out)} outside {self.root})" if out else "")
         has_hook = UI_HOOK[0] is not None
@@ -3576,13 +3579,14 @@ class Agent:
             plan = AX.plan_patch(self.path, str(patch or ""))
         except AX.PatchError as e:
             return f"error: {e}; nothing written"
-        for p, old, new, _ in plan:
-            if new is None:
-                say(f"    {RED}delete {self._short(str(p))}{RESET}")
-            elif VERBOSE[0]:
-                say(diff_text(old or "", new, str(p)))
-            elif self._will_ask("edit_file", p):
-                say(f"  {DIM}{self._short(str(p))}: {diff_summary(old or '', new)}{RESET}")
+        if UI_HOOK[0] is None:
+            for p, old, new, _ in plan:
+                if new is None:
+                    say(f"    {RED}delete {self._short(str(p))}{RESET}")
+                elif VERBOSE[0]:
+                    say(diff_text(old or "", new, str(p)))
+                elif self._will_ask("edit_file", p):
+                    say(f"  {DIM}{self._short(str(p))}: {diff_summary(old or '', new)}{RESET}")
         out = [p for p, _, _, _ in plan if not self.inside(p)]
         dels = sum(1 for x in plan if x[2] is None)
         what = f"patch {len(plan)} file(s)" + (f", deleting {dels}" if dels else "") + (
@@ -3612,11 +3616,16 @@ class Agent:
         return "\n".join(done)
 
     def t_python(self, code, timeout=None):
-        if TTY and code:
+        if UI_HOOK[0] is None and TTY and code:
             r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", base="\x1b[2m", md=False)
             r.write(code)
             r.end()
-        if not (self.allow("python", "run it") if not self.plan else self.allow("run_command", "run it (plan mode)")):
+        if UI_HOOK[0] is not None:
+            what = f"Run Python in {self.root}" + (" (plan mode)" if self.plan else "")
+            ok = self.allow("python" if not self.plan else "run_command", what, preview=str(code or ""))
+        else:
+            ok = self.allow("python", "run it") if not self.plan else self.allow("run_command", "run it (plan mode)")
+        if not ok:
             return "denied by the user"
         if self.py is None:
             self.py = AX.Python()
@@ -3709,11 +3718,18 @@ class Agent:
             r.end()
             if cut:
                 say(f"    {DIM}{cut}{RESET}")
-        elif not TTY:
+        elif not TTY and UI_HOOK[0] is None:
             say(f"  $ {command}")
-        if background:
+        if background and UI_HOOK[0] is None:
             say(f"    {DIM}(in the background){RESET}")
-        if not self.allow("run_command", "run it"):
+        if UI_HOOK[0] is not None:
+            what = (f"Run command in {self.root}"
+                    + (" (background)" if background else "")
+                    + (" (free GPU)" if free_gpu else ""))
+            ok = self.allow("run_command", what, preview=f"$ {command}")
+        else:
+            ok = self.allow("run_command", "run it")
+        if not ok:
             return "denied by the user"
         if free_gpu and not background:
             if FREE["run"] is None:
