@@ -1015,9 +1015,25 @@ class GuiSession:
             return True
         # Delegate directly to Chat.command for everything else!
         self.chat.command(line)
+        if cmd == "agent" and not self.chat.agent:
+            self.disable_agent_dependents()
         self.emit_messages()
         self.emit_state()
         return True
+
+    def disable_agent_dependents(self):
+        chat = self.chat
+        c = self.cli
+        if chat.plan:
+            chat.set_plan(False)
+        if chat.gui:
+            chat.gui = False
+            c.GUI.close()
+            c.GUI_AGENT.close()
+        orch = getattr(chat, "orch", None)
+        if orch is not None and orch.cfg.enabled:
+            orch.cfg.enabled = False
+            orch.phase = ""
 
     def _last_assistant_text(self) -> str:
         for m in reversed(self.chat.messages):
@@ -1775,12 +1791,16 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if "agent" in body:
                 want = bool(body["agent"])
                 chat.agent = chat.new_agent() if want else None
+                if not want:
+                    session.disable_agent_dependents()
             if "web" in body:
                 chat.web = bool(body["web"])
                 if chat.agent:
                     chat.agent.web = chat.web
             if "auto_approve" in body:
                 chat.yes = bool(body["auto_approve"])
+                if chat.yes and not chat.agent:
+                    chat.agent = chat.new_agent()
                 if chat.agent:
                     chat.agent.yes = chat.yes
             if "allow_tmp" in body:

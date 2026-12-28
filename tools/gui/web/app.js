@@ -749,8 +749,14 @@ class AlmondApp {
 
     $$("[data-pill]").forEach((btn) => {
       const k = btn.dataset.pill;
-      const on = k === "orch" ? Boolean(sv.orch?.active) : Boolean(sv[k]);
+      const needsAgent = k !== "agent" && !sv.agent;
+      const on = k === "orch"
+        ? Boolean(sv.agent && sv.orch?.active)
+        : k === "agent"
+          ? Boolean(sv.agent)
+          : Boolean(sv.agent && sv[k]);
       btn.classList.toggle("on", on);
+      btn.classList.toggle("needs-agent", needsAgent);
       if (k === "orch" && sv.orch?.phase) {
         btn.textContent = `${t("mode_orch")}: ${sv.orch.phase}`;
       } else if (k === "orch") {

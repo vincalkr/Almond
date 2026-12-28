@@ -733,6 +733,45 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertIn("no model", data.get("error", "").lower())
 
+    def test_disabling_agent_turns_off_dependent_modes(self):
+        # Enable plan, gui_use, and orch
+        self._req("POST", "/api/settings", {"agent": True, "plan": True, "gui_use": True})
+        self._req("POST", "/api/orch", {
+            "planner": "glm-5.3-flash",
+            "executor": "qwen4-35b-a3b",
+            "enabled": True,
+        })
+        _, st = self._req("GET", "/api/state")
+        self.assertTrue(st["agent"])
+        self.assertTrue(st["plan"])
+        self.assertTrue(st["gui_use"])
+        self.assertTrue(st["orch"]["enabled"])
+
+        # Disabling agent via settings turns off plan, gui_use, and orch
+        self._req("POST", "/api/settings", {"agent": False})
+        _, st = self._req("GET", "/api/state")
+        self.assertFalse(st["agent"])
+        self.assertFalse(st["plan"])
+        self.assertFalse(st["gui_use"])
+        self.assertFalse(st["orch"]["enabled"])
+
+        # Enabling auto_approve when agent is off auto-enables agent
+        self._req("POST", "/api/settings", {"auto_approve": True})
+        _, st = self._req("GET", "/api/state")
+        self.assertTrue(st["agent"])
+        self.assertTrue(st["auto_approve"])
+
+        # Also verify /agent off slash command turns off dependents
+        self._req("POST", "/api/settings", {"plan": True, "gui_use": True})
+        self._req("POST", "/api/orch", {"enabled": True})
+        self._req("POST", "/api/chat/send", {"text": "/agent off"})
+        self.assertTrue(self._wait_idle())
+        _, st = self._req("GET", "/api/state")
+        self.assertFalse(st["agent"])
+        self.assertFalse(st["plan"])
+        self.assertFalse(st["gui_use"])
+        self.assertFalse(st["orch"]["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()
