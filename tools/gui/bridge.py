@@ -26,9 +26,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+import sys
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+from version import version_info as _version_info  # noqa: E402
 WINDOW_SCRIPT = Path(__file__).resolve().parent / "window.py"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB (images / audio uploads)
 
@@ -552,7 +556,10 @@ class GuiSession:
             gui_agent_status = c.GUI_AGENT.status_line() if getattr(c, "GUI_AGENT", None) else ""
         except Exception:
             gui_agent_status = ""
+        vinfo = _version_info(ROOT)
         return {
+            "version": vinfo["version"],
+            "version_full": vinfo["full"],
             "model": model_id,
             "model_info": {
                 "id": model_id,

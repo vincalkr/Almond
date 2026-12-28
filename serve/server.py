@@ -54,6 +54,11 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "common"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+try:
+    from tools.version import read_version as _read_version
+    ALMOND_VERSION = _read_version(ROOT / "VERSION")
+except Exception:
+    ALMOND_VERSION = "0.0.0"
 from serve.frontend import (ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
@@ -3379,7 +3384,7 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+        return {"version": ALMOND_VERSION, "engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
@@ -5006,11 +5011,11 @@ def make_handler(svc: Service):
                 return
             if path == "":
                 # no web pages (the chat and the monitor are ./almond, tools/cli/almond_cli.py): what this address serves
-                self._json(200, {"service": "almond", "model": svc.model, "api": "/v1",
+                self._json(200, {"service": "almond", "version": ALMOND_VERSION, "model": svc.model, "api": "/v1",
                                  "endpoints": ["/v1/chat/completions", "/v1/messages", "/v1/models", "/health", "/metrics"],
                                  "chat": "./almond (the terminal chat)", "monitor": "./almond --monitor"})
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                self._json(200, {"status": "ok", "version": ALMOND_VERSION, "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "loaded": svc.loaded(), "service": "almond",
                                  "reasoning_levels": REASONING_LEVELS, "reasoning_default": REASONING_DEFAULT})

@@ -775,6 +775,11 @@ class AlmondApp {
   #renderSidebarFooter() {
     const sv = this.#store.get("server");
     if (sv?.cwd) $("#cwd-label").textContent = sv.cwd;
+    const vb = $("#version-badge");
+    if (vb) {
+      vb.textContent = sv?.version ? `v${sv.version}` : "";
+      vb.title = sv?.version_full ? `Almond v${sv.version_full}` : "";
+    }
   }
 
   #renderLoadBanner() {

@@ -232,6 +232,19 @@ body.resizing { cursor: col-resize; user-select: none; }
   min-width: 0;
 }
 .brand svg { width: 22px; height: 22px; flex-shrink: 0; }
+.version-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 1px 6px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.version-badge:empty { display: none; }
 .btn-new-chat {
   margin: 4px 12px 8px;
   display: flex;

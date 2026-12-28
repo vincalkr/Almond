@@ -3,7 +3,7 @@
 <h1 align="center">Almond - MoE and dense models on RX 7900 XTX</h1>
 
 <p align="center"><b>DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash, Mistral 5 Nano and Muse Glimmer 1.5 on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one card</b><br>
-Linux - ROCm/HIP - MIT</p>
+Linux - ROCm/HIP - MIT - [<!-- version -->v0.1.0<!-- /version -->](CHANGELOG.md)</p>
 
 A C++/HIP inference engine for large MoE models and dense ones, an OpenAI- and Anthropic-compatible server, a router
 that serves every model at one address, and a terminal chat with an agent mode (also on Telegram). One executable,
@@ -121,6 +121,22 @@ recipes ([docs/QUANT.md](docs/QUANT.md)), `./almond-fetch URL` Hugging Face GGUF
 - **Expert rank**: which experts live in VRAM and in the arena follows `local/rank-1214.bin`. The server counts what the
   model routes (`local/routes-1214`); `local/update-rank.sh` builds a new rank from those counts, measures it against
   the one in use (~30 minutes, the server stopped) and applies it only if faster.
+
+## Versioning & Git Flow
+
+The single version source of truth is [VERSION](VERSION) (SemVer `X.Y.Z`), with release notes in
+[CHANGELOG.md](CHANGELOG.md). Both `./almond --version` and `./almond-gui --version` print it, the desktop GUI shows
+it next to the logo, and the server/router expose it on `/health` and `/metrics`.
+
+Branches follow Git Flow (`main`, `develop`, `feature/*`, `release/*`, `hotfix/*`, and `v*` tags).
+Use `./tools/release.py` (or `./almond release`):
+
+```sh
+./almond release show              # current version, branch, latest tag, next bumps
+./almond release bump patch        # update VERSION, CHANGELOG.md, and README.md only
+./almond release start minor       # git flow release start X.Y.Z + bump + commit
+./almond release finish            # git flow release finish + local tag vX.Y.Z (never pushes)
+```
 
 ## Development
 
