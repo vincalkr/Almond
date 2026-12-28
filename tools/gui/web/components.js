@@ -22,7 +22,62 @@ export function renderSparkline(values, color = "var(--accent)", maxHint = 0) {
 
 const _PREVIEWABLE_RE = /\.(html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)$/i;
 
+export function todoStats(items) {
+  const list = Array.isArray(items) ? items : [];
+  const total = list.length;
+  const done = list.filter((x) => x?.status === "completed").length;
+  const active = list.find((x) => x?.status === "in_progress") || null;
+  const nextPending = list.find((x) => x?.status !== "completed") || null;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const allDone = total > 0 && done === total;
+  return { list, total, done, active, nextPending, pct, allDone };
+}
+
+export function renderTodoListItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  return (
+    `<div class="todo-list">` +
+    list.map((it) => {
+      const st = it?.status === "completed" ? "completed" : it?.status === "in_progress" ? "in_progress" : "pending";
+      const ico = st === "completed"
+        ? `<span class="todo-ico done" aria-hidden="true">✓</span>`
+        : st === "in_progress"
+          ? `<span class="todo-ico active" aria-hidden="true"><span class="todo-pulse"></span></span>`
+          : `<span class="todo-ico pending" aria-hidden="true">○</span>`;
+      return `<div class="todo-item st-${st}">${ico}<span class="todo-item-text">${escapeHtml(it?.content || "")}</span></div>`;
+    }).join("") +
+    `</div>`
+  );
+}
+
 export function renderToolCard({ id, name, args, label, detail, is_gui, output, is_error, done = true, open = false }) {
+  let argsObj = args;
+  if (typeof args === "string") {
+    try { argsObj = JSON.parse(args); } catch { argsObj = null; }
+  }
+  if (name === "todo_write" && Array.isArray(argsObj?.items) && argsObj.items.length > 0) {
+    const st = todoStats(argsObj.items);
+    const summary = st.active ? st.active.content : st.allDone ? t("todo_all_done") : (st.nextPending?.content || "");
+    const cls = ["tool-card", "todo-card", is_error ? "error" : "", open ? "open" : ""].filter(Boolean).join(" ");
+    const pillCls = st.allDone ? "done" : st.active ? "active" : "";
+    const statusHtml = !done
+      ? `<span class="tool-status"><span class="spinner" style="display:inline-block;width:11px;height:11px;vertical-align:-2px"></span> ${escapeHtml(t("tool_running"))}</span>`
+      : is_error
+        ? `<span class="tool-status err">${escapeHtml(t("tool_error"))}</span>`
+        : `<span class="todo-chev" aria-hidden="true">▸</span>`;
+    return (
+      `<div class="${cls}" data-tool-id="${escapeHtml(id || "")}">` +
+      `<button class="tool-head" type="button" data-action="toggle-tool">` +
+      `<span class="tool-badge">${escapeHtml(t("todo_badge"))}</span>` +
+      `<span class="todo-pill ${pillCls}">${st.done}/${st.total}</span>` +
+      `<span class="tool-detail todo-card-summary">${escapeHtml(summary)}</span>` +
+      `<span class="todo-mini-bar" aria-hidden="true"><span class="todo-mini-fill ${st.allDone ? "done" : ""}" style="width:${st.pct}%"></span></span>` +
+      `${statusHtml}` +
+      `</button>` +
+      `<div class="tool-body todo-card-body">${renderTodoListItems(argsObj.items)}</div>` +
+      `</div>`
+    );
+  }
   const cls = ["tool-card", is_gui ? "gui" : "", is_error ? "error" : "", open ? "open" : ""].filter(Boolean).join(" ");
   const badgeText = is_gui ? "🖥 computer use" : (label || name);
   const statusHtml = !done
@@ -30,10 +85,6 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     : is_error
       ? `<span class="tool-status err">${escapeHtml(t("tool_error"))}</span>`
       : `<span class="tool-status ok">${escapeHtml(t("tool_done"))}</span>`;
-  let argsObj = args;
-  if (typeof args === "string") {
-    try { argsObj = JSON.parse(args); } catch { argsObj = null; }
-  }
   const rawPath = (argsObj && typeof argsObj.path === "string") ? argsObj.path.trim() : "";
   const canPreview = done && !is_error && rawPath &&
     ["write_file", "edit_file", "view_image", "read_file"].includes(name) &&

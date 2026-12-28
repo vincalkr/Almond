@@ -1,7 +1,7 @@
 // tools/gui/web/inspector.js — Right Inspector tab renderers (Monitor, Agent, Orchestrator, Diff/History, Tasks/Docs/Settings).
 
 import { escapeHtml, renderUnifiedDiff } from "./markdown.js";
-import { renderSparkline } from "./components.js";
+import { renderSparkline, renderTodoListItems, todoStats } from "./components.js";
 import { fmtBytes, fmtNum, fmtTok } from "./store.js";
 import { getToken } from "./api.js";
 import { t } from "./i18n.js";
@@ -183,6 +183,10 @@ export function renderAgentTab(store) {
     toggleRow(t("ag_long"), t("ag_long_sub"), s.long_task, `data-setting-toggle="long_task"`) +
     toggleRow(t("ag_web"), t("ag_web_sub"), s.web, `data-setting-toggle="web"`) +
     toggleRow(t("ag_think"), t("ag_think_sub"), s.show_thinking, `data-setting-toggle="show_thinking"`) +
+    `<div class="toggle-row">` +
+    `<div><div>${escapeHtml(t("ag_think_lines"))}</div><small>${escapeHtml(t("ag_think_lines_sub"))}</small></div>` +
+    `<input class="think-lines-input" type="number" min="0" max="100" step="1" data-setting-number="think_lines" value="${escapeHtml(String(s.think_lines ?? 12))}">` +
+    `</div>` +
     toggleRow(t("ag_verbose"), t("ag_verbose_sub"), s.verbose, `data-setting-toggle="verbose"`) +
     toggleRow(t("ag_voice"), t("ag_voice_sub"), s.voice, `data-setting-toggle="voice"`) +
     `</div>` +
@@ -347,12 +351,10 @@ export function renderTasksTab(store) {
   const docs = store.snapshot.docs;
   const jobLogs = store.snapshot.jobLogs;
 
-  const todoHtml = tasks.todo?.length
-    ? tasks.todo.map((it) => {
-        const icon = it.status === "completed" ? "✓" : it.status === "in_progress" ? "●" : "○";
-        const col = it.status === "completed" ? "var(--ok)" : it.status === "in_progress" ? "var(--accent)" : "var(--text-3)";
-        return `<div style="display:flex;gap:7px;font-size:12.5px"><span style="color:${col}">${icon}</span><span>${escapeHtml(it.content)}</span></div>`;
-      }).join("")
+  const todoSt = todoStats(tasks.todo);
+  const todoHtml = todoSt.total
+    ? `<div class="todo-bar" aria-hidden="true"><div class="todo-bar-fill ${todoSt.allDone ? "done" : ""}" style="width:${todoSt.pct}%"></div></div>` +
+      renderTodoListItems(tasks.todo)
     : `<div class="dim" style="font-size:12px">${escapeHtml(t("tasks_todo_none"))}</div>`;
 
   const jobsHtml = tasks.jobs?.length
@@ -411,7 +413,7 @@ export function renderTasksTab(store) {
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>${escapeHtml(t("tasks_todo_title"))}</span>${tasks.todo?.length ? `<button class="btn sm" data-action="todo-clear">${escapeHtml(t("ag_goal_clear"))}</button>` : ""}</div>` +
+    `<div class="panel-title"><span class="row-gap" style="gap:6px">${escapeHtml(t("tasks_todo_title"))}${todoSt.total ? `<span class="todo-pill ${todoSt.allDone ? "done" : todoSt.active ? "active" : ""}">${todoSt.done}/${todoSt.total}</span>` : ""}</span>${todoSt.total ? `<button class="btn sm" data-action="todo-clear">${escapeHtml(t("ag_goal_clear"))}</button>` : ""}</div>` +
     todoHtml +
     `</div>` +
 

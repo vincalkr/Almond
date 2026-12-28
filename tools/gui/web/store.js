@@ -38,6 +38,8 @@ export class AppStore extends EventTarget {
     jobLogs: new Map(),        // jobId -> { cmd, state, log }
     paletteOpen: false,
     autoScroll: true,
+    todoDockExpanded: false,
+    todoDockDismissedSig: "",
   };
 
   get snapshot() {

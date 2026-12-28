@@ -985,6 +985,64 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertNotIn("sidebar_w", upd)
         self.assertEqual(upd["inspector_w"], 720)
 
+    def test_todo_suppresses_say_and_handles_slash_todo(self):
+        q = self.session.bus.subscribe()
+
+        def drain():
+            out = []
+            while not q.empty():
+                _, ev, data = q.get_nowait()
+                out.append((ev, data))
+            return out
+
+        try:
+            drain()
+            res = self.chat.agent.t_todo_write([
+                {"content": "Step one", "status": "completed"},
+                {"content": "Step two", "status": "in_progress"},
+            ])
+            self.assertIn("1 of 2 completed", res)
+            evs = drain()
+            self.assertFalse(any(e == "say" for e, _ in evs))
+            self.assertTrue(any(e == "tasks_changed" and len(d.get("todo", [])) == 2 for e, d in evs))
+
+            self.session._run_slash_command("/todo")
+            evs = drain()
+            self.assertFalse(any(e == "say" for e, _ in evs))
+            self.assertTrue(any(e == "todo_focus" for e, _ in evs))
+
+            self.session._run_slash_command("/todo clear")
+            evs = drain()
+            self.assertFalse(any(e == "say" for e, _ in evs))
+            self.assertEqual(cli.TODO, [])
+            self.assertTrue(any(e == "tasks_changed" and d.get("todo") == [] for e, d in evs))
+        finally:
+            self.session.bus.unsubscribe(q)
+
+    def test_thinking_settings_persist_and_inject_css(self):
+        st, _ = self._req("POST", "/api/settings", {"show_thinking": False, "think_lines": 6})
+        self.assertEqual(st, 200)
+        st, state = self._req("GET", "/api/state")
+        self.assertEqual(st, 200)
+        self.assertFalse(state["show_thinking"])
+        self.assertEqual(state["think_lines"], 6)
+        self.assertFalse(state["ui_prefs"]["show_thinking"])
+        self.assertEqual(state["ui_prefs"]["think_lines"], 6)
+
+        st, html = self._req("GET", "/", token=None)
+        self.assertEqual(st, 200)
+        self.assertIn("--think-max-h:calc(6 * 1.5em + 4px)", html)
+
+        # Clamping upper bound
+        self._req("POST", "/api/settings", {"think_lines": 250})
+        _, state = self._req("GET", "/api/state")
+        self.assertEqual(state["think_lines"], 100)
+
+        # 0 = all lines (no max-height)
+        self._req("POST", "/api/settings", {"show_thinking": True, "think_lines": 0})
+        _, html = self._req("GET", "/", token=None)
+        self.assertIn("--think-max-h:none", html)
+
 
 if __name__ == "__main__":
     unittest.main()

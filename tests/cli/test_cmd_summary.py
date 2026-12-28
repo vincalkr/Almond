@@ -33,6 +33,20 @@ class TestCmdSummary(unittest.TestCase):
         self.assertEqual(cli.format_tool_call("write_file", {"path": "/tmp/x.py"}), ("Write", "/tmp/x.py"))
         self.assertEqual(cli.format_tool_call("grep", {"pattern": "foo", "path": "src/"}), ("Search", '"foo" in src/'))
         self.assertEqual(cli.format_tool_call("run_command", {"command": "sed -n 1,20p foo.py"}), ("Read", "foo.py:1-20"))
+        self.assertEqual(
+            cli.format_tool_call("todo_write", {"items": [
+                {"content": "Read files", "status": "completed"},
+                {"content": "Patch view", "status": "in_progress"},
+            ]}),
+            ("Checklist", "1/2 · Patch view"),
+        )
+        self.assertEqual(
+            cli.format_tool_call("todo_write", {"items": [
+                {"content": "Read files", "status": "completed"},
+                {"content": "Patch view", "status": "completed"},
+            ]}),
+            ("Checklist", "2/2 completed"),
+        )
 
 
 if __name__ == "__main__":

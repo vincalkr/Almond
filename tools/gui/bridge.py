@@ -583,6 +583,7 @@ def _guess_mime(p: Path) -> str:
 
 _UI_LANGS = {"it", "en", "fr", "de", "es"}
 _UI_TABS = {"monitor", "agent", "orch", "diff", "git", "artifacts", "tasks"}
+DEFAULT_GUI_THINK_LINES = 12
 
 
 def _ui_prefs_path() -> Path:
@@ -607,9 +608,19 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
                     out[key] = max(lo, min(hi, n))
                 except (TypeError, ValueError):
                     pass
-    for key in ("sidebar_open", "inspector_open"):
+    for key in ("sidebar_open", "inspector_open", "show_thinking"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
+    if "think_lines" in raw:
+        val = raw["think_lines"]
+        if val is None:
+            out["think_lines"] = None
+        else:
+            try:
+                n = int(round(float(val)))
+                out["think_lines"] = max(0, min(100, n))
+            except (TypeError, ValueError):
+                pass
     if raw.get("inspector_tab") in _UI_TABS:
         out["inspector_tab"] = str(raw["inspector_tab"])
     return out
@@ -828,6 +839,16 @@ class GuiSession:
         if not hasattr(chat, "recalled"):
             chat.recalled = []
 
+        # Apply persisted GUI thinking preferences unless overridden by CLI flags
+        prefs = load_ui_prefs()
+        if "show_thinking" in prefs and not getattr(getattr(chat, "a", None), "hide_thinking", False):
+            chat.show = bool(prefs["show_thinking"])
+        if int(getattr(chat, "think_lines", 0) or 0) == 0:
+            if "think_lines" in prefs:
+                chat.think_lines = int(prefs["think_lines"])
+            else:
+                chat.think_lines = DEFAULT_GUI_THINK_LINES
+
         # Hook into CLI notifications
         self.cli.JOBS.notify = self._on_bg_notify
         self.cli.SCHEDULE.notify = self._on_bg_notify
@@ -999,6 +1020,7 @@ class GuiSession:
             "long_task": bool(chat.long),
             "verbose": bool(c.VERBOSE[0]),
             "show_thinking": bool(chat.show),
+            "think_lines": int(getattr(chat, "think_lines", 0) or 0),
             "voice": bool(self._voice_enabled),
             "has_whisper": self._has_whisper(),
             "has_tts": self._has_tts(),
@@ -1416,6 +1438,22 @@ class GuiSession:
         if cmd == "schedule":
             self.chat.command(line)
             self.bus.publish("tasks_changed", self.tasks_snapshot())
+            self.emit_state()
+            return True
+        if cmd == "todo":
+            if arg.lower() == "clear":
+                self.cli.TODO.clear()
+                self.cli._notify_tasks_changed()
+                self.emit_state()
+            else:
+                self.bus.publish("todo_focus", {})
+            return True
+        if cmd in ("hide", "show"):
+            self.chat.command(line)
+            save_ui_prefs({
+                "show_thinking": bool(self.chat.show),
+                "think_lines": int(getattr(self.chat, "think_lines", 0) or 0),
+            })
             self.emit_state()
             return True
         # Delegate directly to Chat.command for everything else!
@@ -2331,6 +2369,15 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 c.VERBOSE[0] = bool(body["verbose"])
             if "show_thinking" in body:
                 chat.show = bool(body["show_thinking"])
+                save_ui_prefs({"show_thinking": chat.show})
+            if "think_lines" in body:
+                v = body["think_lines"]
+                try:
+                    n = 0 if v in (None, "") else max(0, min(100, int(round(float(v)))))
+                    chat.think_lines = n
+                    save_ui_prefs({"think_lines": n})
+                except (TypeError, ValueError):
+                    pass
             if "plan" in body:
                 if body["plan"] and not chat.agent:
                     chat.agent = chat.new_agent()
@@ -2530,6 +2577,9 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     css_vars.append(f"--sidebar-w:{prefs['sidebar_w']}px")
                 if isinstance(prefs.get("inspector_w"), int):
                     css_vars.append(f"--inspector-w:{prefs['inspector_w']}px")
+                tl = prefs.get("think_lines", DEFAULT_GUI_THINK_LINES)
+                if isinstance(tl, int):
+                    css_vars.append(f"--think-max-h:calc({tl} * 1.5em + 4px)" if tl > 0 else "--think-max-h:none")
                 if css_vars:
                     inj = f'<style id="almond-init-prefs">:root{{{";".join(css_vars)}}}</style></head>'
                     html = html.replace("</head>", inj, 1)

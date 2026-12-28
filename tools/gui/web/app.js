@@ -4,7 +4,7 @@ import { api, connectSSE, getToken } from "./api.js";
 import { AppStore, fmtBytes, fmtNum, fmtRelTime, fmtTok } from "./store.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { SUPPORTED_LANGS, applyI18n, getLang, setLang, t } from "./i18n.js";
-import { renderGateCard, renderMessageList, renderStreamingDraft, renderToolCard } from "./components.js";
+import { renderGateCard, renderMessageList, renderStreamingDraft, renderTodoListItems, renderToolCard, todoStats } from "./components.js";
 import {
   renderAgentTab,
   renderArtifactsTab,
@@ -36,6 +36,8 @@ class AlmondApp {
   #lastStreamToolsSig = "";
   #lastMsgOptsSig = "";
   #lastGatesSig = "";
+  #lastShowThinking = null;
+  #lastThinkLines = null;
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
@@ -67,6 +69,10 @@ class AlmondApp {
     if (Number.isFinite(prefs.inspector_w) && prefs.inspector_w > 0) {
       document.documentElement.style.setProperty("--inspector-w", `${this.#clampInspectorWidth(prefs.inspector_w)}px`);
       try { localStorage.setItem("almond_inspector_w", String(prefs.inspector_w)); } catch {}
+    }
+    if (Number.isFinite(prefs.think_lines) && prefs.think_lines >= 0) {
+      this.#lastThinkLines = Math.max(0, Math.min(100, Math.round(prefs.think_lines)));
+      this.#applyThinkLines(this.#lastThinkLines);
     }
     if (typeof prefs.sidebar_open === "boolean") {
       this.#store.set({ sidebarOpen: prefs.sidebar_open }, "layout");
@@ -229,10 +235,52 @@ class AlmondApp {
     });
   }
 
+  #applyThinkLines(n) {
+    const lines = Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+    document.documentElement.style.setProperty(
+      "--think-max-h",
+      lines > 0 ? `calc(${lines} * 1.5em + 4px)` : "none",
+    );
+    const tc = $("#stream-think-content");
+    if (tc) tc.scrollTop = tc.scrollHeight;
+  }
+
+  #todoSig(todos) {
+    return JSON.stringify((todos || []).map((x) => [x?.status || "pending", x?.content || ""]));
+  }
+
+  #renderTasksTabBadge() {
+    const tab = $('[data-tab="tasks"]');
+    if (!tab) return;
+    let badge = tab.querySelector(".tab-badge");
+    const sv = this.#store.get("server");
+    const todos = sv?.tasks?.todo || [];
+    const runningJobs = (sv?.tasks?.jobs || []).filter((j) => j.running).length;
+    if (todos.length > 0) {
+      const st = todoStats(todos);
+      if (!badge) {
+        badge = document.createElement("span");
+        tab.appendChild(badge);
+      }
+      badge.className = `tab-badge ${st.allDone ? "done" : st.active ? "active" : ""}`;
+      badge.textContent = `${st.done}/${st.total}`;
+    } else if (runningJobs > 0) {
+      if (!badge) {
+        badge = document.createElement("span");
+        tab.appendChild(badge);
+      }
+      badge.className = "tab-badge job";
+      badge.textContent = String(runningJobs);
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+
   #applyLang(code, rerender = true, persist = true) {
     setLang(code);
     if (persist) this.#savePrefs({ lang: getLang() });
     applyI18n(document);
+    this.#renderTasksTabBadge();
     const sel = $("#lang-select");
     if (sel) sel.value = getLang();
     if (rerender) {
@@ -360,6 +408,16 @@ class AlmondApp {
             this.#store.set({ server: { ...sv, tasks } }, "tasks");
           }
         },
+        todo_focus: () => {
+          const todos = this.#store.get("server")?.tasks?.todo || [];
+          this.#store.set({ todoDockDismissedSig: "" }, "change");
+          if (todos.length > 0) {
+            this.#store.set({ todoDockExpanded: true }, "tasks");
+            this.#renderTasksStrip();
+          } else {
+            this.#openInspector("tasks");
+          }
+        },
         queue_changed: (d) => {
           const sv = this.#store.get("server");
           if (sv) {
@@ -443,8 +501,26 @@ class AlmondApp {
       this.#renderTopbar();
       this.#renderSidebarFooter();
       this.#renderTasksStrip();
+      this.#renderTasksTabBadge();
       this.#renderComposerState();
       const sv = this.#store.get("server");
+      const showThink = Boolean(sv?.show_thinking ?? true);
+      if (this.#lastShowThinking !== null && showThink !== this.#lastShowThinking) {
+        const box = $("#stream-think-box");
+        if (box) {
+          box.classList.toggle("open", showThink);
+          if (showThink) {
+            const tc = $("#stream-think-content");
+            if (tc) tc.scrollTop = tc.scrollHeight;
+          }
+        }
+      }
+      this.#lastShowThinking = showThink;
+      const tl = Number.isFinite(Number(sv?.think_lines)) ? Math.max(0, Number(sv.think_lines)) : 12;
+      if (tl !== this.#lastThinkLines) {
+        this.#lastThinkLines = tl;
+        this.#applyThinkLines(tl);
+      }
       const optsSig = `${sv?.show_thinking ?? true}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}`;
       if (this.#lastMsgOptsSig && optsSig !== this.#lastMsgOptsSig) {
         this.#renderMessages();
@@ -475,6 +551,7 @@ class AlmondApp {
     this.#store.on("load", () => this.#renderLoadBanner());
     this.#store.on("tasks", () => {
       this.#renderTasksStrip();
+      this.#renderTasksTabBadge();
       if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") === "tasks") {
         this.#renderInspector();
       }
@@ -546,7 +623,7 @@ class AlmondApp {
         return;
       }
       try {
-        this.#store.set({ notices: [] }, "notices");
+        this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "" }, "notices");
         await api.post("/api/sessions/load", { name });
         await this.#refreshSessions();
       } catch (err) {
@@ -629,6 +706,20 @@ class AlmondApp {
       if (!btn) return;
       const act = btn.dataset.stripAct;
       const id = btn.dataset.stripId;
+      if (act === "todo-dismiss") {
+        e.stopPropagation();
+        const todos = this.#store.get("server")?.tasks?.todo || [];
+        this.#store.set({ todoDockDismissedSig: this.#todoSig(todos), todoDockExpanded: false }, "tasks");
+        return;
+      } else if (act === "todo-clear") {
+        e.stopPropagation();
+        await api.post("/api/todo/clear");
+        this.#store.set({ todoDockExpanded: false, todoDockDismissedSig: "" }, "tasks");
+        return;
+      } else if (act === "todo-toggle") {
+        this.#store.set({ todoDockExpanded: !this.#store.get("todoDockExpanded") }, "tasks");
+        return;
+      }
       if (act === "q-drop") await api.post("/api/queue/drop", { id });
       else if (act === "q-now") await api.post("/api/queue/send-now", { id });
       else if (act === "q-edit") {
@@ -1315,10 +1406,43 @@ class AlmondApp {
     const strip = $("#tasks-strip");
     if (!sv) { strip.classList.add("hidden"); return; }
     const rows = [];
-    const curTodo = (sv.tasks?.todo || []).find((t) => t.status === "in_progress");
-    if (curTodo) {
-      const done = sv.tasks.todo.filter((x) => x.status === "completed").length;
-      rows.push(`<div class="strip-row"><span class="tag">${escapeHtml(t("strip_todo"))} ${done}/${sv.tasks.todo.length}</span><span class="strip-text">${escapeHtml(curTodo.content)}</span></div>`);
+    const todos = sv.tasks?.todo || [];
+    const todoSt = todoStats(todos);
+    const todoSig = this.#todoSig(todos);
+    if (todoSt.total > 0 && (!todoSt.allDone || todoSig !== this.#store.get("todoDockDismissedSig"))) {
+      const expanded = Boolean(this.#store.get("todoDockExpanded"));
+      const ico = todoSt.allDone
+        ? `<span class="todo-ico done" aria-hidden="true">✓</span>`
+        : todoSt.active
+          ? `<span class="todo-ico active" aria-hidden="true"><span class="todo-pulse"></span></span>`
+          : `<span class="todo-ico pending" aria-hidden="true">○</span>`;
+      const pillCls = todoSt.allDone ? "done" : todoSt.active ? "active" : "";
+      const summary = todoSt.active
+        ? todoSt.active.content
+        : todoSt.allDone
+          ? t("todo_all_done")
+          : (todoSt.nextPending?.content || "");
+      const dismissBtn = todoSt.allDone
+        ? `<button class="icon-btn todo-dismiss-btn" type="button" data-strip-act="todo-dismiss" title="${escapeHtml(t("todo_dismiss"))}">×</button>`
+        : "";
+      const body = expanded
+        ? `<div class="todo-dock-body">${renderTodoListItems(todos)}</div>` +
+          `<div class="todo-dock-foot">` +
+          `<span class="dim">${escapeHtml(t("todo_progress", { done: todoSt.done, total: todoSt.total }))}</span>` +
+          `<button class="btn sm" type="button" data-strip-act="todo-clear">${escapeHtml(t("ag_goal_clear"))}</button>` +
+          `</div>`
+        : "";
+      rows.push(
+        `<div class="todo-dock ${expanded ? "expanded" : ""} ${todoSt.allDone ? "done" : ""}">` +
+        `<div class="todo-dock-head" role="button" tabindex="0" data-strip-act="todo-toggle" title="${escapeHtml(t("todo_expand"))}">` +
+        `${ico}` +
+        `<span class="todo-pill ${pillCls}">${todoSt.done}/${todoSt.total}</span>` +
+        `<span class="todo-dock-summary">${escapeHtml(summary)}</span>` +
+        `<span class="todo-mini-bar" aria-hidden="true"><span class="todo-mini-fill ${todoSt.allDone ? "done" : ""}" style="width:${todoSt.pct}%"></span></span>` +
+        `<span class="todo-chev" aria-hidden="true">▸</span>` +
+        `${dismissBtn}` +
+        `</div>${body}</div>`
+      );
     }
     for (const j of (sv.tasks?.jobs || []).filter((x) => x.running).slice(0, 2)) {
       rows.push(`<div class="strip-row"><span class="tag job">${escapeHtml(t("strip_job"))} #${j.id}</span><span class="strip-text mono">${escapeHtml(j.cmd)} · ${escapeHtml(j.state)}</span><button class="btn sm danger" data-strip-act="job-stop" data-strip-id="${j.id}">${escapeHtml(t("btn_stop"))}</button></div>`);
@@ -1744,6 +1868,23 @@ class AlmondApp {
   }
 
   async #handleInspectorChange(e) {
+    if (e.target.dataset.settingNumber) {
+      const key = e.target.dataset.settingNumber;
+      let val = e.target.value === "" ? 0 : Math.round(Number(e.target.value));
+      if (!Number.isFinite(val)) val = 0;
+      val = Math.max(0, Math.min(100, val));
+      e.target.value = String(val);
+      if (key === "think_lines") {
+        this.#lastThinkLines = val;
+        this.#applyThinkLines(val);
+      }
+      try {
+        await api.post("/api/settings", { [key]: val });
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+      return;
+    }
     if (e.target.dataset.extraTool) {
       const chosen = $$("[data-extra-tool]:checked").map((x) => x.dataset.extraTool);
       await api.post("/api/settings", { extra_tools: chosen });
@@ -1922,7 +2063,7 @@ class AlmondApp {
 
   async #newChat() {
     try {
-      this.#store.set({ notices: [] }, "notices");
+      this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "" }, "notices");
       await api.post("/api/chat/new");
       this.#refreshSessions();
     } catch (err) {

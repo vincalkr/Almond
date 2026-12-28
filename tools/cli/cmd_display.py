@@ -25,6 +25,7 @@ TOOL_LABELS = {
     "subagent": "Agent", "git": "Git", "symbols": "Symbols", "search_docs": "SearchDocs",
     "memory": "Memory", "recall": "Recall", "schedule": "Schedule", "schedule_stop": "Schedule",
     "job_output": "Job", "job_stop": "Job", "jobs": "Jobs", "hand_back": "HandBack",
+    "todo_write": "Checklist",
 }
 
 
@@ -153,6 +154,20 @@ def format_tool_call(name: str, args) -> tuple[str, str]:
     if name == "run_command":
         return cmd_summary(str(a.get("command") or ""))
     label = TOOL_LABELS.get(name, name)
+    if name == "todo_write":
+        items = a.get("items")
+        if isinstance(items, list) and items:
+            dict_items = [x for x in items if isinstance(x, dict)]
+            if dict_items:
+                done = sum(1 for x in dict_items if x.get("status") == "completed")
+                cur = next((str(x.get("content") or "") for x in dict_items if x.get("status") == "in_progress"), "")
+                total = len(dict_items)
+                if cur:
+                    return label, f"{done}/{total} · {_short_arg_val(cur, 64)}"
+                if done == total:
+                    return label, f"{done}/{total} completed"
+                return label, f"{done}/{total}"
+        return label, ""
     if name in ("read_file", "write_file", "edit_file", "view_image", "read_document", "list_dir"):
         p = str(a.get("path") or "")
         return label, p
