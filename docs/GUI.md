@@ -36,9 +36,10 @@ binary is present yet.
 ./tools/gui/install.sh --legacy         # install legacy Python/GTK symlink launcher
 sudo ./tools/gui/install.sh --system    # system-wide (/opt/almond-desktop, /usr/local/bin, /usr/share)
 
-./tools/gui/uninstall.sh                # remove installed Tauri app, sidecar, launcher, icon, and .desktop
-./tools/gui/uninstall.sh --purge-state  # also remove gui-window.json, gui-prefs.json, gui-server.json
-sudo ./tools/gui/uninstall.sh --system  # system-wide uninstall
+./tools/gui/uninstall.sh                  # remove installed Tauri app, sidecar, launcher, icon, and .desktop
+./tools/gui/uninstall.sh --purge-state    # also remove gui-window.json, gui-prefs.json, gui-server.json
+./tools/gui/uninstall.sh --purge-runtime  # also remove downloaded runtimes (~/.local/share/almond/runtime/)
+sudo ./tools/gui/uninstall.sh --system    # system-wide uninstall
 ```
 
 For `--system`, build as your regular user first (`./tools/gui/tauri/build.sh --mode standalone --yes`), then run `sudo ./tools/gui/install.sh --system --no-build`. Uninstall never touches saved chats (`local/chats/` or `~/.local/share/almond/local/chats/`), models (`models/`), or server configs (`local/`).

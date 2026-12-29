@@ -541,6 +541,23 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertEqual(ru2.returncode, 0, ru2.stderr)
         self.assertFalse(state_file.exists())
 
+        # --purge-runtime removes downloaded runtimes while keeping chats and models intact
+        data_root = fake_home / ".local" / "share" / "almond"
+        rt_dir = data_root / "runtime"
+        chats_dir = data_root / "local" / "chats"
+        models_dir = data_root / "models"
+        rt_dir.mkdir(parents=True)
+        (rt_dir / "active.json").write_text("{}", encoding="utf-8")
+        chats_dir.mkdir(parents=True)
+        (chats_dir / "saved.json").write_text("{}", encoding="utf-8")
+        models_dir.mkdir(parents=True)
+        (models_dir / "demo.gguf").write_bytes(b"x")
+        ru3 = subprocess.run([str(uninstall_sh), "--purge-runtime"], env=env, capture_output=True, text=True)
+        self.assertEqual(ru3.returncode, 0, ru3.stderr)
+        self.assertFalse(rt_dir.exists())
+        self.assertTrue((chats_dir / "saved.json").is_file())
+        self.assertTrue((models_dir / "demo.gguf").is_file())
+
     def test_preinit_state_and_sse_load_progress_replay(self):
         # Simulate pre-init state before background startup finishes picking a model
         self.chat.model = None
