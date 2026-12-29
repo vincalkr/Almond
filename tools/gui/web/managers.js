@@ -241,6 +241,21 @@ export class ManagersUI {
       else if (act === "download") await this.#startModelDownload();
       else if (act === "hf-save") await this.#saveHfToken(false);
       else if (act === "hf-clear") await this.#saveHfToken(true);
+      else if (act === "pick-models-dir") {
+        const cur = this.#localData?.models_dir || undefined;
+        const picked = await api.post("/api/fs/pick-dir", { start: cur, title: t("srv_modelsdir_label") });
+        if (picked.path) {
+          const r = await api.post("/api/models-mgr/models-dir", { path: picked.path });
+          this.#localData = r;
+          this.#renderModelsTab();
+          this.#toast(t("mgr_models_dir_set", { path: r.models_dir }), "ok");
+        }
+      } else if (act === "reset-models-dir") {
+        const r = await api.post("/api/models-mgr/models-dir", { reset: true });
+        this.#localData = r;
+        this.#renderModelsTab();
+        this.#toast(t("mgr_models_dir_reset"), "ok");
+      }
       else if (act === "pause" || act === "resume" || act === "cancel") {
         const r = await api.post(`/api/models-mgr/${act}`, { job_id: id });
         if (r.job) this.#jobs.set(r.job.id, r.job);
@@ -445,7 +460,11 @@ export class ManagersUI {
             `<button class="btn sm" type="button" data-mgr-act="refresh-local">${escapeHtml(t("art_refresh"))}</button>` +
           `</div>` +
         `</div>` +
-        (d.models_dir ? `<div class="dim mono" style="font-size:10.5px;margin-bottom:6px;word-break:break-all">${escapeHtml(d.models_dir)}</div>` : "") +
+        `<div class="srv-key-row" style="margin-bottom:8px">` +
+          `<div class="dim mono" style="flex:1;font-size:10.5px;word-break:break-all">${escapeHtml(d.models_dir || "")}</div>` +
+          `<button class="btn sm" type="button" data-mgr-act="pick-models-dir">${escapeHtml(t("mgr_change_dir"))}</button>` +
+          (d.is_custom_models_dir ? `<button class="btn sm" type="button" data-mgr-act="reset-models-dir">${escapeHtml(t("srv_modelsdir_default"))}</button>` : "") +
+        `</div>` +
         `<div class="mgr-list">${localRows || `<div class="dim" style="font-size:12px">${escapeHtml(t("mgr_no_local"))}</div>`}</div>` +
       `</section>`;
 

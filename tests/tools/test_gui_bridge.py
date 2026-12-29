@@ -1237,6 +1237,29 @@ class GuiBridgeTest(unittest.TestCase):
             self.assertFalse(cat["ok"])
             self.assertEqual(cat["releases"], [])
 
+        # Set custom models dir, reject nonexistent dir, and reset to default
+        alt_models = self.tmp_dir / "alt-models"
+        alt_models.mkdir(parents=True)
+        orig_mdir = os.environ.get("ALMOND_MODELS_DIR")
+        try:
+            st, bad = self._req("POST", "/api/models-mgr/models-dir", {"path": str(self.tmp_dir / "missing")})
+            self.assertEqual(st, 400)
+            st, ms = self._req("POST", "/api/models-mgr/models-dir", {"path": str(alt_models)})
+            self.assertEqual(st, 200)
+            self.assertTrue(ms["is_custom_models_dir"])
+            self.assertEqual(Path(ms["models_dir"]), alt_models.resolve())
+            self.assertEqual(Path(os.environ["ALMOND_MODELS_DIR"]), alt_models.resolve())
+            st, mr = self._req("POST", "/api/models-mgr/models-dir", {"reset": True})
+            self.assertEqual(st, 200)
+            self.assertFalse(mr["is_custom_models_dir"])
+            self.assertEqual(Path(mr["models_dir"]), Path(mr["default_models_dir"]))
+            self.assertIsNone(os.environ.get("ALMOND_MODELS_DIR"))
+        finally:
+            if orig_mdir is None:
+                os.environ.pop("ALMOND_MODELS_DIR", None)
+            else:
+                os.environ["ALMOND_MODELS_DIR"] = orig_mdir
+
 
 if __name__ == "__main__":
     unittest.main()

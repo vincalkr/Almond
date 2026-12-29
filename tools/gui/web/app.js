@@ -641,11 +641,20 @@ class AlmondApp {
       try {
         const cur = $("#srv-modelsdir-input")?.value?.trim() || undefined;
         const r = await api.post("/api/fs/pick-dir", { start: cur, title: t("srv_modelsdir_label") });
-        if (r.path) $("#srv-modelsdir-input").value = r.path;
+        if (r.path) {
+          $("#srv-modelsdir-input").value = r.path;
+          this.#syncModelsDirHint();
+        }
       } catch (err) {
         this.#toast(err.message, "err");
       }
     });
+    $("#btn-srv-modelsdir-reset")?.addEventListener("click", () => {
+      const inp = $("#srv-modelsdir-input");
+      if (inp) inp.value = "";
+      this.#syncModelsDirHint();
+    });
+    $("#srv-modelsdir-input")?.addEventListener("input", () => this.#syncModelsDirHint());
     $("#btn-srv-autostart")?.addEventListener("click", () => {
       this.#srvAutoStart = !this.#srvAutoStart;
       const btn = $("#btn-srv-autostart");
@@ -1238,6 +1247,18 @@ class AlmondApp {
     if (prev) prev.textContent = this.#buildServerPreview() || "http://127.0.0.1:8150";
   }
 
+  #srvDefaultModelsDir = "";
+
+  #syncModelsDirHint() {
+    const el = $("#srv-modelsdir-path");
+    if (!el) return;
+    const raw = ($("#srv-modelsdir-input")?.value || "").trim();
+    const eff = raw || this.#srvDefaultModelsDir || "";
+    el.textContent = eff ? t("srv_models_at", { path: eff }) : "";
+    const rst = $("#btn-srv-modelsdir-reset");
+    if (rst) rst.disabled = !raw;
+  }
+
   #setServerModeUI(mode) {
     this.#srvMode = ["bundled", "repo", "remote"].includes(mode) ? mode : "repo";
     $$("[data-srv-mode]").forEach((b) => b.classList.toggle("active", b.dataset.srvMode === this.#srvMode));
@@ -1302,7 +1323,9 @@ class AlmondApp {
       if (dataDirInp) dataDirInp.value = info.data_dir_override || info.data_dir || "";
       if (chatsPath) chatsPath.textContent = info.chats_dir ? t("srv_chats_at", { path: info.chats_dir }) : "";
       const modelsDirInp = $("#srv-modelsdir-input");
-      if (modelsDirInp) modelsDirInp.value = info.models_dir || "";
+      this.#srvDefaultModelsDir = info.default_models_dir || "";
+      if (modelsDirInp) modelsDirInp.value = info.models_dir_override || info.models_dir || "";
+      this.#syncModelsDirHint();
       this.#srvAutoStart = info.auto_start_router !== false;
       const asBtn = $("#btn-srv-autostart");
       if (asBtn) {

@@ -1165,6 +1165,9 @@ class GuiSession:
             "data_dir_override": data_dir_override,
             "default_data_dir": str(_client.default_data_dir()),
             "models_dir": models_dir_override,
+            "models_dir_override": models_dir_override,
+            "default_models_dir": str((root_p / "models").resolve()),
+            "effective_models_dir": str(models_p.resolve()),
             "auto_start_router": bool(prefs.get("auto_start_router", True)),
             "has_local_engine": bool((root_p / "tools" / "cli" / "launch.py").is_file()),
             "runtime_checks": {
@@ -2212,7 +2215,11 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if path == "/api/server":
                 return self._send_json(session.server_info())
             if path == "/api/models-mgr/local":
-                return self._send_json(session.models_mgr.local_status())
+                st_out = session.models_mgr.local_status()
+                prefs = load_ui_prefs()
+                st_out["is_custom_models_dir"] = bool(str(prefs.get("models_dir") or os.environ.get("ALMOND_MODELS_DIR") or "").strip())
+                st_out["default_models_dir"] = str((Path(session.cli.ROOT) / "models").resolve())
+                return self._send_json(st_out)
             if path == "/api/runtime/status":
                 return self._send_json(session.runtime_mgr.status())
             if path == "/api/runtime/catalog":
@@ -2739,6 +2746,29 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 tok = "" if body.get("clear") else str(body.get("token") or "")
                 save_hf_token(tok)
                 return self._send_json({"ok": True, "has_hf_token": bool(tok.strip())})
+
+            if path == "/api/models-mgr/models-dir":
+                if body.get("reset"):
+                    save_ui_prefs({"models_dir": None})
+                    os.environ.pop("ALMOND_MODELS_DIR", None)
+                else:
+                    raw = str(body.get("path") or "").strip()
+                    if not raw:
+                        save_ui_prefs({"models_dir": None})
+                        os.environ.pop("ALMOND_MODELS_DIR", None)
+                    else:
+                        d = Path(os.path.expanduser(raw)).resolve()
+                        if not d.is_dir():
+                            return self._send_json({"error": f"Models folder not found: {d}"}, 400)
+                        save_ui_prefs({"models_dir": str(d)})
+                        os.environ["ALMOND_MODELS_DIR"] = str(d)
+                session.emit_state()
+                st_out = session.models_mgr.local_status()
+                prefs = load_ui_prefs()
+                st_out["is_custom_models_dir"] = bool(str(prefs.get("models_dir") or os.environ.get("ALMOND_MODELS_DIR") or "").strip())
+                st_out["default_models_dir"] = str((Path(session.cli.ROOT) / "models").resolve())
+                st_out["ok"] = True
+                return self._send_json(st_out)
 
             if path == "/api/runtime/install":
                 try:
