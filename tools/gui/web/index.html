@@ -251,8 +251,17 @@
       </div>
       <div class="modal-body">
         <div class="muted" style="font-size:12.5px" data-i18n="srv_modal_desc">Configure the Almond router or engine endpoint this desktop app connects to. Changes are saved locally.</div>
+        <div class="field">
+          <label data-i18n="srv_mode_label">Server Mode</label>
+          <div class="srv-mode-seg" id="srv-mode-seg" role="radiogroup">
+            <button type="button" class="srv-mode-btn" data-srv-mode="bundled" data-i18n="srv_mode_bundled">Bundled</button>
+            <button type="button" class="srv-mode-btn" data-srv-mode="repo" data-i18n="srv_mode_repo">Local Repo</button>
+            <button type="button" class="srv-mode-btn" data-srv-mode="remote" data-i18n="srv_mode_remote">Remote</button>
+          </div>
+          <div class="dim" id="srv-mode-desc" style="font-size:11px;margin-top:3px"></div>
+        </div>
         <div class="settings-grid">
-          <div class="field" style="flex:1">
+          <div class="field" style="flex:1" id="srv-url-field">
             <label for="srv-url-input" data-i18n="srv_url_label">Server URL / Host</label>
             <input type="text" id="srv-url-input" data-i18n-placeholder="srv_url_ph" placeholder="http://127.0.0.1" autocomplete="off" spellcheck="false">
           </div>
@@ -262,7 +271,7 @@
           </div>
         </div>
         <div class="srv-preview mono dim" id="srv-url-preview">http://127.0.0.1:8150</div>
-        <div class="field">
+        <div class="field" id="srv-key-field">
           <label for="srv-key-input">
             <span data-i18n="srv_key_label">API Key (optional)</span>
             <span class="dim" id="srv-key-saved" style="font-weight:400;margin-left:6px"></span>
@@ -280,6 +289,21 @@
             <button class="btn sm" id="btn-srv-datadir-pick" type="button" data-i18n="srv_datadir_browse">Browse</button>
           </div>
           <div class="dim mono" id="srv-chats-path" style="font-size:10.5px;margin-top:2px;word-break:break-all"></div>
+        </div>
+        <div class="field" id="srv-modelsdir-field">
+          <label for="srv-modelsdir-input" data-i18n="srv_modelsdir_label">Models Folder (optional)</label>
+          <div class="srv-key-row">
+            <input type="text" id="srv-modelsdir-input" data-i18n-placeholder="srv_modelsdir_ph" placeholder="Default: <Data Folder>/models" autocomplete="off" spellcheck="false">
+            <button class="btn sm" id="btn-srv-modelsdir-pick" type="button" data-i18n="srv_datadir_browse">Browse</button>
+          </div>
+        </div>
+        <div class="srv-checks" id="srv-runtime-checks"></div>
+        <div class="toggle-row" id="srv-autostart-row">
+          <div>
+            <div data-i18n="srv_autostart_label">Auto-start local router</div>
+            <small data-i18n="srv_autostart_sub">Starts the local server on launch (localhost only) and stops it on exit</small>
+          </div>
+          <button type="button" class="switch on" id="btn-srv-autostart" aria-pressed="true"></button>
         </div>
         <div class="srv-status-box hidden" id="srv-status-box"></div>
         <div class="dim" id="srv-source-note" style="font-size:11px"></div>

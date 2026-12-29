@@ -51,7 +51,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _mp = Path(sys._MEIPASS)
+    for _p in (str(_mp / "tools" / "common"), str(_mp / "tools"), str(_mp)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+else:
+    _tc = str(Path(__file__).resolve().parents[1] / "common")
+    if _tc not in sys.path:
+        sys.path.insert(0, _tc)
+import client as _client  # noqa: E402
+
+ROOT = _client.resolve_root(__file__, parents=2)
 PT = "/usr/local/sbin/almond-power-tune"
 LOGO = r"""
     _    _     __  __  ___  _   _ ____
@@ -89,6 +100,8 @@ def fail(text: str):
 def server_python() -> str:
     """The server needs the standard library plus pillow, psutil, regex and jinja2: this repository's own venv, a
     venv/ next to it, or any python3 that has them; ALMOND_PY=/path/to/python forces one."""
+    if getattr(sys, "frozen", False):
+        return sys.executable
     import shutil
     for cand in (os.environ.get("ALMOND_PY", ""), str(ROOT / ".venv/bin/python"), shutil.which("python3") or "",
                  str(ROOT / "venv/bin/python")):
@@ -509,6 +522,9 @@ def serve(argv: list) -> int:
     py = server_python()
     if o["router"]:
         # the router starts each model through this module (power-tune with it), so it needs nothing else here
+        if getattr(sys, "frozen", False):
+            os.execv(py, [py, "--serve-router",
+                          *(["--port", o["port"]] if o["port"] else []), *rest])
         os.execv(py, [py, str(ROOT / "tools/router/almond_router.py"),
                       *(["--port", o["port"]] if o["port"] else []), *rest])
     if "--describe" in rest:        # the router's listing (the name and thinking levels, nothing loaded)
@@ -527,8 +543,12 @@ def serve(argv: list) -> int:
     if gone:
         fail(f"missing for {cfg}:\n" + "\n".join("  " + p for p in gone) +
              "\nfetch the model first - see the README, '1. Get the model files'.")
-    cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
-           *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
+    if getattr(sys, "frozen", False):
+        cmd = [py, "--serve-adapter", o["model"], "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
+               *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
+    else:
+        cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
+               *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
 
     # local/power-tune.sh chosen automatically per model config (full / cpu / off):
     #   full: NVMe APST off + CPU C3 off + performance (SSD reads during decode)

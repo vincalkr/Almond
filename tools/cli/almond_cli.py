@@ -7419,16 +7419,44 @@ def say(text: str):
         _note_out(text + "\n")
 
 
-def start_router(api: Api, port: int, ctx: int | None = None, session_log: str | None = None) -> subprocess.Popen:
-    log = ROOT / "local" / "router.log"
-    say(f"{DIM}nothing answers at {api.host}:{api.port}: "
-        f"starting the router (./almond serve --router, log {log}) ...{RESET}")
+def start_router(api: Api, port: int, ctx: int | None = None, session_log: str | None = None,
+                 mode: str = "auto") -> subprocess.Popen:
+    use_bundled = mode == "bundled" or (mode == "auto" and getattr(sys, "frozen", False))
     env = dict(os.environ)                               # (launch.py / the server: every model the router starts)
     if ctx:
         env["ALMOND_CTX"] = str(ctx)
     if session_log:
         env["ALMOND_SESSION_LOG"] = session_log
-    p = subprocess.Popen([sys.executable, str(ROOT / "tools/cli/launch.py"), "--router", "--port", str(port)], cwd=ROOT,
+    if use_bundled:
+        if not (ROOT / "local" / "router.json").is_file():
+            raise RuntimeError(
+                f"Router config not found at {ROOT / 'local' / 'router.json'}. "
+                "Set Data Folder in Settings to your Almond directory containing local/router.json and models."
+            )
+        env["ALMOND_HOME"] = str(ROOT)
+        cmd = [sys.executable, "--serve-launch", "--router", "--port", str(port)]
+    else:
+        launch_py = ROOT / "tools" / "cli" / "launch.py"
+        if not launch_py.is_file():
+            raise RuntimeError(
+                f"Local Almond server not found at {ROOT} (missing tools/cli/launch.py). "
+                "Set Data Folder in Settings to your Almond directory, switch to Bundled mode, or connect to a remote server."
+            )
+        if getattr(sys, "frozen", False):
+            py_exe = next(
+                (str(p) for p in (ROOT / ".venv" / "bin" / "python", ROOT / ".venv" / "Scripts" / "python.exe") if p.is_file()),
+                shutil.which("python3") or shutil.which("python") or "",
+            )
+            if not py_exe:
+                raise RuntimeError("Python interpreter not found to launch local router (expected .venv or python3 on PATH).")
+        else:
+            py_exe = sys.executable
+        cmd = [py_exe, str(launch_py), "--router", "--port", str(port)]
+    log = ROOT / "local" / "router.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    say(f"{DIM}nothing answers at {api.host}:{api.port}: "
+        f"starting the router (mode={mode}, log {log}) ...{RESET}")
+    p = subprocess.Popen(cmd, cwd=ROOT,
                          start_new_session=True,
                          stdout=open(log, "a"), stderr=subprocess.STDOUT, env=env)
     for _ in range(240):

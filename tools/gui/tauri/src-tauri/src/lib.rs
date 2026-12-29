@@ -7,9 +7,22 @@ use tauri::{Manager, RunEvent};
 struct BridgeState(Mutex<Option<Child>>);
 
 impl BridgeState {
-    fn kill_child(&self) {
+    fn stop_child(&self) {
         if let Ok(mut guard) = self.0.lock() {
             if let Some(mut child) = guard.take() {
+                #[cfg(unix)]
+                {
+                    // Send SIGTERM so almond-bridge runs its finally block and cleanly stops any started router/engine.
+                    let pid = child.id().to_string();
+                    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -18,12 +31,15 @@ impl BridgeState {
 }
 
 /// Locate the Almond bridge executable (bundled sidecar next to binary, or repo `almond-gui`).
+/// Does NOT pass `--no-start`: almond-bridge respects the GUI's `auto_start_router` setting and
+/// automatically skips launching a local router when connecting to a remote host or when no local
+/// `tools/cli/launch.py` exists.
 fn find_bridge_command() -> Option<Command> {
     if let Ok(explicit) = std::env::var("ALMOND_BRIDGE_BIN") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
             let mut cmd = Command::new(p);
-            cmd.args(["--no-window", "--no-start"]);
+            cmd.arg("--no-window");
             return Some(cmd);
         }
     }
@@ -38,7 +54,7 @@ fn find_bridge_command() -> Option<Command> {
             for c in candidates {
                 if c.is_file() {
                     let mut cmd = Command::new(c);
-                    cmd.args(["--no-window", "--no-start"]);
+                    cmd.arg("--no-window");
                     return Some(cmd);
                 }
             }
@@ -49,7 +65,7 @@ fn find_bridge_command() -> Option<Command> {
         let launcher = PathBuf::from(home).join("almond-gui");
         if launcher.is_file() {
             let mut cmd = Command::new(launcher);
-            cmd.args(["--no-window", "--no-start"]);
+            cmd.arg("--no-window");
             return Some(cmd);
         }
     }
@@ -107,7 +123,7 @@ pub fn run() {
         .expect("error while building Almond Desktop")
         .run(|app_handle, event| {
             if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-                app_handle.state::<BridgeState>().kill_child();
+                app_handle.state::<BridgeState>().stop_child();
             }
         });
 }

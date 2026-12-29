@@ -30,6 +30,9 @@ class TauriBuilderTests(unittest.TestCase):
         self.assertTrue(any(arg.endswith(":web") for arg in linux_cmd))
         self.assertTrue(any(arg.endswith(":assets") for arg in linux_cmd))
         self.assertTrue(any(arg.endswith("VERSION:.") for arg in linux_cmd))
+        self.assertIn("almond_router", linux_cmd)
+        self.assertIn("serve.server", linux_cmd)
+        self.assertIn("serve.adapters.mistral", linux_cmd)
 
         win_cmd = tb.pyinstaller_cmd("python.exe", "windows", Path("/d"), Path("/w"), Path("/s"))
         self.assertTrue(any(arg.endswith(";web") for arg in win_cmd))

@@ -112,6 +112,8 @@ def sidecar_is_fresh(out_file: Path) -> bool:
         (GUI_DIR / "assets", None),
         (REPO_ROOT / "tools" / "cli", (".py",)),
         (REPO_ROOT / "tools" / "common", (".py",)),
+        (REPO_ROOT / "tools" / "router", (".py",)),
+        (REPO_ROOT / "serve", (".py",)),
     )
     if (REPO_ROOT / "VERSION").is_file():
         try:
@@ -291,8 +293,10 @@ def pyinstaller_cmd(python_exe: str, os_name: str, dist_dir: Path, work_dir: Pat
         "--specpath", str(spec_dir),
         "--paths", str(REPO_ROOT / "tools" / "cli"),
         "--paths", str(REPO_ROOT / "tools" / "common"),
+        "--paths", str(REPO_ROOT / "tools" / "router"),
         "--paths", str(REPO_ROOT / "tools" / "gui"),
         "--paths", str(REPO_ROOT / "tools"),
+        "--paths", str(REPO_ROOT),
         "--add-data", f"{GUI_DIR / 'web'}{sep}web",
         "--add-data", f"{GUI_DIR / 'assets'}{sep}assets",
         "--add-data", f"{REPO_ROOT / 'VERSION'}{sep}.",
@@ -308,6 +312,22 @@ def pyinstaller_cmd(python_exe: str, os_name: str, dist_dir: Path, work_dir: Pat
         "--hidden-import", "gui_agent",
         "--hidden-import", "client",
         "--hidden-import", "almond_notify",
+        "--hidden-import", "launch",
+        "--hidden-import", "almond_router",
+        "--hidden-import", "serve",
+        "--hidden-import", "serve.server",
+        "--hidden-import", "serve.frontend",
+        "--hidden-import", "serve.adapters.ds41",
+        "--hidden-import", "serve.adapters.glm",
+        "--hidden-import", "serve.adapters.qwen",
+        "--hidden-import", "serve.adapters.hy4",
+        "--hidden-import", "serve.adapters.glimmer",
+        "--hidden-import", "serve.adapters.mistral",
+        "--hidden-import", "PIL",
+        "--hidden-import", "psutil",
+        "--hidden-import", "regex",
+        "--hidden-import", "jinja2",
+        "--hidden-import", "yaml",
         str(GUI_DIR / "app.py"),
     ]
 

@@ -624,7 +624,7 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
                     out[key] = max(lo, min(hi, n))
                 except (TypeError, ValueError):
                     pass
-    for key in ("sidebar_open", "inspector_open", "show_thinking"):
+    for key in ("sidebar_open", "inspector_open", "show_thinking", "auto_start_router"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
     if "think_lines" in raw:
@@ -639,12 +639,15 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
                 pass
     if raw.get("inspector_tab") in _UI_TABS:
         out["inspector_tab"] = str(raw["inspector_tab"])
-    if "data_dir" in raw:
-        val = raw["data_dir"]
-        if val is None or str(val).strip() == "":
-            out["data_dir"] = None
-        else:
-            out["data_dir"] = str(val).strip()
+    if raw.get("server_mode") in ("bundled", "repo", "remote"):
+        out["server_mode"] = str(raw["server_mode"])
+    for key in ("data_dir", "models_dir"):
+        if key in raw:
+            val = raw[key]
+            if val is None or str(val).strip() == "":
+                out[key] = None
+            else:
+                out[key] = str(val).strip()
     return out
 
 
@@ -1070,6 +1073,11 @@ class GuiSession:
         is_remote = str(host).lower() not in ("127.0.0.1", "localhost", "::1")
         prefs = load_ui_prefs()
         data_dir_override = str(prefs.get("data_dir") or "")
+        models_dir_override = str(prefs.get("models_dir") or os.environ.get("ALMOND_MODELS_DIR") or "")
+        is_frozen = bool(getattr(sys, "frozen", False))
+        srv_mode = str(prefs.get("server_mode") or ("bundled" if is_frozen else "repo"))
+        root_p = Path(self.cli.ROOT)
+        models_p = Path(os.path.expanduser(models_dir_override)) if models_dir_override else (root_p / "models")
         return {
             "url": raw_url,
             "scheme": scheme,
@@ -1080,10 +1088,21 @@ class GuiSession:
             "is_remote": is_remote,
             "reachable": bool(self._server_reachable),
             "source": self._server_source,
+            "server_mode": srv_mode,
+            "is_frozen": is_frozen,
             "data_dir": str(self.cli.ROOT),
             "chats_dir": str(self.cli.CHATS),
             "data_dir_override": data_dir_override,
             "default_data_dir": str(_client.default_data_dir()),
+            "models_dir": models_dir_override,
+            "auto_start_router": bool(prefs.get("auto_start_router", True)),
+            "has_local_engine": bool((root_p / "tools" / "cli" / "launch.py").is_file()),
+            "runtime_checks": {
+                "router_json": bool((root_p / "local" / "router.json").is_file()),
+                "engine": bool((root_p / "build-hip-fused" / "almond-engine").is_file()),
+                "launch_py": bool((root_p / "tools" / "cli" / "launch.py").is_file()),
+                "models_dir": bool(models_p.is_dir()),
+            },
         }
 
     def apply_data_dir(self, raw_dir: str | None) -> Path:
@@ -2552,6 +2571,20 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 if session.busy:
                     return self._send_json({"error": "busy"}, 409)
                 try:
+                    pref_patch: dict[str, Any] = {}
+                    if "auto_start_router" in body:
+                        pref_patch["auto_start_router"] = bool(body["auto_start_router"])
+                    if body.get("server_mode") in ("bundled", "repo", "remote"):
+                        pref_patch["server_mode"] = str(body["server_mode"])
+                    if "models_dir" in body:
+                        mv = str(body.get("models_dir") or "").strip()
+                        pref_patch["models_dir"] = mv or None
+                        if mv:
+                            os.environ["ALMOND_MODELS_DIR"] = str(Path(os.path.expanduser(mv)).resolve())
+                        else:
+                            os.environ.pop("ALMOND_MODELS_DIR", None)
+                    if pref_patch:
+                        save_ui_prefs(pref_patch)
                     if "data_dir" in body:
                         session.apply_data_dir(body.get("data_dir"))
                     res = session.apply_server_config(

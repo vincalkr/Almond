@@ -1160,6 +1160,9 @@ class GuiBridgeTest(unittest.TestCase):
                 st, dr = self._req("POST", "/api/server", {
                     "url": "http://127.0.0.1:8150",
                     "data_dir": str(custom_root),
+                    "models_dir": str(self.tmp_dir / "models"),
+                    "server_mode": "bundled",
+                    "auto_start_router": False,
                     "save": True,
                 })
                 self.assertEqual(st, 200)
@@ -1167,6 +1170,11 @@ class GuiBridgeTest(unittest.TestCase):
                 self.assertEqual(Path(dr["server"]["chats_dir"]), (custom_root / "local" / "chats").resolve())
                 self.assertEqual(cli.CHATS, (custom_root / "local" / "chats").resolve())
                 self.assertEqual(bridge.load_ui_prefs().get("data_dir"), str(custom_root.resolve()))
+                self.assertEqual(dr["server"]["server_mode"], "bundled")
+                self.assertEqual(dr["server"]["models_dir"], str(self.tmp_dir / "models"))
+                self.assertIn("router_json", dr["server"]["runtime_checks"])
+                self.assertFalse(dr["server"]["auto_start_router"])
+                self.assertFalse(bridge.load_ui_prefs().get("auto_start_router"))
             finally:
                 cli.ROOT, cli.CHATS = orig_root, orig_chats
         finally:

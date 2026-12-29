@@ -35,9 +35,50 @@ else:
 
 
 def _ensure_paths():
-    for d in (str(CLI_DIR), str(GUI_DIR), str(ROOT / "tools")):
+    extra = [str(CLI_DIR), str(GUI_DIR), str(ROOT / "tools"), str(ROOT / "tools" / "router"), str(ROOT)]
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        mp = Path(sys._MEIPASS)
+        extra = [str(mp / "tools" / "cli"), str(mp / "tools" / "common"), str(mp / "tools" / "router"), str(mp / "tools"), str(mp), *extra]
+    for d in extra:
         if d not in sys.path:
             sys.path.insert(0, d)
+
+
+_ADAPTER_MODS = {
+    "ds41": "serve.adapters.ds41",
+    "glm": "serve.adapters.glm",
+    "qwen": "serve.adapters.qwen",
+    "qwen27": "serve.adapters.qwen",
+    "hy4": "serve.adapters.hy4",
+    "glimmer": "serve.adapters.glimmer",
+    "mistral": "serve.adapters.mistral",
+}
+
+
+def _dispatch_embedded_server(argv: list[str]) -> int | None:
+    """Handle internal embedded-server sub-modes invoked by almond-bridge itself."""
+    if not argv:
+        return None
+    mode = argv[0]
+    if mode not in ("--serve-router", "--serve-launch", "--serve-adapter"):
+        return None
+    _ensure_paths()
+    rest = argv[1:]
+    if mode == "--serve-router":
+        import almond_router
+        sys.argv = ["almond_router.py", *rest]
+        return int(almond_router.main() or 0)
+    if mode == "--serve-launch":
+        import launch
+        return int(launch.serve(rest) or 0)
+    if not rest or rest[0] not in _ADAPTER_MODS:
+        print(f"almond-bridge: unknown adapter {rest[:1]}", file=sys.stderr)
+        return 2
+    import importlib
+    mod_name = _ADAPTER_MODS[rest[0]]
+    mod = importlib.import_module(mod_name)
+    sys.argv = [f"{rest[0]}.py", *rest[1:]]
+    return int(mod.S.main() or 0)
 
 
 def install_desktop_entry() -> int:
@@ -137,12 +178,16 @@ def build_parser(cli) -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    embedded_rc = _dispatch_embedded_server(raw_argv)
+    if embedded_rc is not None:
+        return embedded_rc
     _ensure_paths()
     import almond_cli as cli
     import bridge
 
     ap = build_parser(cli)
-    a = ap.parse_args(argv)
+    a = ap.parse_args(raw_argv)
 
     if a.install_desktop:
         return install_desktop_entry()
@@ -209,13 +254,32 @@ def main(argv: list[str] | None = None) -> int:
         try:
             t0 = time.monotonic()
             if not api.up():
-                if a.no_start or api.host not in ("127.0.0.1", "localhost"):
+                prefs = bridge.load_ui_prefs()
+                if prefs.get("models_dir"):
+                    os.environ["ALMOND_MODELS_DIR"] = str(prefs["models_dir"])
+                srv_mode = prefs.get("server_mode") or ("bundled" if getattr(sys, "frozen", False) else "repo")
+                auto_start = bool(prefs.get("auto_start_router", True))
+                has_router_json = (cli.ROOT / "local" / "router.json").is_file()
+                has_launch = (cli.ROOT / "tools" / "cli" / "launch.py").is_file()
+                if a.no_start or srv_mode == "remote" or not auto_start or api.host not in ("127.0.0.1", "localhost", "::1"):
                     session._server_reachable = False
-                    session.hook.on_say(f"Nothing answers at {api.url} (--no-start or remote host)")
+                    session.hook.on_say(f"Nothing answers at {api.url}")
+                elif srv_mode == "bundled" and not has_router_json:
+                    session._server_reachable = False
+                    session.hook.on_say(
+                        f"Nothing answers at {api.url}. No local/router.json found in {cli.ROOT} — "
+                        "set Data Folder or switch server mode in Settings."
+                    )
+                elif srv_mode == "repo" and not has_launch:
+                    session._server_reachable = False
+                    session.hook.on_say(
+                        f"Nothing answers at {api.url}. No local repo found in {cli.ROOT} — "
+                        "set Data Folder or switch to Bundled/Remote mode in Settings."
+                    )
                 else:
                     session.set_startup_progress("router", "starting router…", 0.0, done=False)
                     try:
-                        chat.started = cli.start_router(api, api.port, a.ctx, a.session_log)
+                        chat.started = cli.start_router(api, api.port, a.ctx, a.session_log, mode=srv_mode)
                         session._server_reachable = True
                         session.set_startup_progress("router", "", time.monotonic() - t0, done=True)
                     except (SystemExit, Exception) as e:

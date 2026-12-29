@@ -33,15 +33,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _mp = Path(sys._MEIPASS)
+    VERSION_ROOT = _mp
+    for _p in (str(_mp / "tools" / "common"), str(_mp / "tools"), str(_mp)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+else:
+    _repo = Path(__file__).resolve().parents[2]
+    VERSION_ROOT = _repo
+    for _p in (str(_repo / "tools" / "common"), str(_repo)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+import client as _client  # noqa: E402
+
+ROOT = _client.resolve_root(__file__, parents=2)
 try:
     from tools.version import read_version as _read_version
-    ALMOND_VERSION = _read_version(ROOT / "VERSION")
+    ALMOND_VERSION = _read_version(VERSION_ROOT / "VERSION")
 except Exception:
-    ALMOND_VERSION = "0.0.0"
+    try:
+        from version import read_version as _read_version
+        ALMOND_VERSION = _read_version(VERSION_ROOT / "VERSION")
+    except Exception:
+        ALMOND_VERSION = "0.0.0"
 LAUNCH = ROOT / "tools/cli/launch.py"      # what ./almond serve runs: one model's server
+
+
+def _launch_cmd(*extra: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--serve-launch", *extra]
+    return [sys.executable, str(LAUNCH), *extra]
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 # GET endpoints that only look (the monitor, llama.cpp's props / slots): with no model loaded they say so instead of
 # loading one
@@ -219,7 +241,7 @@ class Models:
             self._stop()
             self._release_gui_agent_gpu()
             d = self.models[mid]
-            cmd = [sys.executable, str(LAUNCH), *d["run"], "--port", str(self.child_port), "--host", "127.0.0.1"]
+            cmd = _launch_cmd(*d["run"], "--port", str(self.child_port), "--host", "127.0.0.1")
             if self.api_key:
                 cmd += ["--api-key", self.api_key]
             print(f"\n{_c('1;36', '▸ Loading')} {_c('1', mid)} ...", flush=True)
@@ -252,7 +274,7 @@ class Models:
 
 
 def describe(run: list) -> dict | None:
-    out = subprocess.run([sys.executable, str(LAUNCH), *run, "--describe"], cwd=ROOT, capture_output=True, text=True,
+    out = subprocess.run(_launch_cmd(*run, "--describe"), cwd=ROOT, capture_output=True, text=True,
                          timeout=120)
     line = (out.stdout.strip().splitlines() or [""])[-1]
     try:

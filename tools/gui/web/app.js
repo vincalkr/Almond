@@ -39,6 +39,8 @@ class AlmondApp {
   #lastShowThinking = null;
   #lastThinkLines = null;
   #srvClearKey = false;
+  #srvAutoStart = true;
+  #srvMode = "repo";
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
@@ -620,6 +622,28 @@ class AlmondApp {
         }
       } catch (err) {
         this.#toast(err.message, "err");
+      }
+    });
+    $("#srv-mode-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-srv-mode]");
+      if (!btn) return;
+      this.#setServerModeUI(btn.dataset.srvMode);
+    });
+    $("#btn-srv-modelsdir-pick")?.addEventListener("click", async () => {
+      try {
+        const cur = $("#srv-modelsdir-input")?.value?.trim() || undefined;
+        const r = await api.post("/api/fs/pick-dir", { start: cur, title: t("srv_modelsdir_label") });
+        if (r.path) $("#srv-modelsdir-input").value = r.path;
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+    $("#btn-srv-autostart")?.addEventListener("click", () => {
+      this.#srvAutoStart = !this.#srvAutoStart;
+      const btn = $("#btn-srv-autostart");
+      if (btn) {
+        btn.classList.toggle("on", this.#srvAutoStart);
+        btn.setAttribute("aria-pressed", this.#srvAutoStart ? "true" : "false");
       }
     });
     $("#btn-srv-test")?.addEventListener("click", () => this.#testServerSettings());
@@ -1206,6 +1230,38 @@ class AlmondApp {
     if (prev) prev.textContent = this.#buildServerPreview() || "http://127.0.0.1:8150";
   }
 
+  #setServerModeUI(mode) {
+    this.#srvMode = ["bundled", "repo", "remote"].includes(mode) ? mode : "repo";
+    $$("[data-srv-mode]").forEach((b) => b.classList.toggle("active", b.dataset.srvMode === this.#srvMode));
+    const desc = $("#srv-mode-desc");
+    if (desc) desc.textContent = t(`srv_mode_desc_${this.#srvMode}`);
+    const isRemote = this.#srvMode === "remote";
+    $("#srv-url-field")?.classList.toggle("hidden", !isRemote);
+    $("#srv-key-field")?.classList.toggle("hidden", !isRemote);
+    $("#srv-modelsdir-field")?.classList.toggle("hidden", isRemote);
+    $("#srv-autostart-row")?.classList.toggle("hidden", isRemote);
+    $("#srv-runtime-checks")?.classList.toggle("hidden", isRemote);
+    if (!isRemote && $("#srv-url-input")) {
+      $("#srv-url-input").value = "http://127.0.0.1";
+    }
+    this.#syncServerUrlPreview(false);
+  }
+
+  #renderRuntimeChecks(checks) {
+    const el = $("#srv-runtime-checks");
+    if (!el) return;
+    if (!checks) { el.innerHTML = ""; return; }
+    const rows = [
+      ["local/router.json", Boolean(checks.router_json)],
+      ["almond-engine", Boolean(checks.engine)],
+      ["models/", Boolean(checks.models_dir)],
+    ];
+    if (this.#srvMode === "repo") rows.push(["launch.py", Boolean(checks.launch_py)]);
+    el.innerHTML = rows.map(([lbl, ok]) =>
+      `<span class="srv-chk ${ok ? "ok" : ""}">${ok ? "✓" : "○"} ${escapeHtml(lbl)}</span>`
+    ).join("");
+  }
+
   async #openSettingsModal() {
     const modal = $("#settings-modal");
     if (!modal) return;
@@ -1237,6 +1293,16 @@ class AlmondApp {
       keyClear.classList.toggle("hidden", !info.has_api_key);
       if (dataDirInp) dataDirInp.value = info.data_dir_override || info.data_dir || "";
       if (chatsPath) chatsPath.textContent = info.chats_dir ? t("srv_chats_at", { path: info.chats_dir }) : "";
+      const modelsDirInp = $("#srv-modelsdir-input");
+      if (modelsDirInp) modelsDirInp.value = info.models_dir || "";
+      this.#srvAutoStart = info.auto_start_router !== false;
+      const asBtn = $("#btn-srv-autostart");
+      if (asBtn) {
+        asBtn.classList.toggle("on", this.#srvAutoStart);
+        asBtn.setAttribute("aria-pressed", this.#srvAutoStart ? "true" : "false");
+      }
+      this.#setServerModeUI(info.server_mode || (info.is_remote ? "remote" : (info.is_frozen ? "bundled" : "repo")));
+      this.#renderRuntimeChecks(info.runtime_checks);
       const srcKey = `srv_source_${info.source || "default"}`;
       srcNote.textContent = t(srcKey);
     } else {
@@ -1295,16 +1361,20 @@ class AlmondApp {
   async #saveServerSettings() {
     const box = $("#srv-status-box");
     const btn = $("#btn-srv-save");
-    const url = ($("#srv-url-input")?.value || "").trim();
+    const url = this.#srvMode === "remote" ? ($("#srv-url-input")?.value || "").trim() : "http://127.0.0.1";
     const port = ($("#srv-port-input")?.value || "").trim();
     const api_key = $("#srv-key-input")?.value || "";
     const curDataDir = ($("#srv-datadir-input")?.value || "").trim();
+    const curModelsDir = ($("#srv-modelsdir-input")?.value || "").trim();
     const curInfo = this.#store.get("server")?.server_info;
     const payload = {
       url,
       port,
       api_key: api_key || undefined,
       clear_api_key: this.#srvClearKey,
+      server_mode: this.#srvMode,
+      models_dir: curModelsDir,
+      auto_start_router: this.#srvAutoStart,
       save: true,
     };
     if (curDataDir !== (curInfo?.data_dir_override || curInfo?.data_dir || "")) {

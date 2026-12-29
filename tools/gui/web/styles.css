@@ -1963,6 +1963,50 @@ body.resizing { cursor: col-resize; user-select: none; }
   background: var(--danger-soft);
   border-color: rgba(248, 113, 113, 0.35);
 }
+.srv-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.srv-mode-btn {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-2);
+  transition: all var(--transition);
+}
+.srv-mode-btn:hover { color: var(--text); background: var(--bg-hover); }
+.srv-mode-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.srv-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.srv-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  background: var(--bg-elev);
+}
+.srv-chk.ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(74, 222, 128, 0.3);
+}
 .palette-input {
   width: 100%;
   padding: 13px 16px;
