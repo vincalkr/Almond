@@ -17,7 +17,11 @@ from pathlib import Path
 
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
     _MEIPASS = Path(sys._MEIPASS)
-    ROOT = Path(os.environ.get("ALMOND_HOME") or Path.cwd())
+    for _p in (str(_MEIPASS / "tools" / "common"), str(_MEIPASS)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+    import client as _client
+    ROOT = _client.resolve_root(__file__, parents=2)
     CLI_DIR = _MEIPASS / "tools" / "cli"
     GUI_DIR = _MEIPASS
     ICON_PATH = _MEIPASS / "assets" / "almond.svg"

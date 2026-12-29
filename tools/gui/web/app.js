@@ -611,6 +611,17 @@ class AlmondApp {
       $("#btn-srv-key-clear").classList.add("hidden");
       this.#toast(t("srv_key_cleared"));
     });
+    $("#btn-srv-datadir-pick")?.addEventListener("click", async () => {
+      try {
+        const cur = $("#srv-datadir-input")?.value?.trim() || undefined;
+        const r = await api.post("/api/fs/pick-dir", { start: cur, title: t("srv_datadir_label") });
+        if (r.path) {
+          $("#srv-datadir-input").value = r.path;
+        }
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
     $("#btn-srv-test")?.addEventListener("click", () => this.#testServerSettings());
     $("#btn-srv-save")?.addEventListener("click", () => this.#saveServerSettings());
     $("#btn-srv-reset")?.addEventListener("click", () => this.#resetServerSettings());
@@ -1209,6 +1220,8 @@ class AlmondApp {
     const keySaved = $("#srv-key-saved");
     const keyClear = $("#btn-srv-key-clear");
     const keyToggle = $("#btn-srv-key-toggle");
+    const dataDirInp = $("#srv-datadir-input");
+    const chatsPath = $("#srv-chats-path");
     const box = $("#srv-status-box");
     const srcNote = $("#srv-source-note");
 
@@ -1222,6 +1235,8 @@ class AlmondApp {
       keySaved.textContent = info.has_api_key ? t("srv_key_saved") : "";
       keyInp.placeholder = info.has_api_key ? t("srv_key_ph_saved") : t("srv_key_ph");
       keyClear.classList.toggle("hidden", !info.has_api_key);
+      if (dataDirInp) dataDirInp.value = info.data_dir_override || info.data_dir || "";
+      if (chatsPath) chatsPath.textContent = info.chats_dir ? t("srv_chats_at", { path: info.chats_dir }) : "";
       const srcKey = `srv_source_${info.source || "default"}`;
       srcNote.textContent = t(srcKey);
     } else {
@@ -1230,6 +1245,8 @@ class AlmondApp {
       keySaved.textContent = "";
       keyInp.placeholder = t("srv_key_ph");
       keyClear.classList.add("hidden");
+      if (dataDirInp) dataDirInp.value = "";
+      if (chatsPath) chatsPath.textContent = "";
       srcNote.textContent = "";
     }
     keyInp.value = "";
@@ -1281,15 +1298,21 @@ class AlmondApp {
     const url = ($("#srv-url-input")?.value || "").trim();
     const port = ($("#srv-port-input")?.value || "").trim();
     const api_key = $("#srv-key-input")?.value || "";
+    const curDataDir = ($("#srv-datadir-input")?.value || "").trim();
+    const curInfo = this.#store.get("server")?.server_info;
+    const payload = {
+      url,
+      port,
+      api_key: api_key || undefined,
+      clear_api_key: this.#srvClearKey,
+      save: true,
+    };
+    if (curDataDir !== (curInfo?.data_dir_override || curInfo?.data_dir || "")) {
+      payload.data_dir = curDataDir;
+    }
     btn.disabled = true;
     try {
-      const r = await api.post("/api/server", {
-        url,
-        port,
-        api_key: api_key || undefined,
-        clear_api_key: this.#srvClearKey,
-        save: true,
-      });
+      const r = await api.post("/api/server", payload);
       this.#srvClearKey = false;
       if (r.state) {
         this.#store.set({ server: r.state }, "state");

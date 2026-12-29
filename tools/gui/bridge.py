@@ -32,12 +32,19 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
     _MEIPASS = Path(sys._MEIPASS)
     WEB_DIR = _MEIPASS / "web"
     ASSETS_DIR = _MEIPASS / "assets"
-    ROOT = Path(os.environ.get("ALMOND_HOME") or Path.cwd())
+    for _p in (str(_MEIPASS / "tools" / "common"), str(_MEIPASS)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+    import client as _client  # noqa: E402
+    ROOT = _client.resolve_root(__file__, parents=2)
     WINDOW_SCRIPT = _MEIPASS / "window.py"
 else:
     WEB_DIR = Path(__file__).resolve().parent / "web"
     ASSETS_DIR = Path(__file__).resolve().parent / "assets"
     ROOT = Path(__file__).resolve().parents[2]
+    if str(ROOT / "tools" / "common") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools" / "common"))
+    import client as _client  # noqa: E402
     WINDOW_SCRIPT = Path(__file__).resolve().parent / "window.py"
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
@@ -595,8 +602,7 @@ DEFAULT_GUI_THINK_LINES = 12
 
 
 def _ui_prefs_path() -> Path:
-    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-    return base / "almond" / "gui-prefs.json"
+    return _client.default_state_dir() / "gui-prefs.json"
 
 
 def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
@@ -631,6 +637,12 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
                 pass
     if raw.get("inspector_tab") in _UI_TABS:
         out["inspector_tab"] = str(raw["inspector_tab"])
+    if "data_dir" in raw:
+        val = raw["data_dir"]
+        if val is None or str(val).strip() == "":
+            out["data_dir"] = None
+        else:
+            out["data_dir"] = str(val).strip()
     return out
 
 
@@ -669,8 +681,7 @@ DEFAULT_SERVER_URL = "http://127.0.0.1:8150"
 
 
 def _server_cfg_path() -> Path:
-    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-    return base / "almond" / "gui-server.json"
+    return _client.default_state_dir() / "gui-server.json"
 
 
 def parse_server_url(raw_url: str, raw_port: Any = None) -> dict[str, Any]:
@@ -1055,6 +1066,8 @@ class GuiSession:
             raw_url = f"{scheme}://{host_fmt}{'' if default_port else f':{port}'}{base_path}"
         has_key = bool(getattr(api_obj, "key", ""))
         is_remote = str(host).lower() not in ("127.0.0.1", "localhost", "::1")
+        prefs = load_ui_prefs()
+        data_dir_override = str(prefs.get("data_dir") or "")
         return {
             "url": raw_url,
             "scheme": scheme,
@@ -1065,7 +1078,37 @@ class GuiSession:
             "is_remote": is_remote,
             "reachable": bool(self._server_reachable),
             "source": self._server_source,
+            "data_dir": str(self.cli.ROOT),
+            "chats_dir": str(self.cli.CHATS),
+            "data_dir_override": data_dir_override,
+            "default_data_dir": str(_client.default_data_dir()),
         }
+
+    def apply_data_dir(self, raw_dir: str | None) -> Path:
+        c = self.cli
+        if raw_dir is None or str(raw_dir).strip() == "":
+            save_ui_prefs({"data_dir": None})
+            new_root = (_client.default_data_dir() if getattr(sys, "frozen", False)
+                        else Path(c.__file__).resolve().parents[2])
+        else:
+            p = Path(os.path.expanduser(str(raw_dir).strip())).resolve()
+            if p.exists() and not p.is_dir():
+                raise ValueError(f"Data folder is not a directory: {p}")
+            p.mkdir(parents=True, exist_ok=True)
+            save_ui_prefs({"data_dir": str(p)})
+            new_root = p
+        c.ROOT = new_root
+        c.CHATS = new_root / "local" / "chats"
+        if getattr(c, "JOBS", None) is not None:
+            c.JOBS.DIR = new_root / "local" / "jobs"
+        if getattr(c, "ORCH", None) is not None:
+            c.ORCH.CONFIG_PATH = new_root / "local" / "orchestrator.json"
+        if getattr(c, "AX", None) is not None and hasattr(c.AX, "_INDEX"):
+            c.AX._INDEX = None
+        if getattr(c, "WEB", None) is not None and hasattr(c.WEB, "CONFIG_PATH"):
+            c.WEB.CONFIG_PATH = new_root / "local" / "web.json"
+        self.bus.publish("sessions_changed", {})
+        return new_root
 
     def test_server_connection(self, raw_url: str, raw_port: Any = None,
                                api_key: str | None = None, use_saved_key: bool = False) -> dict[str, Any]:
@@ -2507,6 +2550,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 if session.busy:
                     return self._send_json({"error": "busy"}, 409)
                 try:
+                    if "data_dir" in body:
+                        session.apply_data_dir(body.get("data_dir"))
                     res = session.apply_server_config(
                         raw_url=body.get("url"),
                         raw_port=body.get("port"),
@@ -2516,7 +2561,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                         reset=bool(body.get("reset")),
                     )
                     return self._send_json(res)
-                except ValueError as e:
+                except (ValueError, OSError) as e:
                     return self._send_json({"error": str(e)}, 400)
 
             if path == "/api/docs/forget":

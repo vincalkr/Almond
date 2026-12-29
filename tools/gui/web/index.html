@@ -273,6 +273,14 @@
             <button class="btn sm danger hidden" id="btn-srv-key-clear" type="button" data-i18n="srv_key_clear">Clear</button>
           </div>
         </div>
+        <div class="field">
+          <label for="srv-datadir-input" data-i18n="srv_datadir_label">Data Folder (chats &amp; notes)</label>
+          <div class="srv-key-row">
+            <input type="text" id="srv-datadir-input" data-i18n-placeholder="srv_datadir_ph" placeholder="Default OS folder" autocomplete="off" spellcheck="false">
+            <button class="btn sm" id="btn-srv-datadir-pick" type="button" data-i18n="srv_datadir_browse">Browse</button>
+          </div>
+          <div class="dim mono" id="srv-chats-path" style="font-size:10.5px;margin-top:2px;word-break:break-all"></div>
+        </div>
         <div class="srv-status-box hidden" id="srv-status-box"></div>
         <div class="dim" id="srv-source-note" style="font-size:11px"></div>
       </div>

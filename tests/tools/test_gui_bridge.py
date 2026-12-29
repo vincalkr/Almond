@@ -1150,6 +1150,23 @@ class GuiBridgeTest(unittest.TestCase):
             self.assertEqual(rr["server"]["url"], "http://127.0.0.1:8150")
             self.assertEqual(rr["server"]["source"], "default")
             self.assertFalse(cfg_path.exists())
+
+            # Updating data_dir persists in gui-prefs.json and updates cli.ROOT / cli.CHATS
+            orig_root, orig_chats = cli.ROOT, cli.CHATS
+            try:
+                custom_root = self.tmp_dir / "custom-almond"
+                st, dr = self._req("POST", "/api/server", {
+                    "url": "http://127.0.0.1:8150",
+                    "data_dir": str(custom_root),
+                    "save": True,
+                })
+                self.assertEqual(st, 200)
+                self.assertEqual(Path(dr["server"]["data_dir"]), custom_root.resolve())
+                self.assertEqual(Path(dr["server"]["chats_dir"]), (custom_root / "local" / "chats").resolve())
+                self.assertEqual(cli.CHATS, (custom_root / "local" / "chats").resolve())
+                self.assertEqual(bridge.load_ui_prefs().get("data_dir"), str(custom_root.resolve()))
+            finally:
+                cli.ROOT, cli.CHATS = orig_root, orig_chats
         finally:
             remote.shutdown()
             remote.server_close()

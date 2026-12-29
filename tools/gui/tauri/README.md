@@ -12,6 +12,13 @@ sidebar footer, or `Ctrl+K → Server Settings`) to configure:
 - **API Key** (optional for localhost, required for LAN/remote servers — stored in
   `~/.local/state/almond/gui-server.json` with `0600` permissions)
 - **Test Connection** (`/health` check with latency and version)
+- **Data Folder (chats & notes)**: optional persistent base folder where `local/chats/`,
+  `local/jobs/`, `local/orchestrator.json`, and `local/doc-index.sqlite` are stored. Defaults to the
+  repository root in source checkouts, or the OS data directory in standalone frozen builds:
+  - Linux: `~/.local/share/almond`
+  - macOS: `~/Library/Application Support/Almond`
+  - Windows: `%APPDATA%\Almond`
+  Model KV/conversation slots (`local/*-slots/`) always stay on the GPU server machine.
 
 ## Architecture
 

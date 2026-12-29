@@ -181,8 +181,22 @@ from html.parser import HTMLParser
 from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit, parse_qs
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _mp = Path(sys._MEIPASS)
+    for _p in (str(_mp / "tools"), str(_mp)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+else:
+    _repo_tools = str(Path(__file__).resolve().parents[1])
+    if _repo_tools not in sys.path:
+        sys.path.insert(0, _repo_tools)
+try:
+    from common import client as _root_client
+except ImportError:
+    import client as _root_client
+ROOT = _root_client.resolve_root(__file__, parents=2)
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(ROOT / "tools"))
 import version as _ver  # noqa: E402
 TTY = sys.stdout.isatty()
 DIM, BOLD, CYAN, RED, RESET = (("\x1b[2m", "\x1b[1m", "\x1b[36m", "\x1b[31m", "\x1b[0m") if TTY else ("",) * 5)

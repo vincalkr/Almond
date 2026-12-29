@@ -62,6 +62,40 @@ class TauriBuilderTests(unittest.TestCase):
         labels = {row["label"] for row in matrix}
         self.assertEqual(labels, {"linux-x64", "macos-arm64", "windows-x64"})
 
+    def test_resolve_root_frozen_and_env_override(self):
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO / "tools" / "common"))
+        import client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_home = t / "repo-home"
+            custom_data = t / "custom-data"
+            state_dir = t / "state"
+            fake_data = t / "xdg-data"
+            env = {
+                "XDG_STATE_HOME": str(state_dir),
+                "XDG_DATA_HOME": str(fake_data),
+                "ALMOND_HOME": "",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(sys, "frozen", True, create=True):
+                # Frozen default -> OS persistent data dir (NOT _MEI temp!)
+                self.assertEqual(client.resolve_root("/tmp/_MEI123/tools/cli/almond_cli.py"), fake_data / "almond")
+
+                # Saved data_dir in gui-prefs.json overrides frozen default
+                prefs = state_dir / "almond" / "gui-prefs.json"
+                prefs.parent.mkdir(parents=True, exist_ok=True)
+                prefs.write_text(json.dumps({"data_dir": str(custom_data)}), encoding="utf-8")
+                self.assertEqual(client.resolve_root("/tmp/_MEI123/tools/cli/almond_cli.py"), custom_data.resolve())
+
+                # ALMOND_HOME env var always wins
+                with mock.patch.dict(os.environ, {"ALMOND_HOME": str(fake_home)}, clear=False):
+                    self.assertEqual(client.resolve_root("/tmp/_MEI123/tools/cli/almond_cli.py"), fake_home.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

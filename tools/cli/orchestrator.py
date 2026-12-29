@@ -14,7 +14,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "local" / "orchestrator.json"
+try:
+    from common import client as _client
+    CONFIG_PATH = _client.resolve_root(__file__, parents=2) / "local" / "orchestrator.json"
+except ImportError:
+    import client as _client  # type: ignore[no-redef]
+    CONFIG_PATH = _client.resolve_root(__file__, parents=2) / "local" / "orchestrator.json"
 REVIEW_MODES = ("ask", "always", "never")
 DIFF_CAP = 6000
 USAGE_KEYS = ("requests", "prompt_tokens", "cached", "read", "output", "prompt_ms", "decode_ms")

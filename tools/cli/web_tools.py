@@ -48,7 +48,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
-ROOT = Path(__file__).resolve().parents[2]
+try:
+    from common import client as _client
+    ROOT = _client.resolve_root(__file__, parents=2)
+except ImportError:
+    import client as _client  # type: ignore[no-redef]
+    ROOT = _client.resolve_root(__file__, parents=2)
 CONFIG_PATH = ROOT / "local" / "web.json"
 DEFAULT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "

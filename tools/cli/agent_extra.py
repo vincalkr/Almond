@@ -152,10 +152,13 @@ def doc_index():
     if _INDEX is None:
         import doc_index as D
         _INDEX = D.Index(cli.ROOT / "local" / "doc-index.sqlite")
-        sys.path.insert(0, str(cli.ROOT))
-        from serve import embed               # EmbeddingGemma 2 on the CPU, when its model is there
-        if embed.available():
-            _INDEX.embedder = embed.Embedder()
+        try:
+            sys.path.insert(0, str(cli.ROOT))
+            from serve import embed               # EmbeddingGemma 2 on the CPU, when its model is there
+            if embed.available():
+                _INDEX.embedder = embed.Embedder()
+        except ImportError:
+            pass
     return _INDEX
 
 
