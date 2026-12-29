@@ -113,6 +113,12 @@ def sidecar_is_fresh(out_file: Path) -> bool:
         (REPO_ROOT / "tools" / "cli", (".py",)),
         (REPO_ROOT / "tools" / "common", (".py",)),
     )
+    if (REPO_ROOT / "VERSION").is_file():
+        try:
+            if (REPO_ROOT / "VERSION").stat().st_mtime > bin_mtime:
+                return False
+        except OSError:
+            return False
     for base, exts in watch_dirs:
         if not base.is_dir():
             continue
@@ -289,6 +295,7 @@ def pyinstaller_cmd(python_exe: str, os_name: str, dist_dir: Path, work_dir: Pat
         "--paths", str(REPO_ROOT / "tools"),
         "--add-data", f"{GUI_DIR / 'web'}{sep}web",
         "--add-data", f"{GUI_DIR / 'assets'}{sep}assets",
+        "--add-data", f"{REPO_ROOT / 'VERSION'}{sep}.",
         "--hidden-import", "almond_cli",
         "--hidden-import", "bridge",
         "--hidden-import", "version",

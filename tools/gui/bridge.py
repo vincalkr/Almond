@@ -32,6 +32,7 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
     _MEIPASS = Path(sys._MEIPASS)
     WEB_DIR = _MEIPASS / "web"
     ASSETS_DIR = _MEIPASS / "assets"
+    VERSION_ROOT = _MEIPASS
     for _p in (str(_MEIPASS / "tools" / "common"), str(_MEIPASS)):
         if _p not in sys.path:
             sys.path.insert(0, _p)
@@ -42,6 +43,7 @@ else:
     WEB_DIR = Path(__file__).resolve().parent / "web"
     ASSETS_DIR = Path(__file__).resolve().parent / "assets"
     ROOT = Path(__file__).resolve().parents[2]
+    VERSION_ROOT = ROOT
     if str(ROOT / "tools" / "common") not in sys.path:
         sys.path.insert(0, str(ROOT / "tools" / "common"))
     import client as _client  # noqa: E402
@@ -1224,7 +1226,7 @@ class GuiSession:
             gui_agent_status = c.GUI_AGENT.status_line() if getattr(c, "GUI_AGENT", None) else ""
         except Exception:
             gui_agent_status = ""
-        vinfo = _version_info(ROOT)
+        vinfo = _version_info(VERSION_ROOT)
         return {
             "version": vinfo["version"],
             "version_full": vinfo["full"],

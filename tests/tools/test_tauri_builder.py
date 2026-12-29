@@ -29,10 +29,12 @@ class TauriBuilderTests(unittest.TestCase):
         linux_cmd = tb.pyinstaller_cmd("python3", "linux", Path("/d"), Path("/w"), Path("/s"))
         self.assertTrue(any(arg.endswith(":web") for arg in linux_cmd))
         self.assertTrue(any(arg.endswith(":assets") for arg in linux_cmd))
+        self.assertTrue(any(arg.endswith("VERSION:.") for arg in linux_cmd))
 
         win_cmd = tb.pyinstaller_cmd("python.exe", "windows", Path("/d"), Path("/w"), Path("/s"))
         self.assertTrue(any(arg.endswith(";web") for arg in win_cmd))
         self.assertTrue(any(arg.endswith(";assets") for arg in win_cmd))
+        self.assertTrue(any(arg.endswith("VERSION;.") for arg in win_cmd))
 
     def test_config_override_sidecar_vs_shell(self):
         ov_full = tb.build_config_override("0.2.0", with_sidecar=True)

@@ -501,31 +501,28 @@ class GuiBridgeTest(unittest.TestCase):
         state_file.parent.mkdir(parents=True)
         state_file.write_text("{}", encoding="utf-8")
 
-        r = subprocess.run([str(install_sh)], env=env, capture_output=True, text=True)
+        r = subprocess.run([str(install_sh), "--no-build"], env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+        app_dir = fake_home / ".local" / "share" / "almond-desktop"
+        tauri_bin = app_dir / "almond-desktop"
         bin_link = fake_home / ".local" / "bin" / "almond-gui"
         icon_file = fake_home / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "almond-gui.svg"
         png_file = fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "almond-gui.png"
         desktop_file = apps_dir / "almond-gui.desktop"
-        self.assertTrue(bin_link.is_symlink())
-        self.assertEqual(bin_link.resolve(), (ROOT / "almond-gui").resolve())
+        self.assertTrue(tauri_bin.is_file())
+        self.assertTrue(bin_link.is_symlink() or bin_link.is_file())
         self.assertTrue(icon_file.is_file())
         self.assertTrue(desktop_file.is_file())
         self.assertFalse(legacy.exists())
         dt = desktop_file.read_text(encoding="utf-8")
         self.assertIn(f"Icon={icon_file}", dt)
-        self.assertIn("StartupWMClass=almond-gui", dt)
-        self.assertIn("[Desktop Action agent]", dt)
-
-        # Symlink works from an unrelated cwd (/tmp)
-        hr = subprocess.run([str(bin_link), "--help"], cwd="/tmp", capture_output=True, text=True)
-        self.assertEqual(hr.returncode, 0, hr.stderr)
-        self.assertIn("Almond Desktop GUI", hr.stdout)
+        self.assertIn("StartupWMClass=almond-desktop", dt)
 
         # Uninstall without --purge-state keeps window geometry
         ru = subprocess.run([str(uninstall_sh)], env=env, capture_output=True, text=True)
         self.assertEqual(ru.returncode, 0, ru.stderr)
+        self.assertFalse(app_dir.exists())
         self.assertFalse(bin_link.exists())
         self.assertFalse(bin_link.is_symlink())
         self.assertFalse(icon_file.exists())
@@ -533,8 +530,13 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertFalse(desktop_file.exists())
         self.assertTrue(state_file.exists())
 
-        # Re-install and uninstall with --purge-state removes window geometry too
-        subprocess.run([str(install_sh)], env=env, check=True, capture_output=True)
+        # Re-install legacy launcher and verify symlink + --purge-state
+        subprocess.run([str(install_sh), "--legacy"], env=env, check=True, capture_output=True)
+        self.assertTrue(bin_link.is_symlink())
+        self.assertEqual(bin_link.resolve(), (ROOT / "almond-gui").resolve())
+        hr = subprocess.run([str(bin_link), "--help"], cwd="/tmp", capture_output=True, text=True)
+        self.assertEqual(hr.returncode, 0, hr.stderr)
+        self.assertIn("Almond Desktop GUI", hr.stdout)
         ru2 = subprocess.run([str(uninstall_sh), "--purge-state"], env=env, capture_output=True, text=True)
         self.assertEqual(ru2.returncode, 0, ru2.stderr)
         self.assertFalse(state_file.exists())
