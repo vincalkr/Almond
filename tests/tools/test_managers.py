@@ -306,9 +306,9 @@ class TestRuntimeManager(unittest.TestCase):
                     data = json.dumps({
                         "releases": [
                             {
-                                "id": "rocm7-gfx1100",
+                                "id": "rocm10-gfx1100",
                                 "engine_version": "1.0.0",
-                                "label": "ROCm 7 Test 1.0.0",
+                                "label": "ROCm 10.2 Test 1.0.0",
                                 "os": "linux",
                                 "arch": "x86_64",
                                 "assets": [{
@@ -358,13 +358,13 @@ class TestRuntimeManager(unittest.TestCase):
                 rm.start_install(release_id="no-sha", version="0.1.0")
 
             # Valid install + auto-activate
-            job = rm.start_install(release_id="rocm7-gfx1100", version="1.0.0")
+            job = rm.start_install(release_id="rocm10-gfx1100", version="1.0.0")
             fin = _wait_job(self.dm, job["id"])
             self.assertEqual(fin["status"], "done", fin)
             st = rm.status()
-            self.assertEqual(st["active"], "rocm7-gfx1100@1.0.0")
+            self.assertEqual(st["active"], "rocm10-gfx1100@1.0.0")
             self.assertEqual(st["previous"], "local-repo")
-            self.assertIn("rocm7-gfx1100", os.environ.get("ALMOND_ENGINE_BIN", ""))
+            self.assertIn("rocm10-gfx1100", os.environ.get("ALMOND_ENGINE_BIN", ""))
 
             # Rollback returns to local-repo
             st_rb = rm.rollback()
@@ -376,7 +376,7 @@ class TestRuntimeManager(unittest.TestCase):
                 rm.remove("local-repo", "local")
 
             # Remove installed runtime cleanly
-            st_rm = rm.remove("rocm7-gfx1100", "1.0.0")
+            st_rm = rm.remove("rocm10-gfx1100", "1.0.0")
             self.assertEqual([x["key"] for x in st_rm["installed"]], ["local-repo"])
         finally:
             srv.shutdown()
@@ -421,9 +421,9 @@ class TestRuntimeManager(unittest.TestCase):
             vision=fake_vis,
             vision_hy4=fake_vis_hy4,
             configs_from=src_repo,
-            release_id="rocm7-gfx1100",
+            release_id="rocm10-gfx1100",
             version="0.2.0",
-            label="ROCm 7 Test 0.2.0",
+            label="ROCm 10.2 Test 0.2.0",
             out_dir=out_dir,
             base_url="http://127.0.0.1:0/dl",
             os_name="linux",
@@ -478,11 +478,11 @@ class TestRuntimeManager(unittest.TestCase):
                 downloads=self.dm,
                 manifest_url=f"http://127.0.0.1:{srv.server_address[1]}/runtime-manifest.json",
             )
-            job = rm.start_install(release_id="rocm7-gfx1100", version="0.2.0", include_vision=True)
+            job = rm.start_install(release_id="rocm10-gfx1100", version="0.2.0", include_vision=True)
             fin = _wait_job(self.dm, job["id"])
             self.assertEqual(fin["status"], "done", fin)
             st = rm.status()
-            self.assertEqual(st["active"], "rocm7-gfx1100@0.2.0")
+            self.assertEqual(st["active"], "rocm10-gfx1100@0.2.0")
             inst = st["installed"][0]
             self.assertTrue(inst["has_vision"])
             self.assertTrue(inst["has_vision_hy4"])
@@ -497,7 +497,7 @@ class TestRuntimeManager(unittest.TestCase):
             self.assertTrue((dst_root / "local" / "unsloth-1214-ud-iq2xxs-meta" / "meta.gguf").is_file())
             self.assertFalse((dst_root / "local" / "api-key.txt").exists())
             # Removing active runtime clears all 3 env vars
-            rm.remove("rocm7-gfx1100", "0.2.0")
+            rm.remove("rocm10-gfx1100", "0.2.0")
             self.assertIsNone(os.environ.get("ALMOND_ENGINE_BIN"))
             self.assertIsNone(os.environ.get("ALMOND_VISION_BIN"))
             self.assertIsNone(os.environ.get("ALMOND_VISION_HY4_BIN"))

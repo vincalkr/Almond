@@ -4,16 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       runtime_id:
-        description: "Runtime ID (e.g. rocm7-gfx1100)"
+        description: "Runtime ID (e.g. rocm10-gfx1100)"
         required: true
-        default: "rocm7-gfx1100"
+        default: "rocm10-gfx1100"
       engine_version:
         description: "Engine version / release tag suffix (e.g. 0.1.0)"
         required: true
       label:
         description: "Display label in Almond Desktop"
         required: false
-        default: "ROCm 7.x · RX 7900 XTX (gfx1100)"
+        default: "ROCm 10.2 · RX 7900 XTX (gfx1100)"
       gpu_arch:
         description: "AMD GPU target architecture (e.g. gfx1100)"
         required: false
@@ -35,7 +35,7 @@ permissions:
 
 jobs:
   package-and-release:
-    name: Package Runtime (${{ inputs.runtime_id || 'rocm7-gfx1100' }})
+    name: Package Runtime (${{ inputs.runtime_id || 'rocm10-gfx1100' }})
     # Building HIP/ROCm kernels requires an AMD ROCm runner or self-hosted builder.
     runs-on: [self-hosted, linux, rocm]
 
@@ -81,9 +81,9 @@ jobs:
           fi
           python3 tools/gui/pack_runtime.py \
             --engine "${{ inputs.engine_path || 'build-hip-fused/almond-engine' }}" \
-            --id "${{ inputs.runtime_id || 'rocm7-gfx1100' }}" \
+            --id "${{ inputs.runtime_id || 'rocm10-gfx1100' }}" \
             --version "$VER" \
-            --label "${{ inputs.label || 'ROCm 7.x · RX 7900 XTX (gfx1100)' }}" \
+            --label "${{ inputs.label || 'ROCm 10.2 · RX 7900 XTX (gfx1100)' }}" \
             --gpu-arch "${{ inputs.gpu_arch || 'gfx1100' }}" \
             --base-url "$BASE_URL" \
             --out-dir dist/runtime \

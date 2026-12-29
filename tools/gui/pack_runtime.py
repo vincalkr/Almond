@@ -9,9 +9,9 @@ Produces release assets compatible with Almond Desktop's RuntimeManager (tools/g
       --vision-hy4 build-vision-hy4/bin/almond-vision \
       --configs-from . \
       --whisper --piper --gui-agent \
-      --id rocm7-gfx1100 \
+      --id rocm10-gfx1100 \
       --version 0.1.0 \
-      --label "ROCm 7.x · RX 7900 XTX (gfx1100)" \
+      --label "ROCm 10.2 · RX 7900 XTX (gfx1100)" \
       --base-url https://github.com/vincalkr/Almond/releases/download/runtime-0.1.0 \
       --out-dir dist/runtime
 
@@ -382,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gui-agent", action="store_true", help="Bundle llama-server + libs + gui-agent.json for MAI-UI")
     ap.add_argument("--include-gui-agent-models", action="store_true", help="Include models/gui-agent/MAI-UI-*.gguf weights")
     ap.add_argument("--repo-root", type=Path, default=Path("."), help="Repo root for extras discovery (default: .)")
-    ap.add_argument("--id", required=True, help="Runtime/module ID (e.g. rocm7-gfx1100 or extras-linux-x64)")
+    ap.add_argument("--id", required=True, help="Runtime/module ID (e.g. rocm10-gfx1100 or extras-linux-x64)")
     ap.add_argument("--version", required=True, help="Version (e.g. 0.1.0)")
     ap.add_argument("--label", default="", help="Human-readable label shown in Almond Desktop")
     ap.add_argument("--os", dest="os_name", default=None, choices=("linux", "macos", "windows"))
