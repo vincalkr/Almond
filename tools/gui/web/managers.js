@@ -5,6 +5,18 @@ import { escapeHtml } from "./markdown.js";
 import { fmtBytes } from "./store.js";
 import { t } from "./i18n.js";
 
+const KIND_LABELS = {
+  vision: "vision",
+  configs: "configs",
+  whisper: "STT (Whisper)",
+  piper: "TTS (Piper)",
+  "gui-agent": "Computer-Use (MAI-UI)",
+};
+
+function fmtKind(kind) {
+  return KIND_LABELS[kind] || kind;
+}
+
 const $ = (sel, root = document) => root.querySelector(sel);
 
 function fmtSpeed(bps) {
@@ -573,7 +585,7 @@ export class ManagersUI {
             (it.has_vision ? `<span class="mgr-badge info">vision</span>` : "") +
             (it.has_vision_hy4 ? `<span class="mgr-badge info">hy4-vision</span>` : "") +
             (it.has_configs ? `<span class="mgr-badge">configs</span>` : "") +
-            (it.extras || []).map((k) => `<span class="mgr-badge info">${escapeHtml(k)}</span>`).join("") +
+            (it.extras || []).map((k) => `<span class="mgr-badge info">${escapeHtml(fmtKind(k))}</span>`).join("") +
             (it.id === "local-repo" ? `<span class="mgr-badge info">repo</span>` : "") +
           `</div>` +
         `</div>` +
@@ -587,7 +599,7 @@ export class ManagersUI {
     const extraInstRows = (st.installed_extras || []).map((ex) =>
       `<div class="mgr-item">` +
         `<div class="mgr-item-info">` +
-          `<div class="mgr-item-title">${escapeHtml(ex.kind)} <span class="dim mono" style="font-weight:400">${escapeHtml(ex.version)}</span></div>` +
+          `<div class="mgr-item-title">${escapeHtml(fmtKind(ex.kind))} <span class="dim mono" style="font-weight:400">${escapeHtml(ex.version)}</span></div>` +
           `<div class="mgr-item-meta">` +
             `<span class="mono">${escapeHtml(fmtBytes(ex.size || 0))}</span>` +
             `<span class="mgr-badge ok">${escapeHtml(t("mgr_extras_tag"))}</span>` +
@@ -619,7 +631,7 @@ export class ManagersUI {
         const size = pickedAssets.reduce((s, a) => s + (Number(a.size) || 0), 0);
         const modTags = (rel.assets || [])
           .filter((a) => a.kind && a.kind !== "engine")
-          .map((a) => `<span class="mgr-badge">${escapeHtml(a.kind)}</span>`)
+          .map((a) => `<span class="mgr-badge">${escapeHtml(fmtKind(a.kind))}</span>`)
           .join("");
         const canInstall = !rel.installed && rel.compatible && pickedAssets.length > 0;
         return (
@@ -677,9 +689,9 @@ export class ManagersUI {
         `</div>` +
         `<div class="row-gap" style="flex-wrap:wrap;gap:12px">` +
           `<label class="check-item" style="font-size:11.5px"><input type="checkbox" id="mgr-rt-vision" ${this.#rtIncludeVision ? "checked" : ""}><span>${escapeHtml(t("mgr_include_vision"))}</span></label>` +
-          extraChk("whisper", "Whisper") +
-          extraChk("piper", "Piper") +
-          extraChk("gui-agent", "MAI-UI") +
+          extraChk("whisper", fmtKind("whisper")) +
+          extraChk("piper", fmtKind("piper")) +
+          extraChk("gui-agent", fmtKind("gui-agent")) +
         `</div>` +
         `<div class="mgr-list">${catHtml}</div>` +
       `</section>`;
