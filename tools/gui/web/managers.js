@@ -49,7 +49,7 @@ export class ManagersUI {
   #selectedExtras = new Set();
   #inspectLoading = false;
   #catalogLoading = false;
-  #rtIncludeVision = false;
+  #rtIncludeVision = true;
   #rtExtras = new Set(["whisper", "piper", "gui-agent"]);
 
   constructor({ toast }) {

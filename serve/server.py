@@ -6705,8 +6705,6 @@ def main() -> int:
             print(f"[almond] sampling defaults from the config: {pretty}", flush=True)
         lazy = a.lazy or cfg.get("lazy_load") is True
         if cfg.get("vision"):
-            print("loading the vision encoder ..." if not lazy else
-                  "vision encoder unloaded; it starts with the model ...", flush=True)
             # relative paths are the config's cwd's, as for the engine below
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                         if k in ("exe", "mmproj", "model", "cache_dir") and isinstance(v, str) and v
@@ -6717,6 +6715,13 @@ def main() -> int:
             v_env_exe = os.environ.get(v_env_key, "").strip()
             if v_env_exe and os.access(v_env_exe, os.X_OK):
                 vcfg["exe"] = os.path.abspath(v_env_exe)
+            v_exe_check = str(vcfg.get("exe") or "")
+            if v_exe_check and not os.path.isfile(v_exe_check):
+                print(f"[almond] images: vision encoder missing ({v_exe_check}); continuing in text-only mode", flush=True)
+                cfg["vision"] = None
+        if cfg.get("vision"):
+            print("loading the vision encoder ..." if not lazy else
+                  "vision encoder unloaded; it starts with the model ...", flush=True)
             on_demand = vcfg.get("on_demand") is True
             if on_demand and not LENDERS & set(cfg.get("args") or []):   # the engines that answer VLEND / VRECLAIM
                 raise SystemExit("[almond] images: \"on_demand\" needs an engine that lends its memory (VLEND / VRECLAIM: "
