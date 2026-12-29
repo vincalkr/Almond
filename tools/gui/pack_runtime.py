@@ -207,6 +207,7 @@ def package_runtime(
     os_name: str | None = None,
     arch: str | None = None,
     gpu_arch: str = "",
+    engine_qwen4: Path | None = None,
     vision: Path | None = None,
     vision_hy4: Path | None = None,
     configs_from: Path | None = None,
@@ -238,9 +239,14 @@ def package_runtime(
         engine = engine.resolve()
         if not engine.is_file():
             raise FileNotFoundError(f"Engine binary not found: {engine}")
-        exe_arc = f"{release_id}-{version}/almond-engine{exe_suffix}"
+        eng_files: list[tuple[Path, str]] = [(engine, f"{release_id}-{version}/almond-engine{exe_suffix}")]
+        if engine_qwen4 is not None:
+            engine_qwen4 = engine_qwen4.resolve()
+            if not engine_qwen4.is_file():
+                raise FileNotFoundError(f"Qwen4 engine binary not found: {engine_qwen4}")
+            eng_files.append((engine_qwen4, f"{release_id}-{version}/almond-engine-qwen4{exe_suffix}"))
         main_tar = out_dir / f"almond-engine-{release_id}-{version}.tar.gz"
-        main_info = _pack_tar([(engine, exe_arc)], main_tar)
+        main_info = _pack_tar(eng_files, main_tar)
         assets.append({
             "name": main_info["name"],
             "kind": "engine",
@@ -371,6 +377,7 @@ def package_runtime(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Package almond-engine + vision + configs + Whisper/Piper/MAI-UI extras")
     ap.add_argument("--engine", type=Path, default=None, help="Path to compiled almond-engine binary")
+    ap.add_argument("--engine-qwen4", type=Path, default=None, help="Optional build-qwen4/almond-engine binary (Qwen4-35B-A3B geometry)")
     ap.add_argument("--extras-only", action="store_true", help="Package only optional extras modules without almond-engine")
     ap.add_argument("--vision", type=Path, default=None, help="Optional standard almond-vision binary (GLM/Qwen)")
     ap.add_argument("--vision-hy4", type=Path, default=None, help="Optional Hy4 almond-vision binary")
@@ -407,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         os_name=args.os_name,
         arch=args.arch,
         gpu_arch=args.gpu_arch,
+        engine_qwen4=args.engine_qwen4,
         vision=args.vision,
         vision_hy4=args.vision_hy4,
         configs_from=args.configs_from,

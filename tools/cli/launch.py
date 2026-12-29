@@ -301,16 +301,16 @@ def pick_config(o: dict) -> str:
     default_cfg = {"glimmer": "local/glimmer-local.json",
                    "mistral": "local/mistral-nano-local.json"}.get(m, "")
     cfg_path = _resolve_path(o["config"] or default_cfg) if (o.get("config") or default_cfg) else None
-    exe_override = os.environ.get("ALMOND_ENGINE_BIN", "").strip()
+    cfg_exe = (json.loads(cfg_path.read_text()).get("exe") or "") if cfg_path and cfg_path.is_file() else ""
+    exe_env_key = "ALMOND_QWEN4_ENGINE_BIN" if "build-qwen4" in cfg_exe else "ALMOND_ENGINE_BIN"
+    exe_override = os.environ.get(exe_env_key, "").strip()
     if exe_override:
         if not os.access(exe_override, os.X_OK):
-            fail(f"ALMOND_ENGINE_BIN is not executable: {exe_override}")
+            fail(f"{exe_env_key} is not executable: {exe_override}")
     else:
-        exe = (json.loads(cfg_path.read_text()).get("exe") or "") \
-            if cfg_path and cfg_path.is_file() else ""
-        if exe:
-            if not os.access(_resolve_path(exe), os.X_OK):
-                fail(f"{exe} is not built (./build.sh builds it)")
+        if cfg_exe:
+            if not os.access(_resolve_path(cfg_exe), os.X_OK):
+                fail(f"{cfg_exe} is not built (./build.sh builds it)")
         elif m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
             fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
     if m not in ("ds41", "qwen27", "hy4", "glimmer", "mistral"):   # the dense 27B has no experts; Hy4 places its experts by layer

@@ -6752,11 +6752,13 @@ def main() -> int:
                   flush=True)
         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/almond.exe" against nothing
         # it is told about (WinError 2), so it is made absolute here
-        exe_env = os.environ.get("ALMOND_ENGINE_BIN", "").strip()
+        raw_exe = str(cfg.get("exe") or "")
+        exe_env_key = "ALMOND_QWEN4_ENGINE_BIN" if "build-qwen4" in raw_exe else "ALMOND_ENGINE_BIN"
+        exe_env = os.environ.get(exe_env_key, "").strip()
         if exe_env and os.access(exe_env, os.X_OK):
             exe = exe_env
         else:
-            exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+            exe = raw_exe if os.path.isabs(raw_exe) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", raw_exe))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         except ValueError as e:

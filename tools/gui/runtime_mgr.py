@@ -136,6 +136,11 @@ def _find_engine_exe(folder: Path) -> Path | None:
     return _find_named_exe(folder, names)
 
 
+def _find_qwen4_engine_exe(folder: Path) -> Path | None:
+    names = ("almond-engine-qwen4.exe", "almond-engine-qwen4") if os.name == "nt" else ("almond-engine-qwen4",)
+    return _find_named_exe(folder, names)
+
+
 def _find_vision_exes(ver_dir: Path) -> tuple[Path | None, Path | None]:
     vis_dir = ver_dir / "vision"
     std_names = ("almond-vision.exe", "almond-vision") if os.name == "nt" else ("almond-vision",)
@@ -240,6 +245,11 @@ class RuntimeManager:
         else:
             os.environ.pop("ALMOND_ENGINE_BIN", None)
         if ver_dir is not None and ver_dir.is_dir():
+            q4_exe = _find_qwen4_engine_exe(ver_dir)
+            if q4_exe is not None:
+                os.environ["ALMOND_QWEN4_ENGINE_BIN"] = str(q4_exe)
+            else:
+                os.environ.pop("ALMOND_QWEN4_ENGINE_BIN", None)
             vis_exe, vis_hy4_exe = _find_vision_exes(ver_dir)
             if vis_exe is not None:
                 os.environ["ALMOND_VISION_BIN"] = str(vis_exe)
@@ -250,6 +260,7 @@ class RuntimeManager:
             else:
                 os.environ.pop("ALMOND_VISION_HY4_BIN", None)
         else:
+            os.environ.pop("ALMOND_QWEN4_ENGINE_BIN", None)
             os.environ.pop("ALMOND_VISION_BIN", None)
             os.environ.pop("ALMOND_VISION_HY4_BIN", None)
 

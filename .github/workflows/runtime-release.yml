@@ -61,6 +61,9 @@ jobs:
           fi
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           EXTRA_ARGS=()
+          if [ -x "build-qwen4/almond-engine" ]; then
+            EXTRA_ARGS+=(--engine-qwen4 build-qwen4/almond-engine)
+          fi
           if [ -x "build-vision/build/bin/almond-vision" ]; then
             EXTRA_ARGS+=(--vision build-vision/build/bin/almond-vision)
           fi
