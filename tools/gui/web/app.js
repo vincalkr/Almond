@@ -38,6 +38,7 @@ class AlmondApp {
   #lastGatesSig = "";
   #lastShowThinking = null;
   #lastThinkLines = null;
+  #srvClearKey = false;
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
@@ -498,6 +499,7 @@ class AlmondApp {
   #bindStoreListeners() {
     this.#store.on("conn", () => this.#renderConn());
     this.#store.on("state", () => {
+      this.#renderConn();
       this.#renderTopbar();
       this.#renderSidebarFooter();
       this.#renderTasksStrip();
@@ -584,6 +586,34 @@ class AlmondApp {
     $("#btn-toggle-inspector").addEventListener("click", () => this.#toggleInspector());
     $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
     $("#btn-palette").addEventListener("click", () => this.#openPalette());
+    $("#btn-settings")?.addEventListener("click", () => this.#openSettingsModal());
+    $("#btn-conn-settings")?.addEventListener("click", () => this.#openSettingsModal());
+
+    // Server Settings modal
+    $("#srv-url-input")?.addEventListener("input", () => this.#syncServerUrlPreview(true));
+    $("#srv-port-input")?.addEventListener("input", () => this.#syncServerUrlPreview(false));
+    $("#btn-srv-key-toggle")?.addEventListener("click", () => {
+      const inp = $("#srv-key-input");
+      const btn = $("#btn-srv-key-toggle");
+      if (!inp || !btn) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.textContent = show ? t("srv_key_hide") : t("srv_key_show");
+    });
+    $("#btn-srv-key-clear")?.addEventListener("click", () => {
+      this.#srvClearKey = true;
+      const inp = $("#srv-key-input");
+      if (inp) {
+        inp.value = "";
+        inp.placeholder = t("srv_key_ph");
+      }
+      $("#srv-key-saved").textContent = "";
+      $("#btn-srv-key-clear").classList.add("hidden");
+      this.#toast(t("srv_key_cleared"));
+    });
+    $("#btn-srv-test")?.addEventListener("click", () => this.#testServerSettings());
+    $("#btn-srv-save")?.addEventListener("click", () => this.#saveServerSettings());
+    $("#btn-srv-reset")?.addEventListener("click", () => this.#resetServerSettings());
 
     // Sidebar actions
     $("#btn-new-chat").addEventListener("click", () => this.#newChat());
@@ -1109,13 +1139,190 @@ class AlmondApp {
 
   #renderConn() {
     const st = this.#store.get("conn");
+    const info = this.#store.get("server")?.server_info;
     const dot = $("#conn-dot");
-    dot.className = `dot ${st === "connected" ? "ok" : st === "connecting" ? "warn" : "err"}`;
-    $("#conn-label").textContent = st === "connected"
-      ? t("conn_connected")
-      : st === "connecting"
-        ? t("conn_connecting")
-        : t("conn_reconnecting");
+    const lbl = $("#conn-label");
+    const hostEl = $("#conn-host");
+    if (st !== "connected") {
+      dot.className = `dot ${st === "connecting" ? "warn" : "err"}`;
+      lbl.textContent = st === "connecting" ? t("conn_connecting") : t("conn_reconnecting");
+    } else if (info && info.reachable === false) {
+      dot.className = "dot warn";
+      lbl.textContent = t("conn_server_down");
+    } else {
+      dot.className = "dot ok";
+      lbl.textContent = t("conn_connected");
+    }
+    if (hostEl) {
+      hostEl.textContent = info?.host ? `${info.host}:${info.port}` : "";
+    }
+  }
+
+  #buildServerPreview() {
+    const rawUrl = ($("#srv-url-input")?.value || "").trim();
+    const rawPort = ($("#srv-port-input")?.value || "").trim();
+    if (!rawUrl) return "";
+    let full = rawUrl.includes("://") ? rawUrl : `http://${rawUrl}`;
+    try {
+      const u = new URL(full);
+      const scheme = (u.protocol || "http:").replace(":", "");
+      if (rawPort) u.port = rawPort;
+      else if (!u.port) u.port = scheme === "https" ? "443" : "8150";
+      const path = (u.pathname || "").replace(/\/+$/, "").replace(/\/v1$/, "");
+      return `${u.protocol}//${u.host}${path}`;
+    } catch {
+      return rawPort ? `${full}:${rawPort}` : full;
+    }
+  }
+
+  #syncServerUrlPreview(autoSplit = false) {
+    const urlInp = $("#srv-url-input");
+    const portInp = $("#srv-port-input");
+    const prev = $("#srv-url-preview");
+    if (autoSplit && urlInp && portInp) {
+      const raw = urlInp.value.trim();
+      if (raw.includes("://")) {
+        try {
+          const u = new URL(raw);
+          if (u.port) {
+            portInp.value = u.port;
+            const path = (u.pathname || "").replace(/\/+$/, "");
+            urlInp.value = `${u.protocol}//${u.hostname}${path}`;
+          }
+        } catch {}
+      }
+    }
+    if (prev) prev.textContent = this.#buildServerPreview() || "http://127.0.0.1:8150";
+  }
+
+  async #openSettingsModal() {
+    const modal = $("#settings-modal");
+    if (!modal) return;
+    this.#srvClearKey = false;
+    let info = this.#store.get("server")?.server_info;
+    try {
+      info = await api.get("/api/server");
+    } catch {}
+    const urlInp = $("#srv-url-input");
+    const portInp = $("#srv-port-input");
+    const keyInp = $("#srv-key-input");
+    const keySaved = $("#srv-key-saved");
+    const keyClear = $("#btn-srv-key-clear");
+    const keyToggle = $("#btn-srv-key-toggle");
+    const box = $("#srv-status-box");
+    const srcNote = $("#srv-source-note");
+
+    if (info) {
+      const scheme = info.scheme || "http";
+      const host = info.host || "127.0.0.1";
+      const hostFmt = host.includes(":") ? `[${host}]` : host;
+      const bp = info.base_path || "";
+      urlInp.value = `${scheme}://${hostFmt}${bp}`;
+      portInp.value = String(info.port || (scheme === "https" ? 443 : 8150));
+      keySaved.textContent = info.has_api_key ? t("srv_key_saved") : "";
+      keyInp.placeholder = info.has_api_key ? t("srv_key_ph_saved") : t("srv_key_ph");
+      keyClear.classList.toggle("hidden", !info.has_api_key);
+      const srcKey = `srv_source_${info.source || "default"}`;
+      srcNote.textContent = t(srcKey);
+    } else {
+      urlInp.value = "http://127.0.0.1";
+      portInp.value = "8150";
+      keySaved.textContent = "";
+      keyInp.placeholder = t("srv_key_ph");
+      keyClear.classList.add("hidden");
+      srcNote.textContent = "";
+    }
+    keyInp.value = "";
+    keyInp.type = "password";
+    if (keyToggle) keyToggle.textContent = t("srv_key_show");
+    box.className = "srv-status-box hidden";
+    box.textContent = "";
+    this.#syncServerUrlPreview(false);
+    modal.classList.remove("hidden");
+    urlInp.focus();
+  }
+
+  async #testServerSettings() {
+    const box = $("#srv-status-box");
+    const btn = $("#btn-srv-test");
+    const url = ($("#srv-url-input")?.value || "").trim();
+    const port = ($("#srv-port-input")?.value || "").trim();
+    const api_key = $("#srv-key-input")?.value || "";
+    box.className = "srv-status-box";
+    box.textContent = t("srv_testing");
+    btn.disabled = true;
+    try {
+      const r = await api.post("/api/server/test", {
+        url,
+        port,
+        api_key: api_key || undefined,
+        use_saved_key: !this.#srvClearKey,
+      });
+      if (r.ok) {
+        const ver = r.version ? ` · v${r.version}` : "";
+        const routed = r.routed ? " · router" : "";
+        box.className = "srv-status-box ok";
+        box.textContent = t("srv_test_ok", { url: r.url, ms: r.latency_ms, ver, routed });
+      } else {
+        box.className = "srv-status-box err";
+        box.textContent = t("srv_test_err", { err: r.error || "unreachable" });
+      }
+    } catch (err) {
+      box.className = "srv-status-box err";
+      box.textContent = t("srv_test_err", { err: err.message });
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async #saveServerSettings() {
+    const box = $("#srv-status-box");
+    const btn = $("#btn-srv-save");
+    const url = ($("#srv-url-input")?.value || "").trim();
+    const port = ($("#srv-port-input")?.value || "").trim();
+    const api_key = $("#srv-key-input")?.value || "";
+    btn.disabled = true;
+    try {
+      const r = await api.post("/api/server", {
+        url,
+        port,
+        api_key: api_key || undefined,
+        clear_api_key: this.#srvClearKey,
+        save: true,
+      });
+      this.#srvClearKey = false;
+      if (r.state) {
+        this.#store.set({ server: r.state }, "state");
+      }
+      if (r.reachable) {
+        this.#toast(t("srv_saved_ok", { url: r.server?.url || url }), "ok");
+        $("#settings-modal").classList.add("hidden");
+      } else {
+        box.className = "srv-status-box err";
+        box.textContent = t("srv_saved_offline", { url: r.server?.url || url, err: r.error || "offline" });
+        this.#toast(t("srv_saved_offline", { url: r.server?.url || url, err: r.error || "offline" }), "err");
+      }
+    } catch (err) {
+      box.className = "srv-status-box err";
+      box.textContent = t("srv_test_err", { err: err.message });
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async #resetServerSettings() {
+    const btn = $("#btn-srv-reset");
+    btn.disabled = true;
+    try {
+      const r = await api.post("/api/server", { reset: true, save: true });
+      this.#srvClearKey = false;
+      if (r.state) this.#store.set({ server: r.state }, "state");
+      await this.#openSettingsModal();
+    } catch (err) {
+      this.#toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   #renderTopbar() {
@@ -2205,6 +2412,7 @@ class AlmondApp {
     const sv = this.#store.get("server") || {};
     const items = [
       { label: t("pal_new_chat"), group: t("pal_grp_action"), run: () => this.#newChat() },
+      { label: t("pal_settings"), group: t("pal_grp_view"), run: () => this.#openSettingsModal() },
       { label: t("pal_toggle_theme"), group: t("pal_grp_view"), run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
       ...SUPPORTED_LANGS.map((l) => ({
         label: `${t("pal_toggle_lang")} → ${l.label}`,

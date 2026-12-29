@@ -376,9 +376,25 @@ body.resizing { cursor: col-resize; user-select: none; }
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   color: var(--text-3);
   font-size: 11.5px;
-  padding: 0 2px;
+  padding: 3px 4px;
+  border-radius: var(--radius-xs);
+  text-align: left;
+  transition: background var(--transition), color var(--transition);
+}
+.conn-row:hover {
+  background: var(--bg-hover);
+  color: var(--text-2);
+}
+.conn-host {
+  margin-left: auto;
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 130px;
 }
 .dot {
   width: 7px;
@@ -1842,7 +1858,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11.5px; color: var(--text-2); font-weight: 550; }
-.field input[type="text"], .field input[type="number"], .field select, .field textarea {
+.field input[type="text"], .field input[type="password"], .field input[type="number"], .field select, .field textarea {
   width: 100%;
   padding: 6px 9px;
   background-color: var(--bg-input);
@@ -1904,6 +1920,49 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .modal-body { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .modal-foot { padding: 10px 16px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+.settings-grid {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+}
+.settings-port {
+  width: 108px;
+  flex-shrink: 0;
+}
+.srv-key-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.srv-key-row input { flex: 1; min-width: 0; }
+.srv-preview {
+  font-size: 11.5px;
+  padding: 6px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.srv-status-box {
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  word-break: break-word;
+}
+.srv-status-box.ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(74, 222, 128, 0.35);
+}
+.srv-status-box.err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(248, 113, 113, 0.35);
+}
 .palette-input {
   width: 100%;
   padding: 13px 16px;

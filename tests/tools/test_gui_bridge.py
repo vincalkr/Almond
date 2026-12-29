@@ -1043,6 +1043,117 @@ class GuiBridgeTest(unittest.TestCase):
         _, html = self._req("GET", "/", token=None)
         self.assertIn("--think-max-h:none", html)
 
+    def test_server_url_parsing_and_api_https_base_path(self):
+        p1 = bridge.parse_server_url("192.168.1.50", 9000)
+        self.assertEqual(p1["url"], "http://192.168.1.50:9000")
+        self.assertEqual(p1["host"], "192.168.1.50")
+        self.assertEqual(p1["port"], 9000)
+
+        p2 = bridge.parse_server_url("https://gpu.example.com/almond/v1")
+        self.assertEqual(p2["url"], "https://gpu.example.com/almond")
+        self.assertEqual(p2["port"], 443)
+        self.assertEqual(p2["base_path"], "/almond")
+
+        api_https = cli.Api("https://gpu.example.com/almond/v1", "secret")
+        self.assertEqual(api_https.scheme, "https")
+        self.assertEqual(api_https.port, 443)
+        self.assertEqual(api_https.base_path, "/almond")
+        self.assertEqual(api_https._full_path("/health"), "/almond/health")
+
+        for bad_url, bad_port in (("", None), ("ftp://host", None), ("http://host name", None), ("http://host", 70000), ("http://host", "abc")):
+            with self.assertRaises(ValueError):
+                bridge.parse_server_url(bad_url, bad_port)
+
+    def test_server_settings_test_save_keep_clear_and_reset(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        seen_auth = []
+
+        class _MockRemote(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen_auth.append(self.headers.get("Authorization") or "")
+                if self.path == "/health":
+                    body = json.dumps({"status": "ok", "version": "9.9.9", "routed": True}).encode("utf-8")
+                elif self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "remote-model", "status": {"value": "loaded"}, "max_context": 32768}]}).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        remote = HTTPServer(("127.0.0.1", 0), _MockRemote)
+        rport = remote.server_address[1]
+        rt = threading.Thread(target=remote.serve_forever, daemon=True)
+        rt.start()
+        try:
+            # Test connection without saving
+            st, tr = self._req("POST", "/api/server/test", {
+                "url": "http://127.0.0.1",
+                "port": rport,
+                "api_key": "my-lan-key",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(tr["ok"])
+            self.assertEqual(tr["version"], "9.9.9")
+            self.assertTrue(tr["routed"])
+            self.assertEqual(seen_auth[-1], "Bearer my-lan-key")
+
+            # Reject invalid port cleanly
+            st, _ = self._req("POST", "/api/server", {"url": "http://127.0.0.1", "port": 99999})
+            self.assertEqual(st, 400)
+
+            # Save & hot-swap to remote server
+            st, sr = self._req("POST", "/api/server", {
+                "url": "http://127.0.0.1",
+                "port": rport,
+                "api_key": "my-lan-key",
+                "save": True,
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(sr["reachable"])
+            self.assertEqual(sr["server"]["port"], rport)
+            self.assertTrue(sr["server"]["has_api_key"])
+            self.assertNotIn("my-lan-key", json.dumps(sr))
+
+            # Verify file exists with 0600 permissions
+            cfg_path = bridge._server_cfg_path()
+            self.assertTrue(cfg_path.is_file())
+            self.assertEqual(oct(cfg_path.stat().st_mode & 0o777), "0o600")
+
+            # Re-saving without api_key preserves saved key
+            st, sr2 = self._req("POST", "/api/server", {"url": "http://127.0.0.1", "port": rport, "save": True})
+            self.assertEqual(st, 200)
+            self.assertTrue(sr2["server"]["has_api_key"])
+            self.assertEqual(seen_auth[-1], "Bearer my-lan-key")
+
+            # GET /api/server and /api/state never expose raw secret
+            st, g = self._req("GET", "/api/server")
+            self.assertEqual(st, 200)
+            self.assertTrue(g["has_api_key"])
+            self.assertNotIn("my-lan-key", json.dumps(g))
+
+            # Clear API key explicitly
+            st, sr3 = self._req("POST", "/api/server", {"url": "http://127.0.0.1", "port": rport, "clear_api_key": True})
+            self.assertEqual(st, 200)
+            self.assertFalse(sr3["server"]["has_api_key"])
+
+            # Reset to default removes saved config file
+            st, rr = self._req("POST", "/api/server", {"reset": True, "save": True})
+            self.assertEqual(st, 200)
+            self.assertEqual(rr["server"]["url"], "http://127.0.0.1:8150")
+            self.assertEqual(rr["server"]["source"], "default")
+            self.assertFalse(cfg_path.exists())
+        finally:
+            remote.shutdown()
+            remote.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

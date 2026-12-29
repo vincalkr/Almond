@@ -115,8 +115,8 @@ def build_parser(cli) -> argparse.ArgumentParser:
     g_ag.add_argument("--orch-rounds", type=int, default=None)
 
     g_srv = ap.add_argument_group("Server")
-    g_srv.add_argument("--url", default=cli._client.default_url())
-    g_srv.add_argument("--api-key", default=cli._client.default_api_key())
+    g_srv.add_argument("--url", default=None, help="server URL (overrides saved GUI setting & ALMOND_URL)")
+    g_srv.add_argument("--api-key", default=None, help="server API key (overrides saved GUI setting & ALMOND_API_KEY)")
     g_srv.add_argument("--session-log", nargs="?", const="local/session-log", default=None)
     g_srv.add_argument("--no-start", action="store_true", help="never start the router automatically")
     g_srv.add_argument("--keep", action="store_true", help="leave a router started by GUI running on exit")
@@ -152,12 +152,38 @@ def main(argv: list[str] | None = None) -> int:
     import threading
     import time
 
-    api = cli.Api(a.url, a.api_key)
+    saved_srv = bridge.load_server_config()
+    env_url = os.environ.get("ALMOND_URL", "").strip()
+    env_key = os.environ.get("ALMOND_API_KEY", "").strip()
+    if a.url:
+        server_url = a.url
+        server_source = "cli"
+    elif env_url:
+        server_url = cli._client.default_url()
+        server_source = "env"
+    elif saved_srv.get("url"):
+        server_url = saved_srv["url"]
+        server_source = "saved"
+    else:
+        server_url = cli._client.default_url()
+        server_source = "default"
+
+    if a.api_key is not None:
+        server_key = a.api_key
+    elif env_key:
+        server_key = env_key
+    elif server_source == "saved":
+        server_key = saved_srv.get("api_key", "")
+    else:
+        server_key = cli._client.default_api_key()
+
+    api = cli.Api(server_url, server_key)
     chat = cli.Chat(api, a)
     chat.started = None
 
     token = bridge.make_token()
     session = bridge.GuiSession(chat, cli, token)
+    session._server_source = server_source
     server = bridge.create_server(session, port=a.port)
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/?token={token}"
@@ -172,15 +198,20 @@ def main(argv: list[str] | None = None) -> int:
             t0 = time.monotonic()
             if not api.up():
                 if a.no_start or api.host not in ("127.0.0.1", "localhost"):
-                    session.hook.on_say(f"Nothing answers at {a.url} (--no-start or remote host)")
+                    session._server_reachable = False
+                    session.hook.on_say(f"Nothing answers at {api.url} (--no-start or remote host)")
                 else:
                     session.set_startup_progress("router", "starting router…", 0.0, done=False)
                     try:
                         chat.started = cli.start_router(api, api.port, a.ctx, a.session_log)
+                        session._server_reachable = True
                         session.set_startup_progress("router", "", time.monotonic() - t0, done=True)
                     except (SystemExit, Exception) as e:
+                        session._server_reachable = False
                         session.set_startup_progress("router", "failed", time.monotonic() - t0, done=True, error=str(e))
                         return
+            else:
+                session._server_reachable = True
 
             if a.mcp_config:
                 try:

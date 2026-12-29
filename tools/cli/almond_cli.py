@@ -1050,11 +1050,31 @@ def read_image(arg: str) -> tuple[str, str]:
 
 class Api:
     def __init__(self, url: str, api_key: str):
-        u = urlsplit(url)
-        self.host, self.port, self.key = u.hostname or "127.0.0.1", u.port or 80, api_key
+        raw = str(url or "").strip()
+        if "://" not in raw:
+            raw = "http://" + raw
+        u = urlsplit(raw)
+        self.scheme = (u.scheme or "http").lower()
+        if self.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported server scheme: {self.scheme!r} (use http or https)")
+        self.host = u.hostname or "127.0.0.1"
+        self.port = u.port or (443 if self.scheme == "https" else 80)
+        self.base_path = (u.path or "").rstrip("/")
+        if self.base_path.endswith("/v1"):
+            self.base_path = self.base_path[:-3].rstrip("/")
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        default_port = (self.scheme == "https" and self.port == 443) or (self.scheme == "http" and self.port == 80)
+        port_part = "" if default_port else f":{self.port}"
+        self.url = f"{self.scheme}://{host_fmt}{port_part}{self.base_path}"
+        self.key = api_key
+
+    def _full_path(self, path: str) -> str:
+        p = path if path.startswith("/") else "/" + path
+        return (self.base_path + p) if self.base_path else p
 
     def _conn(self, timeout=3600):
-        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+        return cls(self.host, self.port, timeout=timeout)
 
     def _headers(self):
         h = {"Content-Type": "application/json"}
@@ -1064,18 +1084,24 @@ class Api:
 
     def get(self, path: str, timeout=10) -> dict:
         c = self._conn(timeout)
-        c.request("GET", path, headers=self._headers())
-        r = c.getresponse()
-        body = r.read()
+        try:
+            c.request("GET", self._full_path(path), headers=self._headers())
+            r = c.getresponse()
+            body = r.read()
+        finally:
+            c.close()
         if r.status != 200:
             raise RuntimeError(f"GET {path}: {r.status} {body[:200]!r}")
         return json.loads(body)
 
     def post(self, path: str, obj: dict, timeout=3600) -> dict:
         c = self._conn(timeout)
-        c.request("POST", path, body=json.dumps(obj), headers=self._headers())
-        r = c.getresponse()
-        body = r.read()
+        try:
+            c.request("POST", self._full_path(path), body=json.dumps(obj), headers=self._headers())
+            r = c.getresponse()
+            body = r.read()
+        finally:
+            c.close()
         out = json.loads(body or b"{}")
         if r.status != 200:
             raise RuntimeError((out.get("error") or {}).get("message") if isinstance(out.get("error"), dict)
@@ -1090,10 +1116,13 @@ class Api:
         body += (f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
                  "Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
         c = self._conn(3600)
-        h = dict(self._headers(), **{"Content-Type": f"multipart/form-data; boundary={b}"})
-        c.request("POST", "/v1/audio/transcriptions", body=body, headers=h)
-        r = c.getresponse()
-        out = json.loads(r.read() or b"{}")
+        try:
+            h = dict(self._headers(), **{"Content-Type": f"multipart/form-data; boundary={b}"})
+            c.request("POST", self._full_path("/v1/audio/transcriptions"), body=body, headers=h)
+            r = c.getresponse()
+            out = json.loads(r.read() or b"{}")
+        finally:
+            c.close()
         if r.status != 200:
             raise RuntimeError((out.get("error") or {}).get("message") or f"{r.status}")
         return out.get("text", "")
@@ -1108,7 +1137,7 @@ class Api:
     def stream(self, body: dict):
         """Yields ("reasoning" | "content" | "tool" | "end", payload) as the answer streams."""
         c = self._conn()
-        c.request("POST", "/v1/chat/completions", body=json.dumps(body), headers=self._headers())
+        c.request("POST", self._full_path("/v1/chat/completions"), body=json.dumps(body), headers=self._headers())
         r = c.getresponse()
         if r.status != 200:
             data = r.read()

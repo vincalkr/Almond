@@ -657,6 +657,94 @@ def save_ui_prefs(patch: dict[str, Any]) -> dict[str, Any]:
     return cur
 
 
+DEFAULT_SERVER_URL = "http://127.0.0.1:8150"
+
+
+def _server_cfg_path() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    return base / "almond" / "gui-server.json"
+
+
+def parse_server_url(raw_url: str, raw_port: Any = None) -> dict[str, Any]:
+    """Validate and normalize a server URL + optional port into {url, scheme, host, port, base_path}."""
+    from urllib.parse import urlsplit
+    text = str(raw_url or "").strip()
+    if not text:
+        raise ValueError("Server URL is required.")
+    if any(ch.isspace() for ch in text):
+        raise ValueError("Server URL must not contain spaces.")
+    if "://" not in text:
+        text = "http://" + text
+    u = urlsplit(text)
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are supported.")
+    host = (u.hostname or "").strip()
+    if not host:
+        raise ValueError("Server hostname or IP address is required.")
+    port: int | None = None
+    if raw_port is not None and str(raw_port).strip() != "":
+        try:
+            port = int(str(raw_port).strip())
+        except ValueError:
+            raise ValueError("Port must be a number between 1 and 65535.")
+        if port < 1 or port > 65535:
+            raise ValueError("Port must be between 1 and 65535.")
+    else:
+        try:
+            port = u.port
+        except ValueError:
+            raise ValueError("Port must be a number between 1 and 65535.")
+    if port is None:
+        port = 443 if scheme == "https" else 8150
+    base_path = (u.path or "").rstrip("/")
+    if base_path.endswith("/v1"):
+        base_path = base_path[:-3].rstrip("/")
+    host_fmt = f"[{host}]" if ":" in host else host
+    default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    port_part = "" if default_port else f":{port}"
+    url = f"{scheme}://{host_fmt}{port_part}{base_path}"
+    return {"url": url, "scheme": scheme, "host": host, "port": port, "base_path": base_path}
+
+
+def load_server_config() -> dict[str, Any]:
+    p = _server_cfg_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("url"):
+            parsed = parse_server_url(str(data["url"]))
+            key = str(data.get("api_key") or "").strip()
+            return {**parsed, "api_key": key}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_server_config(url: str, api_key: str = "") -> dict[str, Any]:
+    parsed = parse_server_url(url)
+    payload = {"url": parsed["url"], "api_key": str(api_key or "").strip()}
+    p = _server_cfg_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2))
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return {**parsed, "api_key": payload["api_key"]}
+
+
+def clear_server_config() -> None:
+    try:
+        _server_cfg_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class GuiHook:
     """Implements the UI_HOOK callback contract expected by almond_cli.py and orchestrator.py."""
 
@@ -830,6 +918,8 @@ class GuiSession:
         self._chat_saved_model = ""
         self._chat_saved_level: str | None = None
         self._load_progress: dict[str, Any] | None = None
+        self._server_source: str = "default"
+        self._server_reachable: bool = False
 
         # Ensure attributes normally set inside Chat.loop() exist in GUI mode
         if not hasattr(chat, "pending"):
@@ -944,6 +1034,115 @@ class GuiSession:
                 for q in self._msg_queue
             ]
 
+    def server_info(self) -> dict[str, Any]:
+        api_obj = self.chat.api
+        scheme = getattr(api_obj, "scheme", "http")
+        host = getattr(api_obj, "host", "127.0.0.1")
+        port = int(getattr(api_obj, "port", 8150) or 8150)
+        base_path = getattr(api_obj, "base_path", "")
+        raw_url = getattr(api_obj, "url", "")
+        if not raw_url:
+            host_fmt = f"[{host}]" if ":" in str(host) else str(host)
+            default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+            raw_url = f"{scheme}://{host_fmt}{'' if default_port else f':{port}'}{base_path}"
+        has_key = bool(getattr(api_obj, "key", ""))
+        is_remote = str(host).lower() not in ("127.0.0.1", "localhost", "::1")
+        return {
+            "url": raw_url,
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "base_path": base_path,
+            "has_api_key": has_key,
+            "is_remote": is_remote,
+            "reachable": bool(self._server_reachable),
+            "source": self._server_source,
+        }
+
+    def test_server_connection(self, raw_url: str, raw_port: Any = None,
+                               api_key: str | None = None, use_saved_key: bool = False) -> dict[str, Any]:
+        parsed = parse_server_url(raw_url, raw_port)
+        key = str(api_key or "").strip()
+        if not key and use_saved_key:
+            key = str(getattr(self.chat.api, "key", "") or load_server_config().get("api_key") or "")
+        probe = self.cli.Api(parsed["url"], key)
+        t0 = time.monotonic()
+        try:
+            health = probe.get("/health", timeout=4)
+            dt_ms = round((time.monotonic() - t0) * 1000, 1)
+            return {
+                "ok": True,
+                "url": parsed["url"],
+                "latency_ms": dt_ms,
+                "version": str(health.get("version") or ""),
+                "routed": bool(health.get("routed") or health.get("router") or False),
+                "status": str(health.get("status") or "ok"),
+            }
+        except Exception as e:
+            return {
+                "ok": False,
+                "url": parsed["url"],
+                "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+                "error": str(e),
+            }
+
+    def apply_server_config(self, raw_url: str | None = None, raw_port: Any = None,
+                            api_key: str | None = None, clear_api_key: bool = False,
+                            save: bool = True, reset: bool = False) -> dict[str, Any]:
+        if reset:
+            parsed = parse_server_url(DEFAULT_SERVER_URL)
+            new_key = ""
+            if save:
+                clear_server_config()
+            self._server_source = "default"
+        else:
+            parsed = parse_server_url(raw_url or "", raw_port)
+            if clear_api_key:
+                new_key = ""
+            elif api_key is not None and str(api_key).strip() != "":
+                new_key = str(api_key).strip()
+            else:
+                new_key = str(getattr(self.chat.api, "key", "") or load_server_config().get("api_key") or "")
+            if save:
+                save_server_config(parsed["url"], new_key)
+                self._server_source = "saved"
+
+        new_api = self.cli.Api(parsed["url"], new_key)
+        self.chat.api = new_api
+        self.chat.models = []
+        self.chat.model = None
+        self.chat.routed = False
+
+        reachable = False
+        err_msg = None
+        try:
+            health = new_api.get("/health", timeout=3)
+            reachable = isinstance(health, dict) or health is not None
+        except Exception as e:
+            err_msg = str(e)
+
+        self._server_reachable = reachable
+        if reachable:
+            try:
+                self.chat.refresh()
+                loaded = next(
+                    (x for x in self.chat.models if (x.get("status") or {}).get("value") == "loaded"),
+                    None,
+                )
+                if loaded is not None:
+                    self.chat.model = loaded
+            except Exception as e:
+                err_msg = str(e)
+
+        self.emit_state()
+        return {
+            "ok": True,
+            "reachable": reachable,
+            "error": err_msg,
+            "server": self.server_info(),
+            "state": self.state_snapshot(),
+        }
+
     def state_snapshot(self) -> dict[str, Any]:
         chat = self.chat
         c = self.cli
@@ -979,6 +1178,7 @@ class GuiSession:
             "version": vinfo["version"],
             "version_full": vinfo["full"],
             "ui_prefs": load_ui_prefs(),
+            "server_info": self.server_info(),
             "model": model_id,
             "model_info": {
                 "id": model_id,
@@ -1861,6 +2061,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(session.state_snapshot())
             if path == "/api/ui-prefs":
                 return self._send_json(load_ui_prefs())
+            if path == "/api/server":
+                return self._send_json(session.server_info())
             if path == "/api/diff":
                 return self._send_json(_compute_diff_payload(session.chat))
             if path == "/api/git/status":
@@ -2280,6 +2482,34 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
 
             if path == "/api/ui-prefs":
                 return self._send_json(save_ui_prefs(body))
+
+            if path == "/api/server/test":
+                try:
+                    res = session.test_server_connection(
+                        str(body.get("url") or ""),
+                        body.get("port"),
+                        api_key=body.get("api_key"),
+                        use_saved_key=bool(body.get("use_saved_key", True)),
+                    )
+                    return self._send_json(res)
+                except ValueError as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/server":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                try:
+                    res = session.apply_server_config(
+                        raw_url=body.get("url"),
+                        raw_port=body.get("port"),
+                        api_key=body.get("api_key"),
+                        clear_api_key=bool(body.get("clear_api_key")),
+                        save=bool(body.get("save", True)),
+                        reset=bool(body.get("reset")),
+                    )
+                    return self._send_json(res)
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
 
             if path == "/api/docs/forget":
                 fp = str(body.get("path") or "").strip()

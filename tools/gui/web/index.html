@@ -43,10 +43,11 @@
           <span style="color:var(--accent)">⌂</span>
           <span class="cwd-path" id="cwd-label">-</span>
         </button>
-        <div class="conn-row">
+        <button class="conn-row" id="btn-conn-settings" type="button" data-i18n-title="tip_settings" title="Server Settings">
           <span class="dot" id="conn-dot"></span>
           <span id="conn-label" data-i18n="conn_connecting">Connecting…</span>
-        </div>
+          <span class="conn-host dim mono" id="conn-host"></span>
+        </button>
       </div>
       <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical" data-i18n-title="tip_resize_sidebar" title="Drag to resize · Double-click to reset"></div>
     </aside>
@@ -83,6 +84,10 @@
 
         <button class="icon-btn" id="btn-theme" data-i18n-title="tip_theme" title="Toggle Dark/Light theme">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+
+        <button class="icon-btn" id="btn-settings" data-i18n-title="tip_settings" title="Server Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
 
         <button class="icon-btn" id="btn-toggle-inspector" data-i18n-title="tip_inspector" title="Toggle Inspector (Ctrl+I)">
@@ -234,6 +239,51 @@
         <button class="icon-btn" data-close-modal="artifact-modal">×</button>
       </div>
       <div class="artifact-modal-body" id="art-body"></div>
+    </div>
+  </div>
+
+  <!-- Server Settings Modal -->
+  <div class="modal-backdrop hidden" id="settings-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <span data-i18n="srv_modal_title">Server Settings</span>
+        <button class="icon-btn" type="button" data-close-modal="settings-modal">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted" style="font-size:12.5px" data-i18n="srv_modal_desc">Configure the Almond router or engine endpoint this desktop app connects to. Changes are saved locally.</div>
+        <div class="settings-grid">
+          <div class="field" style="flex:1">
+            <label for="srv-url-input" data-i18n="srv_url_label">Server URL / Host</label>
+            <input type="text" id="srv-url-input" data-i18n-placeholder="srv_url_ph" placeholder="http://127.0.0.1" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field settings-port">
+            <label for="srv-port-input" data-i18n="srv_port_label">Port</label>
+            <input type="number" id="srv-port-input" min="1" max="65535" step="1" placeholder="8150" autocomplete="off">
+          </div>
+        </div>
+        <div class="srv-preview mono dim" id="srv-url-preview">http://127.0.0.1:8150</div>
+        <div class="field">
+          <label for="srv-key-input">
+            <span data-i18n="srv_key_label">API Key (optional)</span>
+            <span class="dim" id="srv-key-saved" style="font-weight:400;margin-left:6px"></span>
+          </label>
+          <div class="srv-key-row">
+            <input type="password" id="srv-key-input" data-i18n-placeholder="srv_key_ph" placeholder="Required for LAN / remote servers" autocomplete="off">
+            <button class="btn sm" id="btn-srv-key-toggle" type="button" data-i18n="srv_key_show">Show</button>
+            <button class="btn sm danger hidden" id="btn-srv-key-clear" type="button" data-i18n="srv_key_clear">Clear</button>
+          </div>
+        </div>
+        <div class="srv-status-box hidden" id="srv-status-box"></div>
+        <div class="dim" id="srv-source-note" style="font-size:11px"></div>
+      </div>
+      <div class="modal-foot" style="justify-content:space-between">
+        <button class="btn" id="btn-srv-reset" type="button" data-i18n="srv_reset_btn">Reset Default</button>
+        <div class="row-gap">
+          <button class="btn" id="btn-srv-test" type="button" data-i18n="srv_test_btn">Test</button>
+          <button class="btn" type="button" data-close-modal="settings-modal" data-i18n="cancel_btn">Cancel</button>
+          <button class="btn primary" id="btn-srv-save" type="button" data-i18n="srv_save_btn">Save &amp; Connect</button>
+        </div>
+      </div>
     </div>
   </div>
 
