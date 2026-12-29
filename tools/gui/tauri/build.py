@@ -15,12 +15,15 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+MIN_RUSTC = (1, 97, 0)  # cargo-platform@0.3.5 requires rustc >= 1.97
 
 TAURI_DIR = Path(__file__).resolve().parent
 SRC_TAURI = TAURI_DIR / "src-tauri"
@@ -79,6 +82,51 @@ def _cmd_version(cmd: list[str]) -> str | None:
     except (OSError, subprocess.SubprocessError):
         pass
     return None
+
+
+def parse_rustc_version(ver_line: str | None) -> tuple[int, int, int] | None:
+    """Parse 'rustc 1.95.0 (...)' -> (1, 95, 0)."""
+    if not ver_line:
+        return None
+    m = re.search(r"rustc\s+(\d+)\.(\d+)(?:\.(\d+))?", ver_line)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _fmt_ver(v: tuple[int, int, int]) -> str:
+    return f"{v[0]}.{v[1]}.{v[2]}"
+
+
+def sidecar_is_fresh(out_file: Path) -> bool:
+    """Return True if an existing almond-bridge sidecar is newer than its source files."""
+    if not out_file.is_file():
+        return False
+    try:
+        bin_mtime = out_file.stat().st_mtime
+    except OSError:
+        return False
+    watch_dirs = (
+        (GUI_DIR, (".py",)),
+        (GUI_DIR / "web", None),
+        (GUI_DIR / "assets", None),
+        (REPO_ROOT / "tools" / "cli", (".py",)),
+        (REPO_ROOT / "tools" / "common", (".py",)),
+    )
+    for base, exts in watch_dirs:
+        if not base.is_dir():
+            continue
+        for p in base.rglob("*"):
+            if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            if exts is not None and p.suffix.lower() not in exts:
+                continue
+            try:
+                if p.stat().st_mtime > bin_mtime:
+                    return False
+            except OSError:
+                return False
+    return True
 
 
 def _python_has_module(python_exe: str, mod: str) -> bool:
@@ -141,12 +189,19 @@ def check_prereqs(os_name: str | None = None, python_exe: str | None = None) -> 
 
     rustc_v = _cmd_version(["rustc", "--version"])
     cargo_v = _cmd_version(["cargo", "--version"])
+    parsed_rustc = parse_rustc_version(rustc_v)
+    rustc_old = bool(parsed_rustc and parsed_rustc < MIN_RUSTC)
+    rust_ok = bool(rustc_v and cargo_v and not rustc_old)
+    rust_detail = rustc_v or "missing"
+    if rustc_old:
+        rust_detail = f"{rustc_v} (requires >= {_fmt_ver(MIN_RUSTC)}; will update via rustup)"
     checks.append({
         "name": "Rust (rustc/cargo)",
-        "ok": bool(rustc_v and cargo_v),
-        "detail": rustc_v or "missing",
+        "ok": rust_ok,
+        "detail": rust_detail,
         "required": True,
-        "hint": hints["rust"],
+        "updatable": rustc_old and bool(shutil.which("rustup")),
+        "hint": "rustup update stable" if rustc_old else hints["rust"],
     })
 
     node_v = _cmd_version(["node", "--version"])
@@ -353,9 +408,45 @@ def _find_built_artifacts(os_name: str, target_triple: str | None = None) -> lis
     return found
 
 
-def build_sidecar(python_exe: str, os_name: str, target_triple: str, dry_run: bool = False) -> Path:
+def ensure_rust_version(min_ver: tuple[int, int, int] = MIN_RUSTC, auto_yes: bool = False, dry_run: bool = False) -> bool:
+    """Automatically update Rust via rustup when installed rustc is older than min_ver."""
+    cur = parse_rustc_version(_cmd_version(["rustc", "--version"]))
+    if cur is None or cur >= min_ver:
+        return True
+    if not shutil.which("rustup"):
+        print(
+            f"rustc {_fmt_ver(cur)} is older than required {_fmt_ver(min_ver)}, "
+            "and rustup was not found on PATH. Please upgrade Rust manually.",
+            file=sys.stderr,
+        )
+        return False
+    print(f"\n[rust] rustc {_fmt_ver(cur)} is older than {_fmt_ver(min_ver)}.")
+    if dry_run:
+        _run(["rustup", "update", "stable"], dry_run=True)
+        return True
+    do_upd = auto_yes or _ask_yes_no("Run `rustup update stable` now?", default=True)
+    if not do_upd:
+        print("Skipped rustup update. Upgrade Rust manually and re-run.")
+        return False
+    _run(["rustup", "update", "stable"])
+    new_cur = parse_rustc_version(_cmd_version(["rustc", "--version"]))
+    if new_cur is not None and new_cur >= min_ver:
+        print(f"  -> Rust updated to {_fmt_ver(new_cur)}.")
+        return True
+    print(
+        f"rustc is now {_fmt_ver(new_cur) if new_cur else 'unknown'}, still below {_fmt_ver(min_ver)}.",
+        file=sys.stderr,
+    )
+    return False
+
+
+def build_sidecar(python_exe: str, os_name: str, target_triple: str,
+                  dry_run: bool = False, force: bool = False) -> Path:
     BINARIES_DIR.mkdir(parents=True, exist_ok=True)
     out_file = BINARIES_DIR / sidecar_filename(target_triple)
+    if not force and sidecar_is_fresh(out_file):
+        print(f"\n[1/3] Reusing up-to-date almond-bridge sidecar: {out_file}")
+        return out_file
     print("\n[1/3] Building almond-bridge sidecar with PyInstaller…")
     with tempfile.TemporaryDirectory(prefix="almond-pyi-") as tmp:
         td = Path(tmp)
@@ -399,6 +490,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="include PyInstaller almond-bridge sidecar")
     ap.add_argument("--no-sidecar", dest="with_sidecar", action="store_false",
                     help="skip sidecar bundling")
+    ap.add_argument("--rebuild-sidecar", action="store_true",
+                    help="force rebuilding almond-bridge sidecar even if already up to date")
     ap.add_argument("--target", default=None, help="explicit Rust target triple override")
     ap.add_argument("--skip-npm", action="store_true", help="skip npm install step")
     ap.add_argument("--skip-icons", action="store_true", help="skip icon generation step")
@@ -427,6 +520,16 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "check":
         return 0 if req_ok else 1
 
+    # Auto-upgrade outdated Rust toolchain via rustup before checking the rest
+    rust_check = next((ch for ch in checks if ch["name"] == "Rust (rustc/cargo)"), None)
+    if rust_check and not rust_check["ok"] and rust_check.get("updatable"):
+        if ensure_rust_version(MIN_RUSTC, auto_yes=args.yes, dry_run=args.dry_run):
+            if not args.dry_run:
+                checks = check_prereqs(os_name, python_exe)
+                req_ok = all(ch["ok"] for ch in checks if ch["required"])
+        else:
+            return 1
+
     if not req_ok and not args.dry_run:
         print("Cannot proceed until required prerequisites above are installed.", file=sys.stderr)
         return 1
@@ -452,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Build sidecar
     if with_sidecar:
-        build_sidecar(python_exe, os_name, triple, dry_run=args.dry_run)
+        build_sidecar(python_exe, os_name, triple, dry_run=args.dry_run, force=args.rebuild_sidecar)
 
     # Install @tauri-apps/cli via npm
     if not args.skip_npm:
@@ -480,7 +583,18 @@ def main(argv: list[str] | None = None) -> int:
             cmd = [npx_cmd, "tauri", "build", "--config", str(override_path)]
             if args.target:
                 cmd.extend(["--target", args.target])
-            _run(cmd, cwd=TAURI_DIR, dry_run=args.dry_run)
+            if args.dry_run:
+                _run(cmd, cwd=TAURI_DIR, dry_run=True)
+            else:
+                r = subprocess.run(cmd, cwd=str(TAURI_DIR))
+                if r.returncode != 0:
+                    # If a crate requested a newer rustc, update via rustup once and retry cleanly.
+                    if shutil.which("rustup"):
+                        print("\n[retry] Tauri build failed; updating Rust via rustup and retrying once…")
+                        _run(["rustup", "update", "stable"])
+                        _run(cmd, cwd=TAURI_DIR)
+                    else:
+                        raise SystemExit(r.returncode)
     finally:
         override_path.unlink(missing_ok=True)
 

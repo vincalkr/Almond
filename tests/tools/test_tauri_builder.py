@@ -96,6 +96,26 @@ class TauriBuilderTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"ALMOND_HOME": str(fake_home)}, clear=False):
                     self.assertEqual(client.resolve_root("/tmp/_MEI123/tools/cli/almond_cli.py"), fake_home.resolve())
 
+    def test_parse_rustc_version(self):
+        self.assertEqual(tb.parse_rustc_version("rustc 1.95.0 (59807616e 2026-04-14)"), (1, 95, 0))
+        self.assertEqual(tb.parse_rustc_version("rustc 1.97.1 (abc 2026-06-01)"), (1, 97, 1))
+        self.assertEqual(tb.parse_rustc_version("rustc 1.98"), (1, 98, 0))
+        self.assertIsNone(tb.parse_rustc_version("not rustc"))
+        self.assertLess(tb.parse_rustc_version("rustc 1.95.0"), tb.MIN_RUSTC)
+
+    def test_ensure_rust_version_triggers_rustup_update(self):
+        from unittest import mock
+
+        with mock.patch.object(tb, "_cmd_version", side_effect=["rustc 1.95.0 (old)", "rustc 1.97.0 (new)"]), \
+             mock.patch.object(tb.shutil, "which", return_value="/usr/bin/rustup"), \
+             mock.patch.object(tb, "_run") as run_mock:
+            ok = tb.ensure_rust_version((1, 97, 0), auto_yes=True, dry_run=False)
+            self.assertTrue(ok)
+            run_mock.assert_called_once_with(["rustup", "update", "stable"])
+
+    def test_sidecar_is_fresh_false_when_missing(self):
+        self.assertFalse(tb.sidecar_is_fresh(Path("/tmp/does-not-exist-almond-bridge")))
+
 
 if __name__ == "__main__":
     unittest.main()
