@@ -164,8 +164,21 @@ def _seed_expert_profile(prof: Path, model: str, args: list[str]) -> None:
             f.write(struct.pack(f"<{len(rank)}i", *rank))
 
 
+def _models_path(rel: str) -> Path:
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    if env_m:
+        p = Path(env_m)
+        if p.is_dir():
+            return p / rel
+    return ROOT / "models" / rel
+
+
 def _resolve_path(p: str) -> Path:
-    return Path(p) if os.path.isabs(p) else ROOT / p
+    if os.path.isabs(p):
+        return Path(p)
+    if p.startswith("models/"):
+        return _models_path(p[len("models/"):])
+    return ROOT / p
 
 
 def _ensure_lan_key() -> str:
@@ -312,23 +325,29 @@ def pick_config(o: dict) -> str:
         for prof in profs:
             if not (prof.is_file() and prof.stat().st_size):
                 _seed_expert_profile(prof, m, a)
+    def _has_vision(env_key: str, fallback: Path) -> bool:
+        ev = os.environ.get(env_key, "").strip()
+        if ev and os.access(ev, os.X_OK):
+            return True
+        return fallback.exists()
+
     if o["config"]:
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
-        hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
-            whole(ROOT / "models/hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf")
+        hy4_vision = _has_vision("ALMOND_VISION_HY4_BIN", ROOT / "build-vision-hy4/bin/almond-vision") and \
+            whole(_models_path("hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf"))
         if m == "hy4" and hy4_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
             return twin
         return o["config"]
-    vision = (ROOT / "build-vision/build/bin/almond-vision").exists()
+    vision = _has_vision("ALMOND_VISION_BIN", ROOT / "build-vision/build/bin/almond-vision")
     if m == "glm":
         # with the image encoder (local/fetch.sh glm-vision) and almond-vision built: images on, loaded per picture
-        on = vision and whole(ROOT / "models/glm53-vision/mmproj-GLM-5.3-Flash-F16.gguf")
+        on = vision and whole(_models_path("glm53-vision/mmproj-GLM-5.3-Flash-F16.gguf"))
         return str(ROOT / ("local/glm-local-vision.json" if on else "local/glm-local.json"))
     if m == "hy4":
         # Hy4.1-flash on src/hy4 (--hy4): two cards, EXL3 3.0 bpw + DFly2.1 drafter, Engram from SSD
         # with its encoder (local/fetch.sh hy4-vision) and build-vision-hy4/bin/almond-vision (CPU)
-        on = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
-            whole(ROOT / "models/hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf")
+        on = _has_vision("ALMOND_VISION_HY4_BIN", ROOT / "build-vision-hy4/bin/almond-vision") and \
+            whole(_models_path("hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf"))
         return str(ROOT / ("local/hy41-local-vision.json" if on else "local/hy41-local.json"))
     if m == "glimmer":
         return str(ROOT / "local/glimmer-local.json")
@@ -337,7 +356,7 @@ def pick_config(o: dict) -> str:
     if m == "qwen27":
         # the dense Qwen3.8-27B on src/qwen35 (--qwen35), one card; with its encoder (the mmproj in
         # models/qwen38-27b) and almond-vision built: images on, read on the CPU
-        on = vision and whole(ROOT / "models/qwen38-27b/mmproj-Qwen3.8-27B-BF16.gguf")
+        on = vision and whole(_models_path("qwen38-27b/mmproj-Qwen3.8-27B-BF16.gguf"))
         return str(ROOT / ("local/qwen27-local-vision.json" if on else "local/qwen27-local.json"))
     if m == "qwen":
         # Unsloth's UD-Q4_K_XL on two cards, the only Qwen3.8-Flash configuration since 2026-11-25 (the IQ3_S one
@@ -350,7 +369,7 @@ def pick_config(o: dict) -> str:
     base = "ds41-local-1gpu" if cards == 1 else "ds41-local"
     # the vision configurations need the 1214 tower (local/fetch.sh deepseek-vision); the 1214 pack carries the image
     # routing bias (exp_probs_b_vl) itself
-    if whole(ROOT / "models/vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf") and \
+    if whole(_models_path("vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf")) and \
             whole(ROOT / f"local/{base}-vision.json"):
         return str(ROOT / f"local/{base}-vision.json")
     say(f"no vision encoder + vision configuration for {base}: text only")

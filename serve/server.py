@@ -6628,6 +6628,17 @@ def main() -> int:
                          "without loading it: the router's listing (tools/router/almond_router.py)")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # Notepad adds a BOM
+    models_dir_env = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    if models_dir_env and os.path.isdir(models_dir_env):
+        def _rw_models(obj):
+            if isinstance(obj, str) and obj.startswith("models/"):
+                return os.path.join(models_dir_env, obj[len("models/"):])
+            if isinstance(obj, list):
+                return [_rw_models(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _rw_models(v) for k, v in obj.items()}
+            return obj
+        cfg = _rw_models(cfg)
     if a.describe:
         args = cfg.get("args") or []
         ctx = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("-c", "--ctx", "--max-context")), None)
