@@ -382,6 +382,77 @@ class TestRuntimeManager(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_pack_runtime_roundtrip(self):
+        from pack_runtime import package_runtime
+
+        fake_eng = self.tmp / "almond-engine"
+        fake_eng.write_bytes(b"#!/bin/sh\necho packed\n")
+        os.chmod(fake_eng, 0o755)
+        fake_vis = self.tmp / "almond-vision"
+        fake_vis.write_bytes(b"#!/bin/sh\necho vis\n")
+        os.chmod(fake_vis, 0o755)
+
+        out_dir = self.tmp / "dist"
+        res = package_runtime(
+            engine=fake_eng,
+            vision=fake_vis,
+            release_id="rocm7-gfx1100",
+            version="0.2.0",
+            label="ROCm 7 Test 0.2.0",
+            out_dir=out_dir,
+            base_url="http://127.0.0.1:0/dl",
+            os_name="linux",
+            arch="x86_64",
+            gpu_arch="gfx1100",
+        )
+        mdata = json.loads(res["manifest"].read_text(encoding="utf-8"))
+        self.assertEqual(mdata["schema"], 1)
+        self.assertEqual(len(mdata["releases"]), 1)
+        assets = mdata["releases"][0]["assets"]
+        self.assertEqual(len(assets), 2)
+        self.assertFalse(assets[0]["optional"])
+        self.assertTrue(assets[1]["optional"])
+        self.assertEqual(len(assets[0]["sha256"]), 64)
+
+        tar_bytes = res["archive"].read_bytes()
+
+        class PackSrv(BaseHTTPRequestHandler):
+            def do_GET(self):
+                port = self.server.server_address[1]
+                if self.path == f"/{res['archive'].name}":
+                    data = tar_bytes
+                elif self.path == "/runtime-manifest.json":
+                    m = json.loads(res["manifest"].read_text(encoding="utf-8"))
+                    m["releases"][0]["assets"][0]["url"] = f"http://127.0.0.1:{port}/{res['archive'].name}"
+                    data = json.dumps(m).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), PackSrv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            rm = RuntimeManager(
+                get_root=lambda: self.tmp,
+                downloads=self.dm,
+                manifest_url=f"http://127.0.0.1:{srv.server_address[1]}/runtime-manifest.json",
+            )
+            job = rm.start_install(release_id="rocm7-gfx1100", version="0.2.0", include_vision=False)
+            fin = _wait_job(self.dm, job["id"])
+            self.assertEqual(fin["status"], "done", fin)
+            self.assertEqual(rm.status()["active"], "rocm7-gfx1100@0.2.0")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

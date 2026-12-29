@@ -1,0 +1,76 @@
+name: Publish Engine Runtime Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_id:
+        description: "Runtime ID (e.g. rocm7-gfx1100)"
+        required: true
+        default: "rocm7-gfx1100"
+      engine_version:
+        description: "Engine version / release tag suffix (e.g. 0.1.0)"
+        required: true
+      label:
+        description: "Display label in Almond Desktop"
+        required: false
+        default: "ROCm 7.x · RX 7900 XTX (gfx1100)"
+      gpu_arch:
+        description: "AMD GPU target architecture (e.g. gfx1100)"
+        required: false
+        default: "gfx1100"
+      engine_path:
+        description: "Path to prebuilt almond-engine binary on the runner"
+        required: false
+        default: "build-hip-fused/almond-engine"
+  push:
+    tags:
+      - "runtime-*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    name: Package Runtime (${{ inputs.runtime_id || 'rocm7-gfx1100' }})
+    # Building HIP/ROCm kernels requires an AMD ROCm runner or self-hosted builder.
+    runs-on: [self-hosted, linux, rocm]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build engine if not present
+        run: |
+          if [ ! -x "${{ inputs.engine_path || 'build-hip-fused/almond-engine' }}" ]; then
+            ./build.sh
+          fi
+
+      - name: Package engine and generate runtime-manifest.json
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${{ inputs.engine_version }}"
+          if [ -z "$VER" ]; then
+            VER="${TAG#runtime-}"
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="runtime-${VER}"
+          fi
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          python3 tools/gui/pack_runtime.py \
+            --engine "${{ inputs.engine_path || 'build-hip-fused/almond-engine' }}" \
+            --id "${{ inputs.runtime_id || 'rocm7-gfx1100' }}" \
+            --version "$VER" \
+            --label "${{ inputs.label || 'ROCm 7.x · RX 7900 XTX (gfx1100)' }}" \
+            --gpu-arch "${{ inputs.gpu_arch || 'gfx1100' }}" \
+            --base-url "$BASE_URL" \
+            --out-dir dist/runtime
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Upload runtime release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist/runtime/almond-engine-*.tar.gz
+            dist/runtime/almond-vision-*.tar.gz
+            dist/runtime/runtime-manifest.json
