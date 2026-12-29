@@ -383,7 +383,27 @@ class TestRuntimeManager(unittest.TestCase):
             srv.server_close()
 
     def test_pack_runtime_roundtrip(self):
-        from pack_runtime import package_runtime
+        from pack_runtime import collect_config_files, package_runtime
+
+        src_repo = self.tmp / "src-repo"
+        (src_repo / "local" / "unsloth-1214-ud-iq2xxs-meta").mkdir(parents=True)
+        (src_repo / "local" / "router.json").write_text('{"models": [{"model": "glm"}]}', encoding="utf-8")
+        (src_repo / "local" / "glm-local.json").write_text('{"exe": "build-hip-fused/almond-engine"}', encoding="utf-8")
+        (src_repo / "local" / "rank-1214.bin").write_bytes(b"rank")
+        (src_repo / "local" / "unsloth-1214-ud-iq2xxs-meta" / "meta.gguf").write_bytes(b"meta")
+        # Secrets & user state must NEVER be bundled
+        (src_repo / "local" / "api-key.txt").write_text("SECRET", encoding="utf-8")
+        (src_repo / "local" / "gui-server.json").write_text('{"api_key": "SECRET"}', encoding="utf-8")
+        (src_repo / "local" / "expert-map-glm.json").write_text("{}", encoding="utf-8")
+
+        rels = [rel for _, rel in collect_config_files(src_repo)]
+        self.assertIn("router.json", rels)
+        self.assertIn("glm-local.json", rels)
+        self.assertIn("rank-1214.bin", rels)
+        self.assertIn("unsloth-1214-ud-iq2xxs-meta/meta.gguf", rels)
+        self.assertNotIn("api-key.txt", rels)
+        self.assertNotIn("gui-server.json", rels)
+        self.assertNotIn("expert-map-glm.json", rels)
 
         fake_eng = self.tmp / "almond-engine"
         fake_eng.write_bytes(b"#!/bin/sh\necho packed\n")
@@ -391,11 +411,16 @@ class TestRuntimeManager(unittest.TestCase):
         fake_vis = self.tmp / "almond-vision"
         fake_vis.write_bytes(b"#!/bin/sh\necho vis\n")
         os.chmod(fake_vis, 0o755)
+        fake_vis_hy4 = self.tmp / "almond-vision-hy4"
+        fake_vis_hy4.write_bytes(b"#!/bin/sh\necho vis-hy4\n")
+        os.chmod(fake_vis_hy4, 0o755)
 
         out_dir = self.tmp / "dist"
         res = package_runtime(
             engine=fake_eng,
             vision=fake_vis,
+            vision_hy4=fake_vis_hy4,
+            configs_from=src_repo,
             release_id="rocm7-gfx1100",
             version="0.2.0",
             label="ROCm 7 Test 0.2.0",
@@ -407,23 +432,29 @@ class TestRuntimeManager(unittest.TestCase):
         )
         mdata = json.loads(res["manifest"].read_text(encoding="utf-8"))
         self.assertEqual(mdata["schema"], 1)
-        self.assertEqual(len(mdata["releases"]), 1)
         assets = mdata["releases"][0]["assets"]
-        self.assertEqual(len(assets), 2)
+        self.assertEqual([a["kind"] for a in assets], ["engine", "vision", "configs"])
         self.assertFalse(assets[0]["optional"])
         self.assertTrue(assets[1]["optional"])
-        self.assertEqual(len(assets[0]["sha256"]), 64)
+        self.assertFalse(assets[2]["optional"])
 
-        tar_bytes = res["archive"].read_bytes()
+        # Seed a user-modified glm-local.json in destination to confirm non-destructive copy
+        dst_root = self.tmp / "dst-root"
+        (dst_root / "local").mkdir(parents=True)
+        (dst_root / "local" / "glm-local.json").write_text('{"user": true}', encoding="utf-8")
+
+        asset_bytes = {a["name"]: (out_dir / a["name"]).read_bytes() for a in assets}
 
         class PackSrv(BaseHTTPRequestHandler):
             def do_GET(self):
                 port = self.server.server_address[1]
-                if self.path == f"/{res['archive'].name}":
-                    data = tar_bytes
-                elif self.path == "/runtime-manifest.json":
+                name = self.path.lstrip("/")
+                if name in asset_bytes:
+                    data = asset_bytes[name]
+                elif name == "runtime-manifest.json":
                     m = json.loads(res["manifest"].read_text(encoding="utf-8"))
-                    m["releases"][0]["assets"][0]["url"] = f"http://127.0.0.1:{port}/{res['archive'].name}"
+                    for a in m["releases"][0]["assets"]:
+                        a["url"] = f"http://127.0.0.1:{port}/{a['name']}"
                     data = json.dumps(m).encode("utf-8")
                 else:
                     self.send_response(404)
@@ -439,17 +470,46 @@ class TestRuntimeManager(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), PackSrv)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        orig_v = os.environ.get("ALMOND_VISION_BIN")
+        orig_h = os.environ.get("ALMOND_VISION_HY4_BIN")
         try:
             rm = RuntimeManager(
-                get_root=lambda: self.tmp,
+                get_root=lambda: dst_root,
                 downloads=self.dm,
                 manifest_url=f"http://127.0.0.1:{srv.server_address[1]}/runtime-manifest.json",
             )
-            job = rm.start_install(release_id="rocm7-gfx1100", version="0.2.0", include_vision=False)
+            job = rm.start_install(release_id="rocm7-gfx1100", version="0.2.0", include_vision=True)
             fin = _wait_job(self.dm, job["id"])
             self.assertEqual(fin["status"], "done", fin)
-            self.assertEqual(rm.status()["active"], "rocm7-gfx1100@0.2.0")
+            st = rm.status()
+            self.assertEqual(st["active"], "rocm7-gfx1100@0.2.0")
+            inst = st["installed"][0]
+            self.assertTrue(inst["has_vision"])
+            self.assertTrue(inst["has_vision_hy4"])
+            self.assertTrue(inst["has_configs"])
+            self.assertIn("almond-engine", os.environ.get("ALMOND_ENGINE_BIN", ""))
+            self.assertIn("almond-vision", os.environ.get("ALMOND_VISION_BIN", ""))
+            self.assertIn("almond-vision-hy4", os.environ.get("ALMOND_VISION_HY4_BIN", ""))
+            # Non-destructive seeding check
+            self.assertEqual((dst_root / "local" / "glm-local.json").read_text(encoding="utf-8"), '{"user": true}')
+            self.assertTrue((dst_root / "local" / "router.json").is_file())
+            self.assertTrue((dst_root / "local" / "rank-1214.bin").is_file())
+            self.assertTrue((dst_root / "local" / "unsloth-1214-ud-iq2xxs-meta" / "meta.gguf").is_file())
+            self.assertFalse((dst_root / "local" / "api-key.txt").exists())
+            # Removing active runtime clears all 3 env vars
+            rm.remove("rocm7-gfx1100", "0.2.0")
+            self.assertIsNone(os.environ.get("ALMOND_ENGINE_BIN"))
+            self.assertIsNone(os.environ.get("ALMOND_VISION_BIN"))
+            self.assertIsNone(os.environ.get("ALMOND_VISION_HY4_BIN"))
         finally:
+            if orig_v is None:
+                os.environ.pop("ALMOND_VISION_BIN", None)
+            else:
+                os.environ["ALMOND_VISION_BIN"] = orig_v
+            if orig_h is None:
+                os.environ.pop("ALMOND_VISION_HY4_BIN", None)
+            else:
+                os.environ["ALMOND_VISION_HY4_BIN"] = orig_h
             srv.shutdown()
             srv.server_close()
 

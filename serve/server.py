@@ -6701,6 +6701,11 @@ def main() -> int:
                         if k in ("exe", "mmproj", "model", "cache_dir") and isinstance(v, str) and v
                         and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
+            v_raw_exe = str(cfg["vision"].get("exe") or "")
+            v_env_key = "ALMOND_VISION_HY4_BIN" if ("vision-hy4" in v_raw_exe or "hy4" in v_raw_exe) else "ALMOND_VISION_BIN"
+            v_env_exe = os.environ.get(v_env_key, "").strip()
+            if v_env_exe and os.access(v_env_exe, os.X_OK):
+                vcfg["exe"] = os.path.abspath(v_env_exe)
             on_demand = vcfg.get("on_demand") is True
             if on_demand and not LENDERS & set(cfg.get("args") or []):   # the engines that answer VLEND / VRECLAIM
                 raise SystemExit("[almond] images: \"on_demand\" needs an engine that lends its memory (VLEND / VRECLAIM: "

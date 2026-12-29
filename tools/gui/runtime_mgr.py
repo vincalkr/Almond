@@ -119,8 +119,9 @@ def extract_archive(archive: Path, dest: Path) -> None:
             os.chmod(out, 0o755)
 
 
-def _find_engine_exe(folder: Path) -> Path | None:
-    names = ("almond-engine.exe", "almond-engine") if os.name == "nt" else ("almond-engine",)
+def _find_named_exe(folder: Path, names: tuple[str, ...]) -> Path | None:
+    if not folder.is_dir():
+        return None
     for nm in names:
         for p in folder.rglob(nm):
             if p.is_file():
@@ -128,6 +129,42 @@ def _find_engine_exe(folder: Path) -> Path | None:
                     os.chmod(p, 0o755)
                 return p
     return None
+
+
+def _find_engine_exe(folder: Path) -> Path | None:
+    names = ("almond-engine.exe", "almond-engine") if os.name == "nt" else ("almond-engine",)
+    return _find_named_exe(folder, names)
+
+
+def _find_vision_exes(ver_dir: Path) -> tuple[Path | None, Path | None]:
+    vis_dir = ver_dir / "vision"
+    std_names = ("almond-vision.exe", "almond-vision") if os.name == "nt" else ("almond-vision",)
+    hy4_names = ("almond-vision-hy4.exe", "almond-vision-hy4") if os.name == "nt" else ("almond-vision-hy4",)
+    return _find_named_exe(vis_dir, std_names), _find_named_exe(vis_dir, hy4_names)
+
+
+def _seed_missing_configs(src_dir: Path, dst_local: Path) -> int:
+    """Copy bundled config templates into <data_dir>/local/ without overwriting existing files."""
+    if not src_dir.is_dir():
+        return 0
+    copied = 0
+    dst_root = dst_local.resolve()
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for src in src_dir.rglob("*"):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(src_dir)
+        target = (dst_root / rel).resolve()
+        try:
+            target.relative_to(dst_root)
+        except ValueError:
+            continue
+        if target.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+        copied += 1
+    return copied
 
 
 class RuntimeManager:
@@ -159,23 +196,38 @@ class RuntimeManager:
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         os.replace(tmp, p)
 
-    def _apply_env_exe(self, exe_path: Path | None) -> None:
+    def _apply_env_exe(self, exe_path: Path | None, ver_dir: Path | None = None) -> None:
         if exe_path is not None and exe_path.is_file():
             os.environ["ALMOND_ENGINE_BIN"] = str(exe_path)
         else:
             os.environ.pop("ALMOND_ENGINE_BIN", None)
+        if ver_dir is not None and ver_dir.is_dir():
+            vis_exe, vis_hy4_exe = _find_vision_exes(ver_dir)
+            if vis_exe is not None:
+                os.environ["ALMOND_VISION_BIN"] = str(vis_exe)
+            else:
+                os.environ.pop("ALMOND_VISION_BIN", None)
+            if vis_hy4_exe is not None:
+                os.environ["ALMOND_VISION_HY4_BIN"] = str(vis_hy4_exe)
+            else:
+                os.environ.pop("ALMOND_VISION_HY4_BIN", None)
+        else:
+            os.environ.pop("ALMOND_VISION_BIN", None)
+            os.environ.pop("ALMOND_VISION_HY4_BIN", None)
 
     def apply_active_env(self) -> None:
         active = self._load_active()
         cur = active.get("current") or ""
         if cur == "local-repo" or not cur:
-            self._apply_env_exe(None)
+            self._apply_env_exe(None, None)
             return
         exe = active.get("exe")
         if exe and Path(exe).is_file():
-            self._apply_env_exe(Path(exe))
+            rid, _, ver = cur.partition("@")
+            ver_dir = (self._runtime_dir() / rid / ver) if (rid and ver) else None
+            self._apply_env_exe(Path(exe), ver_dir)
         else:
-            self._apply_env_exe(None)
+            self._apply_env_exe(None, None)
 
     def installed(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -213,6 +265,7 @@ class RuntimeManager:
                         except (OSError, ValueError):
                             pass
                     key = f"{id_dir.name}@{ver_dir.name}"
+                    vis_exe, vis_hy4_exe = _find_vision_exes(ver_dir)
                     out.append({
                         "id": id_dir.name,
                         "version": ver_dir.name,
@@ -220,6 +273,9 @@ class RuntimeManager:
                         "label": label,
                         "exe": str(exe),
                         "size": sum(p.stat().st_size for p in ver_dir.rglob("*") if p.is_file()),
+                        "has_vision": vis_exe is not None,
+                        "has_vision_hy4": vis_hy4_exe is not None,
+                        "has_configs": (ver_dir / "configs").is_dir(),
                         "active": cur == key,
                         "removable": True,
                     })
@@ -338,10 +394,19 @@ class RuntimeManager:
             for a in assets
         ]
 
+        kind_by_name = {a["name"]: str(a.get("kind") or "engine") for a in assets}
+
         def _on_done(job):
             extract_dir = staging / "unpacked"
+            extract_dir.mkdir(parents=True, exist_ok=True)
             for f in job.files:
-                extract_archive(f.dest, extract_dir)
+                akind = kind_by_name.get(f.dest.name, "engine")
+                if akind == "vision":
+                    extract_archive(f.dest, extract_dir / "vision")
+                elif akind == "configs":
+                    extract_archive(f.dest, extract_dir / "configs")
+                else:
+                    extract_archive(f.dest, extract_dir)
             exe = _find_engine_exe(extract_dir)
             if exe is None:
                 raise RuntimeError("Downloaded archive does not contain an almond-engine binary.")
@@ -350,6 +415,7 @@ class RuntimeManager:
             if final_dir.exists():
                 shutil.rmtree(final_dir)
             os.replace(extract_dir, final_dir)
+            _seed_missing_configs(final_dir / "configs", Path(self._get_root()) / "local")
             (final_dir / "runtime.json").write_text(
                 json.dumps({
                     "id": release_id,
@@ -394,13 +460,17 @@ class RuntimeManager:
                 raise ValueError(f"Runtime {release_id}@{version} is not installed.")
             new_cur = f"{release_id}@{version}"
             new_exe = exe
+            _seed_missing_configs(ver_dir / "configs", Path(self._get_root()) / "local")
         payload = {
             "current": new_cur,
             "previous": prev if prev and prev != new_cur else active.get("previous", ""),
             "exe": str(new_exe),
         }
         self._save_active(payload)
-        self._apply_env_exe(None if new_cur == "local-repo" else new_exe)
+        if new_cur == "local-repo":
+            self._apply_env_exe(None, None)
+        else:
+            self._apply_env_exe(new_exe, self._runtime_dir() / release_id / version)
         return self.status()
 
     def rollback(self) -> dict[str, Any]:
@@ -436,7 +506,7 @@ class RuntimeManager:
             active["current"] = ""
             active["exe"] = ""
             self._save_active(active)
-            self._apply_env_exe(None)
+            self._apply_env_exe(None, None)
         elif active.get("previous") == key:
             active["previous"] = ""
             self._save_active(active)

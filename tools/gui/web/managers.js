@@ -541,6 +541,9 @@ export class ManagersUI {
           `<div class="mgr-item-meta">` +
             `<span class="mono">${escapeHtml(fmtBytes(it.size || 0))}</span>` +
             (it.active ? `<span class="mgr-badge ok">${escapeHtml(t("mgr_active"))}</span>` : "") +
+            (it.has_vision ? `<span class="mgr-badge info">vision</span>` : "") +
+            (it.has_vision_hy4 ? `<span class="mgr-badge info">hy4-vision</span>` : "") +
+            (it.has_configs ? `<span class="mgr-badge">configs</span>` : "") +
             (it.id === "local-repo" ? `<span class="mgr-badge info">repo</span>` : "") +
           `</div>` +
         `</div>` +
