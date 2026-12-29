@@ -21,19 +21,27 @@ It shares the same saved chats (`local/chats/`), orchestrator defaults (`local/o
 
 ## Installing and uninstalling
 
+`install.sh` and `uninstall.sh` manage the **Tauri standalone app** (`almond-desktop` + bundled
+`almond-bridge` sidecar), building it automatically via `tools/gui/tauri/build.sh` if no compiled
+binary is present yet.
+
 ```sh
 ./tools/gui/install.sh                  # per-user install (no root):
-                                        #   ~/.local/bin/almond-gui (symlink)
+                                        #   ~/.local/share/almond-desktop/ (almond-desktop + almond-bridge)
+                                        #   ~/.local/bin/almond-gui
                                         #   ~/.local/share/icons/hicolor/scalable/apps/almond-gui.svg
                                         #   ~/.local/share/applications/almond-gui.desktop
-sudo ./tools/gui/install.sh --system    # system-wide (/usr/local/bin, /usr/share)
+./tools/gui/install.sh --build          # force rebuilding Tauri app before installing
+./tools/gui/install.sh --shell          # install lightweight Tauri shell (uses ALMOND_HOME)
+./tools/gui/install.sh --legacy         # install legacy Python/GTK symlink launcher
+sudo ./tools/gui/install.sh --system    # system-wide (/opt/almond-desktop, /usr/local/bin, /usr/share)
 
-./tools/gui/uninstall.sh                # remove executable, icon, and launcher
-./tools/gui/uninstall.sh --purge-state  # also remove ~/.local/state/almond/gui-window.json
+./tools/gui/uninstall.sh                # remove installed Tauri app, sidecar, launcher, icon, and .desktop
+./tools/gui/uninstall.sh --purge-state  # also remove gui-window.json, gui-prefs.json, gui-server.json
 sudo ./tools/gui/uninstall.sh --system  # system-wide uninstall
 ```
 
-The desktop launcher includes quick actions for **Open with Agent Mode** (`--agent`) and **Open in Browser** (`--browser`). Uninstall never touches saved chats (`local/chats/`), models (`models/`), or configs (`local/`).
+For `--system`, build as your regular user first (`./tools/gui/tauri/build.sh --mode standalone --yes`), then run `sudo ./tools/gui/install.sh --system --no-build`. Uninstall never touches saved chats (`local/chats/` or `~/.local/share/almond/local/chats/`), models (`models/`), or server configs (`local/`).
 
 All CLI flags for models, thinking levels, sampling, agent, tools, MCP, `--agents-md`, `--long-task`, `--gui-use`, and orchestrator are supported.
 

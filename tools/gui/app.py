@@ -79,8 +79,8 @@ def build_parser(cli) -> argparse.ArgumentParser:
     g_gui.add_argument("--no-window", action="store_true", help="run bridge server only and print URL (for remote/debug)")
     g_gui.add_argument("--port", type=int, default=0, help="bind bridge to localhost port (default: 0, ephemeral)")
     g_gui.add_argument("--devtools", action="store_true", help="enable WebKit2 inspector")
-    g_gui.add_argument("--install-desktop", action="store_true", help="install almond-gui symlink, icon, and GNOME launcher (runs tools/gui/install.sh)")
-    g_gui.add_argument("--uninstall-desktop", action="store_true", help="remove almond-gui symlink, icon, and GNOME launcher (runs tools/gui/uninstall.sh)")
+    g_gui.add_argument("--install-desktop", action="store_true", help="install Almond Desktop Tauri app, icon, and GNOME launcher (runs tools/gui/install.sh)")
+    g_gui.add_argument("--uninstall-desktop", action="store_true", help="remove installed Almond Desktop Tauri app, icon, and GNOME launcher (runs tools/gui/uninstall.sh)")
 
     g_conv = ap.add_argument_group("Conversation & Model")
     g_conv.add_argument("-m", "--model", help="model id or alias (glm, ds41, qwen4, glimmer, ...)")
