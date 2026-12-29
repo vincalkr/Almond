@@ -1260,6 +1260,31 @@ class GuiBridgeTest(unittest.TestCase):
             else:
                 os.environ["ALMOND_MODELS_DIR"] = orig_mdir
 
+        # _has_engine() and auto-start trigger on runtime download completion
+        orig_exe = os.environ.get("ALMOND_ENGINE_BIN")
+        ev = threading.Event()
+        with mock.patch.object(cli, "ROOT", self.tmp_dir):
+            try:
+                os.environ.pop("ALMOND_ENGINE_BIN", None)
+                self.assertFalse(self.session._has_engine())
+                fake_eng = self.tmp_dir / "almond-engine"
+                fake_eng.write_bytes(b"#!/bin/sh\necho ok\n")
+                os.chmod(fake_eng, 0o755)
+                os.environ["ALMOND_ENGINE_BIN"] = str(fake_eng)
+                self.assertTrue(self.session._has_engine())
+
+                self.session._server_reachable = False
+                self.session._try_start_router_fn = ev.set
+                self.session._on_download_update({"kind": "runtime", "status": "done", "id": "j1"})
+                self.assertTrue(ev.wait(timeout=2.0), "expected auto-start router callback on runtime install done")
+            finally:
+                self.session._try_start_router_fn = None
+                self.session._server_reachable = True
+                if orig_exe is None:
+                    os.environ.pop("ALMOND_ENGINE_BIN", None)
+                else:
+                    os.environ["ALMOND_ENGINE_BIN"] = orig_exe
+
 
 if __name__ == "__main__":
     unittest.main()

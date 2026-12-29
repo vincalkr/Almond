@@ -1014,7 +1014,8 @@ class GuiSession:
         from models_mgr import ModelManager
         from runtime_mgr import RuntimeManager
 
-        self.downloads = DownloadManager(on_update=lambda job: self.bus.publish("download_progress", job))
+        self._try_start_router_fn = None
+        self.downloads = DownloadManager(on_update=self._on_download_update)
         self.models_mgr = ModelManager(
             get_root=lambda: self.cli.ROOT,
             get_models_dir=self._effective_models_dir,
@@ -1026,6 +1027,25 @@ class GuiSession:
             downloads=self.downloads,
         )
         self.runtime_mgr.apply_active_env()
+
+    def _on_download_update(self, job: dict):
+        self.bus.publish("download_progress", job)
+        if job.get("kind") == "runtime" and job.get("status") == "done":
+            self.maybe_start_router()
+
+    def _has_engine(self) -> bool:
+        env_exe = os.environ.get("ALMOND_ENGINE_BIN", "").strip()
+        if env_exe and os.access(env_exe, os.X_OK):
+            return True
+        nm = "almond-engine.exe" if os.name == "nt" else "almond-engine"
+        local_exe = Path(self.cli.ROOT) / "build-hip-fused" / nm
+        return local_exe.is_file() and os.access(str(local_exe), os.X_OK)
+
+    def maybe_start_router(self):
+        fn = self._try_start_router_fn
+        if fn is None or self._server_reachable or not self._has_engine():
+            return
+        threading.Thread(target=fn, daemon=True, name="almond-autostart-router").start()
 
     def _effective_models_dir(self) -> Path:
         prefs = load_ui_prefs()
@@ -2787,6 +2807,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if path == "/api/runtime/activate":
                 try:
                     st = session.runtime_mgr.activate(str(body.get("id") or ""), str(body.get("version") or ""))
+                    session.maybe_start_router()
                     return self._send_json({"ok": True, "status": st})
                 except ValueError as e:
                     return self._send_json({"error": str(e)}, 400)
@@ -2794,6 +2815,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if path == "/api/runtime/rollback":
                 try:
                     st = session.runtime_mgr.rollback()
+                    session.maybe_start_router()
                     return self._send_json({"ok": True, "status": st})
                 except ValueError as e:
                     return self._send_json({"error": str(e)}, 400)

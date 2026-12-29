@@ -249,43 +249,68 @@ def main(argv: list[str] | None = None) -> int:
     srv_thread.start()
     session.start_watcher()
 
+    def _try_start_router(allow_missing_notice: bool = True) -> bool:
+        if api.up():
+            session._server_reachable = True
+            return True
+        t0 = time.monotonic()
+        prefs = bridge.load_ui_prefs()
+        if prefs.get("models_dir"):
+            os.environ["ALMOND_MODELS_DIR"] = str(prefs["models_dir"])
+        session.runtime_mgr.apply_active_env()
+        srv_mode = prefs.get("server_mode") or ("bundled" if getattr(sys, "frozen", False) else "repo")
+        auto_start = bool(prefs.get("auto_start_router", True))
+        has_router_json = (cli.ROOT / "local" / "router.json").is_file()
+        has_launch = (cli.ROOT / "tools" / "cli" / "launch.py").is_file()
+        has_engine = session._has_engine()
+        if a.no_start or srv_mode == "remote" or not auto_start or api.host not in ("127.0.0.1", "localhost", "::1"):
+            session._server_reachable = False
+            if allow_missing_notice:
+                session.hook.on_say(f"Nothing answers at {api.url}")
+            return False
+        if srv_mode == "bundled" and not has_router_json:
+            session._server_reachable = False
+            if allow_missing_notice:
+                session.hook.on_say(
+                    f"No local/router.json found in {cli.ROOT} — install a runtime in Models & Runtime → Runtime "
+                    "or set Data Folder in Settings."
+                )
+            return False
+        if srv_mode == "bundled" and not has_engine:
+            session._server_reachable = False
+            if allow_missing_notice:
+                session.hook.on_say(
+                    "No almond-engine runtime installed yet. Open Models & Runtime → Runtime to install one."
+                )
+            return False
+        if srv_mode == "repo" and not has_launch:
+            session._server_reachable = False
+            if allow_missing_notice:
+                session.hook.on_say(
+                    f"No local repo found in {cli.ROOT} — set Data Folder or switch to Bundled/Remote mode in Settings."
+                )
+            return False
+        session.set_startup_progress("router", "starting router…", 0.0, done=False)
+        try:
+            chat.started = cli.start_router(api, api.port, a.ctx, a.session_log, mode=srv_mode)
+            session._server_reachable = True
+            session.set_startup_progress("router", "", time.monotonic() - t0, done=True)
+            chat.refresh()
+            session.emit_state()
+            return True
+        except (SystemExit, Exception) as e:
+            session._server_reachable = False
+            session.set_startup_progress("router", "failed", time.monotonic() - t0, done=True, error=str(e))
+            return False
+
+    session._try_start_router_fn = lambda: _try_start_router(allow_missing_notice=False)
+
     def _startup_init():
         session._set_busy(True, "starting")
         try:
-            t0 = time.monotonic()
             if not api.up():
-                prefs = bridge.load_ui_prefs()
-                if prefs.get("models_dir"):
-                    os.environ["ALMOND_MODELS_DIR"] = str(prefs["models_dir"])
-                srv_mode = prefs.get("server_mode") or ("bundled" if getattr(sys, "frozen", False) else "repo")
-                auto_start = bool(prefs.get("auto_start_router", True))
-                has_router_json = (cli.ROOT / "local" / "router.json").is_file()
-                has_launch = (cli.ROOT / "tools" / "cli" / "launch.py").is_file()
-                if a.no_start or srv_mode == "remote" or not auto_start or api.host not in ("127.0.0.1", "localhost", "::1"):
-                    session._server_reachable = False
-                    session.hook.on_say(f"Nothing answers at {api.url}")
-                elif srv_mode == "bundled" and not has_router_json:
-                    session._server_reachable = False
-                    session.hook.on_say(
-                        f"Nothing answers at {api.url}. No local/router.json found in {cli.ROOT} — "
-                        "set Data Folder or switch server mode in Settings."
-                    )
-                elif srv_mode == "repo" and not has_launch:
-                    session._server_reachable = False
-                    session.hook.on_say(
-                        f"Nothing answers at {api.url}. No local repo found in {cli.ROOT} — "
-                        "set Data Folder or switch to Bundled/Remote mode in Settings."
-                    )
-                else:
-                    session.set_startup_progress("router", "starting router…", 0.0, done=False)
-                    try:
-                        chat.started = cli.start_router(api, api.port, a.ctx, a.session_log, mode=srv_mode)
-                        session._server_reachable = True
-                        session.set_startup_progress("router", "", time.monotonic() - t0, done=True)
-                    except (SystemExit, Exception) as e:
-                        session._server_reachable = False
-                        session.set_startup_progress("router", "failed", time.monotonic() - t0, done=True, error=str(e))
-                        return
+                if not _try_start_router(allow_missing_notice=True):
+                    return
             else:
                 session._server_reachable = True
 
