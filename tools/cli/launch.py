@@ -235,18 +235,18 @@ def parse(argv: list) -> tuple:
         elif a == "--lan":
             o["lan"] = True
         elif a == "--embed":        # /v1/embeddings (serve/embed.py): EmbeddingGemma 2 on the CPU
-            os.environ["ALMOND_EMBED_MODEL"] = str(ROOT / "models" / "embedding" / "embeddinggemma-2-Q8_0.gguf")
+            os.environ["ALMOND_EMBED_MODEL"] = str(_models_path("embedding/embeddinggemma-2-Q8_0.gguf"))
         elif a == "--voice-replies":  # --whisper and --tts, and a chat request that brings audio is answered aloud
-            os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
-            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
+            os.environ["ALMOND_WHISPER_MODEL"] = str(_models_path("whisper/ggml-large-v3-turbo.bin"))
+            os.environ["ALMOND_TTS_VOICE"] = str(_models_path("piper/it_IT-paola-medium.onnx"))
             os.environ["ALMOND_AUDIO_REPLY"] = "auto"
         elif a == "--tts":          # text to speech (serve/speech.py): Piper's Italian voice, on the CPU
-            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
+            os.environ["ALMOND_TTS_VOICE"] = str(_models_path("piper/it_IT-paola-medium.onnx"))
         elif a == "--voxtral":      # --tts with Voxtral 4B on the engine's first card, in memory it lends (Piper
-            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")   # backs it)
-            os.environ["ALMOND_TTS_VOXTRAL"] = str(ROOT / "models" / "voxtral" / "voxtral-4b-tts-q8_0.gguf")
+            os.environ["ALMOND_TTS_VOICE"] = str(_models_path("piper/it_IT-paola-medium.onnx"))   # backs it)
+            os.environ["ALMOND_TTS_VOXTRAL"] = str(_models_path("voxtral/voxtral-4b-tts-q8_0.gguf"))
         elif a == "--whisper":      # speech to text (serve/audio.py): the env reaches the router's children too
-            os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
+            os.environ["ALMOND_WHISPER_MODEL"] = str(_models_path("whisper/ggml-large-v3-turbo.bin"))
         else:
             rest.append(a)
         i += 1
@@ -416,7 +416,7 @@ def with_ctx(cfg: str, ctx: str) -> str:
 
 
 def whole(p) -> bool:
-    q = Path(p) if os.path.isabs(p) else ROOT / p
+    q = _resolve_path(str(p))
     return q.exists() and not (q.is_file() and q.stat().st_size == 0)
 
 
@@ -437,7 +437,7 @@ def missing(cfg: str) -> list:
     # An --engram path this box does not have is not fatal when the pack's own Engram GGUF sits beside the pack: the
     # engine falls back to that and prints that it does (ds41_engram.cpp).  Everything else must be there.
     soft = [p for p in engram if not whole(p)]
-    sib = (ROOT / model).resolve().parent / "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" if model else None
+    sib = _resolve_path(model).resolve().parent / "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" if model else None
     fatal = [p for p in need if p not in soft and not whole(p)]
     if soft and not (sib and whole(sib)):
         fatal += soft

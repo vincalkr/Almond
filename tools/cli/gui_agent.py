@@ -172,7 +172,15 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
 
 def resolve_path(p: str | Path) -> Path:
     path = Path(p)
-    return path if path.is_absolute() else ROOT / path
+    if path.is_absolute():
+        return path
+    s = path.as_posix()
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    if env_m and s.startswith("models/"):
+        mroot = Path(env_m)
+        if mroot.is_dir():
+            return mroot / s[len("models/"):]
+    return ROOT / path
 
 
 def physical_cores(cap: int = 12) -> int:

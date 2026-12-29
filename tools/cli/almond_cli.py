@@ -995,7 +995,9 @@ def transcribe(api, path: Path, language: str = "") -> tuple[str, str]:
     """(text, where it ran) of an audio file: whisper.cpp here when its model and build are in this folder (the CPU;
     no server, no model loaded for it), else the server's /v1/audio/transcriptions (./almond serve --whisper)."""
     data = path.read_bytes()
-    model = Path(os.environ.get("ALMOND_WHISPER_MODEL") or ROOT / "models/whisper/ggml-large-v3-turbo.bin")
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    mroot = Path(env_m) if (env_m and Path(env_m).is_dir()) else (ROOT / "models")
+    model = Path(os.environ.get("ALMOND_WHISPER_MODEL") or mroot / "whisper/ggml-large-v3-turbo.bin")
     sys.path.insert(0, str(ROOT))
     from serve import audio as audio_api
     if model.is_file() and audio_api.default_cli(ROOT).is_file():
@@ -1012,7 +1014,9 @@ def speak(api, text: str, fmt: str = "opus") -> bytes:
     speaking (serve/speech.py)."""
     sys.path.insert(0, str(ROOT))
     from serve import speech as speech_api
-    voice = Path(os.environ.get("ALMOND_TTS_VOICE") or ROOT / "models/piper/it_IT-paola-medium.onnx")
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    mroot = Path(env_m) if (env_m and Path(env_m).is_dir()) else (ROOT / "models")
+    voice = Path(os.environ.get("ALMOND_TTS_VOICE") or mroot / "piper/it_IT-paola-medium.onnx")
     here = voice.is_file() and speech_api.default_python(ROOT).is_file()
     if here and launch.voxtral_conf() is not None:
         try:
