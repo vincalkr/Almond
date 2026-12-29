@@ -440,6 +440,38 @@ def ensure_rust_version(min_ver: tuple[int, int, int] = MIN_RUSTC, auto_yes: boo
     return False
 
 
+def classify_tauri_failure(output: str) -> str:
+    """Classify a failed `tauri build` output into 'rustc', 'linuxdeploy', or 'other'."""
+    low = (output or "").lower()
+    if "requires rustc" in low or "is not supported by the following package" in low:
+        return "rustc"
+    if "failed to run linuxdeploy" in low or "linuxdeploy" in low and "appimage" in low:
+        return "linuxdeploy"
+    return "other"
+
+
+def _run_capture(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run cmd streaming combined output to stdout while capturing it for failure classification."""
+    printable = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+    print(f"  $ {printable}")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    chunks: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        chunks.append(line)
+    rc = proc.wait()
+    return rc, "".join(chunks)
+
+
 def build_sidecar(python_exe: str, os_name: str, target_triple: str,
                   dry_run: bool = False, force: bool = False) -> Path:
     BINARIES_DIR.mkdir(parents=True, exist_ok=True)
@@ -586,15 +618,24 @@ def main(argv: list[str] | None = None) -> int:
             if args.dry_run:
                 _run(cmd, cwd=TAURI_DIR, dry_run=True)
             else:
-                r = subprocess.run(cmd, cwd=str(TAURI_DIR))
-                if r.returncode != 0:
-                    # If a crate requested a newer rustc, update via rustup once and retry cleanly.
-                    if shutil.which("rustup"):
-                        print("\n[retry] Tauri build failed; updating Rust via rustup and retrying once…")
+                build_env = dict(os.environ)
+                if os_name == "linux":
+                    # Avoid linuxdeploy bundled-strip crashes on modern glibc (.relr.dyn)
+                    build_env.setdefault("NO_STRIP", "true")
+                rc, out = _run_capture(cmd, cwd=TAURI_DIR, env=build_env)
+                if rc != 0:
+                    kind = classify_tauri_failure(out)
+                    if kind == "rustc" and shutil.which("rustup"):
+                        print("\n[retry] A crate requires a newer rustc; updating via rustup and retrying once…")
                         _run(["rustup", "update", "stable"])
-                        _run(cmd, cwd=TAURI_DIR)
-                    else:
-                        raise SystemExit(r.returncode)
+                        rc, out = _run_capture(cmd, cwd=TAURI_DIR, env=build_env)
+                        kind = classify_tauri_failure(out) if rc != 0 else ""
+                    if rc != 0 and kind == "linuxdeploy" and os_name == "linux":
+                        print("\n[warn] AppImage bundling (linuxdeploy) failed; continuing with deb,rpm bundles…")
+                        fallback_cmd = [*cmd, "--bundles", "deb,rpm"]
+                        rc, _ = _run_capture(fallback_cmd, cwd=TAURI_DIR, env=build_env)
+                    if rc != 0:
+                        raise SystemExit(rc)
     finally:
         override_path.unlink(missing_ok=True)
 

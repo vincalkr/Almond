@@ -116,6 +116,17 @@ class TauriBuilderTests(unittest.TestCase):
     def test_sidecar_is_fresh_false_when_missing(self):
         self.assertFalse(tb.sidecar_is_fresh(Path("/tmp/does-not-exist-almond-bridge")))
 
+    def test_classify_tauri_failure(self):
+        self.assertEqual(
+            tb.classify_tauri_failure("error: rustc 1.95.0 is not supported\n  cargo-platform@0.3.5 requires rustc 1.97"),
+            "rustc",
+        )
+        self.assertEqual(
+            tb.classify_tauri_failure("failed to bundle project: `failed to run linuxdeploy`"),
+            "linuxdeploy",
+        )
+        self.assertEqual(tb.classify_tauri_failure("some unrelated compile error"), "other")
+
 
 if __name__ == "__main__":
     unittest.main()
