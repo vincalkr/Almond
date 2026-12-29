@@ -1,0 +1,387 @@
+"""tests/tools/test_managers.py - Unit tests for DownloadManager, ModelManager, and RuntimeManager."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+GUI_DIR = ROOT / "tools" / "gui"
+if str(GUI_DIR) not in sys.path:
+    sys.path.insert(0, str(GUI_DIR))
+
+from downloads import DownloadFile, DownloadManager  # noqa: E402
+from models_mgr import ModelManager  # noqa: E402
+from runtime_mgr import RuntimeManager, _safe_extract_tar  # noqa: E402
+
+
+def _make_range_server(payloads: dict[str, bytes]):
+    class RangeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = payloads.get(self.path)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                start_s, _, end_s = rng[6:].partition("-")
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else len(data) - 1
+                chunk = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, _fmt, *_args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def _wait_job(dm: DownloadManager, job_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        j = dm.get_job(job_id)
+        if j and j["status"] in ("done", "error", "cancelled"):
+            return j
+        time.sleep(0.03)
+    raise AssertionError(f"job {job_id} did not finish in {timeout}s")
+
+
+def _build_runtime_tar(out_path: Path, exe_name: str = "almond-engine", content: bytes = b"#!/bin/sh\necho ok\n") -> str:
+    with tarfile.open(out_path, "w:gz") as tf:
+        info = tarfile.TarInfo(name=f"pkg/{exe_name}")
+        info.size = len(content)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(content))
+    return hashlib.sha256(out_path.read_bytes()).hexdigest()
+
+
+class TestDownloadManager(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="almond-dl-test-"))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_range_resume_and_sha256_pass(self):
+        blob = b"0123456789abcdef" * 4096
+        digest = hashlib.sha256(blob).hexdigest()
+        srv, base = _make_range_server({"/file.bin": blob})
+        try:
+            dest = self.tmp / "file.bin"
+            part = self.tmp / "file.bin.part"
+            part.write_bytes(blob[:10000])  # Simulate partial previous download
+
+            updates = []
+            dm = DownloadManager(on_update=updates.append)
+            job = dm.start(
+                kind="runtime",
+                title="test-resume",
+                dest_dir=self.tmp,
+                files=[DownloadFile(url=f"{base}/file.bin", dest=dest, size=len(blob), sha256=digest)],
+                prefer_aria2=False,
+            )
+            fin = _wait_job(dm, job.id)
+            self.assertEqual(fin["status"], "done", fin)
+            self.assertEqual(dest.read_bytes(), blob)
+            self.assertFalse(part.exists())
+            self.assertTrue(updates)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sha256_mismatch_fails_and_deletes_part(self):
+        blob = b"hello world" * 100
+        srv, base = _make_range_server({"/bad.bin": blob})
+        try:
+            dest = self.tmp / "bad.bin"
+            dm = DownloadManager()
+            job = dm.start(
+                kind="runtime",
+                title="test-bad-sha",
+                dest_dir=self.tmp,
+                files=[DownloadFile(url=f"{base}/bad.bin", dest=dest, size=len(blob), sha256="0" * 64)],
+                prefer_aria2=False,
+            )
+            fin = _wait_job(dm, job.id)
+            self.assertEqual(fin["status"], "error")
+            self.assertIn("SHA-256", fin["error"])
+            self.assertFalse(dest.exists())
+            self.assertFalse((self.tmp / "bad.bin.part").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_size_mismatch_fails(self):
+        blob = b"short"
+        srv, base = _make_range_server({"/short.bin": blob})
+        try:
+            dm = DownloadManager()
+            job = dm.start(
+                kind="model",
+                title="test-short",
+                dest_dir=self.tmp,
+                files=[DownloadFile(url=f"{base}/short.bin", dest=self.tmp / "short.bin", size=100)],
+                prefer_aria2=False,
+            )
+            fin = _wait_job(dm, job.id)
+            self.assertEqual(fin["status"], "error")
+            self.assertIn("Size mismatch", fin["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_disk_space_check_rejects(self):
+        dm = DownloadManager()
+        huge = 10**18
+        with self.assertRaisesRegex(ValueError, "Not enough disk space"):
+            dm.start(
+                kind="model",
+                title="huge",
+                dest_dir=self.tmp,
+                files=[DownloadFile(url="http://127.0.0.1:1/x", dest=self.tmp / "x.gguf", size=huge)],
+                prefer_aria2=False,
+            )
+
+
+class TestModelManager(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="almond-mm-test-"))
+        self.models_dir = self.tmp / "models"
+        self.models_dir.mkdir(parents=True)
+        self.dm = DownloadManager()
+        self.mm = ModelManager(
+            get_root=lambda: self.tmp,
+            get_models_dir=lambda: self.models_dir,
+            get_hf_token=lambda: "hf_secret_tok",
+            downloads=self.dm,
+        )
+
+    def tearDown(self):
+        import shutil
+        self.dm.shutdown()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_local_status_and_safe_delete(self):
+        m = self.models_dir / "my-model"
+        m.mkdir()
+        (m / "my-model-Q4_K_M.gguf").write_bytes(b"gguf")
+        (m / "mmproj-BF16.gguf").write_bytes(b"vis")
+        (m / "mtp-Q8_0.gguf").write_bytes(b"mtp")
+        (self.tmp / "local").mkdir()
+        (self.tmp / "local" / "m.json").write_text('{"model": "models/my-model/my-model-Q4_K_M.gguf"}', encoding="utf-8")
+        (self.tmp / "local" / "router.json").write_text(json.dumps({"models": [{"config": "local/m.json"}]}), encoding="utf-8")
+
+        st = self.mm.local_status()
+        self.assertEqual(len(st["items"]), 1)
+        it = st["items"][0]
+        self.assertEqual(it["name"], "my-model")
+        self.assertEqual(it["gguf_count"], 3)
+        self.assertTrue(it["has_mmproj"])
+        self.assertTrue(it["has_mtp"])
+        self.assertTrue(it["in_router"])
+        self.assertTrue(st["has_hf_token"])
+        self.assertNotIn("hf_secret_tok", json.dumps(st))
+
+        # Traversal rejected
+        for bad in ("../outside", "a/b", "..", ""):
+            with self.assertRaises(ValueError):
+                self.mm.delete_model(bad)
+
+        res = self.mm.delete_model("my-model")
+        self.assertTrue(res["ok"])
+        self.assertFalse(m.exists())
+
+    def test_inspect_repo_and_subdir_traversal(self):
+        fake_hf = mock.MagicMock()
+        fake_hf.HF = "https://huggingface.co"
+        fake_hf.parse_repo.return_value = ("org/demo", "main")
+        fake_hf.list_files.return_value = [
+            {"path": "demo-Q4_K_M.gguf", "size": 1000},
+            {"path": "mmproj-BF16.gguf", "size": 200},
+        ]
+        fake_hf.group.return_value = (
+            {"Q4_K_M": [{"path": "demo-Q4_K_M.gguf", "size": 1000}]},
+            [{"path": "mmproj-BF16.gguf", "size": 200}],
+        )
+        fake_hf.local_path.side_effect = lambda p: p
+        fake_hf.size_of.side_effect = lambda f: f["size"]
+
+        with mock.patch.object(self.mm, "_hf", return_value=fake_hf):
+            res = self.mm.inspect_repo("org/demo")
+            self.assertEqual(res["repo"], "org/demo")
+            self.assertEqual(res["quants"][0]["quant"], "Q4_K_M")
+            self.assertEqual(res["extra"][0]["path"], "mmproj-BF16.gguf")
+            with self.assertRaises(ValueError):
+                self.mm.inspect_repo("org/demo", subdir="../escape")
+
+
+class TestRuntimeManager(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="almond-rt-test-"))
+        self.dm = DownloadManager()
+        self._orig_env = os.environ.get("ALMOND_ENGINE_BIN")
+
+    def tearDown(self):
+        import shutil
+        self.dm.shutdown()
+        if self._orig_env is None:
+            os.environ.pop("ALMOND_ENGINE_BIN", None)
+        else:
+            os.environ["ALMOND_ENGINE_BIN"] = self._orig_env
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_safe_extract_rejects_traversal_and_symlinks(self):
+        dest = self.tmp / "ext"
+        # Path traversal
+        t_trav = self.tmp / "trav.tar.gz"
+        with tarfile.open(t_trav, "w:gz") as tf:
+            info = tarfile.TarInfo(name="../evil.txt")
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"x"))
+        with self.assertRaisesRegex(ValueError, "Unsafe archive path"):
+            _safe_extract_tar(t_trav, dest)
+
+        # Absolute symlink
+        t_abs = self.tmp / "abs.tar.gz"
+        with tarfile.open(t_abs, "w:gz") as tf:
+            info = tarfile.TarInfo(name="link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/etc/passwd"
+            tf.addfile(info)
+        with self.assertRaisesRegex(ValueError, "absolute symlink"):
+            _safe_extract_tar(t_abs, dest)
+
+        # Escaping relative symlink
+        t_esc = self.tmp / "esc.tar.gz"
+        with tarfile.open(t_esc, "w:gz") as tf:
+            info = tarfile.TarInfo(name="sub/link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "../../outside"
+            tf.addfile(info)
+        with self.assertRaisesRegex(ValueError, "escaping symlink"):
+            _safe_extract_tar(t_esc, dest)
+
+    def test_install_activate_rollback_and_remove(self):
+        # Create local repo build
+        local_dir = self.tmp / "build-hip-fused"
+        local_dir.mkdir()
+        local_exe = local_dir / "almond-engine"
+        local_exe.write_bytes(b"#!/bin/sh\necho local\n")
+        os.chmod(local_exe, 0o755)
+
+        tar_p = self.tmp / "rt-1.0.tar.gz"
+        sha = _build_runtime_tar(tar_p, content=b"#!/bin/sh\necho v1\n")
+        tar_bytes = tar_p.read_bytes()
+
+        class ManifestHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/rt-1.0.tar.gz":
+                    data = tar_bytes
+                elif self.path == "/manifest.json":
+                    port = self.server.server_address[1]
+                    data = json.dumps({
+                        "releases": [
+                            {
+                                "id": "rocm7-gfx1100",
+                                "engine_version": "1.0.0",
+                                "label": "ROCm 7 Test 1.0.0",
+                                "os": "linux",
+                                "arch": "x86_64",
+                                "assets": [{
+                                    "name": "rt-1.0.tar.gz",
+                                    "url": f"http://127.0.0.1:{port}/rt-1.0.tar.gz",
+                                    "size": len(tar_bytes),
+                                    "sha256": sha,
+                                }],
+                            },
+                            {
+                                "id": "no-sha",
+                                "engine_version": "0.1.0",
+                                "label": "Missing SHA",
+                                "os": "linux",
+                                "arch": "x86_64",
+                                "assets": [{
+                                    "name": "rt.tar.gz",
+                                    "url": f"http://127.0.0.1:{port}/rt-1.0.tar.gz",
+                                    "size": len(tar_bytes),
+                                }],
+                            },
+                        ]
+                    }).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ManifestHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            murl = f"http://127.0.0.1:{srv.server_address[1]}/manifest.json"
+
+            rm = RuntimeManager(get_root=lambda: self.tmp, downloads=self.dm, manifest_url=murl)
+            rm.activate("local-repo")
+            self.assertIsNone(os.environ.get("ALMOND_ENGINE_BIN"))
+
+            # Missing SHA-256 rejected
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                rm.start_install(release_id="no-sha", version="0.1.0")
+
+            # Valid install + auto-activate
+            job = rm.start_install(release_id="rocm7-gfx1100", version="1.0.0")
+            fin = _wait_job(self.dm, job["id"])
+            self.assertEqual(fin["status"], "done", fin)
+            st = rm.status()
+            self.assertEqual(st["active"], "rocm7-gfx1100@1.0.0")
+            self.assertEqual(st["previous"], "local-repo")
+            self.assertIn("rocm7-gfx1100", os.environ.get("ALMOND_ENGINE_BIN", ""))
+
+            # Rollback returns to local-repo
+            st_rb = rm.rollback()
+            self.assertEqual(st_rb["active"], "local-repo")
+            self.assertIsNone(os.environ.get("ALMOND_ENGINE_BIN"))
+
+            # Refuse removing local-repo
+            with self.assertRaisesRegex(ValueError, "Refusing to remove"):
+                rm.remove("local-repo", "local")
+
+            # Remove installed runtime cleanly
+            st_rm = rm.remove("rocm7-gfx1100", "1.0.0")
+            self.assertEqual([x["key"] for x in st_rm["installed"]], ["local-repo"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

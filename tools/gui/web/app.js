@@ -14,6 +14,7 @@ import {
   renderOrchTab,
   renderTasksTab,
 } from "./inspector.js";
+import { ManagersUI } from "./managers.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -41,12 +42,14 @@ class AlmondApp {
   #srvClearKey = false;
   #srvAutoStart = true;
   #srvMode = "repo";
+  #managers = null;
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
     this.#initSidebarWidth();
     this.#initInspectorWidth();
     this.#applyLang(getLang(), false, false);
+    this.#managers = new ManagersUI({ toast: (m, k) => this.#toast(m, k) });
     this.#bindElements();
     this.#bindStoreListeners();
     this.#connect();
@@ -297,6 +300,7 @@ class AlmondApp {
       this.#renderComposerState();
       if (this.#store.get("inspectorOpen")) this.#renderInspector();
       if (!$("#palette-modal").classList.contains("hidden")) this.#renderPaletteList();
+      this.#managers?.rerender();
     }
   }
 
@@ -493,6 +497,9 @@ class AlmondApp {
         docs_changed: () => {
           if (this.#store.get("inspectorTab") === "tasks") this.#loadDocs();
         },
+        download_progress: (job) => {
+          this.#managers?.onDownloadProgress(job);
+        },
       },
       (status) => this.#store.set({ conn: status }, "conn"),
     );
@@ -588,6 +595,7 @@ class AlmondApp {
     $("#btn-toggle-inspector").addEventListener("click", () => this.#toggleInspector());
     $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
     $("#btn-palette").addEventListener("click", () => this.#openPalette());
+    $("#btn-managers")?.addEventListener("click", () => this.#managers?.open("models"));
     $("#btn-settings")?.addEventListener("click", () => this.#openSettingsModal());
     $("#btn-conn-settings")?.addEventListener("click", () => this.#openSettingsModal());
 
@@ -2505,6 +2513,8 @@ class AlmondApp {
     const sv = this.#store.get("server") || {};
     const items = [
       { label: t("pal_new_chat"), group: t("pal_grp_action"), run: () => this.#newChat() },
+      { label: t("pal_models_mgr"), group: t("pal_grp_view"), run: () => this.#managers?.open("models") },
+      { label: t("pal_runtime_mgr"), group: t("pal_grp_view"), run: () => this.#managers?.open("runtime") },
       { label: t("pal_settings"), group: t("pal_grp_view"), run: () => this.#openSettingsModal() },
       { label: t("pal_toggle_theme"), group: t("pal_grp_view"), run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
       ...SUPPORTED_LANGS.map((l) => ({

@@ -744,9 +744,47 @@ def load_server_config() -> dict[str, Any]:
     return {}
 
 
+def load_hf_token() -> str:
+    p = _server_cfg_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return str(data.get("hf_token") or "").strip() if isinstance(data, dict) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def save_hf_token(token: str) -> None:
+    p = _server_cfg_path()
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(cur, dict):
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    tok = str(token or "").strip()
+    if tok:
+        cur["hf_token"] = tok
+    else:
+        cur.pop("hf_token", None)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cur, indent=2))
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
 def save_server_config(url: str, api_key: str = "") -> dict[str, Any]:
     parsed = parse_server_url(url)
-    payload = {"url": parsed["url"], "api_key": str(api_key or "").strip()}
+    existing_hf = load_hf_token()
+    payload: dict[str, Any] = {"url": parsed["url"], "api_key": str(api_key or "").strip()}
+    if existing_hf:
+        payload["hf_token"] = existing_hf
     p = _server_cfg_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
@@ -968,6 +1006,34 @@ class GuiSession:
         self.cli.SCHEDULE.notify = self._on_bg_notify
         self.cli.UI_HOOK[0] = self.hook
 
+        # Shared download, GGUF model, and precompiled runtime managers
+        _gui_dir = str(Path(__file__).resolve().parent)
+        if _gui_dir not in sys.path:
+            sys.path.insert(0, _gui_dir)
+        from downloads import DownloadManager
+        from models_mgr import ModelManager
+        from runtime_mgr import RuntimeManager
+
+        self.downloads = DownloadManager(on_update=lambda job: self.bus.publish("download_progress", job))
+        self.models_mgr = ModelManager(
+            get_root=lambda: self.cli.ROOT,
+            get_models_dir=self._effective_models_dir,
+            get_hf_token=load_hf_token,
+            downloads=self.downloads,
+        )
+        self.runtime_mgr = RuntimeManager(
+            get_root=lambda: self.cli.ROOT,
+            downloads=self.downloads,
+        )
+        self.runtime_mgr.apply_active_env()
+
+    def _effective_models_dir(self) -> Path:
+        prefs = load_ui_prefs()
+        raw = str(prefs.get("models_dir") or os.environ.get("ALMOND_MODELS_DIR") or "").strip()
+        if raw:
+            return Path(os.path.expanduser(raw)).resolve()
+        return (Path(self.cli.ROOT) / "models").resolve()
+
     def start_watcher(self):
         if self._watcher_thread is not None:
             return
@@ -977,6 +1043,10 @@ class GuiSession:
     def close(self):
         self._shutdown.set()
         self.stop()
+        try:
+            self.downloads.shutdown()
+        except Exception:
+            pass
         self.cli.UI_HOOK[0] = None
 
     def _on_bg_notify(self):
@@ -2135,6 +2205,13 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(load_ui_prefs())
             if path == "/api/server":
                 return self._send_json(session.server_info())
+            if path == "/api/models-mgr/local":
+                return self._send_json(session.models_mgr.local_status())
+            if path == "/api/runtime/status":
+                return self._send_json(session.runtime_mgr.status())
+            if path == "/api/runtime/catalog":
+                force = (query.get("refresh") or [""])[0] in ("1", "true")
+                return self._send_json(session.runtime_mgr.fetch_catalog(force=force))
             if path == "/api/diff":
                 return self._send_json(_compute_diff_payload(session.chat))
             if path == "/api/git/status":
@@ -2597,6 +2674,96 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     )
                     return self._send_json(res)
                 except (ValueError, OSError) as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/models-mgr/inspect":
+                try:
+                    res = session.models_mgr.inspect_repo(
+                        str(body.get("repo") or ""),
+                        rev=str(body.get("rev") or "main"),
+                        subdir=body.get("subdir"),
+                    )
+                    return self._send_json(res)
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+                except Exception as e:
+                    return self._send_json({"error": str(e)}, 502)
+
+            if path == "/api/models-mgr/download":
+                try:
+                    job = session.models_mgr.start_download(
+                        raw_repo=str(body.get("repo") or ""),
+                        rev=str(body.get("rev") or "main"),
+                        quants=list(body.get("quants") or []),
+                        extras=list(body.get("extras") or []),
+                        subdir=body.get("subdir"),
+                        conns=int(body.get("conns") or 4),
+                    )
+                    return self._send_json({"ok": True, "job": job})
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+                except Exception as e:
+                    return self._send_json({"error": str(e)}, 502)
+
+            if path in ("/api/models-mgr/pause", "/api/models-mgr/resume", "/api/models-mgr/cancel", "/api/runtime/cancel"):
+                jid = str(body.get("job_id") or "").strip()
+                if path.endswith("/pause"):
+                    ok = session.downloads.pause(jid)
+                elif path.endswith("/resume"):
+                    ok = session.downloads.resume(jid)
+                else:
+                    ok = session.downloads.cancel(jid)
+                return self._send_json({"ok": ok, "job": session.downloads.get_job(jid)})
+
+            if path == "/api/models-mgr/prepare":
+                try:
+                    res = session.models_mgr.prepare_model(str(body.get("path") or ""))
+                    return self._send_json(res)
+                except (ValueError, RuntimeError) as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/models-mgr/delete":
+                try:
+                    res = session.models_mgr.delete_model(str(body.get("name") or ""))
+                    return self._send_json(res)
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/models-mgr/hf-token":
+                tok = "" if body.get("clear") else str(body.get("token") or "")
+                save_hf_token(tok)
+                return self._send_json({"ok": True, "has_hf_token": bool(tok.strip())})
+
+            if path == "/api/runtime/install":
+                try:
+                    job = session.runtime_mgr.start_install(
+                        release_id=str(body.get("id") or ""),
+                        version=str(body.get("version") or ""),
+                        include_vision=bool(body.get("include_vision")),
+                    )
+                    return self._send_json({"ok": True, "job": job})
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/runtime/activate":
+                try:
+                    st = session.runtime_mgr.activate(str(body.get("id") or ""), str(body.get("version") or ""))
+                    return self._send_json({"ok": True, "status": st})
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/runtime/rollback":
+                try:
+                    st = session.runtime_mgr.rollback()
+                    return self._send_json({"ok": True, "status": st})
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+
+            if path == "/api/runtime/remove":
+                try:
+                    st = session.runtime_mgr.remove(str(body.get("id") or ""), str(body.get("version") or ""))
+                    return self._send_json({"ok": True, "status": st})
+                except ValueError as e:
                     return self._send_json({"error": str(e)}, 400)
 
             if path == "/api/docs/forget":

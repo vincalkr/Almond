@@ -1181,6 +1181,45 @@ class GuiBridgeTest(unittest.TestCase):
             remote.shutdown()
             remote.server_close()
 
+    def test_models_and_runtime_manager_endpoints(self):
+        # Local models list & HF token storage (never returned raw, 0600 mode)
+        st, d = self._req("GET", "/api/models-mgr/local")
+        self.assertEqual(st, 200)
+        self.assertIn("models_dir", d)
+        self.assertIn("free_bytes", d)
+
+        st, tr = self._req("POST", "/api/models-mgr/hf-token", {"token": "hf_super_secret"})
+        self.assertEqual(st, 200)
+        self.assertTrue(tr["has_hf_token"])
+        self.assertNotIn("hf_super_secret", json.dumps(tr))
+        cfg_path = bridge._server_cfg_path()
+        self.assertEqual(oct(cfg_path.stat().st_mode & 0o777), "0o600")
+
+        st, d2 = self._req("GET", "/api/models-mgr/local")
+        self.assertEqual(st, 200)
+        self.assertTrue(d2["has_hf_token"])
+        self.assertNotIn("hf_super_secret", json.dumps(d2))
+
+        st, tc = self._req("POST", "/api/models-mgr/hf-token", {"clear": True})
+        self.assertEqual(st, 200)
+        self.assertFalse(tc["has_hf_token"])
+
+        # Runtime status & safe removal guard
+        st, rs = self._req("GET", "/api/runtime/status")
+        self.assertEqual(st, 200)
+        self.assertIn("os", rs)
+        self.assertIn("installed", rs)
+        st, rm_err = self._req("POST", "/api/runtime/remove", {"id": "local-repo", "version": "local"})
+        self.assertEqual(st, 400)
+        self.assertIn("refusing", rm_err.get("error", "").lower())
+
+        # Catalog endpoint returns structured response even offline
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            st, cat = self._req("GET", "/api/runtime/catalog?refresh=1")
+            self.assertEqual(st, 200)
+            self.assertFalse(cat["ok"])
+            self.assertEqual(cat["releases"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,443 @@
+"""tools/gui/runtime_mgr.py - Precompiled almond-engine runtime manager (GitHub Releases + SHA-256 + rollback)."""
+from __future__ import annotations
+
+import ctypes.util
+import json
+import os
+import platform
+import shutil
+import tarfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from downloads import DownloadFile, DownloadManager
+
+DEFAULT_MANIFEST_REPO = "vincalkr/Almond"
+DEFAULT_MANIFEST_ASSET = "runtime-manifest.json"
+ROCM_LINUX_LIBS = ("libamdhip64.so.7", "librocblas.so.5", "libhipblas.so.3", "libhipblaslt.so.1")
+
+
+def _detect_os() -> str:
+    s = platform.system().lower()
+    if s.startswith("darwin"):
+        return "macos"
+    if s.startswith("win"):
+        return "windows"
+    return "linux"
+
+
+def _detect_arch() -> str:
+    m = platform.machine().lower()
+    if m in ("aarch64", "arm64"):
+        return "arm64"
+    return "x86_64"
+
+
+def _check_shared_libs(libs: tuple[str, ...]) -> list[dict[str, Any]]:
+    search_dirs: list[Path] = []
+    for env_k in ("LD_LIBRARY_PATH",):
+        for part in (os.environ.get(env_k) or "").split(os.pathsep):
+            if part:
+                search_dirs.append(Path(part))
+    for p in (Path("/opt/rocm/lib"), *sorted(Path("/opt").glob("rocm-*/lib")),
+              Path("/usr/lib/x86_64-linux-gnu"), Path("/usr/local/lib")):
+        if p.is_dir():
+            search_dirs.append(p)
+    out = []
+    for name in libs:
+        found = any((d / name).exists() for d in search_dirs)
+        if not found:
+            base = name.split(".so")[0]
+            if base.startswith("lib"):
+                found = bool(ctypes.util.find_library(base[3:]))
+        out.append({"name": name, "ok": found})
+    return out
+
+
+def _detect_amd_gpus() -> list[str]:
+    gpus: list[str] = []
+    drm = Path("/sys/class/drm")
+    if drm.is_dir():
+        for card in sorted(drm.glob("card[0-9]*")):
+            vendor = card / "device" / "vendor"
+            try:
+                if vendor.is_file() and vendor.read_text(encoding="utf-8").strip().lower() == "0x1002":
+                    gpus.append(card.name)
+            except OSError:
+                continue
+    return gpus
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    with tarfile.open(archive, "r:*") as tf:
+        for m in tf.getmembers():
+            target = (dest_resolved / m.name).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError:
+                raise ValueError(f"Unsafe archive path rejected: {m.name}")
+            if m.issym() or m.islnk():
+                link_t = Path(m.linkname)
+                if link_t.is_absolute():
+                    raise ValueError(f"Unsafe absolute symlink rejected: {m.name} -> {m.linkname}")
+                resolved_link = (target.parent / link_t).resolve()
+                try:
+                    resolved_link.relative_to(dest_resolved)
+                except ValueError:
+                    raise ValueError(f"Unsafe escaping symlink rejected: {m.name} -> {m.linkname}")
+        tf.extractall(dest_resolved)
+
+
+def _safe_extract_zip(archive: Path, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    with zipfile.ZipFile(archive, "r") as zf:
+        for info in zf.infolist():
+            target = (dest_resolved / info.filename).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError:
+                raise ValueError(f"Unsafe archive path rejected: {info.filename}")
+        zf.extractall(dest_resolved)
+
+
+def extract_archive(archive: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    name = archive.name.lower()
+    if name.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
+        _safe_extract_tar(archive, dest)
+    elif name.endswith(".zip"):
+        _safe_extract_zip(archive, dest)
+    else:
+        # Raw executable asset
+        out = dest / archive.name
+        shutil.copy2(archive, out)
+        if os.name != "nt":
+            os.chmod(out, 0o755)
+
+
+def _find_engine_exe(folder: Path) -> Path | None:
+    names = ("almond-engine.exe", "almond-engine") if os.name == "nt" else ("almond-engine",)
+    for nm in names:
+        for p in folder.rglob(nm):
+            if p.is_file():
+                if os.name != "nt":
+                    os.chmod(p, 0o755)
+                return p
+    return None
+
+
+class RuntimeManager:
+    """Manages precompiled almond-engine runtimes under <data_dir>/runtime/ with SHA-256 verification."""
+
+    def __init__(self, get_root, downloads: DownloadManager, manifest_url: str | None = None):
+        self._get_root = get_root
+        self.downloads = downloads
+        self._manifest_url = manifest_url
+        self._catalog_cache: tuple[float, list[dict[str, Any]], str] | None = None
+
+    def _runtime_dir(self) -> Path:
+        return Path(self._get_root()) / "runtime"
+
+    def _active_file(self) -> Path:
+        return self._runtime_dir() / "active.json"
+
+    def _load_active(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self._active_file().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_active(self, data: dict[str, Any]) -> None:
+        p = self._active_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+
+    def _apply_env_exe(self, exe_path: Path | None) -> None:
+        if exe_path is not None and exe_path.is_file():
+            os.environ["ALMOND_ENGINE_BIN"] = str(exe_path)
+        else:
+            os.environ.pop("ALMOND_ENGINE_BIN", None)
+
+    def apply_active_env(self) -> None:
+        active = self._load_active()
+        cur = active.get("current") or ""
+        if cur == "local-repo" or not cur:
+            self._apply_env_exe(None)
+            return
+        exe = active.get("exe")
+        if exe and Path(exe).is_file():
+            self._apply_env_exe(Path(exe))
+        else:
+            self._apply_env_exe(None)
+
+    def installed(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        root = Path(self._get_root())
+        local_exe = root / "build-hip-fused" / ("almond-engine.exe" if os.name == "nt" else "almond-engine")
+        active = self._load_active()
+        cur = active.get("current") or ("local-repo" if local_exe.is_file() else "")
+        if local_exe.is_file():
+            out.append({
+                "id": "local-repo",
+                "version": "local",
+                "key": "local-repo",
+                "label": "Local Repo Build (build-hip-fused)",
+                "exe": str(local_exe),
+                "size": local_exe.stat().st_size,
+                "active": cur == "local-repo",
+                "removable": False,
+            })
+        rt_dir = self._runtime_dir()
+        if rt_dir.is_dir():
+            for id_dir in sorted(rt_dir.iterdir()):
+                if not id_dir.is_dir() or id_dir.name.startswith("."):
+                    continue
+                for ver_dir in sorted(id_dir.iterdir(), reverse=True):
+                    if not ver_dir.is_dir() or ver_dir.name.startswith("."):
+                        continue
+                    exe = _find_engine_exe(ver_dir)
+                    if exe is None:
+                        continue
+                    meta_f = ver_dir / "runtime.json"
+                    label = f"{id_dir.name} {ver_dir.name}"
+                    if meta_f.is_file():
+                        try:
+                            label = json.loads(meta_f.read_text(encoding="utf-8")).get("label") or label
+                        except (OSError, ValueError):
+                            pass
+                    key = f"{id_dir.name}@{ver_dir.name}"
+                    out.append({
+                        "id": id_dir.name,
+                        "version": ver_dir.name,
+                        "key": key,
+                        "label": label,
+                        "exe": str(exe),
+                        "size": sum(p.stat().st_size for p in ver_dir.rglob("*") if p.is_file()),
+                        "active": cur == key,
+                        "removable": True,
+                    })
+        return out
+
+    def status(self) -> dict[str, Any]:
+        os_name = _detect_os()
+        arch = _detect_arch()
+        rt_dir = self._runtime_dir()
+        free_base = rt_dir if rt_dir.exists() else Path(self._get_root())
+        free_bytes = shutil.disk_usage(free_base).free if free_base.exists() else 0
+        active = self._load_active()
+        libs = _check_shared_libs(ROCM_LINUX_LIBS) if os_name == "linux" else []
+        return {
+            "os": os_name,
+            "arch": arch,
+            "amd_gpus": _detect_amd_gpus() if os_name == "linux" else [],
+            "system_libs": libs,
+            "runtime_dir": str(rt_dir),
+            "free_bytes": int(free_bytes),
+            "active": active.get("current") or "",
+            "previous": active.get("previous") or "",
+            "installed": self.installed(),
+            "jobs": [j for j in self.downloads.list_jobs() if j["kind"] == "runtime"],
+        }
+
+    def fetch_catalog(self, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not force and self._catalog_cache and (now - self._catalog_cache[0]) < 600:
+            return {"ok": True, "releases": self._catalog_cache[1], "source": self._catalog_cache[2]}
+
+        os_name = _detect_os()
+        arch = _detect_arch()
+        installed_keys = {it["key"] for it in self.installed()}
+
+        releases: list[dict[str, Any]] = []
+        source = ""
+        try:
+            if self._manifest_url:
+                req = urllib.request.Request(self._manifest_url, headers={"User-Agent": "almond-desktop"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = json.load(r)
+                releases = list(data.get("releases") or [])
+                source = self._manifest_url
+            else:
+                api_url = f"https://api.github.com/repos/{DEFAULT_MANIFEST_REPO}/releases?per_page=10"
+                req = urllib.request.Request(api_url, headers={
+                    "User-Agent": "almond-desktop",
+                    "Accept": "application/vnd.github+json",
+                })
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    gh_releases = json.load(r)
+                for rel in gh_releases:
+                    manifest_asset = next(
+                        (a for a in (rel.get("assets") or []) if a.get("name") == DEFAULT_MANIFEST_ASSET),
+                        None,
+                    )
+                    if not manifest_asset:
+                        continue
+                    mreq = urllib.request.Request(
+                        manifest_asset["browser_download_url"],
+                        headers={"User-Agent": "almond-desktop"},
+                    )
+                    with urllib.request.urlopen(mreq, timeout=15) as mr:
+                        mdata = json.load(mr)
+                    releases.extend(mdata.get("releases") or [])
+                source = f"github:{DEFAULT_MANIFEST_REPO}"
+        except Exception as e:
+            return {"ok": False, "releases": [], "error": str(e), "source": source or "offline"}
+
+        norm = []
+        for entry in releases:
+            if not isinstance(entry, dict) or not entry.get("id") or not entry.get("engine_version"):
+                continue
+            key = f"{entry['id']}@{entry['engine_version']}"
+            compat = (entry.get("os") in (None, os_name)) and (entry.get("arch") in (None, arch))
+            norm.append({
+                **entry,
+                "key": key,
+                "compatible": compat,
+                "installed": key in installed_keys,
+            })
+        self._catalog_cache = (now, norm, source)
+        return {"ok": True, "releases": norm, "source": source}
+
+    def start_install(self, *, release_id: str, version: str, include_vision: bool = False) -> dict[str, Any]:
+        cat = self.fetch_catalog()
+        if not cat.get("ok"):
+            raise ValueError(f"Could not fetch runtime catalog: {cat.get('error', 'offline')}")
+        entry = next(
+            (r for r in cat["releases"] if r.get("id") == release_id and r.get("engine_version") == version),
+            None,
+        )
+        if entry is None:
+            raise ValueError(f"Runtime {release_id}@{version} not found in catalog.")
+        assets = [a for a in (entry.get("assets") or []) if include_vision or not a.get("optional")]
+        if not assets:
+            raise ValueError("Selected runtime has no downloadable assets.")
+        for a in assets:
+            if not a.get("sha256"):
+                raise ValueError(f"Runtime asset {a.get('name')} is missing required SHA-256 checksum.")
+
+        rt_dir = self._runtime_dir()
+        staging = rt_dir / f".staging-{release_id}-{version}"
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        dl_files = [
+            DownloadFile(
+                url=a["url"],
+                dest=staging / a["name"],
+                size=int(a.get("size") or 0),
+                sha256=str(a["sha256"]).strip().lower(),
+                label=a["name"],
+            )
+            for a in assets
+        ]
+
+        def _on_done(job):
+            extract_dir = staging / "unpacked"
+            for f in job.files:
+                extract_archive(f.dest, extract_dir)
+            exe = _find_engine_exe(extract_dir)
+            if exe is None:
+                raise RuntimeError("Downloaded archive does not contain an almond-engine binary.")
+            final_dir = rt_dir / release_id / version
+            final_dir.parent.mkdir(parents=True, exist_ok=True)
+            if final_dir.exists():
+                shutil.rmtree(final_dir)
+            os.replace(extract_dir, final_dir)
+            (final_dir / "runtime.json").write_text(
+                json.dumps({
+                    "id": release_id,
+                    "version": version,
+                    "label": entry.get("label") or f"{release_id} {version}",
+                    "installed_at": time.time(),
+                }, indent=2),
+                encoding="utf-8",
+            )
+            shutil.rmtree(staging, ignore_errors=True)
+            self.activate(release_id, version)
+
+        def _on_err(_job, _msg):
+            shutil.rmtree(staging, ignore_errors=True)
+
+        job = self.downloads.start(
+            kind="runtime",
+            title=entry.get("label") or f"{release_id} {version}",
+            dest_dir=staging,
+            files=dl_files,
+            prefer_aria2=False,  # Always use stdlib HTTP + mandatory SHA-256 verification
+            meta={"id": release_id, "version": version, "key": f"{release_id}@{version}"},
+            on_complete=_on_done,
+            on_error=_on_err,
+        )
+        return job.to_dict()
+
+    def activate(self, release_id: str, version: str = "") -> dict[str, Any]:
+        active = self._load_active()
+        prev = active.get("current") or ""
+        if release_id == "local-repo":
+            root = Path(self._get_root())
+            local_exe = root / "build-hip-fused" / ("almond-engine.exe" if os.name == "nt" else "almond-engine")
+            if not local_exe.is_file():
+                raise ValueError("Local repo build (build-hip-fused/almond-engine) not found.")
+            new_cur = "local-repo"
+            new_exe = local_exe
+        else:
+            ver_dir = self._runtime_dir() / release_id / version
+            exe = _find_engine_exe(ver_dir) if ver_dir.is_dir() else None
+            if exe is None:
+                raise ValueError(f"Runtime {release_id}@{version} is not installed.")
+            new_cur = f"{release_id}@{version}"
+            new_exe = exe
+        payload = {
+            "current": new_cur,
+            "previous": prev if prev and prev != new_cur else active.get("previous", ""),
+            "exe": str(new_exe),
+        }
+        self._save_active(payload)
+        self._apply_env_exe(None if new_cur == "local-repo" else new_exe)
+        return self.status()
+
+    def rollback(self) -> dict[str, Any]:
+        active = self._load_active()
+        prev = active.get("previous") or ""
+        if not prev:
+            raise ValueError("No previous runtime version available for rollback.")
+        if prev == "local-repo":
+            return self.activate("local-repo")
+        rid, _, ver = prev.partition("@")
+        return self.activate(rid, ver)
+
+    def remove(self, release_id: str, version: str) -> dict[str, Any]:
+        if release_id == "local-repo":
+            raise ValueError("Refusing to remove the repository build-hip-fused/ runtime.")
+        if not release_id or not version or ".." in (release_id, version) or "/" in release_id or "/" in version:
+            raise ValueError("Invalid runtime identifier.")
+        rt_dir = self._runtime_dir().resolve()
+        target = (rt_dir / release_id / version).resolve()
+        try:
+            target.relative_to(rt_dir)
+        except ValueError:
+            raise ValueError("Refusing to remove outside runtime directory.")
+        if not target.is_dir():
+            raise ValueError(f"Runtime {release_id}@{version} is not installed.")
+        shutil.rmtree(target)
+        parent = target.parent
+        if parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+        active = self._load_active()
+        key = f"{release_id}@{version}"
+        if active.get("current") == key:
+            active["current"] = ""
+            active["exe"] = ""
+            self._save_active(active)
+            self._apply_env_exe(None)
+        elif active.get("previous") == key:
+            active["previous"] = ""
+            self._save_active(active)
+        return self.status()
