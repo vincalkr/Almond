@@ -454,6 +454,15 @@ def select_model_files(cfg: dict, device: str) -> tuple[Path, Path]:
     return cpu_m, cpu_mm
 
 
+def _resolve_llama_server() -> Path:
+    env = os.environ.get("ALMOND_LLAMA_SERVER", "").strip()
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+    return LLAMA_SERVER
+
+
 class GuiAgent:
     """Manages an on-demand llama-server for fast GUI grounding and micro-task execution."""
 
@@ -473,8 +482,9 @@ class GuiAgent:
         cfg = load_config()
         dev, _ = pick_device(cfg)
         model, mmproj = select_model_files(cfg, dev)
-        if not LLAMA_SERVER.is_file():
-            return False, f"llama-server missing ({LLAMA_SERVER}); run LLAMA_TOOLS=1 ./build.sh"
+        srv_bin = _resolve_llama_server()
+        if not srv_bin.is_file():
+            return False, f"llama-server missing ({srv_bin}); run LLAMA_TOOLS=1 ./build.sh"
         if not model.is_file():
             return False, f"model missing ({model}); run ./local/fetch.sh gui-agent"
         if not mmproj.is_file():
@@ -603,7 +613,7 @@ class GuiAgent:
             threads = int(self.cfg.get("threads") or 0) or physical_cores()
             model_p, mmproj_p = select_model_files(self.cfg, want_dev)
             cmd = [
-                str(LLAMA_SERVER),
+                str(_resolve_llama_server()),
                 "-m", str(model_p),
                 "--mmproj", str(mmproj_p),
                 "--host", "127.0.0.1",

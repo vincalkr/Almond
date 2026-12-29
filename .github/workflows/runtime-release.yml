@@ -22,6 +22,10 @@ on:
         description: "Path to prebuilt almond-engine binary on the runner"
         required: false
         default: "build-hip-fused/almond-engine"
+      include_extras:
+        description: "Also package Whisper, Piper, and MAI-UI optional modules"
+        type: boolean
+        default: true
   push:
     tags:
       - "runtime-*"
@@ -64,6 +68,17 @@ jobs:
             EXTRA_ARGS+=(--vision-hy4 build-vision-hy4/bin/almond-vision)
           fi
           EXTRA_ARGS+=(--configs-from .)
+          if [ "${{ inputs.include_extras }}" != "false" ]; then
+            if [ -x "third_party/whisper.cpp/build/bin/whisper-cli" ]; then
+              EXTRA_ARGS+=(--whisper)
+            fi
+            if [ -d "third_party/piper-venv/lib" ]; then
+              EXTRA_ARGS+=(--piper)
+            fi
+            if [ -x "build-llama-latest/build/bin/llama-server" ]; then
+              EXTRA_ARGS+=(--gui-agent)
+            fi
+          fi
           python3 tools/gui/pack_runtime.py \
             --engine "${{ inputs.engine_path || 'build-hip-fused/almond-engine' }}" \
             --id "${{ inputs.runtime_id || 'rocm7-gfx1100' }}" \
@@ -83,4 +98,7 @@ jobs:
             dist/runtime/almond-engine-*.tar.gz
             dist/runtime/almond-vision-*.tar.gz
             dist/runtime/almond-configs-*.tar.gz
+            dist/runtime/almond-whisper-*.tar.gz
+            dist/runtime/almond-piper-*.tar.gz
+            dist/runtime/almond-gui-agent-*.tar.gz
             dist/runtime/runtime-manifest.json

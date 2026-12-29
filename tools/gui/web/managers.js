@@ -38,6 +38,7 @@ export class ManagersUI {
   #inspectLoading = false;
   #catalogLoading = false;
   #rtIncludeVision = false;
+  #rtExtras = new Set(["whisper", "piper", "gui-agent"]);
 
   constructor({ toast }) {
     this.#toast = toast;
@@ -112,6 +113,14 @@ export class ManagersUI {
     $("#mgr-body-runtime")?.addEventListener("change", (e) => {
       if (e.target.id === "mgr-rt-vision") {
         this.#rtIncludeVision = Boolean(e.target.checked);
+        this.#renderRuntimeTab();
+        return;
+      }
+      const ex = e.target.closest("[data-rt-extra]");
+      if (ex) {
+        if (ex.checked) this.#rtExtras.add(ex.dataset.rtExtra);
+        else this.#rtExtras.delete(ex.dataset.rtExtra);
+        this.#renderRuntimeTab();
       }
     });
   }
@@ -496,6 +505,7 @@ export class ManagersUI {
           id: rid,
           version: ver,
           include_vision: this.#rtIncludeVision,
+          extras: Array.from(this.#rtExtras),
         });
         if (r.job) this.#jobs.set(r.job.id, r.job);
         this.#renderJobsInPlace("runtime");
@@ -544,12 +554,28 @@ export class ManagersUI {
             (it.has_vision ? `<span class="mgr-badge info">vision</span>` : "") +
             (it.has_vision_hy4 ? `<span class="mgr-badge info">hy4-vision</span>` : "") +
             (it.has_configs ? `<span class="mgr-badge">configs</span>` : "") +
+            (it.extras || []).map((k) => `<span class="mgr-badge info">${escapeHtml(k)}</span>`).join("") +
             (it.id === "local-repo" ? `<span class="mgr-badge info">repo</span>` : "") +
           `</div>` +
         `</div>` +
         `<div class="row-gap">` +
           (!it.active ? `<button class="btn sm primary" type="button" data-rt-act="activate" data-id="${escapeHtml(it.id)}" data-ver="${escapeHtml(it.version)}">${escapeHtml(t("mgr_activate"))}</button>` : "") +
           (it.removable ? `<button class="btn sm danger" type="button" data-rt-act="remove" data-id="${escapeHtml(it.id)}" data-ver="${escapeHtml(it.version)}">${escapeHtml(t("mgr_delete"))}</button>` : "") +
+        `</div>` +
+      `</div>`
+    ).join("");
+
+    const extraInstRows = (st.installed_extras || []).map((ex) =>
+      `<div class="mgr-item">` +
+        `<div class="mgr-item-info">` +
+          `<div class="mgr-item-title">${escapeHtml(ex.kind)} <span class="dim mono" style="font-weight:400">${escapeHtml(ex.version)}</span></div>` +
+          `<div class="mgr-item-meta">` +
+            `<span class="mono">${escapeHtml(fmtBytes(ex.size || 0))}</span>` +
+            `<span class="mgr-badge ok">${escapeHtml(t("mgr_extras_tag"))}</span>` +
+          `</div>` +
+        `</div>` +
+        `<div class="row-gap">` +
+          `<button class="btn sm danger" type="button" data-rt-act="remove" data-id="extras:${escapeHtml(ex.kind)}" data-ver="${escapeHtml(ex.version)}">${escapeHtml(t("mgr_delete"))}</button>` +
         `</div>` +
       `</div>`
     ).join("");
@@ -565,9 +591,18 @@ export class ManagersUI {
       catHtml = `<div class="dim" style="font-size:12px">${escapeHtml(t("mgr_no_releases"))}</div>`;
     } else {
       catHtml = cat.releases.map((rel) => {
-        const size = (rel.assets || [])
-          .filter((a) => this.#rtIncludeVision || !a.optional)
-          .reduce((s, a) => s + (Number(a.size) || 0), 0);
+        const pickedAssets = (rel.assets || []).filter((a) => {
+          if (!a.optional) return true;
+          const ak = a.kind || "engine";
+          if (ak === "vision") return this.#rtIncludeVision;
+          return this.#rtExtras.has(ak);
+        });
+        const size = pickedAssets.reduce((s, a) => s + (Number(a.size) || 0), 0);
+        const modTags = (rel.assets || [])
+          .filter((a) => a.kind && a.kind !== "engine")
+          .map((a) => `<span class="mgr-badge">${escapeHtml(a.kind)}</span>`)
+          .join("");
+        const canInstall = !rel.installed && rel.compatible && pickedAssets.length > 0;
         return (
           `<div class="mgr-item">` +
             `<div class="mgr-item-info">` +
@@ -576,11 +611,13 @@ export class ManagersUI {
                 `<span class="mono">${escapeHtml(rel.os || "?")} / ${escapeHtml(rel.arch || "?")}</span>` +
                 (size ? `<span class="mono">· ${escapeHtml(fmtBytes(size))}</span>` : "") +
                 (rel.compatible ? `<span class="mgr-badge ok">${escapeHtml(t("mgr_compat"))}</span>` : `<span class="mgr-badge warn">${escapeHtml(t("mgr_incompat"))}</span>`) +
+                (rel.kind === "extras" ? `<span class="mgr-badge info">${escapeHtml(t("mgr_extras_tag"))}</span>` : "") +
+                modTags +
                 (rel.installed ? `<span class="mgr-badge info">${escapeHtml(t("mgr_installed"))}</span>` : "") +
               `</div>` +
             `</div>` +
             `<div class="row-gap">` +
-              (!rel.installed && rel.compatible
+              (canInstall
                 ? `<button class="btn sm primary" type="button" data-rt-act="install" data-id="${escapeHtml(rel.id)}" data-ver="${escapeHtml(rel.engine_version)}">${escapeHtml(t("mgr_install"))}</button>`
                 : "") +
             `</div>` +
@@ -588,6 +625,9 @@ export class ManagersUI {
         );
       }).join("");
     }
+
+    const extraChk = (kind, label) =>
+      `<label class="check-item" style="font-size:11.5px"><input type="checkbox" data-rt-extra="${kind}" ${this.#rtExtras.has(kind) ? "checked" : ""}><span>${label}</span></label>`;
 
     body.innerHTML =
       `<section class="mgr-section">` +
@@ -609,15 +649,18 @@ export class ManagersUI {
             `<span class="dim mono" style="font-size:11px">${escapeHtml(t("mgr_disk_free", { size: fmtBytes(st.free_bytes || 0) }))}</span>` +
           `</div>` +
         `</div>` +
-        `<div class="mgr-list">${instRows || `<div class="dim" style="font-size:12px">${escapeHtml(t("mgr_rt_none"))}</div>`}</div>` +
+        `<div class="mgr-list">${instRows || `<div class="dim" style="font-size:12px">${escapeHtml(t("mgr_rt_none"))}</div>`}${extraInstRows}</div>` +
       `</section>` +
       `<section class="mgr-section">` +
         `<div class="mgr-sec-head">` +
           `<span>${escapeHtml(t("mgr_rt_catalog"))}</span>` +
-          `<div class="row-gap">` +
-            `<label class="check-item" style="font-size:11.5px"><input type="checkbox" id="mgr-rt-vision" ${this.#rtIncludeVision ? "checked" : ""}><span>${escapeHtml(t("mgr_include_vision"))}</span></label>` +
-            `<button class="btn sm" type="button" data-rt-act="refresh">${escapeHtml(t("art_refresh"))}</button>` +
-          `</div>` +
+          `<button class="btn sm" type="button" data-rt-act="refresh">${escapeHtml(t("art_refresh"))}</button>` +
+        `</div>` +
+        `<div class="row-gap" style="flex-wrap:wrap;gap:12px">` +
+          `<label class="check-item" style="font-size:11.5px"><input type="checkbox" id="mgr-rt-vision" ${this.#rtIncludeVision ? "checked" : ""}><span>${escapeHtml(t("mgr_include_vision"))}</span></label>` +
+          extraChk("whisper", "Whisper") +
+          extraChk("piper", "Piper") +
+          extraChk("gui-agent", "MAI-UI") +
         `</div>` +
         `<div class="mgr-list">${catHtml}</div>` +
       `</section>`;

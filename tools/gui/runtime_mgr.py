@@ -143,6 +143,44 @@ def _find_vision_exes(ver_dir: Path) -> tuple[Path | None, Path | None]:
     return _find_named_exe(vis_dir, std_names), _find_named_exe(vis_dir, hy4_names)
 
 
+def _find_extra_paths(base_dir: Path, kind: str) -> dict[str, Path]:
+    """Locate optional Whisper, Piper, or MAI-UI artifacts inside an unpacked module directory."""
+    out: dict[str, Path] = {}
+    if not base_dir.is_dir():
+        return out
+    if kind == "whisper":
+        w_names = ("whisper-cli.exe", "whisper-cli") if os.name == "nt" else ("whisper-cli",)
+        w_cli = _find_named_exe(base_dir / "bin", w_names)
+        if w_cli is not None:
+            out["whisper_cli"] = w_cli
+        w_models = list((base_dir / "models" / "whisper").glob("ggml-*.bin")) if (base_dir / "models" / "whisper").is_dir() else []
+        if w_models:
+            out["whisper_model"] = sorted(w_models)[0]
+    elif kind == "piper":
+        p_site = base_dir / "site-packages"
+        if p_site.is_dir():
+            out["piper_site"] = p_site
+        p_models = list((base_dir / "models" / "piper").glob("*.onnx")) if (base_dir / "models" / "piper").is_dir() else []
+        if p_models:
+            out["tts_voice"] = sorted(p_models)[0]
+    elif kind == "gui-agent":
+        l_names = ("llama-server.exe", "llama-server") if os.name == "nt" else ("llama-server",)
+        l_srv = _find_named_exe(base_dir / "bin", l_names)
+        if l_srv is not None:
+            out["llama_server"] = l_srv
+    return out
+
+
+EXTRA_MODULE_KINDS = ("whisper", "piper", "gui-agent")
+EXTRA_ENV_KEYS = (
+    "ALMOND_WHISPER_CLI",
+    "ALMOND_WHISPER_MODEL",
+    "ALMOND_PIPER_SITE",
+    "ALMOND_TTS_VOICE",
+    "ALMOND_LLAMA_SERVER",
+)
+
+
 def _seed_missing_configs(src_dir: Path, dst_local: Path) -> int:
     """Copy bundled config templates into <data_dir>/local/ without overwriting existing files."""
     if not src_dir.is_dir():
@@ -215,19 +253,58 @@ class RuntimeManager:
             os.environ.pop("ALMOND_VISION_BIN", None)
             os.environ.pop("ALMOND_VISION_HY4_BIN", None)
 
+    def _apply_extras_env(self) -> None:
+        """Apply env vars for any installed standalone extras modules (under <runtime_dir>/extras/)."""
+        extras_root = self._runtime_dir() / "extras"
+        found: dict[str, Path] = {}
+        if extras_root.is_dir():
+            for kind in EXTRA_MODULE_KINDS:
+                kdir = extras_root / kind
+                if not kdir.is_dir():
+                    continue
+                versions = sorted((p for p in kdir.iterdir() if p.is_dir() and not p.name.startswith(".")), reverse=True)
+                for vdir in versions:
+                    sub = _find_extra_paths(vdir, kind)
+                    for k, v in sub.items():
+                        found.setdefault(k, v)
+                    if sub:
+                        break
+        # Also pick up extras bundled inside the currently active engine runtime if not overridden
+        active = self._load_active()
+        cur = active.get("current") or ""
+        if cur and cur != "local-repo":
+            rid, _, ver = cur.partition("@")
+            if rid and ver:
+                for kind in EXTRA_MODULE_KINDS:
+                    for k, v in _find_extra_paths(self._runtime_dir() / rid / ver / kind, kind).items():
+                        found.setdefault(k, v)
+        mapping = {
+            "whisper_cli": "ALMOND_WHISPER_CLI",
+            "whisper_model": "ALMOND_WHISPER_MODEL",
+            "piper_site": "ALMOND_PIPER_SITE",
+            "tts_voice": "ALMOND_TTS_VOICE",
+            "llama_server": "ALMOND_LLAMA_SERVER",
+        }
+        for fk, ek in mapping.items():
+            if fk in found:
+                os.environ[ek] = str(found[fk])
+            else:
+                os.environ.pop(ek, None)
+
     def apply_active_env(self) -> None:
         active = self._load_active()
         cur = active.get("current") or ""
         if cur == "local-repo" or not cur:
             self._apply_env_exe(None, None)
-            return
-        exe = active.get("exe")
-        if exe and Path(exe).is_file():
-            rid, _, ver = cur.partition("@")
-            ver_dir = (self._runtime_dir() / rid / ver) if (rid and ver) else None
-            self._apply_env_exe(Path(exe), ver_dir)
         else:
-            self._apply_env_exe(None, None)
+            exe = active.get("exe")
+            if exe and Path(exe).is_file():
+                rid, _, ver = cur.partition("@")
+                ver_dir = (self._runtime_dir() / rid / ver) if (rid and ver) else None
+                self._apply_env_exe(Path(exe), ver_dir)
+            else:
+                self._apply_env_exe(None, None)
+        self._apply_extras_env()
 
     def installed(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -249,7 +326,7 @@ class RuntimeManager:
         rt_dir = self._runtime_dir()
         if rt_dir.is_dir():
             for id_dir in sorted(rt_dir.iterdir()):
-                if not id_dir.is_dir() or id_dir.name.startswith("."):
+                if not id_dir.is_dir() or id_dir.name.startswith(".") or id_dir.name == "extras":
                     continue
                 for ver_dir in sorted(id_dir.iterdir(), reverse=True):
                     if not ver_dir.is_dir() or ver_dir.name.startswith("."):
@@ -276,9 +353,31 @@ class RuntimeManager:
                         "has_vision": vis_exe is not None,
                         "has_vision_hy4": vis_hy4_exe is not None,
                         "has_configs": (ver_dir / "configs").is_dir(),
+                        "extras": [k for k in EXTRA_MODULE_KINDS if (ver_dir / k).is_dir()],
                         "active": cur == key,
                         "removable": True,
                     })
+        return out
+
+    def installed_extras(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        extras_root = self._runtime_dir() / "extras"
+        if not extras_root.is_dir():
+            return out
+        for kind in EXTRA_MODULE_KINDS:
+            kdir = extras_root / kind
+            if not kdir.is_dir():
+                continue
+            for ver_dir in sorted(kdir.iterdir(), reverse=True):
+                if not ver_dir.is_dir() or ver_dir.name.startswith("."):
+                    continue
+                out.append({
+                    "kind": kind,
+                    "version": ver_dir.name,
+                    "key": f"extras:{kind}@{ver_dir.name}",
+                    "size": sum(p.stat().st_size for p in ver_dir.rglob("*") if p.is_file()),
+                    "removable": True,
+                })
         return out
 
     def status(self) -> dict[str, Any]:
@@ -299,6 +398,7 @@ class RuntimeManager:
             "active": active.get("current") or "",
             "previous": active.get("previous") or "",
             "installed": self.installed(),
+            "installed_extras": self.installed_extras(),
             "jobs": [j for j in self.downloads.list_jobs() if j["kind"] == "runtime"],
         }
 
@@ -361,7 +461,8 @@ class RuntimeManager:
         self._catalog_cache = (now, norm, source)
         return {"ok": True, "releases": norm, "source": source}
 
-    def start_install(self, *, release_id: str, version: str, include_vision: bool = False) -> dict[str, Any]:
+    def start_install(self, *, release_id: str, version: str, include_vision: bool = False,
+                      extras: list[str] | None = None) -> dict[str, Any]:
         cat = self.fetch_catalog()
         if not cat.get("ok"):
             raise ValueError(f"Could not fetch runtime catalog: {cat.get('error', 'offline')}")
@@ -371,9 +472,22 @@ class RuntimeManager:
         )
         if entry is None:
             raise ValueError(f"Runtime {release_id}@{version} not found in catalog.")
-        assets = [a for a in (entry.get("assets") or []) if include_vision or not a.get("optional")]
+        want_extras = set(extras or [])
+        all_assets = list(entry.get("assets") or [])
+        is_extras_only = (entry.get("kind") == "extras") or not any(
+            (a.get("kind") or "engine") == "engine" for a in all_assets
+        )
+        assets = []
+        for a in all_assets:
+            akind = str(a.get("kind") or "engine")
+            if not a.get("optional"):
+                assets.append(a)
+            elif akind == "vision" and include_vision:
+                assets.append(a)
+            elif akind in EXTRA_MODULE_KINDS and akind in want_extras:
+                assets.append(a)
         if not assets:
-            raise ValueError("Selected runtime has no downloadable assets.")
+            raise ValueError("Selected runtime has no downloadable assets (pick at least one optional module).")
         for a in assets:
             if not a.get("sha256"):
                 raise ValueError(f"Runtime asset {a.get('name')} is missing required SHA-256 checksum.")
@@ -397,6 +511,25 @@ class RuntimeManager:
         kind_by_name = {a["name"]: str(a.get("kind") or "engine") for a in assets}
 
         def _on_done(job):
+            if is_extras_only:
+                # Install each selected extra module into <runtime_dir>/extras/<kind>/<version>/
+                for f in job.files:
+                    akind = kind_by_name.get(f.dest.name, "")
+                    if akind not in EXTRA_MODULE_KINDS:
+                        continue
+                    unpacked = staging / f"unpacked-{akind}"
+                    extract_archive(f.dest, unpacked)
+                    target_dir = rt_dir / "extras" / akind / version
+                    target_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir)
+                    os.replace(unpacked, target_dir)
+                    _seed_missing_configs(target_dir / "configs", Path(self._get_root()) / "local")
+                    _seed_missing_configs(target_dir / "models", Path(self._get_root()) / "models")
+                shutil.rmtree(staging, ignore_errors=True)
+                self._apply_extras_env()
+                return
+
             extract_dir = staging / "unpacked"
             extract_dir.mkdir(parents=True, exist_ok=True)
             for f in job.files:
@@ -405,6 +538,8 @@ class RuntimeManager:
                     extract_archive(f.dest, extract_dir / "vision")
                 elif akind == "configs":
                     extract_archive(f.dest, extract_dir / "configs")
+                elif akind in EXTRA_MODULE_KINDS:
+                    extract_archive(f.dest, extract_dir / akind)
                 else:
                     extract_archive(f.dest, extract_dir)
             exe = _find_engine_exe(extract_dir)
@@ -416,6 +551,11 @@ class RuntimeManager:
                 shutil.rmtree(final_dir)
             os.replace(extract_dir, final_dir)
             _seed_missing_configs(final_dir / "configs", Path(self._get_root()) / "local")
+            for k in EXTRA_MODULE_KINDS:
+                if (final_dir / k / "configs").is_dir():
+                    _seed_missing_configs(final_dir / k / "configs", Path(self._get_root()) / "local")
+                if (final_dir / k / "models").is_dir():
+                    _seed_missing_configs(final_dir / k / "models", Path(self._get_root()) / "models")
             (final_dir / "runtime.json").write_text(
                 json.dumps({
                     "id": release_id,
@@ -471,6 +611,7 @@ class RuntimeManager:
             self._apply_env_exe(None, None)
         else:
             self._apply_env_exe(new_exe, self._runtime_dir() / release_id / version)
+        self._apply_extras_env()
         return self.status()
 
     def rollback(self) -> dict[str, Any]:
@@ -486,6 +627,21 @@ class RuntimeManager:
     def remove(self, release_id: str, version: str) -> dict[str, Any]:
         if release_id == "local-repo":
             raise ValueError("Refusing to remove the repository build-hip-fused/ runtime.")
+        if release_id.startswith("extras:"):
+            kind = release_id.split(":", 1)[1]
+            if kind not in EXTRA_MODULE_KINDS or not version or ".." in version or "/" in version:
+                raise ValueError("Invalid extra module identifier.")
+            rt_dir = self._runtime_dir().resolve()
+            target = (rt_dir / "extras" / kind / version).resolve()
+            try:
+                target.relative_to(rt_dir)
+            except ValueError:
+                raise ValueError("Refusing to remove outside runtime directory.")
+            if not target.is_dir():
+                raise ValueError(f"Extra module {kind}@{version} is not installed.")
+            shutil.rmtree(target)
+            self._apply_extras_env()
+            return self.status()
         if not release_id or not version or ".." in (release_id, version) or "/" in release_id or "/" in version:
             raise ValueError("Invalid runtime identifier.")
         rt_dir = self._runtime_dir().resolve()
@@ -510,4 +666,5 @@ class RuntimeManager:
         elif active.get("previous") == key:
             active["previous"] = ""
             self._save_active(active)
+        self._apply_extras_env()
         return self.status()

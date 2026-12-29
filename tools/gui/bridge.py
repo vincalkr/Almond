@@ -1401,9 +1401,15 @@ class GuiSession:
         }
 
     def _has_whisper(self) -> bool:
+        if os.environ.get("ALMOND_WHISPER_CLI", "").strip() and Path(os.environ["ALMOND_WHISPER_CLI"]).is_file():
+            return True
         return bool(list((ROOT / "models" / "whisper").glob("ggml-*.bin"))) if (ROOT / "models" / "whisper").is_dir() else False
 
     def _has_tts(self) -> bool:
+        if os.environ.get("ALMOND_PIPER_PYTHON", "").strip() and Path(os.environ["ALMOND_PIPER_PYTHON"]).is_file():
+            return True
+        if os.environ.get("ALMOND_PIPER_SITE", "").strip() and Path(os.environ["ALMOND_PIPER_SITE"]).is_dir():
+            return True
         return (ROOT / "third_party" / "piper-venv").is_dir() or (ROOT / "models" / "piper").is_dir()
 
     def set_startup_progress(self, model: str, phase: str, elapsed: float = 0.0,
@@ -2736,10 +2742,13 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
 
             if path == "/api/runtime/install":
                 try:
+                    raw_extras = body.get("extras")
+                    extras = [str(x) for x in raw_extras] if isinstance(raw_extras, list) else None
                     job = session.runtime_mgr.start_install(
                         release_id=str(body.get("id") or ""),
                         version=str(body.get("version") or ""),
                         include_vision=bool(body.get("include_vision")),
+                        extras=extras,
                     )
                     return self._send_json({"ok": True, "job": job})
                 except ValueError as e:

@@ -513,6 +513,128 @@ class TestRuntimeManager(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_pack_extras_only_roundtrip(self):
+        from pack_runtime import collect_gui_agent_files, collect_piper_files, collect_whisper_files, package_runtime
+
+        src_repo = self.tmp / "extras-repo"
+        # Whisper
+        w_bin = src_repo / "third_party" / "whisper.cpp" / "build" / "bin"
+        w_bin.mkdir(parents=True)
+        w_cli = w_bin / "whisper-cli"
+        w_cli.write_bytes(b"#!/bin/sh\necho whisper\n")
+        os.chmod(w_cli, 0o755)
+        (w_bin / "libwhisper.so.1.0").write_bytes(b"libw")
+        os.symlink("libwhisper.so.1.0", w_bin / "libwhisper.so.1")
+        # Piper (with absolute symlink & pip folder that must be skipped)
+        p_sp = src_repo / "third_party" / "piper-venv" / "lib" / "python3.14" / "site-packages"
+        (p_sp / "piper").mkdir(parents=True)
+        (p_sp / "piper" / "__init__.py").write_text("# piper", encoding="utf-8")
+        (p_sp / "pip").mkdir(parents=True)
+        (p_sp / "pip" / "__init__.py").write_text("# skip", encoding="utf-8")
+        os.symlink("/usr/bin/python3", p_sp / "abs-link")
+        # MAI-UI / llama-server (with relative symlink that must be kept)
+        g_bin = src_repo / "build-llama-latest" / "build" / "bin"
+        g_bin.mkdir(parents=True)
+        l_srv = g_bin / "llama-server"
+        l_srv.write_bytes(b"#!/bin/sh\necho llama\n")
+        os.chmod(l_srv, 0o755)
+        (g_bin / "libggml.so.1.3.0").write_bytes(b"libg")
+        os.symlink("libggml.so.1.3.0", g_bin / "libggml.so.1")
+        (src_repo / "local").mkdir(parents=True)
+        (src_repo / "local" / "gui-agent.json").write_text('{"model": "models/gui-agent/MAI-UI-2B.gguf"}', encoding="utf-8")
+
+        self.assertTrue(any(r == "bin/whisper-cli" for _, r in collect_whisper_files(src_repo)))
+        p_rels = [r for _, r in collect_piper_files(src_repo)]
+        self.assertIn("site-packages/piper/__init__.py", p_rels)
+        self.assertNotIn("site-packages/pip/__init__.py", p_rels)
+        self.assertNotIn("site-packages/abs-link", p_rels)
+        g_rels = [r for _, r in collect_gui_agent_files(src_repo)]
+        self.assertIn("bin/llama-server", g_rels)
+        self.assertIn("bin/libggml.so.1", g_rels)
+        self.assertIn("configs/gui-agent.json", g_rels)
+
+        out_dir = self.tmp / "extras-dist"
+        res = package_runtime(
+            engine=None,
+            release_id="extras-linux-x64",
+            version="0.3.0",
+            label="Optional Modules (Whisper, Piper, MAI-UI)",
+            out_dir=out_dir,
+            base_url="http://127.0.0.1:0/dl",
+            os_name="linux",
+            arch="x86_64",
+            whisper_from=src_repo,
+            piper_from=src_repo,
+            gui_agent_from=src_repo,
+        )
+        mdata = json.loads(res["manifest"].read_text(encoding="utf-8"))
+        self.assertEqual(mdata["releases"][0]["kind"], "extras")
+        assets = mdata["releases"][0]["assets"]
+        self.assertEqual([a["kind"] for a in assets], ["whisper", "piper", "gui-agent"])
+
+        asset_bytes = {a["name"]: (out_dir / a["name"]).read_bytes() for a in assets}
+
+        class ExtraSrv(BaseHTTPRequestHandler):
+            def do_GET(self):
+                port = self.server.server_address[1]
+                name = self.path.lstrip("/")
+                if name in asset_bytes:
+                    data = asset_bytes[name]
+                elif name == "runtime-manifest.json":
+                    m = json.loads(res["manifest"].read_text(encoding="utf-8"))
+                    for a in m["releases"][0]["assets"]:
+                        a["url"] = f"http://127.0.0.1:{port}/{a['name']}"
+                    data = json.dumps(m).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ExtraSrv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        dst_root = self.tmp / "extras-dst"
+        saved_env = {k: os.environ.get(k) for k in ("ALMOND_WHISPER_CLI", "ALMOND_PIPER_SITE", "ALMOND_LLAMA_SERVER")}
+        try:
+            rm = RuntimeManager(
+                get_root=lambda: dst_root,
+                downloads=self.dm,
+                manifest_url=f"http://127.0.0.1:{srv.server_address[1]}/runtime-manifest.json",
+            )
+            job = rm.start_install(
+                release_id="extras-linux-x64",
+                version="0.3.0",
+                extras=["whisper", "piper", "gui-agent"],
+            )
+            fin = _wait_job(self.dm, job["id"])
+            self.assertEqual(fin["status"], "done", fin)
+            ex_kinds = sorted(x["kind"] for x in rm.status()["installed_extras"])
+            self.assertEqual(ex_kinds, ["gui-agent", "piper", "whisper"])
+            self.assertIn("whisper-cli", os.environ.get("ALMOND_WHISPER_CLI", ""))
+            self.assertIn("site-packages", os.environ.get("ALMOND_PIPER_SITE", ""))
+            self.assertIn("llama-server", os.environ.get("ALMOND_LLAMA_SERVER", ""))
+            self.assertTrue((dst_root / "local" / "gui-agent.json").is_file())
+
+            # Removing whisper clears only ALMOND_WHISPER_CLI
+            rm.remove("extras:whisper", "0.3.0")
+            self.assertIsNone(os.environ.get("ALMOND_WHISPER_CLI"))
+            self.assertIsNotNone(os.environ.get("ALMOND_PIPER_SITE"))
+            self.assertIsNotNone(os.environ.get("ALMOND_LLAMA_SERVER"))
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

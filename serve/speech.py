@@ -69,6 +69,15 @@ def say_units(text: str, lang: str) -> str:
 
 
 def default_python(root: Path) -> Path:
+    env = os.environ.get("ALMOND_PIPER_PYTHON", "").strip()
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+    if os.environ.get("ALMOND_PIPER_SITE", "").strip():
+        sys_py = shutil.which("python3")
+        if sys_py:
+            return Path(sys_py)
     return root / "third_party" / "piper-venv" / "bin" / "python"
 
 
@@ -173,10 +182,15 @@ class Speaker:
         words = say_units(words, self.language_of(voice))
         with tempfile.TemporaryDirectory(prefix="almond-tts-") as d:
             wav = Path(d) / "out.wav"
+            run_env = os.environ.copy()
+            piper_site = run_env.get("ALMOND_PIPER_SITE", "").strip()
+            if piper_site:
+                prev_pp = run_env.get("PYTHONPATH", "").strip()
+                run_env["PYTHONPATH"] = f"{piper_site}{os.pathsep}{prev_pp}" if prev_pp else piper_site
             with self.lock:                     # one at a time: it uses the CPU
                 r = subprocess.run([self.python, "-m", "piper", "-m", str(voice), "-f", str(wav),
                                     "--length-scale", f"{1 / speed:.3f}"],
-                                   input=words, capture_output=True, text=True, timeout=600)
+                                   input=words, capture_output=True, text=True, timeout=600, env=run_env)
             if r.returncode != 0 or not wav.is_file():
                 raise SpeechError(500, f"piper failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-400:]}")
             return encode(self.ffmpeg, wav, fmt)
