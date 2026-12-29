@@ -28,12 +28,20 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 import sys
 
-WEB_DIR = Path(__file__).resolve().parent / "web"
-ROOT = Path(__file__).resolve().parents[2]
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _MEIPASS = Path(sys._MEIPASS)
+    WEB_DIR = _MEIPASS / "web"
+    ASSETS_DIR = _MEIPASS / "assets"
+    ROOT = Path(os.environ.get("ALMOND_HOME") or Path.cwd())
+    WINDOW_SCRIPT = _MEIPASS / "window.py"
+else:
+    WEB_DIR = Path(__file__).resolve().parent / "web"
+    ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+    ROOT = Path(__file__).resolve().parents[2]
+    WINDOW_SCRIPT = Path(__file__).resolve().parent / "window.py"
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 from version import version_info as _version_info  # noqa: E402
-WINDOW_SCRIPT = Path(__file__).resolve().parent / "window.py"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB (images / audio uploads)
 
 _MIME_EXTRA = {
@@ -2781,7 +2789,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
 
         def _serve_static(self, path: str):
             if path in ("/favicon.svg", "/favicon.ico"):
-                icon = Path(__file__).resolve().parent / "assets" / "almond.svg"
+                icon = ASSETS_DIR / "almond.svg"
                 if icon.is_file():
                     return self._send_bytes(icon.read_bytes(), "image/svg+xml", 200, cache="public, max-age=86400")
                 return self._send_bytes(b"", "image/x-icon", 204)

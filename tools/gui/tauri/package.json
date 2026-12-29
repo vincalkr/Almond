@@ -6,7 +6,9 @@
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "wizard": "python3 build.py",
+    "check": "python3 build.py --check"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

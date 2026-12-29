@@ -15,11 +15,19 @@ import sys
 import webbrowser
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-CLI_DIR = ROOT / "tools" / "cli"
-GUI_DIR = ROOT / "tools" / "gui"
-ICON_PATH = GUI_DIR / "assets" / "almond.svg"
-WINDOW_SCRIPT = GUI_DIR / "window.py"
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _MEIPASS = Path(sys._MEIPASS)
+    ROOT = Path(os.environ.get("ALMOND_HOME") or Path.cwd())
+    CLI_DIR = _MEIPASS / "tools" / "cli"
+    GUI_DIR = _MEIPASS
+    ICON_PATH = _MEIPASS / "assets" / "almond.svg"
+    WINDOW_SCRIPT = _MEIPASS / "window.py"
+else:
+    ROOT = Path(__file__).resolve().parents[2]
+    CLI_DIR = ROOT / "tools" / "cli"
+    GUI_DIR = ROOT / "tools" / "gui"
+    ICON_PATH = GUI_DIR / "assets" / "almond.svg"
+    WINDOW_SCRIPT = GUI_DIR / "window.py"
 
 
 def _ensure_paths():

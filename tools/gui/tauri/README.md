@@ -29,7 +29,43 @@ Tauri Window (Linux WebKit2GTK / macOS WKWebView / Windows WebView2)
 - On Linux: `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libsoup-3.0-dev`
 - Optional for standalone sidecar (no Python required on client PCs): `pyinstaller`
 
-## Building
+## Guided automatic build (recommended)
+
+Use the cross-platform Python wizard (`build.py`), which works identically on **Linux**, **macOS**,
+and **Windows**:
+
+```sh
+python3 tools/gui/tauri/build.py           # interactive wizard (detects OS, checks tools, builds)
+./tools/gui/tauri/build.sh                 # shortcut on Linux / macOS
+```
+
+Non-interactive flags:
+
+```sh
+python3 tools/gui/tauri/build.py --check                         # check prerequisites only
+python3 tools/gui/tauri/build.py --mode standalone --yes         # PyInstaller sidecar + native installer
+python3 tools/gui/tauri/build.py --mode shell --yes              # lightweight Tauri shell only
+python3 tools/gui/tauri/build.py --mode dev --yes                # live dev window
+python3 tools/gui/tauri/build.py --dry-run --mode standalone -y  # preview exact commands
+```
+
+The wizard automatically:
+1. Detects OS, CPU architecture, and Rust target triple.
+2. Checks prerequisites (`rustc`/`cargo`, `node`/`npm`, GTK3/WebKit2GTK on Linux, Xcode CLT on
+   macOS, MSVC/WebView2 note on Windows, `PyInstaller`).
+3. Offers to install `PyInstaller` and `@tauri-apps/cli`, never running `sudo` automatically.
+4. Packages the standalone `almond-bridge` sidecar into `src-tauri/binaries/almond-bridge-<triple>[.exe]`.
+5. Generates native `.png` / `.icns` / `.ico` icons from `tools/gui/assets/almond.svg`.
+6. Syncs the version from the repo `VERSION` file and builds native installers (`.AppImage`/`.deb`/`.rpm`,
+   `.dmg`, `.msi`/`.exe`).
+
+## Automated CI builds (Linux + macOS + Windows)
+
+Trigger `.github/workflows/gui-tauri.yml` manually (**Actions → Build Desktop GUI (Tauri) → Run
+workflow**) or push a `v*` tag to build installers for all three platforms automatically on GitHub
+runners without needing a Mac or Windows machine.
+
+## Manual building
 
 1. **Bundle the Python bridge sidecar** (optional when `ALMOND_HOME` is set):
 
