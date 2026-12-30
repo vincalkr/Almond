@@ -43,6 +43,8 @@ class AlmondApp {
   #srvAutoStart = true;
   #srvMode = "repo";
   #managers = null;
+  #lastPasteAt = 0;
+  #clipBusy = false;
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
@@ -2290,6 +2292,16 @@ class AlmondApp {
     } else if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       this.#send(false);
+    } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "v") {
+      // WebKit2GTK 4.1 on Wayland may skip the `paste` event for image-only clipboards.
+      const ta = $("#composer-input");
+      const beforeVal = ta.value;
+      const beforeStamp = this.#lastPasteAt;
+      setTimeout(() => {
+        if (this.#lastPasteAt === beforeStamp && ta.value === beforeVal) {
+          this.#pasteImageFromBackend();
+        }
+      }, 80);
     }
   }
 
@@ -2444,18 +2456,47 @@ class AlmondApp {
   }
 
   async #handlePaste(e) {
-    const items = e.clipboardData?.items || [];
+    this.#lastPasteAt = Date.now();
+    const cd = e.clipboardData;
     const files = [];
-    for (const it of items) {
+    for (const it of cd?.items || []) {
       if (it.kind === "file") {
         const f = it.getAsFile();
         if (f) files.push(f);
       }
     }
+    if (!files.length && cd?.files?.length) {
+      for (const f of cd.files) files.push(f);
+    }
     if (files.length) {
       e.preventDefault();
       await this.#addFiles(files);
+      return;
     }
+    // WebKit2GTK 4.1 on Linux often omits image items from clipboardData; fall back to OS clipboard.
+    const plain = cd?.getData?.("text/plain") || "";
+    if (!plain) {
+      await this.#pasteImageFromBackend();
+    }
+  }
+
+  async #pasteImageFromBackend() {
+    if (this.#clipBusy) return false;
+    this.#clipBusy = true;
+    try {
+      const r = await api.get("/api/clipboard/image");
+      if (r?.ok && r.data_url) {
+        const cur = [...this.#store.get("attachments")];
+        cur.push({ kind: "image", name: r.name || "clipboard.png", dataUrl: r.data_url });
+        this.#store.set({ attachments: cur }, "attachments");
+        return true;
+      }
+    } catch {
+      // Clipboard fallback is best-effort; ignore silently when unavailable.
+    } finally {
+      this.#clipBusy = false;
+    }
+    return false;
   }
 
   async #addFiles(fileList) {

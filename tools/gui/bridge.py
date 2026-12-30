@@ -52,6 +52,50 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 from version import version_info as _version_info  # noqa: E402
 MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MiB (images / audio uploads)
+_MAX_CLIP_IMAGE_BYTES = 20 * 1024 * 1024
+_CLIP_IMAGE_MIMES = (
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/webp", "webp"),
+    ("image/gif", "gif"),
+    ("image/bmp", "bmp"),
+)
+
+
+def _read_clipboard_image() -> dict[str, Any]:
+    """Read an image from the OS clipboard (Wayland wl-paste / X11 xclip) for WebKit2GTK fallback."""
+    candidates: list[tuple[list[str], list[str]]] = []
+    if shutil.which("wl-paste") and os.environ.get("WAYLAND_DISPLAY"):
+        candidates.append((["wl-paste", "--list-types"], ["wl-paste", "--no-newline", "--type"]))
+    if shutil.which("xclip") and os.environ.get("DISPLAY"):
+        candidates.append((
+            ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+            ["xclip", "-selection", "clipboard", "-o", "-t"],
+        ))
+    for list_cmd, read_prefix in candidates:
+        try:
+            r = subprocess.run(list_cmd, capture_output=True, text=True, timeout=2, check=False)
+            if r.returncode != 0:
+                continue
+            types = {line.strip() for line in (r.stdout or "").splitlines() if line.strip()}
+            for mime, ext in _CLIP_IMAGE_MIMES:
+                if mime in types:
+                    data = subprocess.run(
+                        [*read_prefix, mime],
+                        capture_output=True, timeout=4, check=False,
+                    )
+                    raw = data.stdout or b""
+                    if data.returncode == 0 and 0 < len(raw) <= _MAX_CLIP_IMAGE_BYTES:
+                        b64 = base64.b64encode(raw).decode("ascii")
+                        return {
+                            "ok": True,
+                            "mime": mime,
+                            "name": f"clipboard.{ext}",
+                            "data_url": f"data:{mime};base64,{b64}",
+                        }
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return {"ok": False}
 
 _MIME_EXTRA = {
     ".js": "application/javascript; charset=utf-8",
@@ -2293,6 +2337,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(payload, st_code)
             if path == "/api/artifacts":
                 return self._send_json(artifacts_payload(session.chat))
+            if path == "/api/clipboard/image":
+                return self._send_json(_read_clipboard_image())
             if path == "/api/artifact/raw":
                 raw_p = (query.get("path") or [""])[0]
                 target = _resolve_allowed_artifact(session.chat, raw_p)
