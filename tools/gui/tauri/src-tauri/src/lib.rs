@@ -106,12 +106,100 @@ fn load_window_state(path: &Path) -> SavedWindowState {
     }
 }
 
+const DEFAULT_WIN_W: u32 = 1440;
+const DEFAULT_WIN_H: u32 = 920;
+
 fn format_window_state(st: SavedWindowState) -> String {
-    let w = st.width.unwrap_or(1360);
-    let h = st.height.unwrap_or(860);
+    let w = st.width.unwrap_or(DEFAULT_WIN_W);
+    let h = st.height.unwrap_or(DEFAULT_WIN_H);
     format!(
         "{{\n  \"width\": {w},\n  \"height\": {h},\n  \"maximized\": {},\n  \"fullscreen\": {}\n}}\n",
         st.maximized, st.fullscreen
+    )
+}
+
+fn is_near_fullscreen_size(w: u32, h: u32, mw: u32, mh: u32) -> bool {
+    if mw == 0 || mh == 0 {
+        return false;
+    }
+    w >= mw.saturating_mul(92) / 100 || h >= mh.saturating_mul(85) / 100
+}
+
+fn sanitize_restore_size(saved: Option<(u32, u32)>, mon: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((mw, mh)) = mon.filter(|&(mw, mh)| mw >= 640 && mh >= 480) else {
+        return saved.unwrap_or((DEFAULT_WIN_W, DEFAULT_WIN_H));
+    };
+    if let Some((w, h)) = saved {
+        if w >= 640 && h >= 480 && !is_near_fullscreen_size(w, h, mw, mh) {
+            return (w, h);
+        }
+    }
+    let safe_w = DEFAULT_WIN_W.min(mw.saturating_mul(82) / 100).max(640);
+    let safe_h = DEFAULT_WIN_H.min(mh.saturating_mul(80) / 100).max(480);
+    (safe_w, safe_h)
+}
+
+fn monitor_logical_size(win: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    let mon = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())?;
+    let scale = mon.scale_factor();
+    if scale <= 0.0 {
+        return None;
+    }
+    let logical: LogicalSize<f64> = mon.size().to_logical(scale);
+    let mw = logical.width.round() as u32;
+    let mh = logical.height.round() as u32;
+    if mw >= 640 && mh >= 480 {
+        Some((mw, mh))
+    } else {
+        None
+    }
+}
+
+/// On Linux GTK3/Wayland, tao's `inner_size()` reads `configure_event` dimensions which include
+/// client-side shadow/headerbar padding (+52x+89 on GNOME Wayland), causing the saved window size
+/// to grow on every restart until Mutter auto-maximizes it. Reading `gtk_window().size()` gives
+/// the exact un-shadowed logical content size passed to `resize()`.
+fn logical_window_size(win: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+        if let Ok(gw) = win.gtk_window() {
+            let (w, h) = gw.size();
+            if w >= 640 && h >= 480 {
+                return Some((w as u32, h as u32));
+            }
+            return None;
+        }
+    }
+    let phys = win.inner_size().ok()?;
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let logical: LogicalSize<f64> = phys.to_logical(scale);
+    let lw = logical.width.round() as u32;
+    let lh = logical.height.round() as u32;
+    if lw >= 640 && lh >= 480 {
+        Some((lw, lh))
+    } else {
+        None
+    }
+}
+
+fn current_max_full(win: &tauri::WebviewWindow) -> (bool, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+        if let Ok(gw) = win.gtk_window() {
+            let is_max = gw.is_maximized();
+            let is_full = win.is_fullscreen().unwrap_or(false);
+            return (is_max, is_full);
+        }
+    }
+    (
+        win.is_maximized().unwrap_or(false),
+        win.is_fullscreen().unwrap_or(false),
     )
 }
 
@@ -126,11 +214,18 @@ fn save_window_state(path: &Path, st: SavedWindowState) {
 }
 
 fn capture_and_save(win: &tauri::WebviewWindow, cache: &WindowStateCache) {
+    capture_and_save_with_flags(win, cache, None);
+}
+
+fn capture_and_save_with_flags(
+    win: &tauri::WebviewWindow,
+    cache: &WindowStateCache,
+    override_flags: Option<(bool, bool)>,
+) {
     if !cache.ready.load(Ordering::Acquire) {
         return;
     }
-    let is_max = win.is_maximized().unwrap_or(false);
-    let is_full = win.is_fullscreen().unwrap_or(false);
+    let (is_max, is_full) = override_flags.unwrap_or_else(|| current_max_full(win));
     if is_max {
         cache.expecting_max.store(false, Ordering::Release);
     }
@@ -152,28 +247,40 @@ fn capture_and_save(win: &tauri::WebviewWindow, cache: &WindowStateCache) {
             return;
         }
     }
-    let snapshot = {
+    let mon = monitor_logical_size(win);
+    let candidate_size = if !is_max && !is_full {
+        logical_window_size(win)
+    } else {
+        None
+    };
+    let to_save = {
         let Ok(mut guard) = cache.state.lock() else {
             return;
         };
+        let prev = *guard;
         guard.maximized = is_max;
         guard.fullscreen = is_full;
-        if !is_max && !is_full {
-            if let Ok(phys) = win.inner_size() {
-                let scale = win.scale_factor().unwrap_or(1.0);
-                let logical: LogicalSize<f64> = phys.to_logical(scale);
-                let lw = logical.width.round() as u32;
-                let lh = logical.height.round() as u32;
-                if lw >= 640 && lh >= 480 {
-                    guard.width = Some(lw);
-                    guard.height = Some(lh);
-                }
+        if let Some((lw, lh)) = candidate_size {
+            // Skip oversized intermediate configure_event sizes emitted before window_state_event
+            // marks the window maximized (otherwise they poison the saved normal size).
+            let near_full = mon
+                .map(|(mw, mh)| is_near_fullscreen_size(lw, lh, mw, mh))
+                .unwrap_or(false);
+            if !near_full {
+                guard.width = Some(lw);
+                guard.height = Some(lh);
             }
         }
-        *guard
+        if *guard == prev {
+            None
+        } else {
+            Some(*guard)
+        }
     };
-    if let Some(path) = state_file_path() {
-        save_window_state(&path, snapshot);
+    if let Some(snapshot) = to_save {
+        if let Some(path) = state_file_path() {
+            save_window_state(&path, snapshot);
+        }
     }
 }
 
@@ -290,16 +397,46 @@ pub fn run() {
         .manage(win_cache)
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
-                if let (Some(w), Some(h)) = (initial_win_state.width, initial_win_state.height) {
-                    let _ = win.set_size(Size::Logical(LogicalSize {
-                        width: f64::from(w),
-                        height: f64::from(h),
-                    }));
+                let mon = monitor_logical_size(&win);
+                let saved_pair = initial_win_state.width.zip(initial_win_state.height);
+                let (w, h) = sanitize_restore_size(saved_pair, mon);
+                if let Ok(mut guard) = app.state::<WindowStateCache>().state.lock() {
+                    guard.width = Some(w);
+                    guard.height = Some(h);
                 }
+                let _ = win.set_size(Size::Logical(LogicalSize {
+                    width: f64::from(w),
+                    height: f64::from(h),
+                }));
                 if initial_win_state.fullscreen {
                     let _ = win.set_fullscreen(true);
                 } else if initial_win_state.maximized {
                     let _ = win.maximize();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    use gtk::prelude::WidgetExt;
+                    if let Ok(gw) = win.gtk_window() {
+                        let app_handle = app.handle().clone();
+                        gw.connect_window_state_event(move |_, ev| {
+                            let changed = ev.changed_mask();
+                            let relevant = gtk::gdk::WindowState::MAXIMIZED
+                                | gtk::gdk::WindowState::FULLSCREEN;
+                            if changed.intersects(relevant) {
+                                let new_st = ev.new_window_state();
+                                let is_max = new_st.contains(gtk::gdk::WindowState::MAXIMIZED);
+                                let is_full = new_st.contains(gtk::gdk::WindowState::FULLSCREEN);
+                                if let Some(wv) = app_handle.get_webview_window("main") {
+                                    capture_and_save_with_flags(
+                                        &wv,
+                                        app_handle.state::<WindowStateCache>().inner(),
+                                        Some((is_max, is_full)),
+                                    );
+                                }
+                            }
+                            gtk::glib::Propagation::Proceed
+                        });
+                    }
                 }
             }
             let (child, url_str) = spawn_bridge()?;
@@ -389,5 +526,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(loaded.width, None);
         assert_eq!(loaded.height, None);
+    }
+
+    #[test]
+    fn rejects_near_fullscreen_restore_sizes() {
+        // 2560x1440 at 1.25 scale -> 2048x1152 logical monitor
+        let mon = Some((2048, 1152));
+        assert!(is_near_fullscreen_size(1935, 1151, 2048, 1152));
+        assert!(is_near_fullscreen_size(2048, 1026, 2048, 1152));
+        assert!(!is_near_fullscreen_size(1440, 920, 2048, 1152));
+        assert_eq!(sanitize_restore_size(Some((1935, 1151)), mon), (1440, 920));
+        assert_eq!(sanitize_restore_size(Some((1500, 880)), mon), (1500, 880));
+        assert_eq!(sanitize_restore_size(Some((1935, 1151)), Some((1920, 1080))), (1440, 864));
     }
 }
