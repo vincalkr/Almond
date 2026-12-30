@@ -558,6 +558,38 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertTrue((chats_dir / "saved.json").is_file())
         self.assertTrue((models_dir / "demo.gguf").is_file())
 
+    def test_artifacts_from_run_command(self):
+        html_p = self.work_dir / "claude-code-sessioni.html"
+        html_p.write_text("<h1>Sessions</h1>", encoding="utf-8")
+        md_p = self.work_dir / "report.md"
+        md_p.write_text("# Report", encoding="utf-8")
+        svg_p = self.work_dir / "chart.svg"
+        svg_p.write_text("<svg></svg>", encoding="utf-8")
+        fail_p = self.work_dir / "failed.html"
+        fail_p.write_text("<h1>Fail</h1>", encoding="utf-8")
+
+        self.chat.messages.extend([
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "r1", "function": {"name": "run_command", "arguments": json.dumps({"command": "python3 gen.py"})}},
+                    {"id": "r2", "function": {"name": "run_command", "arguments": json.dumps({"command": f"python3 -c \"open('{md_p}', 'w').write('x')\""})}},
+                    {"id": "r3", "function": {"name": "run_command", "arguments": json.dumps({"command": "echo '<svg/>' > chart.svg"})}},
+                    {"id": "r4", "function": {"name": "run_command", "arguments": json.dumps({"command": "python3 bad.py"})}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "r1", "name": "run_command", "content": f"written: {html_p}\n[exit code 0]"},
+            {"role": "tool", "tool_call_id": "r2", "name": "run_command", "content": "[exit code 0]"},
+            {"role": "tool", "tool_call_id": "r3", "name": "run_command", "content": "[exit code 0]"},
+            {"role": "tool", "tool_call_id": "r4", "name": "run_command", "content": f"written: {fail_p}\n[exit code 1]"},
+        ])
+        found = bridge._extract_chat_artifact_paths(self.chat)
+        self.assertIn(str(html_p.resolve()), found)
+        self.assertIn(str(md_p.resolve()), found)
+        self.assertIn(str(svg_p.resolve()), found)
+        self.assertNotIn(str(fail_p.resolve()), found)
+
     def test_preinit_state_and_sse_load_progress_replay(self):
         # Simulate pre-init state before background startup finishes picking a model
         self.chat.model = None

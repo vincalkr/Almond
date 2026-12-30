@@ -491,6 +491,18 @@ def git_file_diff_payload(chat, rel_path: str, scope: str = "unstaged") -> tuple
     return 200, {"path": rel_path, "scope": scope, "binary": is_binary, "diff": diff_text}
 
 
+_CMD_WRITE_OUT_RE = re.compile(
+    r"(?:^|\n)\s*(?:written|wrote|saved(?:\s+to)?|created|generated|output)\s*[:=]\s*['\"`]?([^\n'\"`|]+?\.[A-Za-z0-9]+)['\"`]?(?:\s|$)",
+    re.IGNORECASE,
+)
+_CMD_REDIRECT_RE = re.compile(
+    r"(?<![0-9&<>])>>?\s*['\"]?([~/A-Za-z0-9_.\-][A-Za-z0-9_./\-]*\.[A-Za-z0-9]+)['\"]?"
+)
+_CMD_PY_WRITE_RE = re.compile(
+    r"""(?:open\(\s*['"]([^'"]+\.[A-Za-z0-9]+)['"]\s*,\s*['"][wa]|Path\(\s*['"]([^'"]+\.[A-Za-z0-9]+)['"]\s*\)\.write_(?:text|bytes))"""
+)
+
+
 def _extract_chat_artifact_paths(chat) -> set[str]:
     paths: set[str] = set()
     cwd = _workspace_root(chat)
@@ -507,13 +519,38 @@ def _extract_chat_artifact_paths(chat) -> set[str]:
         for tc in m.get("tool_calls") or []:
             fn = tc.get("function") or {}
             name = fn.get("name") or ""
+            tc_id = str(tc.get("id") or "")
+            res_txt = tool_results.get(tc_id, "") if tc_id else ""
+            res_low = res_txt.lstrip().lower()
+            if res_low.startswith("denied") or res_low.startswith("error:"):
+                continue
+            if name == "run_command":
+                # Skip failed shell commands (explicit non-zero exit code)
+                m_exit = re.search(r"\[exit code\s+(-?\d+)\]\s*$", res_txt.strip())
+                if m_exit and int(m_exit.group(1)) != 0:
+                    continue
+                for om in _CMD_WRITE_OUT_RE.finditer(res_txt):
+                    cand = om.group(1).strip()
+                    if cand:
+                        paths.add(cand)
+                raw_args = fn.get("arguments")
+                try:
+                    cargs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except ValueError:
+                    cargs = None
+                cmd = str(cargs.get("command") or "") if isinstance(cargs, dict) else ""
+                if cmd:
+                    for rm in _CMD_REDIRECT_RE.finditer(cmd):
+                        cand = rm.group(1).strip()
+                        if cand and not cand.startswith("/dev/"):
+                            paths.add(cand)
+                    for pm in _CMD_PY_WRITE_RE.finditer(cmd):
+                        cand = (pm.group(1) or pm.group(2) or "").strip()
+                        if cand:
+                            paths.add(cand)
+                continue
             if name not in tool_names:
                 continue
-            tc_id = str(tc.get("id") or "")
-            if tc_id and tc_id in tool_results:
-                res_txt = tool_results[tc_id].lstrip().lower()
-                if res_txt.startswith("denied") or res_txt.startswith("error:"):
-                    continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
                 try:
