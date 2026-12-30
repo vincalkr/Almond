@@ -288,11 +288,11 @@ S.Service.expand_image_tokens = glimmer_expand_image_tokens
 
 # ---- output rewriter: Muse Glimmer 1.5 headers + <atem:function_calls> -> Almond OutputParser format
 _ATEM_INVOKE_RE = re.compile(
-    r'<atem:invoke\s+name="([^"]*)"\s*>(.*?)</atem:invoke>',
+    r'<atem:invoke\s+name="([^"<>]*?)(?:"\s*>|"?\s*<\|message\|>)(.*?)</atem:invoke>',
     re.DOTALL,
 )
 _ATEM_PARAM_RE = re.compile(
-    r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>',
+    r'<atem:parameter\s+name="([^"<>]*?)(?:"\s*>|"?\s*<\|message\|>)(.*?)</atem:parameter>',
     re.DOTALL,
 )
 
