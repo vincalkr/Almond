@@ -2851,7 +2851,8 @@ class Agent:
             if not isinstance(args, dict):
                 raise ValueError("not an object")
         except ValueError as e:
-            say(f"{CYAN}* {name}{RESET} {RED}bad arguments: {e}{RESET}")
+            if UI_HOOK[0] is None:
+                say(f"{CYAN}* {name}{RESET} {RED}bad arguments: {e}{RESET}")
             return f"error: the arguments are not a JSON object ({e})"
         fn = getattr(self, "t_" + name, None)
         if name in ("todo_write", "ask_user"):  # they show themselves
@@ -2875,20 +2876,22 @@ class Agent:
         ui_label, ui_detail = "", ""
         if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
             ui_label, ui_detail = "computer use", gui_what(name, args)
-            say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {ui_detail}")
+            if hook is None:
+                say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {ui_detail}")
         else:
             label, detail = format_tool_call(name, args)
             if name in ("read_file", "write_file", "edit_file", "view_image", "read_document", "list_dir") and detail:
                 detail = self._short(detail)
             ui_label, ui_detail = label, detail
-            room = max(12, term_width() - len(label) - 6)
-            detail_line = detail.splitlines()[0] if detail else ""
-            if len(detail_line) > room:
-                detail_line = detail_line[:max(8, room - 1)].rstrip() + "…"
-            if detail_line:
-                say(f"  {CYAN}{BOLD}● {label}{RESET} {DIM}{detail_line}{RESET}")
-            else:
-                say(f"  {CYAN}{BOLD}● {label}{RESET}")
+            if hook is None:
+                room = max(12, term_width() - len(label) - 6)
+                detail_line = detail.splitlines()[0] if detail else ""
+                if len(detail_line) > room:
+                    detail_line = detail_line[:max(8, room - 1)].rstrip() + "…"
+                if detail_line:
+                    say(f"  {CYAN}{BOLD}● {label}{RESET} {DIM}{detail_line}{RESET}")
+                else:
+                    say(f"  {CYAN}{BOLD}● {label}{RESET}")
         if hook is not None:
             hook.on_tool_start(call.get("id") or "", name, args, ui_label, ui_detail)
         if fn is None:
@@ -2897,13 +2900,15 @@ class Agent:
                 hook.on_tool_end(call.get("id") or "", name, text, True)
             return text
         if self.plan and name in PLAN_TOOLS_REFUSED:
-            say(f"    {DIM}refused: plan mode{RESET}")
+            if hook is None:
+                say(f"    {DIM}refused: plan mode{RESET}")
             text = f"error: plan mode, {name} is refused until the user approves the plan; finish the plan instead"
             if hook is not None:
                 hook.on_tool_end(call.get("id") or "", name, text, True)
             return text
         if self.plan and name == "run_command" and (flag(args.get("background")) or flag(args.get("free_gpu"))):
-            say(f"    {DIM}refused: plan mode{RESET}")
+            if hook is None:
+                say(f"    {DIM}refused: plan mode{RESET}")
             text = "error: plan mode, no background or free_gpu commands; run only short commands that change nothing"
             if hook is not None:
                 hook.on_tool_end(call.get("id") or "", name, text, True)
@@ -2922,7 +2927,7 @@ class Agent:
                     or (name == "run_command" and bool(last) and "exit code 0" not in last))
         is_notable = (text.startswith(("error:", "denied", "free_gpu:", "started as background job"))
                       or (name == "run_command" and bool(last) and "exit code 0" not in last))
-        if VERBOSE[0] or is_notable:
+        if hook is None and (VERBOSE[0] or is_notable):
             more = " …" if len(lines) > 1 else ""
             first = first[:max(10, term_width() - 8 - len(more) - len(tail))]
             say(f"    {GRAY}⎿{RESET} {DIM}{first}{more}{tail}{RESET}")
@@ -3692,11 +3697,13 @@ class Agent:
         a.root, a.always, a.allowed_paths, a.plan, a.ckpt = self.root, self.always, self.allowed_paths, self.plan, self.ckpt
         a.chat = sub
         sub.agent = a
-        say(f"    {MAGENTA}▶ subagent{RESET} {DIM}(a conversation of its own; only its last answer comes back){RESET}")
+        if UI_HOOK[0] is None:
+            say(f"    {MAGENTA}▶ subagent{RESET} {DIM}(a conversation of its own; only its last answer comes back){RESET}")
         ok = sub.ask_once("[Almond: you are a helper given one task by another agent, who sees only your final "
                           "answer. Do the task with your tools, then answer with everything the task asks for: "
                           "paths, line numbers, figures as the tools printed them.]\n\n" + str(task))
-        say(f"\n    {MAGENTA}◀ subagent done{RESET}")
+        if UI_HOOK[0] is None:
+            say(f"\n    {MAGENTA}◀ subagent done{RESET}")
         last = next((m for m in reversed(sub.messages) if m.get("role") == "assistant" and text_of(m.get("content"))),
                     None)
         for k, v in sub.usage.items():          # its tokens count for this conversation too
