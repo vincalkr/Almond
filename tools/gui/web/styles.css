@@ -1679,6 +1679,17 @@ body.resizing { cursor: col-resize; user-select: none; }
   max-height: 92vh;
   display: flex;
   flex-direction: column;
+  transition: width 140ms ease, height 140ms ease, border-radius 140ms ease;
+}
+.modal.modal-wide.maximized {
+  width: 98vw;
+  height: 96vh;
+  max-width: none;
+  max-height: 96vh;
+  border-radius: var(--radius-sm);
+}
+.modal.modal-wide.maximized .art-iframe-wrap {
+  padding: 4px;
 }
 .artifact-modal-head {
   gap: 10px;

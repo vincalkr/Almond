@@ -893,6 +893,10 @@ class AlmondApp {
       }
     });
     $("#art-controls")?.addEventListener("click", (e) => this.#handleArtifactControl(e));
+    $("#btn-art-maximize")?.addEventListener("click", () => this.#toggleArtifactMaximize());
+    $(".artifact-modal-head")?.addEventListener("dblclick", (e) => {
+      if (!e.target.closest("button")) this.#toggleArtifactMaximize();
+    });
 
     // Modals & Command Palette
     $$("[data-close-modal]").forEach((btn) =>
@@ -1067,11 +1071,34 @@ class AlmondApp {
         cacheBust: Date.now(),
       };
       this.#store.set({ viewer }, "change");
+      this.#applyArtifactMaximize(this.#isArtifactMaximized());
       $("#artifact-modal").classList.remove("hidden");
       this.#renderArtifactViewer();
     } catch (err) {
       this.#toast(err.message, "err");
     }
+  }
+
+  #isArtifactMaximized() {
+    try { return localStorage.getItem("almond_art_max") === "1"; } catch { return false; }
+  }
+
+  #applyArtifactMaximize(maxed) {
+    const m = $("#artifact-modal .artifact-modal");
+    const btn = $("#btn-art-maximize");
+    if (m) m.classList.toggle("maximized", maxed);
+    if (btn) {
+      btn.setAttribute("aria-pressed", maxed ? "true" : "false");
+      btn.title = t(maxed ? "art_restore" : "art_maximize");
+      btn.querySelector(".ico-max")?.classList.toggle("hidden", maxed);
+      btn.querySelector(".ico-min")?.classList.toggle("hidden", !maxed);
+    }
+  }
+
+  #toggleArtifactMaximize() {
+    const next = !$("#artifact-modal .artifact-modal")?.classList.contains("maximized");
+    try { localStorage.setItem("almond_art_max", next ? "1" : "0"); } catch {}
+    this.#applyArtifactMaximize(next);
   }
 
   #renderArtifactViewer() {
