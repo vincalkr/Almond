@@ -25,6 +25,12 @@ function extractPreviewablePath(raw, allowRelative = false) {
   return s;
 }
 
+function artifactBasename(p) {
+  const s = String(p || "");
+  const idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return idx >= 0 && idx < s.length - 1 ? s.slice(idx + 1) : s;
+}
+
 export function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -117,11 +123,13 @@ function renderInline(raw) {
     const p = extractPreviewablePath(code, false);
     if (p) {
       const ep = escapeHtml(p);
+      const name = escapeHtml(artifactBasename(p));
       const lbl = label();
+      const tip = `${ep} — ${lbl}`;
       return hold(
         `<span class="md-art-ref">` +
-        `<code class="md-art-path" data-preview-path="${ep}" title="${lbl}">${escapeHtml(code)}</code>` +
-        `<button type="button" class="tool-preview-btn md-art-preview-btn" data-preview-path="${ep}" title="${lbl}">👁 ${lbl}</button>` +
+        `<code class="md-art-path" data-preview-path="${ep}" title="${tip}">${name}</code>` +
+        `<button type="button" class="tool-preview-btn md-art-preview-btn" data-preview-path="${ep}" title="${tip}">👁 ${lbl}</button>` +
         `</span>`
       );
     }
@@ -134,7 +142,8 @@ function renderInline(raw) {
     if (artPath) {
       const ep = escapeHtml(artPath);
       const lbl = label();
-      return hold(`<a href="#" class="md-art-link" data-preview-path="${ep}" title="${lbl}">${text} <span class="md-art-eye" aria-hidden="true">👁</span></a>`);
+      const tip = `${ep} — ${lbl}`;
+      return hold(`<a href="#" class="md-art-link" data-preview-path="${ep}" title="${tip}">${text} <span class="md-art-eye" aria-hidden="true">👁</span></a>`);
     }
     const safe = safeUrl(rawUrl);
     if (!safe) return `${text} (${url})`;
@@ -145,8 +154,10 @@ function renderInline(raw) {
     const artPath = extractPreviewablePath(rawPath, false);
     if (!artPath) return full;
     const ep = escapeHtml(artPath);
+    const name = escapeHtml(artifactBasename(artPath));
     const lbl = label();
-    return `${prefix}${hold(`<a href="#" class="md-art-link" data-preview-path="${ep}" title="${lbl}">${pathTxt} <span class="md-art-eye" aria-hidden="true">👁</span></a>`)}`;
+    const tip = `${ep} — ${lbl}`;
+    return `${prefix}${hold(`<a href="#" class="md-art-link" data-preview-path="${ep}" title="${tip}">${name} <span class="md-art-eye" aria-hidden="true">👁</span></a>`)}`;
   });
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
