@@ -270,3 +270,27 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 
 - `PROF=1` warm (`4K`, `VEC_PREFILL=0 -> 1`): `shexp` `193.5 -> 158.7 ms` (`-18.0%`), `post` `59.4 -> 49.7 ms` (`-16.3%`), `dense` `92.7 -> 84.1 ms` (`-9.3%`), `sparse` `468.0 -> 459.6 ms` (`-1.8%`), `gdp_lin` `927.8 -> 917.3 ms` (`-1.1%`).
 - `PPL` (`m_ppl_pb.i32`, 4,088 scored tokens, `--ppl-ctx 1024`): `VEC_PREFILL=0` `7.0221` (`30.6 s`) vs `VEC_PREFILL=1` `7.0223` (`29.0 s`, `+0.0002`, `-5.2%` wall time; first run `7.0333`, within LRU/atomicAdd nondeterminism).
+
+## Mistral 5 Flash Opt-In Ports & GPU Verification (2026-12-31)
+
+- Extended `ALMOND_MISTRAL_STRIDED_WMMA=1` + `ALMOND_MISTRAL_VEC_PREFILL=1` to `IQ2_XXS` (`launch_iq2xxs_moe_vram_soa_wmma`), added opt-in `ALMOND_MISTRAL_Q6K_FAST=1` (`R=2 NW=8` for `N >= 32768`), and extended `ALMOND_MISTRAL_FUSE=1` to `IQ4_NL`/`BF16` GDP projections and `Q6_K` `ffn_up(+shexp)+clamped_relu2` (including `16l` variant for `K=1536`).
+- Measured on `2× RX 7900 XTX` (`ubatch=8192`, `spec=1`, `local/mistral-flash-profile.bin`):
+
+| Test | Config | Prompt (ms / tok/s) | Decode (tok/s) | Notes |
+|---|---|---:|---:|---|
+| `4K` warm (`27,25`, `ADAPT=1`) | `BASE` | `8,731.9 ms` / `469.1` | `23.74` (`24/67`) | cold rep 1: `90.97 s` |
+| `4K` warm (`27,25`, `ADAPT=1`) | `+VEC_PREFILL=1` | **`7,458.2 ms` / `549.2`** | `24.01` (`20/67`) | `+17.1%` pp |
+| `4K` warm (`27,25`, `ADAPT=1`) | `+FUSE=1` | **`7,435.1 ms` / `550.9`** | **`27.77`** (`20/51`) | `+17.4%` pp |
+| `4K` warm (`27,25`, `ADAPT=1`) | `+STRIDED_WMMA=1` | `7,534.6 ms` / `543.6` | `25.47` (`27/59`) | `PROF=1` showed `moe` `+219 ms` |
+| `4K` warm (`27,25`, `ADAPT=1`) | `+Q6K_FAST=1` | `7,409.9 ms` / `552.8` | `25.47` (`20/67`) | `PROF=1` `head` `19.0 -> 20.8 ms` |
+| `16K` (`27,25`, `ADAPT=1`) | `BASE` | `38,861.3 ms` / `421.6` | `37.29` (`35/49`) | baseline |
+| `16K` (`27,25`, `ADAPT=1`) | **`VEC_PREFILL=1` only** | **`31,789.5 ms` / `515.4`** | `38.67` (`35/49`) | **`-7.07 s` (`+22.2%`)** |
+| `16K` (`27,25`, `ADAPT=1`) | `VEC+FUSE+Q6K+COL` (`STRIDED=0`) | `34,014.1 ms` / `481.7` | **`42.37`** (`35/49`) | `+14.3%` pp / `+13.6%` tg |
+| `16K` (`27,25`, `ADAPT=1`) | `ALL` (`STRIDED=1`) | `31,590.8–31,866.9 ms` / `514.1–518.6` | `31.96–39.18` | `31/32` greedy ids match `BASE` |
+| `16K` (`28,24`, `ADAPT=1`) | `ALL` | `31,400.4 ms` / `521.8` | `30.45` (`29/63`) | `mtp_vram=80` |
+| `16K` (`29,23`, `ADAPT=1`) | `ALL` | **`31,320.1 ms` / `523.1`** | **`43.13`** (`35/49`) | `mtp_vram=100`, `+1,094` CPU exps on x16 |
+
+- `PROF=1` (`4K`, `ADAPT=0`): `gdp_lin` `1,555.2 -> 1,498.7 ms` (`-56.5 ms`, `-3.6%`), `cpu_w` `3,994.2 -> 3,780.8 ms` (`-213.4 ms`, `-5.3%`), while `IQ2_XXS` `STRIDED_WMMA=1` increased `moe.mxfp4` `2,028.1 -> 2,247.1 ms` (`+219.0 ms`).
+- `PPL` (`m_ppl_pb.i32`, 4,088 scored tokens, `--ppl-ctx 1024`, `ADAPT=0`): `BASE` `6.5574` (`84.2 s`) vs `ALL` **`6.5559`** (`74.2 s`, `-0.0015`, `-11.9%` wall time).
+- **Config decision (`local/mistral-flash-local.json`)**: enabled `ALMOND_MISTRAL_VEC_PREFILL=1` and `ALMOND_MISTRAL_FUSE=1`; kept `ALMOND_MISTRAL_STRIDED_WMMA=1` and `ALMOND_MISTRAL_Q6K_FAST=1` opt-in. Kept `--layer-split 27,25` so existing disk conversation caches remain valid (`29,23` measured `+1.7%` pp and `43.13 tg`, optional future switch).
+- **Nano non-regression** (`4K`, `24,16`, `spec=2`, warm rep 2): `2,983.9 ms` (`1,372.7 tok/s`), exact `32/32` greedy `ids:` parity.
