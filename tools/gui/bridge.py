@@ -1637,6 +1637,12 @@ class GuiSession:
                 chat.think_lines = int(prefs["think_lines"])
             else:
                 chat.think_lines = DEFAULT_GUI_THINK_LINES
+        if "allow_tmp" in prefs:
+            chat.allow_tmp = bool(prefs["allow_tmp"])
+        else:
+            chat.allow_tmp = bool(getattr(chat, "allow_tmp", True))
+        if chat.agent:
+            chat.agent.allow_tmp = chat.allow_tmp
 
         # Hook into CLI notifications via thread-local proxy
         self.cli.JOBS.notify = self._on_bg_notify
@@ -4154,6 +4160,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     chat.agent.yes = chat.yes
             if "allow_tmp" in body:
                 chat.allow_tmp = bool(body["allow_tmp"])
+                save_ui_prefs({"allow_tmp": chat.allow_tmp})
                 if chat.agent:
                     chat.agent.allow_tmp = chat.allow_tmp
             if "long_task" in body:
