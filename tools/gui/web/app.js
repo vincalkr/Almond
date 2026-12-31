@@ -2401,9 +2401,9 @@ class AlmondApp {
     const pct = maxCtx ? Math.min(100, (used / maxCtx) * 100) : 0;
     const fill = $("#ctx-bar-fill");
     if (fill) fill.style.width = `${pct.toFixed(1)}%`;
-    const hit = sv.usage?.prompt_tokens ? ` · ${Math.round(100 * sv.usage.cached / sv.usage.prompt_tokens)}%` : "";
+    const pctTxt = maxCtx ? ` · ${Math.round(pct)}%` : "";
     const label = $("#ctx-label");
-    if (label) label.textContent = `${fmtTok(used)} / ${fmtTok(maxCtx)}${hit}`;
+    if (label) label.textContent = `${fmtTok(used)} / ${fmtTok(maxCtx)}${pctTxt}`;
   }
 
   #renderSidebarFooter() {
