@@ -129,7 +129,59 @@ export function renderThinkingBox(text, { open = false, streaming = false } = {}
   );
 }
 
-export function renderMessageList(messages, { showThinking = true, verbose = false, hasTts = false } = {}) {
+function _parseAskUserArgs(args) {
+  const q = String(args?.question || "").trim();
+  let rawOpts = args?.options;
+  if (typeof rawOpts === "string") {
+    try { rawOpts = JSON.parse(rawOpts); } catch { rawOpts = [rawOpts]; }
+  }
+  const opts = [];
+  const values = [];
+  for (const o of Array.isArray(rawOpts) ? rawOpts : []) {
+    if (o && typeof o === "object") {
+      const base = String(o.label || o.title || o.text || o.name || o.value || "").trim();
+      const desc = String(o.description || "").trim();
+      const val = String(o.value || "").trim();
+      const label = desc && desc !== base ? (base ? `${base} — ${desc}` : desc) : base;
+      if (!label) continue;
+      opts.push(label);
+      values.push(val && val !== label ? `${label} (${val})` : label);
+    } else {
+      const s = String(o || "").trim();
+      if (!s) continue;
+      opts.push(s);
+      values.push(s);
+    }
+    if (opts.length >= 9) break;
+  }
+  return { question: q, options: opts, values };
+}
+
+function _isUnansweredAskResult(res) {
+  if (res === null || res === undefined) return true;
+  const s = String(res).trim().toLowerCase();
+  return !s || s === "the user gave no answer" || s === "skipped: stopped" || s === "no answer";
+}
+
+function renderSavedAskCard(parsed) {
+  const opts = parsed.options.map((opt, i) => {
+    const val = parsed.values[i] || opt;
+    return `<button type="button" class="ask-opt-btn" data-saved-ask-val="${escapeHtml(val)}">` +
+      `<span class="mono" style="color:var(--accent);margin-right:8px">${i + 1}.</span>${escapeHtml(opt)}</button>`;
+  }).join("");
+  return (
+    `<div class="gate-card plan saved-ask-card">` +
+    `<div class="gate-title">${escapeHtml(t("gate_ask_title"))}</div>` +
+    `<div class="md">${renderMarkdown(parsed.question)}</div>` +
+    (opts ? `<div style="display:flex;flex-direction:column;gap:6px">${opts}</div>` : "") +
+    `<div class="gate-actions">` +
+    `<input class="gate-note-input" style="flex:1" placeholder="${escapeHtml(t("gate_ask_placeholder"))}" data-saved-ask-input="1">` +
+    `<button type="button" class="btn primary" data-saved-ask-submit="1">${escapeHtml(t("btn_send"))}</button>` +
+    `</div></div>`
+  );
+}
+
+export function renderMessageList(messages, { showThinking = true, verbose = false, hasTts = false, allowSavedAsk = true } = {}) {
   const toolResults = new Map();
   for (const m of messages) {
     if (m.role === "tool" && m.tool_call_id) {
@@ -139,7 +191,9 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
 
   let lastUserIdx = -1;
   let lastAsstIdx = -1;
+  let lastNonToolIdx = -1;
   messages.forEach((m, idx) => {
+    if (m.role !== "tool") lastNonToolIdx = idx;
     if (m.role === "user" && !m.is_note && !m.is_compact) lastUserIdx = idx;
     if (m.role === "assistant" && (m.text || m.reasoning)) lastAsstIdx = idx;
   });
@@ -205,6 +259,21 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
       const body = m.text ? `<div class="msg-body">${renderMarkdown(m.text)}</div>` : "";
       const tools = (m.tool_calls || []).map((tc) => {
         const res = toolResults.has(tc.id) ? toolResults.get(tc.id) : null;
+        if (tc.name === "ask_user") {
+          const parsed = _parseAskUserArgs(tc.args);
+          if (allowSavedAsk && idx === lastNonToolIdx && _isUnansweredAskResult(res) && parsed.question) {
+            return renderSavedAskCard(parsed);
+          }
+          const isErr = typeof res === "string" && (res.startsWith("error:") || res.startsWith("denied"));
+          return renderToolCard({
+            ...tc,
+            detail: parsed.question || tc.detail,
+            output: res,
+            is_error: isErr,
+            done: res !== null,
+            open: verbose,
+          });
+        }
         const isErr = typeof res === "string" && (res.startsWith("error:") || res.startsWith("denied"));
         return renderToolCard({
           ...tc,

@@ -557,7 +557,7 @@ class AlmondApp {
         this.#lastThinkLines = tl;
         this.#applyThinkLines(tl);
       }
-      const optsSig = `${sv?.show_thinking ?? true}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}`;
+      const optsSig = `${sv?.show_thinking ?? true}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}|${!(sv?.busy) && !(this.#store.get("pendingGates") || []).length}`;
       if (this.#lastMsgOptsSig && optsSig !== this.#lastMsgOptsSig) {
         this.#renderMessages();
       }
@@ -823,6 +823,11 @@ class AlmondApp {
         } else {
           this.#respondGate(gid, { decision: "n", note: e.target.value });
         }
+      } else if (e.key === "Enter" && e.target.dataset.savedAskInput) {
+        const val = (e.target.value || "").trim();
+        if (!val) return;
+        e.preventDefault();
+        this.#sendSavedAskAnswer(val);
       }
     });
 
@@ -2286,6 +2291,7 @@ class AlmondApp {
       showThinking: sv?.show_thinking ?? true,
       verbose: sv?.verbose ?? false,
       hasTts: sv?.has_tts ?? false,
+      allowSavedAsk: !(sv?.busy) && !(this.#store.get("pendingGates") || []).length,
     };
   }
 
@@ -2324,7 +2330,7 @@ class AlmondApp {
     if (!el) return;
     const msgs = this.#store.get("messages") || [];
     const opts = this.#msgOpts();
-    this.#lastMsgOptsSig = `${opts.showThinking}|${opts.verbose}|${opts.hasTts}`;
+    this.#lastMsgOptsSig = `${opts.showThinking}|${opts.verbose}|${opts.hasTts}|${opts.allowSavedAsk}`;
     el.innerHTML = msgs.length ? renderMessageList(msgs, opts) : "";
   }
 
@@ -2690,7 +2696,33 @@ class AlmondApp {
       const gid = askSub.dataset.gateAskSubmit;
       const inp = $(`[data-gate-input="${gid}"]`);
       await this.#respondGate(gid, { answer: inp?.value || "" });
+      return;
     }
+
+    const savedOpt = e.target.closest("[data-saved-ask-val]");
+    if (savedOpt) {
+      await this.#sendSavedAskAnswer(savedOpt.dataset.savedAskVal);
+      return;
+    }
+
+    const savedSub = e.target.closest("[data-saved-ask-submit]");
+    if (savedSub) {
+      const card = savedSub.closest(".saved-ask-card");
+      const inp = card?.querySelector("[data-saved-ask-input]");
+      const val = (inp?.value || "").trim();
+      if (val) await this.#sendSavedAskAnswer(val);
+    }
+  }
+
+  async #sendSavedAskAnswer(answer) {
+    const text = String(answer || "").trim();
+    if (!text) return;
+    const ta = $("#composer-input");
+    if (ta) {
+      ta.value = text;
+      this.#autoGrow(ta);
+    }
+    await this.#send(false);
   }
 
   async #respondGate(gateId, payload) {
