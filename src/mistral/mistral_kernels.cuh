@@ -57,6 +57,9 @@ void launch_embed_to_streams(hipStream_t s, const float* emb, int T, int E, floa
 // Vector add: dst[i] += src[i]
 void launch_add_inplace(hipStream_t s, float* dst, const float* src, int n);
 
+// Vector add BF16 -> FP32: dst[i] += bf16_to_f32(src_bf16[i]) (opt-in ALMOND_MISTRAL_BF16_XFER=1)
+void launch_add_bf16_to_f32_inplace(hipStream_t s, float* dst, const uint16_t* src_bf16, int n);
+
 // RMSNorm: out[t, i] = x[t, i] / sqrt(mean(x^2) + eps) * w[i]
 void launch_rms_norm(hipStream_t s, const float* x, const float* w, int T, int D, float eps, float* out);
 
@@ -151,6 +154,18 @@ void launch_iq2xxs_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScr
                                      float* out_sum,
                                      const int32_t* d_off_flat = nullptr, const int32_t* d_cnt_flat = nullptr,
                                      bool strided_batched = false);
+
+// Opt-in (ALMOND_MISTRAL_PCIE_STREAM=1): stream heavy CPU-resident IQ2_XXS experts (AoS 66B blocks)
+// over PCIe using double-buffered pinned staging + dedicated copy stream into sc.q8_deq (0 extra VRAM!),
+// dequant directly from AoS to BF16 on GPU, run WMMA GEMM, and scatter-add into existing out_sum.
+void launch_iq2xxs_moe_streamed_wmma(hipStream_t s, hipStream_t copy_s, hipblasHandle_t blas, GpuScratch& sc,
+                                     const uint8_t* host_up_exps, const uint8_t* host_down_exps,
+                                     uint8_t* h_pin[2], hipEvent_t ev_start,
+                                     hipEvent_t ev_h2d[2], hipEvent_t ev_deq[2], bool h2d_used[2],
+                                     const int32_t* h_exp, const int32_t* h_off, const int32_t* h_cnt, int n_exps,
+                                     const int32_t* d_tok_flat, const float* d_w_flat,
+                                     const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
+                                     float* out_sum);
 
 // Prefill BF16 WMMA batched path for MXFP4 VRAM experts (reuses sc.q8_deq, 0 extra VRAM, E2M1 exact in BF16!).
 void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc,

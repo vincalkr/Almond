@@ -231,6 +231,15 @@ struct DevCtx {
     hipEvent_t ev_adapt[2] = {nullptr, nullptr};
     size_t adapt_pin_cap = 0;
 
+    // Dedicated copy stream + double-buffered pinned staging for ALMOND_MISTRAL_PCIE_STREAM=1
+    hipStream_t copy_stream = nullptr;
+    uint8_t* h_pin_stream[2] = {nullptr, nullptr};
+    hipEvent_t ev_stream_start = nullptr;
+    hipEvent_t ev_stream_h2d[2] = {nullptr, nullptr};
+    hipEvent_t ev_stream_deq[2] = {nullptr, nullptr};
+    bool stream_h2d_used[2] = {false, false};
+    size_t stream_pin_cap = 0;
+
     void* dalloc(size_t bytes) {
         if (bytes == 0) return nullptr;
         void* p = nullptr;
@@ -242,6 +251,7 @@ struct DevCtx {
 
     ~DevCtx() {
         (void) hipSetDevice(hip_id);
+        if (copy_stream) (void) hipStreamSynchronize(copy_stream);
         if (stream) (void) hipStreamSynchronize(stream);
         for (void* p : allocs) (void) hipFree(p);
         if (h_pin_latent) (void) hipHostFree(h_pin_latent);
@@ -253,7 +263,12 @@ struct DevCtx {
         for (int p = 0; p < 2; ++p) {
             if (h_pin_adapt[p]) (void) hipHostFree(h_pin_adapt[p]);
             if (ev_adapt[p]) (void) hipEventDestroy(ev_adapt[p]);
+            if (h_pin_stream[p]) (void) hipHostFree(h_pin_stream[p]);
+            if (ev_stream_h2d[p]) (void) hipEventDestroy(ev_stream_h2d[p]);
+            if (ev_stream_deq[p]) (void) hipEventDestroy(ev_stream_deq[p]);
         }
+        if (ev_stream_start) (void) hipEventDestroy(ev_stream_start);
+        if (copy_stream) (void) hipStreamDestroy(copy_stream);
         if (ev_d2h) (void) hipEventDestroy(ev_d2h);
         if (blas) (void) hipblasDestroy(blas);
         if (stream) (void) hipStreamDestroy(stream);
@@ -480,12 +495,28 @@ public:
     const int32_t* rq_img = nullptr;
 
     int64_t drafts_offered = 0, drafts_accepted = 0;
-    int64_t stat_vram_exps = 0, stat_cpu_exps = 0;
+    int64_t stat_vram_exps = 0, stat_cpu_exps = 0, stat_pcie_exps = 0;
     bool prof = std::getenv("ALMOND_MISTRAL_PROF") != nullptr;
     bool mtp_tail = (std::getenv("ALMOND_MISTRAL_MTP_TAIL") && std::getenv("ALMOND_MISTRAL_MTP_TAIL")[0] == '1');
     bool use_fuse = (std::getenv("ALMOND_MISTRAL_FUSE") && std::getenv("ALMOND_MISTRAL_FUSE")[0] == '1');
     bool use_vec_prefill = (std::getenv("ALMOND_MISTRAL_VEC_PREFILL") &&
                             std::getenv("ALMOND_MISTRAL_VEC_PREFILL")[0] == '1');
+    bool use_bf16_xfer = (std::getenv("ALMOND_MISTRAL_BF16_XFER") &&
+                          std::getenv("ALMOND_MISTRAL_BF16_XFER")[0] == '1');
+    bool use_pcie_stream = (std::getenv("ALMOND_MISTRAL_PCIE_STREAM") &&
+                            std::getenv("ALMOND_MISTRAL_PCIE_STREAM")[0] == '1');
+    int pcie_min_c = [] {
+        const char* e = std::getenv("ALMOND_MISTRAL_PCIE_MIN_C");
+        return e ? std::max(1, std::atoi(e)) : 48;
+    }();
+    double pcie_frac = [] {
+        const char* e = std::getenv("ALMOND_MISTRAL_PCIE_FRAC");
+        return e ? std::clamp(std::atof(e), 0.0, 0.95) : 0.45;
+    }();
+    double pcie_dev1_frac = [] {
+        const char* e = std::getenv("ALMOND_MISTRAL_PCIE_DEV1_FRAC");
+        return e ? std::clamp(std::atof(e), 0.0, 0.95) : 0.0;
+    }();
     bool adapt_vram = (std::getenv("ALMOND_MISTRAL_ADAPT") && std::getenv("ALMOND_MISTRAL_ADAPT")[0] == '1');
     int adapt_max = [] {
         const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_MAX");
@@ -493,16 +524,23 @@ public:
     }();
     int64_t stat_adapt_swaps = 0;
     double t_gdp_lin = 0, t_gdp_rec = 0, t_sparse = 0, t_dense = 0, t_moe_gpu = 0, t_moe_cpu = 0, t_head = 0, t_mtp = 0;
-    double t_moe_pre = 0, t_moe_mxfp4 = 0, t_moe_shexp = 0, t_moe_post = 0;
+    double t_moe_pre = 0, t_moe_mxfp4 = 0, t_moe_pcie = 0, t_moe_shexp = 0, t_moe_post = 0;
     void prof_reset() {
         t_gdp_lin = t_gdp_rec = t_sparse = t_dense = t_moe_gpu = t_moe_cpu = t_head = t_mtp = 0;
-        t_moe_pre = t_moe_mxfp4 = t_moe_shexp = t_moe_post = 0;
+        t_moe_pre = t_moe_mxfp4 = t_moe_pcie = t_moe_shexp = t_moe_post = 0;
+        stat_pcie_exps = 0;
     }
     void prof_dump(const char* tag) const {
         if (!prof) return;
-        std::fprintf(stderr, "prof %-6s: gdp_lin=%.1f gdp_rec=%.1f sparse=%.1f dense=%.1f moe=%.1f (pre=%.1f mxfp4=%.1f shexp=%.1f cpu_w=%.1f post=%.1f) head=%.1f mtp=%.1f ms\n",
-                     tag, t_gdp_lin, t_gdp_rec, t_sparse, t_dense, t_moe_gpu,
-                     t_moe_pre, t_moe_mxfp4, t_moe_shexp, t_moe_cpu, t_moe_post, t_head, t_mtp);
+        if (stat_pcie_exps > 0 || t_moe_pcie > 0.0) {
+            std::fprintf(stderr, "prof %-6s: gdp_lin=%.1f gdp_rec=%.1f sparse=%.1f dense=%.1f moe=%.1f (pre=%.1f mxfp4=%.1f pcie=%.1f[%lld] shexp=%.1f cpu_w=%.1f post=%.1f) head=%.1f mtp=%.1f ms\n",
+                         tag, t_gdp_lin, t_gdp_rec, t_sparse, t_dense, t_moe_gpu,
+                         t_moe_pre, t_moe_mxfp4, t_moe_pcie, (long long) stat_pcie_exps, t_moe_shexp, t_moe_cpu, t_moe_post, t_head, t_mtp);
+        } else {
+            std::fprintf(stderr, "prof %-6s: gdp_lin=%.1f gdp_rec=%.1f sparse=%.1f dense=%.1f moe=%.1f (pre=%.1f mxfp4=%.1f shexp=%.1f cpu_w=%.1f post=%.1f) head=%.1f mtp=%.1f ms\n",
+                         tag, t_gdp_lin, t_gdp_rec, t_sparse, t_dense, t_moe_gpu,
+                         t_moe_pre, t_moe_mxfp4, t_moe_shexp, t_moe_cpu, t_moe_post, t_head, t_mtp);
+        }
     }
 
     Clock::time_point last_prof_save = Clock::now();
@@ -1573,6 +1611,8 @@ public:
         bool need_cpu = false;
         bool is_iq = false;
         bool use_grouped = false;
+        bool bf16_xfer = false;
+        std::vector<uint8_t> on_gpu_eff;
         CpuMoePool::Job cjob;
         Clock::time_point tp0;
     };
@@ -1609,26 +1649,46 @@ public:
         // For IQ2_XXS, use grouped VRAM kernels for any T >= 2: ev_d2h fires before GDP/SparseMQA,
         // so host bucketing is free during attention and eliminates duplicate VRAM expert reads on T=2..6 verify!
         m.use_grouped = ((m.is_iq && T >= 2) || T >= 8) && lg.n_vram_exps > 0;
+        m.bf16_xfer = use_bf16_xfer && m.need_cpu && T >= 128;
         if (m.need_cpu) {
             m.cjob.up_exps = lg.host_up_exps;
             m.cjob.down_exps = lg.host_down_exps;
             m.cjob.is_iq2xxs = m.is_iq;
+            m.cjob.n_experts = hp.n_experts;
             m.cjob.latent = L;
             m.cjob.exp_ff = F;
             m.cjob.clamp_scale = hp.clamp_scale;
             m.cjob.n_tokens = T;
             m.cjob.top_k = K;
-            m.cjob.x_latent = dc.h_pin_latent;
+            if (m.bf16_xfer) {
+                m.cjob.x_latent = nullptr;
+                m.cjob.x_latent_bf16 = reinterpret_cast<const uint16_t*>(dc.h_pin_latent);
+                m.cjob.out_sum = nullptr;
+                m.cjob.out_sum_bf16 = reinterpret_cast<uint16_t*>(dc.h_pin_cpu_out);
+            } else {
+                m.cjob.x_latent = dc.h_pin_latent;
+                m.cjob.x_latent_bf16 = nullptr;
+                m.cjob.out_sum = dc.h_pin_cpu_out;
+                m.cjob.out_sum_bf16 = nullptr;
+            }
             m.cjob.topk_ids = dc.h_pin_ids;
             m.cjob.topk_w = dc.h_pin_w;
             m.cjob.on_gpu = lg.h_on_gpu.data();
-            m.cjob.out_sum = dc.h_pin_cpu_out;
         }
         if (m.need_cpu || m.use_grouped) {
             HIP_CHECK(hipMemcpyAsync(dc.h_pin_ids, dc.topk_ids, (size_t) T * K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
             HIP_CHECK(hipMemcpyAsync(dc.h_pin_w, dc.topk_w, (size_t) T * K * sizeof(float), hipMemcpyDeviceToHost, s));
-            if (m.need_cpu)
-                HIP_CHECK(hipMemcpyAsync(dc.h_pin_latent, dc.latent_in, (size_t) T * L * sizeof(float), hipMemcpyDeviceToHost, s));
+            if (m.need_cpu) {
+                if (m.bf16_xfer) {
+                    // Reuse dc.latent_cpu (untouched until cpu_pool->wait()) to cut latent_in D2H in half (0 extra VRAM!)
+                    launch_f32_to_bf16(s, dc.latent_in, reinterpret_cast<uint16_t*>(dc.latent_cpu), T * L);
+                    HIP_CHECK(hipMemcpyAsync(dc.h_pin_latent, dc.latent_cpu, (size_t) T * L * sizeof(uint16_t),
+                                             hipMemcpyDeviceToHost, s));
+                } else {
+                    HIP_CHECK(hipMemcpyAsync(dc.h_pin_latent, dc.latent_in, (size_t) T * L * sizeof(float),
+                                             hipMemcpyDeviceToHost, s));
+                }
+            }
             HIP_CHECK(hipEventRecord(dc.ev_d2h, s));
         }
         if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_moe_pre += ms_since(m.tp0); }
@@ -1683,23 +1743,66 @@ public:
                     }
                 }
             }
+            const bool use_wmma = (T >= 512 && dc.sc.q8_deq_bytes >= (size_t) 64 * 1024 * 1024 &&
+                                   std::getenv("ALMOND_MISTRAL_NO_WMMA_MOE") == nullptr);
+            const double dev_pcie_frac = (lg.dev_idx == 0) ? pcie_frac : pcie_dev1_frac;
+            const size_t pcie_need_q8_deq =
+                2 * (((size_t) F * (L / 256) + (size_t) L * (F / 256)) * 66u + 256u) +
+                ((size_t) F * L * sizeof(uint16_t) + 256u) +
+                ((size_t) T * L * sizeof(uint16_t) + 256u) +
+                ((size_t) (L * 2 + F) * sizeof(uint16_t) * 64 + 4096u);
+            const bool do_pcie_stream = use_wmma && use_pcie_stream && m.is_iq && m.need_cpu &&
+                                        dev_pcie_frac > 0.0 && dc.sc.q8_deq_bytes > pcie_need_q8_deq;
+
+            static thread_local std::vector<int32_t> head, nxt;
+            static thread_local std::vector<int32_t> st_exp, st_off, st_cnt;
+            st_exp.clear(); st_off.clear(); st_cnt.clear();
+            const int np = T * K;
+
+            if (do_pcie_stream) {
+                static thread_local std::vector<int32_t> cpu_cnt;
+                static thread_local std::vector<std::pair<int32_t, int32_t>> cpu_cands;
+                cpu_cnt.assign(hp.n_experts, 0);
+                int total_cpu_pairs = 0;
+                for (int p = 0; p < np; ++p) {
+                    const int e = dc.h_pin_ids[p];
+                    if (e >= 0 && e < hp.n_experts && !lg.h_on_gpu[e]) {
+                        cpu_cnt[e]++;
+                        ++total_cpu_pairs;
+                    }
+                }
+                cpu_cands.clear();
+                for (int e = 0; e < hp.n_experts; ++e) {
+                    if (cpu_cnt[e] >= pcie_min_c) cpu_cands.emplace_back(cpu_cnt[e], e);
+                }
+                if (!cpu_cands.empty()) {
+                    std::sort(cpu_cands.begin(), cpu_cands.end(),
+                              [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+                    m.on_gpu_eff = lg.h_on_gpu;
+                    const int target_pairs = std::max(1, (int) (total_cpu_pairs * dev_pcie_frac));
+                    int acc_pairs = 0;
+                    for (const auto& [cnt, e] : cpu_cands) {
+                        m.on_gpu_eff[e] = 1;
+                        st_exp.push_back(e);
+                        acc_pairs += cnt;
+                        if (acc_pairs >= target_pairs) break;
+                    }
+                    m.cjob.on_gpu = m.on_gpu_eff.data();
+                }
+            }
             if (m.need_cpu) cpu_pool->launch(m.cjob);
 
-            // Bucket (tok, pair, weight) by expert id for all VRAM experts -> tiles of up to 8 tokens per expert.
-            // Flush in chunks of <= WORK_PAIRS so sc.moe_hid/moe_q8/d_grp_* stay bounded to WORK_UBATCH.
-            static thread_local std::vector<int32_t> head, nxt;
+            // Bucket (tok, pair, weight) by expert id for all VRAM (+ optional PCIe-streamed) experts.
             head.assign(hp.n_experts, -1);
-            const int np = T * K;
             nxt.assign(np, -1);
+            const uint8_t* gpu_mask = (!st_exp.empty()) ? m.on_gpu_eff.data() : lg.h_on_gpu.data();
             for (int p = 0; p < np; ++p) {
                 const int e = dc.h_pin_ids[p];
-                if (e >= 0 && lg.h_on_gpu[e]) {
+                if (e >= 0 && gpu_mask[e]) {
                     nxt[p] = head[e];
                     head[e] = p;
                 }
             }
-            const bool use_wmma = (T >= 512 && dc.sc.q8_deq_bytes >= (size_t) 64 * 1024 * 1024 &&
-                                   std::getenv("ALMOND_MISTRAL_NO_WMMA_MOE") == nullptr);
             if (use_wmma) {
                 static const bool use_strided_wmma = (std::getenv("ALMOND_MISTRAL_STRIDED_WMMA") &&
                                                       std::getenv("ALMOND_MISTRAL_STRIDED_WMMA")[0] == '1');
@@ -1708,6 +1811,7 @@ public:
                 h_slot.clear(); h_off.clear(); h_cnt.clear();
                 h_order.clear();
                 for (int e = 0; e < hp.n_experts; ++e) {
+                    if (!lg.h_on_gpu[e]) continue;
                     int p = head[e];
                     if (p < 0) continue;
                     int c = 0;
@@ -1733,16 +1837,31 @@ public:
                     h_off.push_back(off0);
                     h_cnt.push_back(flat_n - off0);
                 }
+                // Append PCIe-streamed CPU expert pairs directly after VRAM pairs inside d_grp_toks/d_grp_w
+                for (int e : st_exp) {
+                    int p = head[e];
+                    const int off0 = flat_n;
+                    while (p >= 0) {
+                        dc.h_pin_grp_toks[flat_n] = p / K;
+                        dc.h_pin_grp_w[flat_n] = dc.h_pin_w[p];
+                        p = nxt[p];
+                        ++flat_n;
+                    }
+                    st_off.push_back(off0);
+                    st_cnt.push_back(flat_n - off0);
+                }
                 if (flat_n > 0) {
                     const int n_sl = (int) h_slot.size();
-                    std::memcpy(dc.h_pin_grp_slot, h_slot.data(), (size_t) n_sl * sizeof(int32_t));
-                    HIP_CHECK(hipMemcpyAsync(dc.d_grp_slot, dc.h_pin_grp_slot, (size_t) n_sl * sizeof(int32_t),
-                                             hipMemcpyHostToDevice, s));
+                    if (n_sl > 0) {
+                        std::memcpy(dc.h_pin_grp_slot, h_slot.data(), (size_t) n_sl * sizeof(int32_t));
+                        HIP_CHECK(hipMemcpyAsync(dc.d_grp_slot, dc.h_pin_grp_slot, (size_t) n_sl * sizeof(int32_t),
+                                                 hipMemcpyHostToDevice, s));
+                    }
                     HIP_CHECK(hipMemcpyAsync(dc.d_grp_toks, dc.h_pin_grp_toks, (size_t) flat_n * sizeof(int32_t),
                                              hipMemcpyHostToDevice, s));
                     HIP_CHECK(hipMemcpyAsync(dc.d_grp_w, dc.h_pin_grp_w, (size_t) flat_n * sizeof(float),
                                              hipMemcpyHostToDevice, s));
-                    if (use_strided_wmma) {
+                    if (use_strided_wmma && n_sl > 0) {
                         std::memcpy(dc.h_pin_grp_pairs, h_off.data(), (size_t) n_sl * sizeof(int32_t));
                         std::memcpy(dc.h_pin_grp_cnt, h_cnt.data(), (size_t) n_sl * sizeof(int32_t));
                         HIP_CHECK(hipMemcpyAsync(dc.d_grp_pairs, dc.h_pin_grp_pairs, (size_t) n_sl * sizeof(int32_t),
@@ -1771,6 +1890,35 @@ public:
                 }
                 psync();
                 if (prof) t_moe_mxfp4 += ms_since(tp1);
+                if (!st_exp.empty()) {
+                    const size_t one_aos_bytes = ((size_t) F * (L / 256) + (size_t) L * (F / 256)) * 66u;
+                    if (!dc.copy_stream) {
+                        HIP_CHECK(hipStreamCreateWithFlags(&dc.copy_stream, hipStreamNonBlocking));
+                        HIP_CHECK(hipEventCreateWithFlags(&dc.ev_stream_start, hipEventDisableTiming));
+                        for (int p = 0; p < 2; ++p) {
+                            HIP_CHECK(hipEventCreateWithFlags(&dc.ev_stream_h2d[p], hipEventDisableTiming));
+                            HIP_CHECK(hipEventCreateWithFlags(&dc.ev_stream_deq[p], hipEventDisableTiming));
+                        }
+                    }
+                    if (dc.stream_pin_cap < one_aos_bytes) {
+                        for (int p = 0; p < 2; ++p) {
+                            if (dc.h_pin_stream[p]) (void) hipHostFree(dc.h_pin_stream[p]);
+                            HIP_CHECK(hipHostMalloc(&dc.h_pin_stream[p], one_aos_bytes));
+                        }
+                        dc.stream_pin_cap = one_aos_bytes;
+                    }
+                    const auto tps = Clock::now();
+                    launch_iq2xxs_moe_streamed_wmma(s, dc.copy_stream, dc.blas, dc.sc,
+                                                    lg.host_up_exps, lg.host_down_exps,
+                                                    dc.h_pin_stream, dc.ev_stream_start,
+                                                    dc.ev_stream_h2d, dc.ev_stream_deq, dc.stream_h2d_used,
+                                                    st_exp.data(), st_off.data(), st_cnt.data(), (int) st_exp.size(),
+                                                    dc.d_grp_toks, dc.d_grp_w,
+                                                    dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+                    psync();
+                    if (prof) t_moe_pcie += ms_since(tps);
+                    stat_pcie_exps += (int64_t) st_exp.size();
+                }
             } else {
                 const int max_pairs = WORK_UBATCH * K;
                 int ng = 0;
@@ -1892,9 +2040,16 @@ public:
             stat_cpu_exps += m.cjob.cpu_hits;
             stat_vram_exps += (int64_t) T * K - m.cjob.cpu_hits;
             if (m.cjob.cpu_hits > 0) {
-                HIP_CHECK(hipMemcpyAsync(dc.latent_cpu, dc.h_pin_cpu_out, (size_t) T * L * sizeof(float),
-                                         hipMemcpyHostToDevice, s));
-                launch_add_inplace(s, dc.latent_sum, dc.latent_cpu, T * L);
+                if (m.bf16_xfer) {
+                    HIP_CHECK(hipMemcpyAsync(dc.latent_cpu, dc.h_pin_cpu_out, (size_t) T * L * sizeof(uint16_t),
+                                             hipMemcpyHostToDevice, s));
+                    launch_add_bf16_to_f32_inplace(s, dc.latent_sum, reinterpret_cast<const uint16_t*>(dc.latent_cpu),
+                                                   T * L);
+                } else {
+                    HIP_CHECK(hipMemcpyAsync(dc.latent_cpu, dc.h_pin_cpu_out, (size_t) T * L * sizeof(float),
+                                             hipMemcpyHostToDevice, s));
+                    launch_add_inplace(s, dc.latent_sum, dc.latent_cpu, T * L);
+                }
             }
         } else {
             stat_vram_exps += (int64_t) T * K;

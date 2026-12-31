@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace almond::mistral {
 
@@ -3149,8 +3150,38 @@ void launch_embed_to_streams(hipStream_t s, const float* emb, int T, int E, floa
     hipLaunchKernelGGL(k_embed_to_streams, dim3((n + 255) / 256), dim3(256), 0, s, emb, T, E, streams);
 }
 
+__global__ void k_add_bf16_to_f32_inplace(float* __restrict__ dst, const uint16_t* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += bf16_f32(src[i]);
+}
+
+__global__ void k_add_bf16_to_f32_inplace_vec8(float* __restrict__ dst, const uint16_t* __restrict__ src, int n8) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 sv = reinterpret_cast<const uint4*>(src)[i];
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(&sv);
+    float4* d4 = reinterpret_cast<float4*>(dst) + (size_t) i * 2;
+    float4 a = d4[0];
+    float4 b = d4[1];
+    a.x += bf16_f32(h[0]); a.y += bf16_f32(h[1]); a.z += bf16_f32(h[2]); a.w += bf16_f32(h[3]);
+    b.x += bf16_f32(h[4]); b.y += bf16_f32(h[5]); b.z += bf16_f32(h[6]); b.w += bf16_f32(h[7]);
+    d4[0] = a;
+    d4[1] = b;
+}
+
 void launch_add_inplace(hipStream_t s, float* dst, const float* src, int n) {
     hipLaunchKernelGGL(k_add_inplace, dim3((n + 255) / 256), dim3(256), 0, s, dst, src, n);
+}
+
+void launch_add_bf16_to_f32_inplace(hipStream_t s, float* dst, const uint16_t* src_bf16, int n) {
+    if (n <= 0) return;
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(src_bf16) & 15u) == 0) {
+        const int n8 = n >> 3;
+        hipLaunchKernelGGL(k_add_bf16_to_f32_inplace_vec8, dim3((n8 + 255) / 256), dim3(256), 0, s, dst, src_bf16, n8);
+    } else {
+        hipLaunchKernelGGL(k_add_bf16_to_f32_inplace, dim3((n + 255) / 256), dim3(256), 0, s, dst, src_bf16, n);
+    }
 }
 
 void launch_rms_norm(hipStream_t s, const float* x, const float* w, int T, int D, float eps, float* out) {
@@ -3767,6 +3798,170 @@ void launch_iq2xxs_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScr
                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
             hipLaunchKernelGGL(k_scatter_add_bf16_to_f32, dim3((n_xl + 255) / 256), dim3(256), 0, s,
                                y_bf, t_ptr, w_ptr, out_sum, cc, latent);
+        }
+    }
+}
+
+// Direct AoS (66-byte GGUF block) IQ2_XXS -> BF16 GPU dequantizer (bit-exact with k_dequant_iq2xxs_soa_to_bf16).
+// Allows streaming raw CPU experts over PCIe with ZERO host AoS->SoA repacking!
+__global__ void k_dequant_iq2xxs_aos_to_bf16(const uint8_t* __restrict__ aos, uint16_t* __restrict__ dst,
+                                             int n_blocks) {
+    __shared__ uint2 s_grid[256];
+    const uint2* g_src = reinterpret_cast<const uint2*>(iq2xxs_grid);
+    s_grid[threadIdx.x] = g_src[threadIdx.x];
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x * 8 + warp_id;
+    if (b >= n_blocks) return;
+    const int ib32 = lane >> 2;
+    const int l = lane & 3;
+    const uint8_t* blk = aos + (size_t) b * 66u;
+    const uint16_t dh = *reinterpret_cast<const uint16_t*>(blk);
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 2 + ib32 * 8);
+    const uint32_t a0 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+    const uint32_t a1 = (uint32_t) q16[2] | ((uint32_t) q16[3] << 16);
+    const float dls = __half2float(*reinterpret_cast<const __half*>(&dh)) * 0.125f *
+                      (float) ((a1 >> 27) | 1u);
+    const uint2 gp = s_grid[(a0 >> (8 * l)) & 0xFFu];
+    const uint2 sg = iq2xxs_signed_pair(gp.x, gp.y, a1 >> (7 * l));
+    const int8_t* w = reinterpret_cast<const int8_t*>(&sg);
+    uint4 out_v;
+    uint16_t* o = reinterpret_cast<uint16_t*>(&out_v);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = f32_bf16(dls * (float) w[j]);
+    *reinterpret_cast<uint4*>(dst + (size_t) b * 256 + ib32 * 32 + l * 8) = out_v;
+}
+
+void launch_iq2xxs_moe_streamed_wmma(hipStream_t s, hipStream_t copy_s, hipblasHandle_t blas, GpuScratch& sc,
+                                     const uint8_t* host_up_exps, const uint8_t* host_down_exps,
+                                     uint8_t* h_pin[2], hipEvent_t ev_start,
+                                     hipEvent_t ev_h2d[2], hipEvent_t ev_deq[2], bool h2d_used[2],
+                                     const int32_t* h_exp, const int32_t* h_off, const int32_t* h_cnt, int n_exps,
+                                     const int32_t* d_tok_flat, const float* d_w_flat,
+                                     const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
+                                     float* out_sum) {
+    if (!host_up_exps || !host_down_exps || n_exps <= 0) return;
+
+    const size_t n_blk_up = (size_t) exp_ff * (size_t) (latent >> 8);
+    const size_t n_blk_dn = (size_t) latent * (size_t) (exp_ff >> 8);
+    const size_t aos_up_bytes = n_blk_up * 66u;
+    const size_t aos_dn_bytes = n_blk_dn * 66u;
+    const size_t one_aos_bytes = aos_up_bytes + aos_dn_bytes;
+    auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+
+    const size_t aos_stride = a256(one_aos_bytes);
+    const size_t w_elems = std::max(n_blk_up, n_blk_dn) * 256;
+    const size_t w_bytes = a256(w_elems * sizeof(uint16_t));
+    const size_t x_all_bytes = a256((size_t) T * latent * sizeof(uint16_t));
+    const size_t act_per_tok = (size_t) (latent * 2 + exp_ff) * sizeof(uint16_t);
+    const size_t fixed_bytes = 2 * aos_stride + w_bytes + x_all_bytes + 1024;
+    if (sc.q8_deq_bytes <= fixed_bytes + a256(act_per_tok * 64)) return;
+
+    const size_t rem_bytes = sc.q8_deq_bytes - fixed_bytes;
+    const int max_tok = (int) std::min<size_t>(2048, std::max<size_t>(64, rem_bytes / act_per_tok));
+
+    uint8_t* base = reinterpret_cast<uint8_t*>(sc.q8_deq);
+    uint8_t* d_aos[2] = {base, base + aos_stride};
+    size_t cur = 2 * aos_stride;
+    uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(base + cur);
+    cur += w_bytes;
+    uint16_t* x_all = reinterpret_cast<uint16_t*>(base + cur);
+    cur += x_all_bytes;
+    uint16_t* x_g = reinterpret_cast<uint16_t*>(base + cur);
+    cur += a256((size_t) max_tok * latent * sizeof(uint16_t));
+    uint16_t* h_bf = reinterpret_cast<uint16_t*>(base + cur);
+    cur += a256((size_t) max_tok * exp_ff * sizeof(uint16_t));
+    uint16_t* y_bf = reinterpret_cast<uint16_t*>(base + cur);
+
+    // Ensure any prior VRAM WMMA work using sc.q8_deq completes on `s` before `copy_s` writes d_aos[0/1].
+    emit_f32_to_bf16(s, x_latent, x_all, T * latent);
+    (void) hipEventRecord(ev_start, s);
+    (void) hipStreamWaitEvent(copy_s, ev_start, 0);
+
+    const float alpha = 1.0f, beta = 0.0f;
+    hipblasSetStream(blas, s);
+    const bool vp = use_vec_prefill();
+    bool deq_used[2] = {false, false};
+
+    for (int i = 0; i < n_exps; ++i) {
+        const int cc_all = h_cnt[i];
+        if (cc_all <= 0) continue;
+        const int exp = h_exp[i];
+        const int off = h_off[i];
+        const int p = i & 1;
+
+        // Wait only until copy_s finished reading h_pin[p] (never stalls on GPU compute)
+        if (h2d_used[p]) (void) hipEventSynchronize(ev_h2d[p]);
+        std::memcpy(h_pin[p], host_up_exps + (size_t) exp * aos_up_bytes, aos_up_bytes);
+        std::memcpy(h_pin[p] + aos_up_bytes, host_down_exps + (size_t) exp * aos_dn_bytes, aos_dn_bytes);
+
+        // GPU-side wait on copy_s until `s` finished dequanting d_aos[p] from i - 2
+        if (deq_used[p]) (void) hipStreamWaitEvent(copy_s, ev_deq[p], 0);
+        (void) hipMemcpyAsync(d_aos[p], h_pin[p], one_aos_bytes, hipMemcpyHostToDevice, copy_s);
+        (void) hipEventRecord(ev_h2d[p], copy_s);
+        h2d_used[p] = true;
+
+        (void) hipStreamWaitEvent(s, ev_h2d[p], 0);
+        if (cc_all <= max_tok) {
+            const int n_xl = cc_all * latent;
+            const int n_xf = cc_all * exp_ff;
+            hipLaunchKernelGGL(k_dequant_iq2xxs_aos_to_bf16, dim3((n_blk_up + 7) / 8), dim3(256), 0, s,
+                               d_aos[p], w_bf16, (int) n_blk_up);
+            hipLaunchKernelGGL(k_gather_bf16, dim3((n_xl + 255) / 256), dim3(256), 0, s,
+                               x_all, d_tok_flat + off, x_g, cc_all, latent);
+            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, exp_ff, cc_all, latent, &alpha,
+                          w_bf16, HIP_R_16BF, latent, x_g, HIP_R_16BF, latent,
+                          &beta, h_bf, HIP_R_16BF, exp_ff, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            if (vp && ((n_xf & 7) == 0)) {
+                const int n8 = n_xf >> 3;
+                hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace_vec8, dim3((n8 + 255) / 256), dim3(256), 0, s,
+                                   h_bf, n8, clamp_scale);
+            } else {
+                hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((n_xf + 255) / 256), dim3(256), 0, s,
+                                   h_bf, n_xf, clamp_scale);
+            }
+            hipLaunchKernelGGL(k_dequant_iq2xxs_aos_to_bf16, dim3((n_blk_dn + 7) / 8), dim3(256), 0, s,
+                               d_aos[p] + aos_up_bytes, w_bf16, (int) n_blk_dn);
+            // Release d_aos[p] as soon as down dequant completes (before down GEMM + scatter!)
+            (void) hipEventRecord(ev_deq[p], s);
+            deq_used[p] = true;
+            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, latent, cc_all, exp_ff, &alpha,
+                          w_bf16, HIP_R_16BF, exp_ff, h_bf, HIP_R_16BF, exp_ff,
+                          &beta, y_bf, HIP_R_16BF, latent, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            hipLaunchKernelGGL(k_scatter_add_bf16_to_f32, dim3((n_xl + 255) / 256), dim3(256), 0, s,
+                               y_bf, d_tok_flat + off, d_w_flat + off, out_sum, cc_all, latent);
+        } else {
+            for (int c0 = 0; c0 < cc_all; c0 += max_tok) {
+                const int cc = std::min(max_tok, cc_all - c0);
+                const int n_xl = cc * latent;
+                const int n_xf = cc * exp_ff;
+                hipLaunchKernelGGL(k_dequant_iq2xxs_aos_to_bf16, dim3((n_blk_up + 7) / 8), dim3(256), 0, s,
+                                   d_aos[p], w_bf16, (int) n_blk_up);
+                hipLaunchKernelGGL(k_gather_bf16, dim3((n_xl + 255) / 256), dim3(256), 0, s,
+                                   x_all, d_tok_flat + off + c0, x_g, cc, latent);
+                hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, exp_ff, cc, latent, &alpha,
+                              w_bf16, HIP_R_16BF, latent, x_g, HIP_R_16BF, latent,
+                              &beta, h_bf, HIP_R_16BF, exp_ff, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+                if (vp && ((n_xf & 7) == 0)) {
+                    const int n8 = n_xf >> 3;
+                    hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace_vec8, dim3((n8 + 255) / 256), dim3(256), 0, s,
+                                       h_bf, n8, clamp_scale);
+                } else {
+                    hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((n_xf + 255) / 256), dim3(256), 0, s,
+                                       h_bf, n_xf, clamp_scale);
+                }
+                hipLaunchKernelGGL(k_dequant_iq2xxs_aos_to_bf16, dim3((n_blk_dn + 7) / 8), dim3(256), 0, s,
+                                   d_aos[p] + aos_up_bytes, w_bf16, (int) n_blk_dn);
+                hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, latent, cc, exp_ff, &alpha,
+                              w_bf16, HIP_R_16BF, exp_ff, h_bf, HIP_R_16BF, exp_ff,
+                              &beta, y_bf, HIP_R_16BF, latent, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+                hipLaunchKernelGGL(k_scatter_add_bf16_to_f32, dim3((n_xl + 255) / 256), dim3(256), 0, s,
+                                   y_bf, d_tok_flat + off + c0, d_w_flat + off + c0, out_sum, cc, latent);
+            }
+            (void) hipEventRecord(ev_deq[p], s);
+            deq_used[p] = true;
         }
     }
 }
