@@ -1578,6 +1578,7 @@ class AlmondApp {
     controls.push(
       `<button class="btn sm" data-art-act="refresh">${escapeHtml(t("art_refresh"))}</button>`,
       `<button class="btn sm" data-art-act="open-ext">${escapeHtml(t("art_open_ext"))}</button>`,
+      `<button class="btn sm danger" data-art-act="delete">${escapeHtml(t("art_delete"))}</button>`,
     );
     $("#art-controls").innerHTML = controls.join("");
 
@@ -1650,6 +1651,26 @@ class AlmondApp {
       } catch (err) {
         this.#toast(err.message, "err");
       }
+    } else if (act === "delete") {
+      await this.#deleteArtifact(v.path, v.name || v.path);
+    }
+  }
+
+  async #deleteArtifact(rawPath, name) {
+    if (!rawPath) return;
+    if (!confirm(t("art_del_confirm", { name: name || rawPath }))) return;
+    try {
+      const r = await api.post("/api/artifact/delete", { path: rawPath });
+      const msgKey = r.trashed ? "art_deleted_trash" : "art_deleted";
+      this.#toast(t(msgKey, { name: name || rawPath }), "ok");
+      const cur = this.#store.get("viewer");
+      if (cur && (cur.path === rawPath || cur.path === r.path)) {
+        $("#artifact-modal")?.classList.add("hidden");
+        this.#store.set({ viewer: null }, "change");
+      }
+      await this.#loadArtifacts();
+    } catch (err) {
+      this.#toast(err.message, "err");
     }
   }
 
@@ -2549,6 +2570,13 @@ class AlmondApp {
           this.#toast(err.message, "err");
         }
       }
+      return;
+    }
+
+    const artDel = e.target.closest("[data-art-del]");
+    if (artDel) {
+      e.stopPropagation();
+      await this.#deleteArtifact(artDel.dataset.artDel, artDel.dataset.artName || artDel.dataset.artDel);
       return;
     }
 

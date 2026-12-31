@@ -3166,6 +3166,26 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 except OSError as e:
                     return self._send_json({"error": str(e)}, 500)
 
+            if path == "/api/artifact/delete":
+                raw_p = str(body.get("path") or "").strip()
+                target = _resolve_allowed_artifact(session.chat, raw_p)
+                if target is None:
+                    return self._send_json({"error": "forbidden or not found"}, 403)
+                trashed = False
+                try:
+                    if shutil.which("gio"):
+                        r = subprocess.run(
+                            ["gio", "trash", str(target)],
+                            capture_output=True, text=True, timeout=5, check=False,
+                        )
+                        if r.returncode == 0 and not target.exists():
+                            trashed = True
+                    if not trashed and target.exists():
+                        target.unlink()
+                    return self._send_json({"ok": True, "path": str(target), "trashed": trashed})
+                except (OSError, subprocess.SubprocessError) as e:
+                    return self._send_json({"error": str(e)}, 500)
+
             if path == "/api/term/start":
                 raw_cwd = str(body.get("cwd") or "").strip()
                 cwd = Path(os.path.expanduser(raw_cwd)).resolve() if raw_cwd else _workspace_root(session.chat)
