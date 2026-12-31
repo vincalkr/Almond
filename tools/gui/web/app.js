@@ -713,6 +713,13 @@ class AlmondApp {
         else if (this.#store.get("inspectorOpen") && tab === "artifacts") this.#loadArtifacts();
       }
     });
+    $("#btn-open-cwd")?.addEventListener("click", async () => {
+      try {
+        await api.post("/api/fs/open-dir");
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
 
     $("#session-list").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-sess-act]");

@@ -40,10 +40,15 @@
       <div class="session-list" id="session-list"></div>
 
       <div class="sidebar-footer">
-        <button class="cwd-row" id="btn-pick-cwd" type="button" data-i18n-title="pick_cwd" title="Change working directory (/cd)">
-          <span style="color:var(--accent)">⌂</span>
-          <span class="cwd-path" id="cwd-label">-</span>
-        </button>
+        <div class="cwd-wrap">
+          <button class="cwd-row" id="btn-pick-cwd" type="button" data-i18n-title="pick_cwd" title="Change working directory (/cd)">
+            <span style="color:var(--accent)">⌂</span>
+            <span class="cwd-path" id="cwd-label">-</span>
+          </button>
+          <button class="icon-btn cwd-open-btn" id="btn-open-cwd" type="button" data-i18n-title="open_cwd" title="Open working directory" aria-label="Open working directory">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
+        </div>
         <button class="conn-row" id="btn-conn-settings" type="button" data-i18n-title="tip_settings" title="Server Settings">
           <span class="dot" id="conn-dot"></span>
           <span id="conn-label" data-i18n="conn_connecting">Connecting…</span>

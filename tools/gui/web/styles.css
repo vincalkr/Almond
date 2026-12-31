@@ -350,7 +350,14 @@ body.resizing { cursor: col-resize; user-select: none; }
   gap: 6px;
   font-size: 12px;
 }
+.cwd-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
 .cwd-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -359,9 +366,26 @@ body.resizing { cursor: col-resize; user-select: none; }
   background: var(--bg-input);
   border: 1px solid var(--border);
   cursor: pointer;
+  text-align: left;
   transition: border-color var(--transition);
 }
 .cwd-row:hover { border-color: var(--border-strong); }
+.cwd-open-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: auto;
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  transition: border-color var(--transition), color var(--transition), background var(--transition);
+}
+.cwd-open-btn svg { width: 13px; height: 13px; }
+.cwd-open-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--accent);
+  background: var(--bg-hover);
+}
 .cwd-path {
   flex: 1;
   min-width: 0;

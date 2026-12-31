@@ -3441,6 +3441,21 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 chosen = _pick_native_dialog("dir", start=start, title=title)
                 return self._send_json({"ok": True, "path": chosen})
 
+            if path == "/api/fs/open-dir":
+                target = _workspace_root(session.chat)
+                if not target.is_dir():
+                    return self._send_json({"error": f"directory not found: {target}"}, 404)
+                try:
+                    if sys.platform == "win32":
+                        os.startfile(str(target))
+                    elif sys.platform == "darwin":
+                        subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return self._send_json({"ok": True, "path": str(target)})
+                except OSError as e:
+                    return self._send_json({"error": str(e)}, 500)
+
             if path == "/api/fs/pick-file":
                 start = str(body.get("start") or (chat.agent.root if chat.agent else Path.cwd()))
                 title = str(body.get("title") or "Select File")
