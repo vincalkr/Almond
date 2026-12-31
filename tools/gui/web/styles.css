@@ -2538,6 +2538,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   font-weight: 650;
 }
 .modal-body { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.modal-body > * { flex-shrink: 0; }
 .modal-foot { padding: 10px 16px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
 .settings-grid {
   display: flex;
