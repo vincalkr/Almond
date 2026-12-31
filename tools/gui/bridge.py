@@ -3036,19 +3036,35 @@ class GuiSession:
         i = self._find_last_user_idx()
         if i is None:
             return {"ok": False, "error": "No user message to retry."}
+        old_rate = self.chat.token_rate() if self.chat.messages else (1 / 3.5)
         text, imgs = _extract_images_and_text(self.chat.messages[i].get("content"))
         del self.chat.messages[i:]
+        self._recalc_ctx_after_truncate(old_rate)
         self._chat_dirty = True
         self.emit_messages()
+        self.emit_state()
         return self.enqueue_or_run(
             text, images=imgs, target_model=target_model, keep_current_model=keep_current_model,
         )
+
+    def _recalc_ctx_after_truncate(self, old_rate: float):
+        if not self.chat.messages:
+            self.chat.ctx_used = 0
+            return
+        try:
+            rate = min(float(old_rate or (1 / 3.5)), 0.5)
+            est = int(self.chat.est_tokens(self.chat.wire(), rate))
+            self.chat.ctx_used = min(int(self.chat.ctx_used or 0), est) if self.chat.ctx_used else est
+        except Exception:
+            self.chat.ctx_used = 0
 
     def undo_last(self):
         i = self._find_last_user_idx()
         if i is None:
             return {"ok": False, "error": "No user message to undo."}
+        old_rate = self.chat.token_rate() if self.chat.messages else (1 / 3.5)
         del self.chat.messages[i:]
+        self._recalc_ctx_after_truncate(old_rate)
         self._chat_dirty = True
         self.emit_messages()
         self.emit_state()
@@ -3067,9 +3083,11 @@ class GuiSession:
         msg = self.chat.messages[index]
         if msg.get("role") != "user" or c.is_compact_notes(msg) or c.is_almond_note(msg):
             return {"ok": False, "error": "Only user messages can be edited."}
+        old_rate = self.chat.token_rate() if self.chat.messages else (1 / 3.5)
         dropped = len(self.chat.messages) - index - 1
         text, imgs = _extract_images_and_text(msg.get("content"))
         del self.chat.messages[index:]
+        self._recalc_ctx_after_truncate(old_rate)
         self._chat_dirty = True
         if self.chat.name and self.chat.messages:
             try:

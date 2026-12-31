@@ -962,6 +962,7 @@ class GuiBridgeTest(unittest.TestCase):
             {"role": "user", "content": "msg 3"},
             {"role": "assistant", "content": "ans 3"},
         ]
+        self.chat.ctx_used = 236600
         # Reject assistant message index
         code, res = self._req("POST", "/api/chat/edit", {"index": 1})
         self.assertEqual(code, 200)
@@ -976,6 +977,8 @@ class GuiBridgeTest(unittest.TestCase):
             [m["content"] for m in self.chat.messages],
             ["msg 1", "ans 1"],
         )
+        # ctx_used must shrink so should_compact() is NOT falsely triggered on the next send
+        self.assertLess(self.chat.ctx_used, 20000)
 
     def test_run_command_approval_has_preview_and_no_say_leak(self):
         long_cmd = (
