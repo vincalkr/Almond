@@ -295,6 +295,17 @@
           <label data-i18n="srv_theme_label">Theme</label>
           <div class="theme-grid" id="theme-picker-grid" role="radiogroup"></div>
         </div>
+        <div class="field">
+          <label data-i18n="srv_font_size_label">Text size</label>
+          <div class="font-size-seg" id="font-size-seg" role="radiogroup">
+            <button type="button" class="font-size-btn" data-font-size="12">12px</button>
+            <button type="button" class="font-size-btn" data-font-size="13">13px</button>
+            <button type="button" class="font-size-btn" data-font-size="14">14px</button>
+            <button type="button" class="font-size-btn" data-font-size="15">15px</button>
+            <button type="button" class="font-size-btn" data-font-size="16">16px</button>
+            <button type="button" class="font-size-btn" data-font-size="18">18px</button>
+          </div>
+        </div>
         <div class="muted" style="font-size:12.5px" data-i18n="srv_modal_desc">Configure the Almond router or engine endpoint this desktop app connects to. Changes are saved locally.</div>
         <div class="field">
           <label data-i18n="srv_mode_label">Server Mode</label>
@@ -354,6 +365,18 @@
         </div>
         <div class="srv-status-box hidden" id="srv-status-box"></div>
         <div class="dim" id="srv-source-note" style="font-size:11px"></div>
+        <div class="about-card" id="about-card">
+          <div class="about-main">
+            <div class="about-title">
+              <span>Almond Desktop</span>
+              <span class="version-badge" id="about-version"></span>
+            </div>
+            <div class="about-dev">
+              <span data-i18n="about_dev_label">Developer</span>: <strong>Vincenzo Calendini</strong>
+            </div>
+          </div>
+          <a class="about-link" href="https://github.com/vincalkr/Almond" target="_blank" rel="noopener noreferrer">github.com/vincalkr/Almond ↗</a>
+        </div>
       </div>
       <div class="modal-foot" style="justify-content:space-between">
         <button class="btn" id="btn-srv-reset" type="button" data-i18n="srv_reset_btn">Reset Default</button>

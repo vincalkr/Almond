@@ -887,6 +887,12 @@ def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
         out["theme"] = str(raw["theme"])
     if raw.get("lang") in _UI_LANGS:
         out["lang"] = str(raw["lang"])
+    if "font_size" in raw:
+        try:
+            fs = int(round(float(raw["font_size"])))
+            out["font_size"] = max(11, min(20, fs))
+        except (TypeError, ValueError):
+            pass
     for key, lo, hi in (("sidebar_w", 200, 520), ("inspector_w", 300, 720)):
         if key in raw:
             val = raw[key]
@@ -3708,6 +3714,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 if th in _UI_THEMES and th != "dark":
                     html = html.replace('data-theme="dark"', f'data-theme="{th}"', 1)
                 css_vars = []
+                if isinstance(prefs.get("font_size"), int):
+                    css_vars.append(f"--text-size:{prefs['font_size']}px")
                 if isinstance(prefs.get("sidebar_w"), int):
                     css_vars.append(f"--sidebar-w:{prefs['sidebar_w']}px")
                 if isinstance(prefs.get("inspector_w"), int):

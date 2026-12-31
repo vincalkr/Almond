@@ -57,6 +57,7 @@ class AlmondApp {
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
+    this.#initFontSize();
     this.#initSidebarWidth();
     this.#initInspectorWidth();
     this.#applyLang(getLang(), false, false);
@@ -73,8 +74,11 @@ class AlmondApp {
 
   #applyUiPrefs(prefs) {
     if (!prefs || typeof prefs !== "object") return;
-    if (prefs.theme === "dark" || prefs.theme === "light") {
+    if (prefs.theme && AlmondApp.#THEMES.some((x) => x.id === prefs.theme)) {
       this.#applyTheme(prefs.theme, false);
+    }
+    if (Number.isFinite(prefs.font_size)) {
+      this.#applyFontSize(prefs.font_size, false);
     }
     if (prefs.lang && SUPPORTED_LANGS.some((l) => l.code === prefs.lang)) {
       this.#applyLang(prefs.lang, false, false);
@@ -614,6 +618,10 @@ class AlmondApp {
       const btn = e.target.closest("[data-pick-theme]");
       if (btn) this.#applyTheme(btn.dataset.pickTheme);
     });
+    $("#font-size-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-font-size]");
+      if (btn) this.#applyFontSize(Number(btn.dataset.fontSize), true);
+    });
     $("#btn-toggle-sidebar").addEventListener("click", () => this.#toggleSidebar());
     this.#initSidebarResizer();
     this.#initInspectorResizer();
@@ -1096,6 +1104,31 @@ class AlmondApp {
         `</div></button>`
       );
     }).join("");
+  }
+
+  #initFontSize() {
+    let saved = 14;
+    try {
+      const n = Number(localStorage.getItem("almond_font_size"));
+      if (Number.isFinite(n) && n >= 11 && n <= 20) saved = Math.round(n);
+    } catch {}
+    this.#applyFontSize(saved, false);
+  }
+
+  #applyFontSize(size, persist = true) {
+    const n = Math.max(11, Math.min(20, Math.round(Number(size) || 14)));
+    document.documentElement.style.setProperty("--text-size", `${n}px`);
+    try { localStorage.setItem("almond_font_size", String(n)); } catch {}
+    $$("#font-size-seg [data-font-size]").forEach((btn) => {
+      const active = Number(btn.dataset.fontSize) === n;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    if (this.#term) {
+      this.#term.options.fontSize = Math.max(10, Math.min(18, n - 1));
+      this.#fitTerminal(true);
+    }
+    if (persist) this.#savePrefs({ font_size: n });
   }
 
   #applyTheme(theme, persist = true) {
@@ -2302,6 +2335,11 @@ class AlmondApp {
     if (vb) {
       vb.textContent = sv?.version ? `v${sv.version}` : "";
       vb.title = sv?.version_full ? `Almond v${sv.version_full}` : "";
+    }
+    const av = $("#about-version");
+    if (av) {
+      av.textContent = sv?.version ? `v${sv.version}` : "";
+      av.title = sv?.version_full ? `Almond v${sv.version_full}` : "";
     }
   }
 
