@@ -317,7 +317,12 @@ function _renderRefChip(rawPath, sizeLabel = "", sourceChat = "") {
   if (sizeLabel) tipParts.push(sizeLabel);
   tipParts.push(t("tool_preview"));
   const tip = escapeHtml(tipParts.join(" · "));
-  const meta = sizeLabel ? `<span class="msg-user-ref-meta">${escapeHtml(sizeLabel)}</span>` : "";
+  const metaParts = [];
+  if (sourceChat) metaParts.push(`${t("art_ref_badge")} · ${sourceChat}`);
+  if (sizeLabel) metaParts.push(sizeLabel);
+  const meta = metaParts.length
+    ? `<span class="msg-user-ref-meta" title="${escapeHtml(sourceChat || "")}">${escapeHtml(metaParts.join(" · "))}</span>`
+    : "";
   return (
     `<button type="button" class="msg-user-ref-chip" data-preview-path="${ep}" title="${tip}">` +
     `<span aria-hidden="true">📄</span>` +

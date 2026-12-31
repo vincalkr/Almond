@@ -1837,7 +1837,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   background: var(--bg-elev);
   border: 1px solid var(--border);
   color: var(--text-2);
-  max-width: 240px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

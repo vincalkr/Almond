@@ -1679,7 +1679,13 @@ class AlmondApp {
         this.#toast(err.message, "err");
       }
     } else if (act === "attach") {
-      await this.#attachArtifactRef(v.path, v.name || v.path, v.kind || "text", v.size || 0, "");
+      await this.#attachArtifactRef(
+        v.path,
+        v.name || v.path,
+        v.kind || "text",
+        v.size || 0,
+        this.#store.get("server")?.name || "",
+      );
     } else if (act === "delete") {
       await this.#deleteArtifact(v.path, v.name || v.path);
     }
@@ -1737,7 +1743,13 @@ class AlmondApp {
       } else if (act === "attach") {
         const ext = (name.includes(".") ? name.split(".").pop() : "").toLowerCase();
         const isImg = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"].includes(ext);
-        await this.#attachArtifactRef(rawPath, name, isImg ? "image" : "text", 0, "");
+        await this.#attachArtifactRef(
+          rawPath,
+          name,
+          isImg ? "image" : "text",
+          0,
+          this.#store.get("server")?.name || "",
+        );
       }
     });
     document.addEventListener("click", (e) => {
@@ -1828,6 +1840,7 @@ class AlmondApp {
 
   async #attachArtifactRef(rawPath, name, kind, size, sourceChat = "") {
     if (!rawPath) return false;
+    const srcChat = sourceChat || this.#store.get("server")?.name || "";
     const cur = [...this.#store.get("attachments")];
     const tok = encodeURIComponent(getToken());
     const agentOn = Boolean(this.#store.get("server")?.agent);
@@ -1848,7 +1861,7 @@ class AlmondApp {
         return true;
       }
       if (agentOn || size > 200000) {
-        const fromNote = sourceChat ? ` from session "${sourceChat}"` : "";
+        const fromNote = srcChat ? ` from session "${srcChat}"` : "";
         const sizeNote = size > 0 ? ` (${fmtBytes(size)})` : "";
         const refText = `[Reference artifact${fromNote}: \`${rawPath}\`${sizeNote} — read or inspect this file directly if needed.]`;
         cur.push({ kind: "file", name: name || rawPath, path: rawPath, text: refText, chars: refText.length, is_ref: true });

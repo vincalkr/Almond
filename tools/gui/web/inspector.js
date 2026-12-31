@@ -562,7 +562,10 @@ export function renderArtifactsTab(store) {
         const thumb = isImg
           ? `<div class="art-thumb"><img loading="lazy" alt="" src="/api/artifact/raw?path=${encodeURIComponent(it.path)}&token=${tok}"></div>`
           : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
-        const refBadge = it.is_ref ? `<span class="ref-art-src">${escapeHtml(t("art_ref_badge"))}</span>` : "";
+        const refLabel = it.source_chat ? `${t("art_ref_badge")} · ${it.source_chat}` : t("art_ref_badge");
+        const refBadge = it.is_ref
+          ? `<span class="ref-art-src" title="${escapeHtml(it.source_chat ? `${t("art_ref_badge")} · ${it.source_chat}` : t("art_ref_badge"))}">${escapeHtml(refLabel)}</span>`
+          : "";
         const delBtn = (it.is_ref && !it.in_cwd)
           ? ""
           : `<button type="button" class="art-del-btn" data-art-del="${escapeHtml(it.path)}" data-art-name="${escapeHtml(it.name)}" title="${escapeHtml(t("art_delete"))}" aria-label="${escapeHtml(t("art_delete"))}">` +

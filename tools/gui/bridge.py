@@ -568,26 +568,27 @@ _CMD_PY_WRITE_RE = re.compile(
 
 
 _USER_REF_TAG_RE = re.compile(
-    r'\[Reference artifact(?: from session "[^"]*")?:\s*`?([^\n`]+?)`?'
+    r'\[Reference artifact(?:\s+from session "([^"]*)")?:\s*`?([^\n`]+?)`?'
     r'(?:\s+\(\d+(?:[.,]\d+)?\s*(?:B|KB|MB|GB|KiB|MiB|GiB)\))?\s+—\s+[^\n]+\]'
 )
 _USER_BACKTICK_PATH_RE = re.compile(r'`((?:/|~/|[A-Za-z]:[\\/])[^`\n]+\.[A-Za-z0-9]{1,12})`')
 
 
-def _extract_user_ref_paths(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
-    out: set[str] = set()
+def _extract_user_ref_info(msgs: list[dict[str, Any]], cwd: Path) -> dict[str, str]:
+    """Return canonical path -> source_chat (empty string when unspecified)."""
+    out: dict[str, str] = {}
     for m in msgs:
         if m.get("role") != "user":
             continue
         text, _ = _extract_images_and_text(m.get("content"))
         if not text or text.lstrip().startswith("[Almond, not the user]"):
             continue
-        cands: list[str] = []
+        cands: list[tuple[str, str]] = []
         for rm in _USER_REF_TAG_RE.finditer(text):
-            cands.append(rm.group(1).strip())
+            cands.append((rm.group(2).strip(), (rm.group(1) or "").strip()))
         for bm in _USER_BACKTICK_PATH_RE.finditer(text):
-            cands.append(bm.group(1).strip())
-        for p_str in cands:
+            cands.append((bm.group(1).strip(), ""))
+        for p_str, src in cands:
             if not p_str:
                 continue
             p = Path(os.path.expanduser(p_str))
@@ -598,8 +599,61 @@ def _extract_user_ref_paths(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
             except OSError:
                 continue
             if rp.is_file() and rp.suffix.lower() in _ARTIFACT_KINDS:
-                out.add(str(rp))
+                key = str(rp)
+                if key not in out or (src and not out[key]):
+                    out[key] = src
     return out
+
+
+def _extract_user_ref_paths(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
+    return set(_extract_user_ref_info(msgs, cwd).keys())
+
+
+def _find_source_chats_for_refs(chat, needed: set[str], cur_name: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    if not needed:
+        return found
+    home = str(Path.home())
+    spellings: dict[str, list[str]] = {}
+    for rp in needed:
+        sp = [rp]
+        if rp.startswith(home + os.sep):
+            sp.append("~" + rp[len(home):])
+        spellings[rp] = sp
+    try:
+        saved = chat.saved() if hasattr(chat, "saved") else []
+    except Exception:
+        saved = []
+    cwd_default = _workspace_root(chat)
+    for f, d in saved:
+        stem = f.stem
+        if cur_name and stem == cur_name:
+            continue
+        if not isinstance(d, dict):
+            continue
+        msgs = d.get("messages") or []
+        raw_cwd = d.get("cwd") or d.get("root") or ""
+        try:
+            sess_cwd = Path(os.path.expanduser(str(raw_cwd))).resolve() if raw_cwd else cwd_default
+        except OSError:
+            sess_cwd = cwd_default
+        created = _extract_artifact_paths_from_messages(msgs, sess_cwd)
+        for rp in needed:
+            if rp in created and rp not in found:
+                found[rp] = stem
+        if len(found) == len(needed):
+            return found
+        blob = "\n".join(
+            _extract_images_and_text(m.get("content"))[0]
+            for m in msgs
+            if isinstance(m, dict)
+        )
+        for rp in needed:
+            if rp not in found and any(s in blob for s in spellings[rp]):
+                found[rp] = stem
+        if len(found) == len(needed):
+            return found
+    return found
 
 
 def _extract_artifact_paths_from_messages(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
@@ -756,11 +810,17 @@ def all_artifacts_payload(chat, include_current: bool = False) -> dict[str, Any]
 
 def artifacts_payload(chat) -> dict[str, Any]:
     cwd = _workspace_root(chat)
+    cur_name = getattr(chat, "name", "") or ""
     try:
         msgs = chat.full_history() if hasattr(chat, "full_history") else (getattr(chat, "messages", None) or [])
     except Exception:
         msgs = getattr(chat, "messages", None) or []
-    user_ref_set = _extract_user_ref_paths(msgs, cwd)
+    user_ref_map = _extract_user_ref_info(msgs, cwd)
+    missing_src = {k for k, v in user_ref_map.items() if not v}
+    if missing_src:
+        inferred = _find_source_chats_for_refs(chat, missing_src, cur_name)
+        for k, src in inferred.items():
+            user_ref_map[k] = src
     from_chat_set = _extract_artifact_paths_from_messages(msgs, cwd)
     seen: dict[str, dict[str, Any]] = {}
 
@@ -791,7 +851,8 @@ def artifacts_payload(chat) -> dict[str, Any]:
                 "size": int(st.st_size),
                 "mtime": int(st.st_mtime),
                 "from_chat": True,
-                "is_ref": key in user_ref_set,
+                "is_ref": key in user_ref_map,
+                "source_chat": user_ref_map.get(key, ""),
                 "in_cwd": in_cwd,
             }
         except OSError:
