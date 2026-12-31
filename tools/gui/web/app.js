@@ -818,10 +818,6 @@ class AlmondApp {
       }
       const sv = this.#store.get("server");
       if (sv?.name === name) return;
-      if (sv?.busy && !sv?.generating) {
-        this.#toast(t("switch_chat_loading"), "err");
-        return;
-      }
       try {
         this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
         await api.post("/api/sessions/load", { name, background: true });
@@ -3525,11 +3521,6 @@ class AlmondApp {
   }
 
   async #newChat() {
-    const sv = this.#store.get("server");
-    if (sv?.busy && !sv?.generating) {
-      this.#toast(t("switch_chat_loading"), "err");
-      return;
-    }
     try {
       this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "" }, "notices");
       await api.post("/api/chat/new", { background: true });

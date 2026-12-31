@@ -2856,28 +2856,37 @@ class GuiSession:
         return ""
 
     def run_bg_action(self, label: str, fn):
+        ctx = self._active_ctx
         with self._lock:
-            if self._busy:
+            if ctx.busy:
                 raise RuntimeError("busy")
-            self._busy = True
-            self._busy_label = label
+            ctx.busy = True
+            ctx.busy_label = label
         self.emit_state()
 
         def _worker():
+            self._hook_proxy.bind(ctx.hook)
             skip_emit_msgs = False
             try:
                 res = fn()
                 if res == "cleared":
                     skip_emit_msgs = True
             except Exception as e:
-                self.hook.on_say(f"error: {e}")
+                ctx.hook.on_say(f"error: {e}")
             finally:
                 with self._lock:
-                    self._busy = False
-                    self._busy_label = ""
-                if not skip_emit_msgs:
-                    self.emit_messages()
+                    ctx.busy = False
+                    ctx.busy_label = ""
+                if ctx is not self._active_ctx:
+                    if not ctx.chat.messages and not ctx.msg_queue:
+                        with self._ctxs_lock:
+                            self._bg_ctxs.pop(ctx.ctx_id, None)
+                    self.emit_bg_sessions()
+                else:
+                    if not skip_emit_msgs:
+                        self.emit_messages()
                 self.emit_state()
+                self._hook_proxy.unbind()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3696,10 +3705,21 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 if session.busy:
                     return self._send_json({"error": "busy"}, 409)
                 model = str(body.get("model") or "")
+                origin_ctx = session._active_ctx
                 def _do_pick():
-                    chat.pick(model)
-                    session._chat_saved_model = ""
-                    session._chat_saved_level = None
+                    origin_ctx.chat.pick(model)
+                    origin_ctx.chat_saved_model = ""
+                    origin_ctx.chat_saved_level = None
+                    # Sync the loaded model onto whichever chat the user switched to while loading.
+                    active_ctx = session._active_ctx
+                    if active_ctx is not origin_ctx:
+                        active_ctx.chat.models = list(origin_ctx.chat.models or [])
+                        active_ctx.chat.model = (
+                            dict(origin_ctx.chat.model)
+                            if isinstance(origin_ctx.chat.model, dict)
+                            else origin_ctx.chat.model
+                        )
+                        active_ctx.chat.routed = bool(origin_ctx.chat.routed)
                 session.run_bg_action(f"loading {model}", _do_pick)
                 return self._send_json({"ok": True})
 
