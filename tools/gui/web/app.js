@@ -45,6 +45,14 @@ class AlmondApp {
   #managers = null;
   #lastPasteAt = 0;
   #clipBusy = false;
+  #term = null;
+  #termFit = null;
+  #termId = null;
+  #termOpen = false;
+  #termResizeObs = null;
+  #termResizeTimer = null;
+  #termInputQueue = [];
+  #termSending = false;
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
@@ -448,6 +456,19 @@ class AlmondApp {
             if (last?.text) this.#playTts(last.text);
           }
         },
+        term_data: (d) => {
+          if (!d?.data || !this.#term) return;
+          if (this.#termId && d.id && d.id !== this.#termId) return;
+          this.#term.write(d.data);
+        },
+        term_exit: (d) => {
+          if (!d?.id || d.id !== this.#termId) return;
+          this.#termId = null;
+          this.#setTermStatus(t("term_exited", { code: d.code ?? "?" }));
+          if (this.#term) {
+            this.#term.writeln(`\r\n\x1b[2m[${t("term_exited", { code: d.code ?? "?" })}]\x1b[0m`);
+          }
+        },
         open_tab: (d) => {
           if (d?.tab) {
             this.#openInspector(d.tab);
@@ -595,6 +616,12 @@ class AlmondApp {
     this.#initSidebarResizer();
     this.#initInspectorResizer();
     $("#btn-toggle-inspector").addEventListener("click", () => this.#toggleInspector());
+    $("#btn-toggle-terminal")?.addEventListener("click", () => this.#toggleTerminal());
+    $("#btn-term-close")?.addEventListener("click", () => this.#toggleTerminal(false));
+    $("#btn-term-clear")?.addEventListener("click", () => { this.#term?.clear(); this.#term?.focus(); });
+    $("#btn-term-restart")?.addEventListener("click", () => this.#startTermSession(true));
+    $("#btn-term-cwd")?.addEventListener("click", () => this.#cdTermToWorkspace());
+    this.#initTerminalResizer();
     $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
     $("#btn-palette").addEventListener("click", () => this.#openPalette());
     $("#btn-managers")?.addEventListener("click", () => this.#managers?.open("models"));
@@ -960,6 +987,9 @@ class AlmondApp {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
         e.preventDefault();
         this.#toggleInspector();
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
+        e.preventDefault();
+        this.#toggleTerminal();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         this.#newChat();
@@ -991,7 +1021,249 @@ class AlmondApp {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("almond_theme", theme);
     this.#store.set({ theme }, "theme");
+    if (this.#term) this.#term.options.theme = this.#termTheme(theme);
     if (persist) this.#savePrefs({ theme });
+  }
+
+  #termTheme(theme) {
+    if (theme === "light") {
+      return {
+        background: "#f8f9fb",
+        foreground: "#1e232e",
+        cursor: "#c97a22",
+        selectionBackground: "rgba(229, 161, 88, 0.30)",
+        black: "#1e232e",
+        red: "#c93b3b",
+        green: "#257a49",
+        yellow: "#9f6c10",
+        blue: "#2a62b5",
+        magenta: "#8a42b0",
+        cyan: "#1e7a8c",
+        white: "#e2e6ee",
+        brightBlack: "#667085",
+        brightRed: "#dc4a4a",
+        brightGreen: "#2f945a",
+        brightYellow: "#b87f14",
+        brightBlue: "#3676d4",
+        brightMagenta: "#a055c9",
+        brightCyan: "#2893a8",
+        brightWhite: "#11151d",
+      };
+    }
+    return {
+      background: "#0d1016",
+      foreground: "#e4e7ee",
+      cursor: "#e5a158",
+      selectionBackground: "rgba(229, 161, 88, 0.28)",
+      black: "#1a1f2b",
+      red: "#f06d6d",
+      green: "#56c989",
+      yellow: "#e5b558",
+      blue: "#6ea8fe",
+      magenta: "#c28cf0",
+      cyan: "#5cc8d7",
+      white: "#d0d5e0",
+      brightBlack: "#5f687a",
+      brightRed: "#ff8888",
+      brightGreen: "#73dc9f",
+      brightYellow: "#f2c972",
+      brightBlue: "#8dbdff",
+      brightMagenta: "#d4a6ff",
+      brightCyan: "#7ad9e6",
+      brightWhite: "#f4f6fa",
+    };
+  }
+
+  #setTermStatus(text) {
+    const el = $("#term-status");
+    if (el) el.textContent = text || "";
+  }
+
+  #initTerminalResizer() {
+    try {
+      const saved = Number(localStorage.getItem("almond_term_h"));
+      if (Number.isFinite(saved) && saved >= 140) {
+        document.documentElement.style.setProperty("--term-h", `${Math.min(Math.round(window.innerHeight * 0.68), Math.round(saved))}px`);
+      }
+    } catch {}
+    const resizer = $("#term-resizer");
+    const dock = $("#terminal-dock");
+    if (!resizer || !dock) return;
+    resizer.addEventListener("dblclick", () => {
+      document.documentElement.style.setProperty("--term-h", "260px");
+      try { localStorage.setItem("almond_term_h", "260"); } catch {}
+      this.#fitTerminal();
+    });
+    resizer.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = dock.getBoundingClientRect().height;
+      let lastH = startH;
+      resizer.classList.add("dragging");
+      try { resizer.setPointerCapture(e.pointerId); } catch {}
+      const onMove = (ev) => {
+        const dy = startY - ev.clientY;
+        const maxH = Math.max(200, Math.round(window.innerHeight * 0.68));
+        lastH = Math.max(140, Math.min(maxH, Math.round(startH + dy)));
+        document.documentElement.style.setProperty("--term-h", `${lastH}px`);
+      };
+      const onUp = () => {
+        resizer.classList.remove("dragging");
+        resizer.removeEventListener("pointermove", onMove);
+        resizer.removeEventListener("pointerup", onUp);
+        resizer.removeEventListener("pointercancel", onUp);
+        try { resizer.releasePointerCapture(e.pointerId); } catch {}
+        try { localStorage.setItem("almond_term_h", String(lastH)); } catch {}
+        this.#fitTerminal();
+      };
+      resizer.addEventListener("pointermove", onMove);
+      resizer.addEventListener("pointerup", onUp);
+      resizer.addEventListener("pointercancel", onUp);
+    });
+  }
+
+  async #toggleTerminal(force) {
+    const dock = $("#terminal-dock");
+    const btn = $("#btn-toggle-terminal");
+    if (!dock) return;
+    const next = typeof force === "boolean" ? force : !this.#termOpen;
+    this.#termOpen = next;
+    dock.classList.toggle("hidden", !next);
+    btn?.classList.toggle("active", next);
+    if (!next) return;
+    this.#ensureTerminalWidget();
+    requestAnimationFrame(async () => {
+      this.#fitTerminal(false);
+      if (!this.#termId) {
+        await this.#startTermSession(false);
+      } else {
+        this.#fitTerminal(true);
+      }
+      this.#term?.focus();
+    });
+  }
+
+  #ensureTerminalWidget() {
+    if (this.#term) return;
+    const mount = $("#term-mount");
+    if (!mount || typeof window.Terminal !== "function") {
+      this.#setTermStatus("xterm.js unavailable");
+      return;
+    }
+    const term = new window.Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      theme: this.#termTheme(this.#store.get("theme")),
+      scrollback: 5000,
+    });
+    const fitAddon = window.FitAddon ? new window.FitAddon.FitAddon() : null;
+    if (fitAddon) term.loadAddon(fitAddon);
+    term.open(mount);
+
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && (ev.key === "`" || ev.code === "Backquote")) {
+        return false; // Let global handler toggle the terminal panel.
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "c") {
+        const sel = term.getSelection();
+        if (sel) navigator.clipboard?.writeText(sel).catch(() => {});
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "v") {
+        navigator.clipboard?.readText().then((txt) => { if (txt) this.#sendTermInput(txt); }).catch(() => {});
+        return false;
+      }
+      return true;
+    });
+
+    term.onData((data) => this.#sendTermInput(data));
+    term.onResize(({ cols, rows }) => {
+      if (this.#termId) {
+        api.post("/api/term/resize", { id: this.#termId, cols, rows }).catch(() => {});
+      }
+    });
+
+    this.#term = term;
+    this.#termFit = fitAddon;
+    if (typeof ResizeObserver === "function") {
+      this.#termResizeObs = new ResizeObserver(() => {
+        if (!this.#termOpen) return;
+        clearTimeout(this.#termResizeTimer);
+        this.#termResizeTimer = setTimeout(() => this.#fitTerminal(true), 40);
+      });
+      this.#termResizeObs.observe(mount);
+    }
+  }
+
+  #fitTerminal(notify = true) {
+    if (!this.#term || !this.#termFit || !this.#termOpen) return;
+    try {
+      this.#termFit.fit();
+      if (notify && this.#termId) {
+        api.post("/api/term/resize", { id: this.#termId, cols: this.#term.cols, rows: this.#term.rows }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  async #startTermSession(restart = false) {
+    if (!this.#term) return;
+    const cols = this.#term.cols || 100;
+    const rows = this.#term.rows || 24;
+    const cwd = this.#store.get("server")?.cwd || "";
+    try {
+      if (restart) this.#term.reset();
+      const r = await api.post("/api/term/start", { cols, rows, cwd, restart });
+      if (!r?.ok) {
+        this.#setTermStatus(r?.error || "error");
+        this.#term.writeln(`\x1b[31m${r?.error || "Failed to start terminal"}\x1b[0m`);
+        return;
+      }
+      this.#termId = r.id;
+      const shName = (r.shell || "").split("/").pop() || "shell";
+      this.#setTermStatus(`${shName} · ${r.cwd || ""}`);
+      this.#fitTerminal(true);
+      this.#term.focus();
+    } catch (err) {
+      this.#setTermStatus(err.message);
+    }
+  }
+
+  #sendTermInput(data) {
+    if (!this.#termId || !data) return;
+    this.#termInputQueue.push(data);
+    this.#flushTermInput();
+  }
+
+  async #flushTermInput() {
+    if (this.#termSending || !this.#termInputQueue.length) return;
+    this.#termSending = true;
+    try {
+      while (this.#termInputQueue.length && this.#termId) {
+        const chunk = this.#termInputQueue.join("");
+        this.#termInputQueue = [];
+        await api.post("/api/term/input", { id: this.#termId, data: chunk });
+      }
+    } catch {
+      this.#termInputQueue = [];
+    } finally {
+      this.#termSending = false;
+    }
+  }
+
+  #cdTermToWorkspace() {
+    const cwd = this.#store.get("server")?.cwd;
+    if (!cwd) return;
+    const quoted = `'${String(cwd).replace(/'/g, "'\\''")}'`;
+    if (!this.#termId) {
+      this.#startTermSession(true);
+      return;
+    }
+    this.#sendTermInput(`cd ${quoted}\r`);
+    this.#setTermStatus(`cwd · ${cwd}`);
+    this.#term?.focus();
   }
 
   #toggleSidebar() {
@@ -2806,6 +3078,7 @@ class AlmondApp {
       { label: t("pal_open_diff"), group: t("pal_grp_inspector"), run: () => this.#openInspector("diff") },
       { label: t("pal_open_git"), group: t("pal_grp_inspector"), run: () => this.#openInspector("git") },
       { label: t("pal_open_artifacts"), group: t("pal_grp_inspector"), run: () => this.#openInspector("artifacts") },
+      { label: t("pal_toggle_term"), group: t("pal_grp_view"), run: () => this.#toggleTerminal() },
       { label: t("pal_open_tasks"), group: t("pal_grp_inspector"), run: () => this.#openInspector("tasks") },
       { label: t("pal_compact"), group: t("pal_grp_action"), run: () => api.post("/api/chat/compact") },
       { label: t("pal_forget"), group: t("pal_grp_action"), run: () => api.post("/api/chat/forget").then(() => this.#toast(t("toast_cache_cleared", { pool: "?", disk: "?" }), "ok")) },

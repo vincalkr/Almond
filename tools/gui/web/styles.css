@@ -2317,6 +2317,67 @@ body.resizing { cursor: col-resize; user-select: none; }
 .toast.err { border-left-color: var(--danger); }
 .toast.ok { border-left-color: var(--ok); }
 
+/* Bottom Terminal Panel */
+.terminal-dock {
+  position: relative;
+  height: var(--term-h, 260px);
+  min-height: 140px;
+  max-height: 68vh;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-strong);
+  background: var(--bg-code);
+  z-index: 6;
+}
+.term-resizer {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 7px;
+  cursor: ns-resize;
+  z-index: 10;
+  touch-action: none;
+}
+.term-resizer:hover, .term-resizer.dragging {
+  background: rgba(229, 161, 88, 0.35);
+}
+.term-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.term-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.term-status {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 45vw;
+}
+.term-mount {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  overflow: hidden;
+  background: var(--bg-code);
+}
+.term-mount .xterm {
+  height: 100%;
+}
+.term-mount .xterm-viewport {
+  background: transparent !important;
+}
+
 /* Responsive */
 @media (max-width: 1120px) {
   .app { grid-template-columns: 230px minmax(0, 1fr) 0; }

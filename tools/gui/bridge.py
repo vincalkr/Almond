@@ -6,6 +6,7 @@ Reuses almond_cli.Chat, Agent, Orchestrator, doc_index, scheduler, gui_portal an
 from __future__ import annotations
 
 import base64
+import codecs
 import collections
 import difflib
 import hmac
@@ -17,11 +18,22 @@ import queue
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+
+try:
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+    _HAS_PTY = True
+except ImportError:
+    _HAS_PTY = False
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -117,12 +129,13 @@ class EventBus:
         self._seq = 0
         self._history: collections.deque[tuple[int, str, dict]] = collections.deque(maxlen=maxlen)
 
-    def publish(self, event: str, data: dict[str, Any]):
+    def publish(self, event: str, data: dict[str, Any], record: bool = True):
         with self._lock:
             self._seq += 1
             seq = self._seq
             item = (seq, event, data)
-            self._history.append(item)
+            if record:
+                self._history.append(item)
             dead = []
             for q in self._subs:
                 try:
@@ -888,6 +901,225 @@ def clear_server_config() -> None:
         pass
 
 
+class TerminalManager:
+    """Interactive PTY shell manager bound to a GuiSession's SSE EventBus (POSIX)."""
+
+    def __init__(self, bus: EventBus):
+        self.bus = bus
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._master_fd: int | None = None
+        self._id: str | None = None
+        self._cwd: str = ""
+        self._shell: str = ""
+        self._stop_evt = threading.Event()
+        self._reader: threading.Thread | None = None
+
+    @staticmethod
+    def _default_shell() -> str:
+        sh = os.environ.get("SHELL") or ""
+        if sh and os.path.isfile(sh) and os.access(sh, os.X_OK):
+            return sh
+        for cand in ("/bin/bash", "/bin/zsh", "/bin/sh"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return "/bin/sh"
+
+    @staticmethod
+    def _set_winsize(fd: int, rows: int, cols: int):
+        if not _HAS_PTY:
+            return
+        rows = max(4, min(200, int(rows)))
+        cols = max(10, min(500, int(cols)))
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError:
+            pass
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None and self._master_fd is not None
+            return {
+                "supported": _HAS_PTY,
+                "running": running,
+                "id": self._id if running else None,
+                "cwd": self._cwd if running else "",
+                "shell": self._shell if running else self._default_shell(),
+            }
+
+    def start(self, cwd: str | Path, cols: int = 100, rows: int = 24, restart: bool = False) -> dict[str, Any]:
+        if not _HAS_PTY:
+            return {"ok": False, "error": "Integrated PTY terminal is not supported on this platform yet."}
+        with self._lock:
+            already = self._proc is not None and self._proc.poll() is None and self._master_fd is not None
+            if already and not restart:
+                if self._master_fd is not None:
+                    self._set_winsize(self._master_fd, rows, cols)
+                return {
+                    "ok": True,
+                    "reused": True,
+                    "id": self._id,
+                    "cwd": self._cwd,
+                    "shell": self._shell,
+                }
+        if restart:
+            self.stop()
+
+        target_cwd = Path(os.path.expanduser(str(cwd or ""))).resolve()
+        if not target_cwd.is_dir():
+            target_cwd = Path.home()
+        shell = self._default_shell()
+        master_fd, slave_fd = pty.openpty()
+        self._set_winsize(slave_fd, rows, cols)
+
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+
+        def _setup_ctty():
+            os.setsid()
+            try:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+
+        try:
+            proc = subprocess.Popen(
+                [shell, "-i"],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=str(target_cwd),
+                env=env,
+                preexec_fn=_setup_ctty,
+                close_fds=True,
+            )
+        except OSError as e:
+            os.close(master_fd)
+            os.close(slave_fd)
+            return {"ok": False, "error": str(e)}
+        os.close(slave_fd)
+
+        tid = uuid.uuid4().hex[:12]
+        stop_evt = threading.Event()
+        with self._lock:
+            self._proc = proc
+            self._master_fd = master_fd
+            self._id = tid
+            self._cwd = str(target_cwd)
+            self._shell = shell
+            self._stop_evt = stop_evt
+            self._reader = threading.Thread(
+                target=self._read_loop,
+                args=(tid, master_fd, proc, stop_evt),
+                daemon=True,
+                name=f"almond-pty-{tid}",
+            )
+            self._reader.start()
+        return {"ok": True, "reused": False, "id": tid, "cwd": str(target_cwd), "shell": shell}
+
+    def _read_loop(self, tid: str, fd: int, proc: subprocess.Popen, stop_evt: threading.Event):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        exit_code: int | None = None
+        try:
+            while not stop_evt.is_set():
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.15)
+                except (OSError, ValueError):
+                    break
+                if ready:
+                    try:
+                        chunk = os.read(fd, 8192)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    text = decoder.decode(chunk, final=False)
+                    if text:
+                        self.bus.publish("term_data", {"id": tid, "data": text}, record=False)
+                elif proc.poll() is not None:
+                    break
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                self.bus.publish("term_data", {"id": tid, "data": tail}, record=False)
+        finally:
+            exit_code = proc.poll()
+            with self._lock:
+                if self._id == tid:
+                    self._proc = None
+                    self._master_fd = None
+                    self._id = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if not stop_evt.is_set():
+                self.bus.publish("term_exit", {"id": tid, "code": exit_code})
+
+    def write(self, tid: str, data: str) -> dict[str, Any]:
+        with self._lock:
+            if self._master_fd is None or (tid and self._id != tid):
+                return {"ok": False, "error": "terminal not running"}
+            fd = self._master_fd
+        try:
+            raw = data.encode("utf-8", errors="replace")
+            view = memoryview(raw)
+            written = 0
+            while written < len(raw):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+            return {"ok": True}
+        except OSError as e:
+            return {"ok": False, "error": str(e)}
+
+    def resize(self, tid: str, cols: int, rows: int) -> dict[str, Any]:
+        with self._lock:
+            if self._master_fd is None or (tid and self._id != tid):
+                return {"ok": False, "error": "terminal not running"}
+            fd = self._master_fd
+        self._set_winsize(fd, rows, cols)
+        return {"ok": True}
+
+    def stop(self, tid: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if tid and self._id != tid:
+                return {"ok": True}
+            proc = self._proc
+            fd = self._master_fd
+            stop_evt = self._stop_evt
+            self._proc = None
+            self._master_fd = None
+            self._id = None
+        stop_evt.set()
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGHUP)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return {"ok": True}
+
+
 class GuiHook:
     """Implements the UI_HOOK callback contract expected by almond_cli.py and orchestrator.py."""
 
@@ -1042,6 +1274,7 @@ class GuiSession:
         self.cli = cli
         self.token = token
         self.bus = EventBus()
+        self.terminal = TerminalManager(self.bus)
         self.hook = GuiHook(self.bus, self)
         self._lock = threading.Lock()
         self._busy = False
@@ -1144,6 +1377,10 @@ class GuiSession:
     def close(self):
         self._shutdown.set()
         self.stop()
+        try:
+            self.terminal.stop()
+        except Exception:
+            pass
         try:
             self.downloads.shutdown()
         except Exception:
@@ -2339,6 +2576,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(artifacts_payload(session.chat))
             if path == "/api/clipboard/image":
                 return self._send_json(_read_clipboard_image())
+            if path == "/api/term/status":
+                return self._send_json(session.terminal.status())
             if path == "/api/artifact/raw":
                 raw_p = (query.get("path") or [""])[0]
                 target = _resolve_allowed_artifact(session.chat, raw_p)
@@ -2927,6 +3166,25 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 except OSError as e:
                     return self._send_json({"error": str(e)}, 500)
 
+            if path == "/api/term/start":
+                raw_cwd = str(body.get("cwd") or "").strip()
+                cwd = Path(os.path.expanduser(raw_cwd)).resolve() if raw_cwd else _workspace_root(session.chat)
+                cols = int(body.get("cols") or 100)
+                rows = int(body.get("rows") or 24)
+                restart = bool(body.get("restart"))
+                return self._send_json(session.terminal.start(cwd, cols=cols, rows=rows, restart=restart))
+            if path == "/api/term/input":
+                tid = str(body.get("id") or "")
+                data = str(body.get("data") or "")
+                return self._send_json(session.terminal.write(tid, data))
+            if path == "/api/term/resize":
+                tid = str(body.get("id") or "")
+                cols = int(body.get("cols") or 100)
+                rows = int(body.get("rows") or 24)
+                return self._send_json(session.terminal.resize(tid, cols=cols, rows=rows))
+            if path == "/api/term/stop":
+                tid = str(body.get("id") or "") or None
+                return self._send_json(session.terminal.stop(tid))
             if path == "/api/attachments/read":
                 name = str(body.get("name") or "file").strip()
                 b64 = str(body.get("data_b64") or "")
