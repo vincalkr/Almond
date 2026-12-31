@@ -636,8 +636,12 @@ class AlmondApp {
     $("#ctx-pill").addEventListener("click", () => this.#openInspector("monitor"));
     $("#btn-palette").addEventListener("click", () => this.#openPalette());
     $("#btn-managers")?.addEventListener("click", () => this.#managers?.open("models"));
-    $("#btn-settings")?.addEventListener("click", () => this.#openSettingsModal());
-    $("#btn-conn-settings")?.addEventListener("click", () => this.#openSettingsModal());
+    $("#btn-settings")?.addEventListener("click", () => this.#openSettingsModal("appearance"));
+    $("#btn-conn-settings")?.addEventListener("click", () => this.#openSettingsModal("server"));
+    $("#settings-tabs")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-settings-tab]");
+      if (btn) this.#setSettingsTab(btn.dataset.settingsTab);
+    });
 
     // Server Settings modal
     $("#srv-url-input")?.addEventListener("input", () => this.#syncServerUrlPreview(true));
@@ -2116,9 +2120,21 @@ class AlmondApp {
     ).join("");
   }
 
-  async #openSettingsModal() {
+  #setSettingsTab(tab = "appearance") {
+    const active = tab === "server" ? "server" : "appearance";
+    $$("#settings-tabs [data-settings-tab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.settingsTab === active);
+    });
+    $("#settings-pane-appearance")?.classList.toggle("hidden", active !== "appearance");
+    $("#settings-pane-server")?.classList.toggle("hidden", active !== "server");
+    $("#settings-foot-appearance")?.classList.toggle("hidden", active !== "appearance");
+    $("#settings-foot-server")?.classList.toggle("hidden", active !== "server");
+  }
+
+  async #openSettingsModal(tab = "appearance") {
     const modal = $("#settings-modal");
     if (!modal) return;
+    this.#setSettingsTab(tab);
     this.#srvClearKey = false;
     let info = this.#store.get("server")?.server_info;
     try {
