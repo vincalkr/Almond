@@ -2352,6 +2352,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
+.term-head .spacer { flex: 1; }
 .term-title {
   font-size: 12px;
   font-weight: 600;
