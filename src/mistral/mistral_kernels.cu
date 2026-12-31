@@ -3844,4 +3844,182 @@ void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int
                        logits, T, V, want_k, max_delta, out_vals, out_ids, out_cnt);
 }
 
+// =========================================================================
+// Opt-in (ALMOND_MISTRAL_FUSE=1) Zero-Loss Launch Fusions (T = 1..4)
+// Exact FP32 X, factored per-block scale d, eliminates 145 launches/step!
+// =========================================================================
+
+template <int T_EXACT>
+__device__ __forceinline__ void dot_q8_soa_row_exact(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                                     const float* __restrict__ X, int K, int row, int N,
+                                                     float* __restrict__ Y, float clamp_scale = 0.0f) {
+    const int lane = threadIdx.x & 31;
+    const int nb = K >> 5;
+    const int nh = K >> 4;
+    const int4* wrow = reinterpret_cast<const int4*>(qs + (size_t) row * K);
+    const __half* drow = d_arr + (size_t) row * nb;
+    float acc[T_EXACT];
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) acc[t] = 0.0f;
+    for (int h = lane; h < nh; h += WARP) {
+        const int4 wv = wrow[h];
+        const float d = __half2float(drow[h >> 1]);
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+        const int col = h << 4;
+        #pragma unroll
+        for (int t = 0; t < T_EXACT; ++t) {
+            const float4* xf = reinterpret_cast<const float4*>(X + (size_t) t * K + col);
+            const float4 x0 = xf[0], x1 = xf[1], x2 = xf[2], x3 = xf[3];
+            float s = (float) wb[0] * x0.x + (float) wb[1] * x0.y + (float) wb[2] * x0.z + (float) wb[3] * x0.w;
+            s += (float) wb[4] * x1.x + (float) wb[5] * x1.y + (float) wb[6] * x1.z + (float) wb[7] * x1.w;
+            s += (float) wb[8] * x2.x + (float) wb[9] * x2.y + (float) wb[10] * x2.z + (float) wb[11] * x2.w;
+            s += (float) wb[12] * x3.x + (float) wb[13] * x3.y + (float) wb[14] * x3.z + (float) wb[15] * x3.w;
+            acc[t] += d * s;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) {
+            if (clamp_scale > 0.0f) v = clamped_relu2_f(v, clamp_scale);
+            Y[(size_t) t * N + row] = v;
+        }
+    }
+}
+
+template <int T_EXACT>
+__device__ __forceinline__ void dot_bf16_row_exact(const uint16_t* __restrict__ W, const float* __restrict__ X,
+                                                   int K, int row, int N, float* __restrict__ Y) {
+    const int lane = threadIdx.x & 31;
+    const uint16_t* wrow = W + (size_t) row * K;
+    float acc[T_EXACT];
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) acc[t] = 0.0f;
+    for (int k = lane * 4; k < K; k += WARP * 4) {
+        const uint2 wv = *reinterpret_cast<const uint2*>(wrow + k);
+        const uint16_t* wh = reinterpret_cast<const uint16_t*>(&wv);
+        const float w0 = bf16_f32(wh[0]), w1 = bf16_f32(wh[1]), w2 = bf16_f32(wh[2]), w3 = bf16_f32(wh[3]);
+        #pragma unroll
+        for (int t = 0; t < T_EXACT; ++t) {
+            const float4 xv = *reinterpret_cast<const float4*>(X + (size_t) t * K + k);
+            acc[t] += w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) Y[(size_t) t * N + row] = v;
+    }
+}
+
+template <int T_EXACT>
+__global__ void k_gdp_proj_q8_bf16_exact(const int8_t* __restrict__ qkv_qs, const __half* __restrict__ qkv_d, int n_qkv,
+                                         const int8_t* __restrict__ g_qs, const __half* __restrict__ g_d, int n_g,
+                                         const uint16_t* __restrict__ a_w, int n_a,
+                                         const uint16_t* __restrict__ b_w, int n_b,
+                                         const float* __restrict__ X, int K,
+                                         float* __restrict__ y_qkv, float* __restrict__ y_g,
+                                         float* __restrict__ y_a, float* __restrict__ y_b) {
+    const int gr = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (gr < n_qkv) {
+        dot_q8_soa_row_exact<T_EXACT>(qkv_qs, qkv_d, X, K, gr, n_qkv, y_qkv);
+    } else if (gr < n_qkv + n_g) {
+        dot_q8_soa_row_exact<T_EXACT>(g_qs, g_d, X, K, gr - n_qkv, n_g, y_g);
+    } else if (gr < n_qkv + n_g + n_a) {
+        dot_bf16_row_exact<T_EXACT>(a_w, X, K, gr - (n_qkv + n_g), n_a, y_a);
+    } else if (gr < n_qkv + n_g + n_a + n_b) {
+        dot_bf16_row_exact<T_EXACT>(b_w, X, K, gr - (n_qkv + n_g + n_a), n_b, y_b);
+    }
+}
+
+template <int T_EXACT>
+__global__ void k_qkv_q8_0_exact(const int8_t* __restrict__ q_qs, const __half* __restrict__ q_d, int n_q,
+                                 const int8_t* __restrict__ k_qs, const __half* __restrict__ k_d, int n_k,
+                                 const int8_t* __restrict__ v_qs, const __half* __restrict__ v_d, int n_v,
+                                 const float* __restrict__ X, int K,
+                                 float* __restrict__ y_q, float* __restrict__ y_k, float* __restrict__ y_v) {
+    const int gr = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (gr < n_q) {
+        dot_q8_soa_row_exact<T_EXACT>(q_qs, q_d, X, K, gr, n_q, y_q);
+    } else if (gr < n_q + n_k) {
+        dot_q8_soa_row_exact<T_EXACT>(k_qs, k_d, X, K, gr - n_q, n_k, y_k);
+    } else if (gr < n_q + n_k + n_v) {
+        dot_q8_soa_row_exact<T_EXACT>(v_qs, v_d, X, K, gr - (n_q + n_k), n_v, y_v);
+    }
+}
+
+template <int T_EXACT>
+__global__ void k_gemv_q8_0_soa_exact_relu2(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                            const float* __restrict__ X, float* __restrict__ Y,
+                                            int K, int N, float clamp_scale) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    dot_q8_soa_row_exact<T_EXACT>(qs, d_arr, X, K, row, N, Y, clamp_scale);
+}
+
+bool launch_gdp_proj_fused(hipStream_t s, const DevMat& wqkv, const DevMat& wgate,
+                           const DevMat& walpha, const DevMat& wbeta,
+                           const float* X, int T,
+                           float* y_qkv, float* y_gate, float* y_alpha, float* y_beta) {
+    if (T < 1 || T > 4) return false;
+    const int K = wqkv.n_in;
+    if (wqkv.type != GGML_TYPE_Q8_0 || !wqkv.q8_d ||
+        wgate.type != GGML_TYPE_Q8_0 || !wgate.q8_d ||
+        walpha.type != GGML_TYPE_BF16 || wbeta.type != GGML_TYPE_BF16 ||
+        wgate.n_in != K || walpha.n_in != K || wbeta.n_in != K || (K & 31) != 0) {
+        return false;
+    }
+    const int total = wqkv.n_out + wgate.n_out + walpha.n_out + wbeta.n_out;
+    const dim3 g((total + 3) / 4);
+    const auto* qq = reinterpret_cast<const int8_t*>(wqkv.ptr);
+    const auto* qd = reinterpret_cast<const __half*>(wqkv.q8_d);
+    const auto* gq = reinterpret_cast<const int8_t*>(wgate.ptr);
+    const auto* gd = reinterpret_cast<const __half*>(wgate.q8_d);
+    const auto* aw = reinterpret_cast<const uint16_t*>(walpha.ptr);
+    const auto* bw = reinterpret_cast<const uint16_t*>(wbeta.ptr);
+    if (T == 1)      hipLaunchKernelGGL((k_gdp_proj_q8_bf16_exact<1>), g, dim3(128), 0, s, qq, qd, wqkv.n_out, gq, gd, wgate.n_out, aw, walpha.n_out, bw, wbeta.n_out, X, K, y_qkv, y_gate, y_alpha, y_beta);
+    else if (T == 2) hipLaunchKernelGGL((k_gdp_proj_q8_bf16_exact<2>), g, dim3(128), 0, s, qq, qd, wqkv.n_out, gq, gd, wgate.n_out, aw, walpha.n_out, bw, wbeta.n_out, X, K, y_qkv, y_gate, y_alpha, y_beta);
+    else if (T == 3) hipLaunchKernelGGL((k_gdp_proj_q8_bf16_exact<3>), g, dim3(128), 0, s, qq, qd, wqkv.n_out, gq, gd, wgate.n_out, aw, walpha.n_out, bw, wbeta.n_out, X, K, y_qkv, y_gate, y_alpha, y_beta);
+    else             hipLaunchKernelGGL((k_gdp_proj_q8_bf16_exact<4>), g, dim3(128), 0, s, qq, qd, wqkv.n_out, gq, gd, wgate.n_out, aw, walpha.n_out, bw, wbeta.n_out, X, K, y_qkv, y_gate, y_alpha, y_beta);
+    return true;
+}
+
+bool launch_qkv_fused(hipStream_t s, const DevMat& wq, const DevMat& wk, const DevMat& wv,
+                      const float* X, int T, float* y_q, float* y_k, float* y_v) {
+    if (T < 1 || T > 4) return false;
+    const int K = wq.n_in;
+    if (wq.type != GGML_TYPE_Q8_0 || !wq.q8_d ||
+        wk.type != GGML_TYPE_Q8_0 || !wk.q8_d ||
+        wv.type != GGML_TYPE_Q8_0 || !wv.q8_d ||
+        wk.n_in != K || wv.n_in != K || (K & 31) != 0) {
+        return false;
+    }
+    const int total = wq.n_out + wk.n_out + wv.n_out;
+    const dim3 g((total + 3) / 4);
+    const auto* qq = reinterpret_cast<const int8_t*>(wq.ptr);
+    const auto* qd = reinterpret_cast<const __half*>(wq.q8_d);
+    const auto* kq = reinterpret_cast<const int8_t*>(wk.ptr);
+    const auto* kd = reinterpret_cast<const __half*>(wk.q8_d);
+    const auto* vq = reinterpret_cast<const int8_t*>(wv.ptr);
+    const auto* vd = reinterpret_cast<const __half*>(wv.q8_d);
+    if (T == 1)      hipLaunchKernelGGL((k_qkv_q8_0_exact<1>), g, dim3(128), 0, s, qq, qd, wq.n_out, kq, kd, wk.n_out, vq, vd, wv.n_out, X, K, y_q, y_k, y_v);
+    else if (T == 2) hipLaunchKernelGGL((k_qkv_q8_0_exact<2>), g, dim3(128), 0, s, qq, qd, wq.n_out, kq, kd, wk.n_out, vq, vd, wv.n_out, X, K, y_q, y_k, y_v);
+    else if (T == 3) hipLaunchKernelGGL((k_qkv_q8_0_exact<3>), g, dim3(128), 0, s, qq, qd, wq.n_out, kq, kd, wk.n_out, vq, vd, wv.n_out, X, K, y_q, y_k, y_v);
+    else             hipLaunchKernelGGL((k_qkv_q8_0_exact<4>), g, dim3(128), 0, s, qq, qd, wq.n_out, kq, kd, wk.n_out, vq, vd, wv.n_out, X, K, y_q, y_k, y_v);
+    return true;
+}
+
+bool launch_linear_relu2_fused(hipStream_t s, const DevMat& W, const float* X, int T,
+                               float clamp_scale, float* Y) {
+    if (T < 1 || T > 4 || W.type != GGML_TYPE_Q8_0 || !W.q8_d || (W.n_in & 31) != 0) return false;
+    const dim3 g((W.n_out + 3) / 4);
+    const auto* qs = reinterpret_cast<const int8_t*>(W.ptr);
+    const auto* da = reinterpret_cast<const __half*>(W.q8_d);
+    if (T == 1)      hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_relu2<1>), g, dim3(128), 0, s, qs, da, X, Y, W.n_in, W.n_out, clamp_scale);
+    else if (T == 2) hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_relu2<2>), g, dim3(128), 0, s, qs, da, X, Y, W.n_in, W.n_out, clamp_scale);
+    else if (T == 3) hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_relu2<3>), g, dim3(128), 0, s, qs, da, X, Y, W.n_in, W.n_out, clamp_scale);
+    else             hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_relu2<4>), g, dim3(128), 0, s, qs, da, X, Y, W.n_in, W.n_out, clamp_scale);
+    return true;
+}
+
 }  // namespace almond::mistral
