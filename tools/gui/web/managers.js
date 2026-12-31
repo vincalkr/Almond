@@ -37,6 +37,25 @@ function fmtEta(sec) {
   return `${h}h ${m % 60}m`;
 }
 
+function cmpVersion(a, b) {
+  const pa = String(a || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+function fmtVer(ver) {
+  const s = String(ver || "").trim();
+  if (!s) return "";
+  if (s === "local") return s;
+  return s.startsWith("v") ? s : `v${s}`;
+}
+
 export class ManagersUI {
   #toast;
   #tab = "models";
@@ -575,26 +594,44 @@ export class ManagersUI {
     ).join("");
     const gpuText = (st.amd_gpus || []).length ? st.amd_gpus.join(", ") : t("mgr_no_amd_gpu");
 
-    const instRows = (st.installed || []).map((it) =>
-      `<div class="mgr-item ${it.active ? "active" : ""}">` +
-        `<div class="mgr-item-info">` +
-          `<div class="mgr-item-title">${escapeHtml(it.label || it.key)}</div>` +
-          `<div class="mgr-item-meta">` +
-            `<span class="mono">${escapeHtml(fmtBytes(it.size || 0))}</span>` +
-            (it.active ? `<span class="mgr-badge ok">${escapeHtml(t("mgr_active"))}</span>` : "") +
-            (it.has_vision ? `<span class="mgr-badge info">vision</span>` : "") +
-            (it.has_vision_hy4 ? `<span class="mgr-badge info">hy4-vision</span>` : "") +
-            (it.has_configs ? `<span class="mgr-badge">configs</span>` : "") +
-            (it.extras || []).map((k) => `<span class="mgr-badge info">${escapeHtml(fmtKind(k))}</span>`).join("") +
-            (it.id === "local-repo" ? `<span class="mgr-badge info">repo</span>` : "") +
+    const compatReleases = (cat?.ok ? (cat.releases || []) : []).filter((r) => r.compatible && r.kind !== "extras");
+    const installedById = new Map();
+    for (const it of st.installed || []) {
+      if (!it.id || it.id === "local-repo") continue;
+      const prev = installedById.get(it.id);
+      if (!prev || cmpVersion(it.version, prev.version) > 0) installedById.set(it.id, it);
+    }
+
+    const instRows = (st.installed || []).map((it) => {
+      const verText = fmtVer(it.version);
+      const newer = it.id !== "local-repo"
+        ? compatReleases
+            .filter((r) => r.id === it.id && !r.installed && cmpVersion(r.engine_version, it.version) > 0)
+            .sort((a, b) => cmpVersion(b.engine_version, a.engine_version))[0] || null
+        : null;
+      return (
+        `<div class="mgr-item ${it.active ? "active" : ""}">` +
+          `<div class="mgr-item-info">` +
+            `<div class="mgr-item-title">${escapeHtml(it.label || it.key)}${verText ? ` <span class="mgr-badge mono" style="font-weight:500">${escapeHtml(verText)}</span>` : ""}</div>` +
+            `<div class="mgr-item-meta">` +
+              `<span class="mono">${escapeHtml(fmtBytes(it.size || 0))}</span>` +
+              (it.active ? `<span class="mgr-badge ok">${escapeHtml(t("mgr_active"))}</span>` : "") +
+              (newer ? `<span class="mgr-badge warn">${escapeHtml(t("mgr_update_avail", { ver: fmtVer(newer.engine_version) }))}</span>` : "") +
+              (it.has_vision ? `<span class="mgr-badge info">vision</span>` : "") +
+              (it.has_vision_hy4 ? `<span class="mgr-badge info">hy4-vision</span>` : "") +
+              (it.has_configs ? `<span class="mgr-badge">configs</span>` : "") +
+              (it.extras || []).map((k) => `<span class="mgr-badge info">${escapeHtml(fmtKind(k))}</span>`).join("") +
+              (it.id === "local-repo" ? `<span class="mgr-badge info">repo</span>` : "") +
+            `</div>` +
           `</div>` +
-        `</div>` +
-        `<div class="row-gap">` +
-          (!it.active ? `<button class="btn sm primary" type="button" data-rt-act="activate" data-id="${escapeHtml(it.id)}" data-ver="${escapeHtml(it.version)}">${escapeHtml(t("mgr_activate"))}</button>` : "") +
-          (it.removable ? `<button class="btn sm danger" type="button" data-rt-act="remove" data-id="${escapeHtml(it.id)}" data-ver="${escapeHtml(it.version)}">${escapeHtml(t("mgr_delete"))}</button>` : "") +
-        `</div>` +
-      `</div>`
-    ).join("");
+          `<div class="row-gap">` +
+            (newer ? `<button class="btn sm primary" type="button" data-rt-act="install" data-id="${escapeHtml(newer.id)}" data-ver="${escapeHtml(newer.engine_version)}">${escapeHtml(t("mgr_update"))}</button>` : "") +
+            (!it.active ? `<button class="btn sm primary" type="button" data-rt-act="activate" data-id="${escapeHtml(it.id)}" data-ver="${escapeHtml(it.version)}">${escapeHtml(t("mgr_activate"))}</button>` : "") +
+            (it.removable ? `<button class="btn sm danger" type="button" data-rt-act="remove" data-id="${escapeHtml(it.id)}" data-ver="${escapeHtml(it.version)}">${escapeHtml(t("mgr_delete"))}</button>` : "") +
+          `</div>` +
+        `</div>`
+      );
+    }).join("");
 
     const extraInstRows = (st.installed_extras || []).map((ex) =>
       `<div class="mgr-item">` +
@@ -634,10 +671,13 @@ export class ManagersUI {
           .map((a) => `<span class="mgr-badge">${escapeHtml(fmtKind(a.kind))}</span>`)
           .join("");
         const canInstall = !rel.installed && rel.compatible && pickedAssets.length > 0;
+        const instMatch = installedById.get(rel.id);
+        const isUpdate = Boolean(canInstall && rel.kind !== "extras" && instMatch && cmpVersion(rel.engine_version, instMatch.version) > 0);
+        const relVerText = fmtVer(rel.engine_version);
         return (
           `<div class="mgr-item">` +
             `<div class="mgr-item-info">` +
-              `<div class="mgr-item-title">${escapeHtml(rel.label || rel.key)}</div>` +
+              `<div class="mgr-item-title">${escapeHtml(rel.label || rel.key)}${relVerText ? ` <span class="mgr-badge mono" style="font-weight:500">${escapeHtml(relVerText)}</span>` : ""}</div>` +
               `<div class="mgr-item-meta">` +
                 `<span class="mono">${escapeHtml(rel.os || "?")} / ${escapeHtml(rel.arch || "?")}</span>` +
                 (size ? `<span class="mono">· ${escapeHtml(fmtBytes(size))}</span>` : "") +
@@ -649,7 +689,7 @@ export class ManagersUI {
             `</div>` +
             `<div class="row-gap">` +
               (canInstall
-                ? `<button class="btn sm primary" type="button" data-rt-act="install" data-id="${escapeHtml(rel.id)}" data-ver="${escapeHtml(rel.engine_version)}">${escapeHtml(t("mgr_install"))}</button>`
+                ? `<button class="btn sm primary" type="button" data-rt-act="install" data-id="${escapeHtml(rel.id)}" data-ver="${escapeHtml(rel.engine_version)}">${escapeHtml(t(isUpdate ? "mgr_update" : "mgr_install"))}</button>`
                 : "") +
             `</div>` +
           `</div>`
