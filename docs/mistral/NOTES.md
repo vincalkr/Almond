@@ -66,6 +66,19 @@ Measured on `UD-Q4_K_XL` (`--gpus 0,1 --layer-split 22,18 --reserve-gb 0.25 --ct
 
 Isolated `ALMOND_MISTRAL_PROF=1` deltas (`1K` warm): `COL_DOWN=1` cut `moe.mxfp4` decode `731.4 -> 488.3–516.0 ms` (`-29%..-33%`); `STRIDED_WMMA=1` cut `moe.mxfp4` prompt `590.9 -> 402.1 ms` (`-31.9%`); `Q8_FAST=1` cut `head` `136.1 -> 120.8 ms` (`-11.2%`) with zero regression on smaller matrices; `Q8_SDOT4=1` cut `head` `135.9 -> 94.3 ms` (`-30.6%`), `gdp_lin` `533.2 -> 485.2 ms` (`-9.0%`), and `dense` `63.4 -> 54.9 ms` (`-13.4%`). On unseen `OPTIMIZATION_PLAYBOOK.md` (`1K`) calibrated from a disjoint `16K`-token profile, `ALMOND_MISTRAL_GLOBAL_PROF=1` raised VRAM expert hits from `86.2%` to `99.53%` (`cpu_w` `529.2 -> 32.6 ms`, `PROF=1` decode `39.93 -> 51.54 tok/s`); non-`PROF` `tg` stayed `~61.7 tok/s` because CPU MoE was already overlapped with GPU execution.
 
+### Split, Spec, and Negative Experiments (`COL_DOWN=1 STRIDED_WMMA=1 Q8_FAST=1`, `1K` warm, non-`PROF`)
+
+| Setup | Load | VRAM / CPU experts | `pp` (tok/s) | `tg` (tok/s) | `drafts` |
+|---|---:|---:|---:|---:|---:|
+| `1-GPU` (Card 0), `spec=2` | `6.7 s` | `5,338 / 9,510` | `790.3` | `48.81` | `67/153` |
+| `2-GPU 22,18`, `spec=0` / `1` / `2` / `3` / `4` | `21.4–21.7 s` | `12,729 / 2,119` | `1,063–1,096` | `46.66 / 59.42 / 62.85 / 54.17 / 46.04` | `0 / 58/123 / 67/156 / 68/204 / 68/249` |
+| **`2-GPU 24,16`, `spec=2`** | **`20.8 s`** | **`12,511 / 2,337`** (`0` CPU on Card 1) | **`1,112.6`** (`1,362.4` 4K) | **`63.04`** (`61.87–70.14` 4K) | `66/155` |
+| `2-GPU 26,14`, `spec=2` | `19.2 s` | `11,415 / 3,433` (`0` CPU on Card 1) | `1,101.8` | `62.46` | `67/150` |
+
+Discarded after measurement (not merged):
+- `MXFP4_GROUPED=1` (host bucketing for `T=2..4` verify): `62.85 -> 51.06 tok/s` (`-18.8%`) due to `ev_d2h` + 5× DMA round-trips per layer outweighing occasional expert collisions across 512 experts.
+- `hipGraph` capture of GPU-only GDP+MoE segments on ROCm 10.2 / `gfx1100`: `48.52 -> 41.34 tok/s` (`spec=0`), `63.04 -> 53.97 tok/s` (`spec=2` 1K), `61.87 -> 52.76 tok/s` (`spec=2` 4K), `63.31 -> 55.07 tok/s` (`GLOBAL_PROF=1`) — `-13%..-15%` regression from serialized graph execution.
+
 ## Architecture Notes
 
 - 40 hybrid layers (32 GDP P=3 Householder recurrent layers with fused `wq+wk+wv` `[16896, 3072]` + 8 Sparse MQA DSA top-2048 layers with Lightning Indexer and exact parallelized 4-pass MSB radix top-k), 3-stream HyperConnections, 28 Latent-Shortcut MXFP4 MoE layers (`512` experts, top-10, `latent=768`, `exp_ff=4096`, `max(16*tanh(x/16), 0)^2`), 4 dense FFN layers, 8 no-FFN layers, plus `blk.40` MTP.
