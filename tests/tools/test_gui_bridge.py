@@ -953,6 +953,30 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertTrue(sw.get("ok"))
         self.assertTrue(any(m.get("content") == "bg reply" for m in self.session.chat.messages))
 
+    def test_edit_at_truncates_later_history(self):
+        self.chat.messages = [
+            {"role": "user", "content": "msg 1"},
+            {"role": "assistant", "content": "ans 1"},
+            {"role": "user", "content": "msg 2"},
+            {"role": "assistant", "content": "ans 2"},
+            {"role": "user", "content": "msg 3"},
+            {"role": "assistant", "content": "ans 3"},
+        ]
+        # Reject assistant message index
+        code, res = self._req("POST", "/api/chat/edit", {"index": 1})
+        self.assertEqual(code, 200)
+        self.assertFalse(res.get("ok"))
+        # Edit earlier user message (index 2: "msg 2")
+        code, res = self._req("POST", "/api/chat/edit", {"index": 2})
+        self.assertEqual(code, 200)
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("text"), "msg 2")
+        self.assertEqual(res.get("dropped"), 3)
+        self.assertEqual(
+            [m["content"] for m in self.chat.messages],
+            ["msg 1", "ans 1"],
+        )
+
     def test_run_command_approval_has_preview_and_no_say_leak(self):
         long_cmd = (
             "python3 - <<'PY'\n"

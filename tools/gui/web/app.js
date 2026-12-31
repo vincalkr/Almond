@@ -2895,18 +2895,31 @@ class AlmondApp {
     const actBtn = e.target.closest("[data-action]");
     if (actBtn) {
       const act = actBtn.dataset.action;
-      if (act === "edit-last") {
-        const r = await api.post("/api/chat/edit");
-        if (r.ok) {
-          const ta = $("#composer-input");
-          ta.value = r.text || "";
-          this.#autoGrow(ta);
-          ta.focus();
-          if (r.images?.length) {
-            this.#store.set({
-              attachments: r.images.map((u, i) => ({ kind: "image", name: `image-${i + 1}.png`, dataUrl: u })),
-            }, "attachments");
+      if (act === "edit-last" || act === "edit-at") {
+        const isEarlier = act === "edit-at";
+        const idx = isEarlier ? Number(actBtn.dataset.msgIdx) : null;
+        if (isEarlier && (!Number.isInteger(idx) || idx < 0)) return;
+        const sv = this.#store.get("server");
+        if (sv?.busy) {
+          this.#toast(t("err_busy_edit"), "err");
+          return;
+        }
+        if (isEarlier && !confirm(t("edit_from_confirm"))) return;
+        try {
+          const r = await api.post("/api/chat/edit", isEarlier ? { index: idx } : {});
+          if (r.ok) {
+            const ta = $("#composer-input");
+            ta.value = r.text || "";
+            this.#autoGrow(ta);
+            ta.focus();
+            if (r.images?.length) {
+              this.#store.set({
+                attachments: r.images.map((u, i) => ({ kind: "image", name: `image-${i + 1}.png`, dataUrl: u })),
+              }, "attachments");
+            }
           }
+        } catch (err) {
+          this.#toast(err.message, "err");
         }
       } else if (act === "retry-last") {
         const sv = this.#store.get("server");

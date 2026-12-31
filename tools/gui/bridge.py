@@ -3058,12 +3058,28 @@ class GuiSession:
         i = self._find_last_user_idx()
         if i is None:
             return {"ok": False, "error": "No user message to edit."}
-        text, imgs = _extract_images_and_text(self.chat.messages[i].get("content"))
-        del self.chat.messages[i:]
+        return self.edit_at(i)
+
+    def edit_at(self, index: int):
+        c = self.cli
+        if not isinstance(index, int) or index < 0 or index >= len(self.chat.messages):
+            return {"ok": False, "error": "Message index out of range."}
+        msg = self.chat.messages[index]
+        if msg.get("role") != "user" or c.is_compact_notes(msg) or c.is_almond_note(msg):
+            return {"ok": False, "error": "Only user messages can be edited."}
+        dropped = len(self.chat.messages) - index - 1
+        text, imgs = _extract_images_and_text(msg.get("content"))
+        del self.chat.messages[index:]
         self._chat_dirty = True
+        if self.chat.name and self.chat.messages:
+            try:
+                self.chat.save()
+                self._chat_dirty = False
+            except OSError:
+                pass
         self.emit_messages()
         self.emit_state()
-        return {"ok": True, "text": text, "images": imgs}
+        return {"ok": True, "text": text, "images": imgs, "dropped": dropped}
 
     def _find_last_user_idx(self) -> int | None:
         c = self.cli
@@ -3499,7 +3515,14 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if path == "/api/chat/edit":
                 if session.busy:
                     return self._send_json({"error": "busy"}, 409)
-                return self._send_json(session.edit_last())
+                raw_idx = body.get("index")
+                if raw_idx is None:
+                    return self._send_json(session.edit_last())
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "invalid message index"}, 400)
+                return self._send_json(session.edit_at(idx))
 
             if path == "/api/chat/new":
                 force = bool(body.get("force"))
