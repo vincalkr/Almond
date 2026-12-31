@@ -257,6 +257,72 @@ __global__ void k_gemv_q8_0_soa_exact(const int8_t* __restrict__ qs, const __hal
     }
 }
 
+// Opt-in (ALMOND_MISTRAL_Q8_FAST=1) zero-loss exact FP32 X Q8_0 SoA GEMV:
+// factors per-block scale d out of the 16-elem dot product (saves 15 fmul/int4) and computes
+// R=2 output rows per warp with 8 warps/block (halves X L0/L1 reads & launch count).
+// Microbench on RX 7900 XTX (T=3): lm_head 1.171 -> 0.960 ms (730 -> 892 GB/s, -18%), wqkv 0.050 -> 0.041 ms.
+template <int T_EXACT, int R = 2, int NW = 8>
+__global__ void k_gemv_q8_0_soa_exact_fast(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                           const float* __restrict__ X, float* __restrict__ Y, int K, int N) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * NW + warp_id) * R;
+    if (row0 >= N) return;
+
+    const int nb = K >> 5;
+    const int nh = K >> 4;
+    const int4* wrow[R];
+    const __half* drow[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = min(row0 + r, N - 1);
+        wrow[r] = reinterpret_cast<const int4*>(qs + (size_t) rr * K);
+        drow[r] = d_arr + (size_t) rr * nb;
+    }
+
+    float acc[R][T_EXACT];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int t = 0; t < T_EXACT; ++t) acc[r][t] = 0.0f;
+
+    for (int h = lane; h < nh; h += WARP) {
+        const int bi = h >> 1;
+        const int col = h << 4;
+        int4 wv[R];
+        float dv[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wv[r] = wrow[r][h];
+            dv[r] = __half2float(drow[r][bi]);
+        }
+        #pragma unroll
+        for (int t = 0; t < T_EXACT; ++t) {
+            const float4* xf = reinterpret_cast<const float4*>(X + (size_t) t * K + col);
+            const float4 x0 = xf[0], x1 = xf[1], x2 = xf[2], x3 = xf[3];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int8_t* wb = reinterpret_cast<const int8_t*>(&wv[r]);
+                float s = (float) wb[0] * x0.x + (float) wb[1] * x0.y + (float) wb[2] * x0.z + (float) wb[3] * x0.w;
+                s += (float) wb[4] * x1.x + (float) wb[5] * x1.y + (float) wb[6] * x1.z + (float) wb[7] * x1.w;
+                s += (float) wb[8] * x2.x + (float) wb[9] * x2.y + (float) wb[10] * x2.z + (float) wb[11] * x2.w;
+                s += (float) wb[12] * x3.x + (float) wb[13] * x3.y + (float) wb[14] * x3.z + (float) wb[15] * x3.w;
+                acc[r][t] += dv[r] * s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (row0 + r < N) {
+            #pragma unroll
+            for (int t = 0; t < T_EXACT; ++t) {
+                float v = warp_sum(acc[r][t]);
+                if (lane == 0) Y[(size_t) t * N + row0 + r] = v;
+            }
+        }
+    }
+}
+
 template <int MAX_T>
 __global__ void k_gemv_q8_0_soa_batched(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
                                         const float* __restrict__ X, float* __restrict__ Y, int K, int N, int T) {
@@ -2596,6 +2662,8 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
                 const __half* da = reinterpret_cast<const __half*>(W.q8_d);
                 static const bool use_q8_sdot4 = (std::getenv("ALMOND_MISTRAL_Q8_SDOT4") &&
                                                   std::getenv("ALMOND_MISTRAL_Q8_SDOT4")[0] == '1');
+                static const bool use_q8_fast = (std::getenv("ALMOND_MISTRAL_Q8_FAST") &&
+                                                 std::getenv("ALMOND_MISTRAL_Q8_FAST")[0] == '1');
                 if (use_q8_sdot4) {
                     int8_t* x_q = reinterpret_cast<int8_t*>(sc.bf16_a);
                     float* x_d = reinterpret_cast<float*>(sc.bf16_b);
@@ -2621,6 +2689,31 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
                         } else {
                             hipLaunchKernelGGL((k_gemv_q8_0_soa_sudot4_batched<8>), grid, dim3(128), 0, s,
                                                qs, da, xqi, x_d, y_out, K, N, ct);
+                        }
+                    }
+                } else if (use_q8_fast && T >= 1 && T <= 4) {
+                    // Use R=2 NW=8 only when N is large enough to saturate all 96 CUs (e.g. 262K lm_head);
+                    // for smaller matrices, use R=1 NW=4 with factored d to keep 4x higher block count.
+                    if (N >= 32768) {
+                        dim3 gf((N + 15) / 16);
+                        if (T == 1) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<1, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 2) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<2, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 3) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<3, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        } else {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<4, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        }
+                    } else {
+                        if (T == 1) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<1, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 2) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<2, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 3) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<3, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        } else {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<4, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
                         }
                     }
                 } else if (T == 1) {
