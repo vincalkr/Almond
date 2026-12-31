@@ -202,6 +202,7 @@ export const LOCALES = {
     // Monitor tab
     mon_title: "Server Monitor",
     mon_waiting: "Waiting for /metrics…",
+    mon_no_model: "No model loaded yet. Select a model to see live metrics.",
     mon_engine_live: "Engine Live",
     mon_reading: "Reading {read} / {total}",
     mon_expert_cache: "Expert Cache",
@@ -727,6 +728,7 @@ export const LOCALES = {
     // Monitor tab
     mon_title: "Monitor Server",
     mon_waiting: "In attesa di /metrics…",
+    mon_no_model: "Nessun modello caricato. Seleziona un modello per vedere le metriche live.",
     mon_engine_live: "Engine Live",
     mon_reading: "Lettura {read} / {total}",
     mon_expert_cache: "Cache Esperti",
@@ -1252,6 +1254,7 @@ export const LOCALES = {
     // Monitor tab
     mon_title: "Moniteur Serveur",
     mon_waiting: "En attente de /metrics…",
+    mon_no_model: "Aucun modèle chargé. Sélectionnez un modèle pour voir les métriques.",
     mon_engine_live: "Moteur actif",
     mon_reading: "Lecture {read} / {total}",
     mon_expert_cache: "Cache Experts",
@@ -1777,6 +1780,7 @@ export const LOCALES = {
     // Monitor tab
     mon_title: "Server-Monitor",
     mon_waiting: "Warte auf /metrics…",
+    mon_no_model: "Kein Modell geladen. Wähle ein Modell für Live-Metriken.",
     mon_engine_live: "Engine aktiv",
     mon_reading: "Lese {read} / {total}",
     mon_expert_cache: "Experten-Cache",
@@ -2302,6 +2306,7 @@ export const LOCALES = {
     // Monitor tab
     mon_title: "Monitor del servidor",
     mon_waiting: "Esperando /metrics…",
+    mon_no_model: "Ningún modelo cargado. Selecciona un modelo para ver las métricas.",
     mon_engine_live: "Motor activo",
     mon_reading: "Leyendo {read} / {total}",
     mon_expert_cache: "Caché expertos",

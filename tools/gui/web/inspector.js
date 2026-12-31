@@ -23,10 +23,12 @@ export function renderMonitorTab(store) {
   const server = s.server;
 
   if (!m) {
-    const err = payload?.error ? ` (${escapeHtml(payload.error)})` : "";
+    const rawErr = String(payload?.error || "");
+    const noModel = !server?.model || /no model is loaded|\b503\b/i.test(rawErr);
+    const msg = t(noModel ? "mon_no_model" : "mon_waiting");
     return (
       `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("mon_title"))}</span></div>` +
-      `<div class="muted">${escapeHtml(t("mon_waiting"))}${err}</div></div>`
+      `<div class="muted" style="font-size:12px;line-height:1.45">${escapeHtml(msg)}</div></div>`
     );
   }
 
