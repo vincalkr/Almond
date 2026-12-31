@@ -298,6 +298,7 @@ class AlmondApp {
     if (persist) this.#savePrefs({ lang: getLang() });
     applyI18n(document);
     this.#renderTasksTabBadge();
+    this.#renderSidebarFooter();
     const sel = $("#lang-select");
     if (sel) sel.value = getLang();
     if (rerender) {
@@ -1551,7 +1552,9 @@ class AlmondApp {
     const v = this.#store.get("viewer");
     if (!v) return;
     $("#art-title").textContent = v.name || v.path;
-    $("#art-sub").textContent = `${v.rel || v.path} · ${fmtBytes(v.size)}`;
+    const artSub = $("#art-sub");
+    artSub.textContent = `${v.rel || v.path} · ${fmtBytes(v.size)}`;
+    artSub.title = v.path || v.rel || "";
 
     const controls = [];
     if (["html", "svg", "markdown"].includes(v.kind)) {
@@ -1771,7 +1774,7 @@ class AlmondApp {
         : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
       return (
         `<div class="art-item-row">` +
-        `<button type="button" class="art-item" data-ref-preview="${escapeHtml(it.path)}">` +
+        `<button type="button" class="art-item" data-ref-preview="${escapeHtml(it.path)}" title="${escapeHtml(it.path)}">` +
         `${thumb}` +
         `<div class="art-meta">` +
         `<div class="row-gap" style="gap:6px;flex-wrap:wrap"><span class="art-name">${escapeHtml(it.name)}</span>` +
@@ -2198,7 +2201,14 @@ class AlmondApp {
 
   #renderSidebarFooter() {
     const sv = this.#store.get("server");
-    if (sv?.cwd) $("#cwd-label").textContent = sv.cwd;
+    const cwdLabel = $("#cwd-label");
+    const cwdBtn = $("#btn-pick-cwd");
+    if (sv?.cwd) {
+      if (cwdLabel) cwdLabel.textContent = sv.cwd;
+      if (cwdBtn) cwdBtn.title = `${sv.cwd}\n${t("pick_cwd")}`;
+    } else if (cwdBtn) {
+      cwdBtn.title = t("pick_cwd");
+    }
     const vb = $("#version-badge");
     if (vb) {
       vb.textContent = sv?.version ? `v${sv.version}` : "";

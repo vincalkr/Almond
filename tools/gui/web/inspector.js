@@ -564,7 +564,7 @@ export function renderArtifactsTab(store) {
           : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
         return (
           `<div class="art-item-row">` +
-          `<button type="button" class="art-item" data-preview-path="${escapeHtml(it.path)}">` +
+          `<button type="button" class="art-item" data-preview-path="${escapeHtml(it.path)}" title="${escapeHtml(it.path)}">` +
           `${thumb}` +
           `<div class="art-meta">` +
           `<div class="row-gap" style="gap:5px"><span class="art-name">${escapeHtml(it.name)}</span></div>` +
