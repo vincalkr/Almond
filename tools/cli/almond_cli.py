@@ -3858,9 +3858,10 @@ def agent_os() -> str:
     """The OS for the agent's prompt: the distribution's name and the kernel."""
     name = ""
     try:
-        for line in open("/etc/os-release", encoding="utf-8"):
-            if line.startswith("PRETTY_NAME="):
-                name = line.split("=", 1)[1].strip().strip('"')
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    name = line.split("=", 1)[1].strip().strip('"')
     except OSError:
         pass
     u = os.uname()

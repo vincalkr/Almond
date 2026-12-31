@@ -1980,10 +1980,12 @@ class GuiSession:
     def messages_snapshot(self) -> list[dict]:
         return [_normalize_message(m, i, self.cli) for i, m in enumerate(self.chat.messages)]
 
-    _INSTANT_SLASH_CMDS = frozenset({
+    _BUSY_SAFE_SLASH_CMDS = frozenset({
         "", "stats", "diff", "clear", "ctx", "tokens", "status", "thinking",
-        "cmd", "copy", "queue", "todo", "jobs", "help", "models", "sessions",
-        "hide", "show", "verbose", "voice", "say", "quit", "exit", "q", "system",
+        "queue", "todo", "jobs", "help", "sessions", "quit", "exit", "q",
+    })
+    _INSTANT_SLASH_CMDS = _BUSY_SAFE_SLASH_CMDS | frozenset({
+        "cmd", "copy", "models", "hide", "show", "verbose", "voice", "say", "system",
     })
     _BUFFERED_SLASH_CMDS = frozenset({
         "", "help", "models", "sessions", "set", "index", "search",
@@ -1996,6 +1998,21 @@ class GuiSession:
             return None
         cmd, _, arg = stripped[1:].partition(" ")
         return cmd.strip().lower(), arg.strip()
+
+    def _is_busy_safe_slash(self, line: str) -> bool:
+        parts = self._split_slash(line)
+        if parts is None:
+            return False
+        cmd, arg = parts
+        if cmd in self._BUSY_SAFE_SLASH_CMDS:
+            return True
+        if cmd == "cmd":
+            return arg not in ("full", "short")
+        if cmd == "history":
+            return arg != "drop" and arg.split()[:1] != ["add"]
+        if cmd == "set":
+            return not arg
+        return False
 
     def _is_instant_slash(self, line: str) -> bool:
         parts = self._split_slash(line)
@@ -2014,7 +2031,9 @@ class GuiSession:
                        attachments: list[dict] | None = None, send_now: bool = False,
                        target_model: str | None = None, keep_current_model: bool = False) -> dict:
         stripped = str(text or "").lstrip()
-        if self._is_instant_slash(stripped):
+        with self._lock:
+            is_busy_now = self._busy
+        if self._is_busy_safe_slash(stripped) or (not is_busy_now and self._is_instant_slash(stripped)):
             item_id = uuid.uuid4().hex[:8]
             try:
                 self._run_slash_command(stripped)
@@ -2022,13 +2041,14 @@ class GuiSession:
             except Exception as e:
                 self.hook.on_say(f"error: {e}")
                 ok = False
-            self.bus.publish("turn_done", {
-                "ok": ok,
-                "stopped": False,
-                "is_command": True,
-                "messages_count": len(self.chat.messages),
-                "name": self.chat.name or "",
-            })
+            if not is_busy_now:
+                self.bus.publish("turn_done", {
+                    "ok": ok,
+                    "stopped": False,
+                    "is_command": True,
+                    "messages_count": len(self.chat.messages),
+                    "name": self.chat.name or "",
+                })
             return {"status": "command", "id": item_id}
         item = {
             "id": uuid.uuid4().hex[:8],
@@ -3023,14 +3043,14 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 cmd = str(body.get("command") or "").strip()
                 if not cmd.startswith("/"):
                     cmd = "/" + cmd
-                if session._is_instant_slash(cmd):
+                is_busy_now = session.busy
+                if session._is_busy_safe_slash(cmd) or (not is_busy_now and session._is_instant_slash(cmd)):
                     try:
                         session._run_slash_command(cmd)
                         return self._send_json({"ok": True})
                     except Exception as e:
-                        session.hook.on_say(f"error: {e}")
                         return self._send_json({"error": str(e)}, 500)
-                if session.busy:
+                if is_busy_now:
                     return self._send_json({"error": "busy"}, 409)
                 session.run_bg_action("command", lambda: session._run_slash_command(cmd))
                 return self._send_json({"ok": True})

@@ -2828,7 +2828,7 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
             const int n_blocks = (N * K) / 32;
             uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(sc.q8_deq);
             if (W.q8_d) {
-                if (use_vec_prefill()) {
+                if (use_vec_prefill() && ((((uintptr_t) W.ptr & 7u) | ((uintptr_t) w_bf16 & 15u)) == 0)) {
                     hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16_vec8, dim3((n_blocks + 63) / 64), dim3(256), 0, s,
                                        reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
                                        w_bf16, n_blocks);
@@ -3323,6 +3323,9 @@ __global__ void k_clamped_relu2_bf16_inplace_vec8(uint16_t* __restrict__ x, int 
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const uint16_t raw = h[j];
+        if ((raw & 0x7FFFu) > 0x7F80u) {
+            continue;  // preserve NaN identically to scalar clamped_relu2_f
+        }
         if ((raw & 0x8000u) || (raw & 0x7FFFu) == 0u) {
             h[j] = 0u;
         } else {
@@ -3885,7 +3888,7 @@ DevMat launch_dequant_to_bf16(hipStream_t s, const DevMat& W, void* dst_bf16, si
     } else if (W.type == GGML_TYPE_Q8_0) {
         const int n_blocks = (int) (((size_t) N * K) / 32);
         if (W.q8_d) {
-            if (use_vec_prefill()) {
+            if (use_vec_prefill() && ((((uintptr_t) W.ptr & 7u) | ((uintptr_t) w_bf16 & 15u)) == 0)) {
                 hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16_vec8, dim3((n_blocks + 63) / 64), dim3(256), 0, s,
                                    reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
                                    w_bf16, n_blocks);
