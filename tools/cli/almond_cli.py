@@ -4757,7 +4757,9 @@ class Chat:
                 note = "stopping to send queued message" if TYPEAHEAD.take_now() else "stopped"
                 out.write(f"{RESET}\n{DIM}[{note}]{RESET}\n")
             end, self.stopped, calls = {"finish": "stopped"}, True, {}
-        except (RuntimeError, OSError, http.client.HTTPException) as e:
+        except (RuntimeError, OSError, http.client.HTTPException, AttributeError, ValueError) as e:
+            if isinstance(e, (AttributeError, ValueError)) and not self._cancel_requested:
+                raise
             TYPEAHEAD.stop()
             if emit_tty:
                 bar.done()
