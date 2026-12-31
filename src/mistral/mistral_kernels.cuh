@@ -166,6 +166,13 @@ DevMat launch_dequant_to_bf16(hipStream_t s, const DevMat& W, void* dst_bf16, si
 void launch_f32_to_bf16(hipStream_t s, const float* src, uint16_t* dst, int n);
 void launch_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, int n);
 
+// Direct BF16 input/output wrappers around hipblasGemmEx (opt-in ALMOND_MISTRAL_VEC_PREFILL=1)
+// to eliminate redundant BF16 <-> F32 round-trip passes in GDP prefill (100% bit-exact).
+bool launch_linear_f32_to_bf16_out(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W_bf16,
+                                   const float* X, int T, uint16_t* Y_bf16);
+bool launch_linear_bf16_in_f32_out(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W_bf16,
+                                   const uint16_t* X_bf16, int T, float* Y);
+
 // Concatenate two [T, E] tensors -> [T, 2*E] (for MTP eh_proj input).
 void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int E, float* out);
 
