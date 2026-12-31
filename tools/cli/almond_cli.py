@@ -290,7 +290,7 @@ class Tail:
         self.w("\n")
 
 
-LOCAL_KEYS = ("model", "time")   # what a message keeps for /history only: never sent to the server
+LOCAL_KEYS = ("model", "time", "elapsed")   # what a message keeps for /history and UI only: never sent to the server
 
 
 ALMOND_NOTES = ("[Almond, not the user]", "[Almond] ", "[Almond, goal] ", "[Almond, orchestrator]", "[background job ")   # user turns the chat wrote, not the user
@@ -4605,7 +4605,11 @@ class Chat:
                         else f"tool {c['name']}: running",
                         right=_ctx_label(self.ctx_used, self.model.get("max_context")),
                         model=self.model["id"])
-                    results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
+                    _t_tool = time.monotonic()
+                    _tool_out = self.agent.run(c)
+                    _tool_elapsed = round(max(0.0, time.monotonic() - _t_tool), 2)
+                    results.append({"role": "tool", "tool_call_id": c["id"], "content": _tool_out,
+                                    "elapsed": _tool_elapsed})
             except KeyboardInterrupt:
                 TYPEAHEAD.stop()
                 say(f"{RESET}\n{DIM}[stopped]{RESET}")
@@ -4785,8 +4789,9 @@ class Chat:
                 if state == "reasoning" and self.show:
                     think.write(RESET if TTY else "\n")
                 out.write("\n")
+        elapsed_s = round(max(0.0, time.time() - t0), 2)
         msg = {"role": "assistant", "content": "".join(content), "model": self.model["id"],
-               "time": time.strftime("%Y-%m-%d %H:%M")}   # (/history's titles; not sent: wire())
+               "time": time.strftime("%Y-%m-%d %H:%M"), "elapsed": elapsed_s}   # (/history and UI only; not sent: wire())
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
         calls = [dict(c, id=c["id"] or f"call_{i}") for i, c in sorted(calls.items())]

@@ -241,6 +241,11 @@ def _normalize_message(m: dict, idx: int, cli) -> dict:
         out["tool_calls"] = tcs
     if role == "tool":
         out["tool_call_id"] = str(m.get("tool_call_id") or "")
+    if m.get("elapsed") is not None:
+        try:
+            out["elapsed"] = float(m["elapsed"])
+        except (TypeError, ValueError):
+            pass
     if m.get("when"):
         out["when"] = str(m["when"])
     return out
@@ -1304,6 +1309,7 @@ class GuiHook:
         self.session = session
         self._gates_lock = threading.Lock()
         self._pending_gates: dict[str, dict[str, Any]] = {}
+        self._tool_t0: dict[str, float] = {}
 
     def on_say(self, text: str):
         clean = str(text or "").strip("\r")
@@ -1353,6 +1359,7 @@ class GuiHook:
         })
 
     def on_tool_start(self, call_id: str, name: str, args: dict, label: str, detail: str):
+        self._tool_t0[call_id] = time.monotonic()
         self.bus.publish("tool_start", {
             "id": call_id,
             "name": name,
@@ -1363,11 +1370,14 @@ class GuiHook:
         })
 
     def on_tool_end(self, call_id: str, name: str, output: str, is_error: bool):
+        t0 = self._tool_t0.pop(call_id, None)
+        elapsed = round(max(0.0, time.monotonic() - t0), 2) if t0 is not None else None
         self.bus.publish("tool_end", {
             "id": call_id,
             "name": name,
             "output": output,
             "is_error": bool(is_error),
+            "elapsed": elapsed,
         })
 
     def on_orch_phase(self, phase: str, detail: str = ""):

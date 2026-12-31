@@ -50,7 +50,20 @@ export function renderTodoListItems(items) {
   );
 }
 
-export function renderToolCard({ id, name, args, label, detail, is_gui, output, is_error, done = true, open = false }) {
+export function fmtDuration(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s < 0) return "";
+  if (s < 1) return `${Math.round(s * 1000)}ms`;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  return rem === 60 ? `${m + 1}m 0s` : `${m}m ${rem}s`;
+}
+
+export function renderToolCard({ id, name, args, label, detail, is_gui, output, is_error, done = true, open = false, elapsed = null }) {
+  const elapsedHtml = (done && elapsed != null && Number.isFinite(Number(elapsed)))
+    ? `<span class="tool-elapsed">${escapeHtml(fmtDuration(elapsed))}</span>`
+    : "";
   let argsObj = args;
   if (typeof args === "string") {
     try { argsObj = JSON.parse(args); } catch { argsObj = null; }
@@ -72,7 +85,7 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
       `<span class="todo-pill ${pillCls}">${st.done}/${st.total}</span>` +
       `<span class="tool-detail todo-card-summary">${escapeHtml(summary)}</span>` +
       `<span class="todo-mini-bar" aria-hidden="true"><span class="todo-mini-fill ${st.allDone ? "done" : ""}" style="width:${st.pct}%"></span></span>` +
-      `${statusHtml}` +
+      `${elapsedHtml}${statusHtml}` +
       `</button>` +
       `<div class="tool-body todo-card-body">${renderTodoListItems(argsObj.items)}</div>` +
       `</div>`
@@ -101,7 +114,7 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     `<button class="tool-head" type="button" data-action="toggle-tool">` +
     `<span class="tool-badge">${escapeHtml(badgeText)}</span>` +
     `<span class="tool-detail">${escapeHtml(detail || name)}</span>` +
-    `${previewBtn}${statusHtml}` +
+    `${previewBtn}${elapsedHtml}${statusHtml}` +
     `</button>` +
     `<div class="tool-body">` +
     `<div class="tool-section-label">${escapeHtml(t("tool_args", { name }))}</div>` +
@@ -183,9 +196,13 @@ function renderSavedAskCard(parsed) {
 
 export function renderMessageList(messages, { showThinking = true, verbose = false, hasTts = false, allowSavedAsk = true } = {}) {
   const toolResults = new Map();
+  const toolElapsed = new Map();
   for (const m of messages) {
     if (m.role === "tool" && m.tool_call_id) {
       toolResults.set(m.tool_call_id, m.text || "");
+      if (m.elapsed != null && Number.isFinite(Number(m.elapsed))) {
+        toolElapsed.set(m.tool_call_id, Number(m.elapsed));
+      }
     }
   }
 
@@ -252,6 +269,9 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
         `<div class="msg-head">` +
         `<span class="msg-model-tag">${escapeHtml(m.model || "assistant")}</span>` +
         (m.time ? `<span>${escapeHtml(m.time)}</span>` : "") +
+        (m.elapsed != null && Number.isFinite(Number(m.elapsed))
+          ? `<span class="msg-elapsed">· ${escapeHtml(fmtDuration(m.elapsed))}</span>`
+          : "") +
         `</div>`;
       const think = m.reasoning
         ? renderThinkingBox(m.reasoning, { open: showThinking && verbose })
@@ -259,6 +279,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
       const body = m.text ? `<div class="msg-body">${renderMarkdown(m.text)}</div>` : "";
       const tools = (m.tool_calls || []).map((tc) => {
         const res = toolResults.has(tc.id) ? toolResults.get(tc.id) : null;
+        const elapsed = toolElapsed.has(tc.id) ? toolElapsed.get(tc.id) : null;
         if (tc.name === "ask_user") {
           const parsed = _parseAskUserArgs(tc.args);
           if (allowSavedAsk && idx === lastNonToolIdx && _isUnansweredAskResult(res) && parsed.question) {
@@ -272,6 +293,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
             is_error: isErr,
             done: res !== null,
             open: verbose,
+            elapsed,
           });
         }
         const isErr = typeof res === "string" && (res.startsWith("error:") || res.startsWith("denied"));
@@ -281,6 +303,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
           is_error: isErr,
           done: res !== null,
           open: verbose,
+          elapsed,
         });
       }).join("");
 

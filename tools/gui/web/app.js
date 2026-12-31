@@ -407,7 +407,7 @@ class AlmondApp {
         },
         tool_end: (d) => {
           const list = this.#store.get("liveTools").map((t) =>
-            t.id === d.id ? { ...t, output: d.output, is_error: d.is_error, done: true } : t
+            t.id === d.id ? { ...t, output: d.output, is_error: d.is_error, done: true, elapsed: d.elapsed ?? null } : t
           );
           this.#store.set({ liveTools: list }, "stream");
         },
@@ -2317,7 +2317,7 @@ class AlmondApp {
 
   #liveToolsSig(liveTools) {
     if (!liveTools?.length) return "";
-    return JSON.stringify(liveTools.map((x) => [x.id, x.name, x.label, x.detail, x.done, x.is_error, x.open, (x.output || "").length]));
+    return JSON.stringify(liveTools.map((x) => [x.id, x.name, x.label, x.detail, x.done, x.is_error, x.open, x.elapsed, (x.output || "").length]));
   }
 
   #renderWelcome() {
