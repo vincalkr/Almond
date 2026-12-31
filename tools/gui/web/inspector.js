@@ -152,10 +152,22 @@ export function renderMonitorTab(store) {
         })()
       : "") +
     renderSparkline(hist.tok_s, "var(--accent)") +
-    `<div class="stat-grid">` +
-    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_expert_cache"))}</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
-    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_conv_cache"))}</div><div class="stat-val">${cc.requests ? `${cc.requests_reused}/${cc.requests}` : "-"}</div></div>` +
-    `</div>` +
+    (() => {
+      const parallel = Number(live.parallel || eng.batch_slots || 0);
+      const totalSlots = parallel > 0 ? parallel : 1;
+      const activeSlots = parallel > 0
+        ? Number(live.running || 0)
+        : (state === "reading" || state === "generating" ? 1 : 0);
+      const queued = Number(live.queued || live.waiting || 0);
+      const slotTxt = `${activeSlots}/${totalSlots}${queued > 0 ? ` +${queued}` : ""}`;
+      return (
+        `<div class="stat-grid cols-3">` +
+        `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_expert_cache"))}</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
+        `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_conv_cache"))}</div><div class="stat-val">${cc.requests ? `${cc.requests_reused}/${cc.requests}` : "-"}</div></div>` +
+        `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_slots"))}</div><div class="stat-val">${escapeHtml(slotTxt)}</div></div>` +
+        `</div>`
+      );
+    })() +
     `<div class="row-gap">` +
     `<button class="btn sm" data-action="forget-cache">${escapeHtml(t("mon_clear_kv"))}</button>` +
     (server?.routed ? `<button class="btn sm" data-action="open-free-gpu">${escapeHtml(t("mon_free_gpu"))}</button>` : "") +

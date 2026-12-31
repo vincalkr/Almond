@@ -904,6 +904,55 @@ class GuiBridgeTest(unittest.TestCase):
         finally:
             self.session.bus.unsubscribe(q)
 
+    def test_new_chat_while_generating_keeps_background_running(self):
+        # Start a slow turn in chat 1
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_ask(text, images=None):
+            entered.set()
+            gate.wait(timeout=5.0)
+            self.session._get_ctx(ctx1_id).chat.messages.append({"role": "user", "content": text})
+            self.session._get_ctx(ctx1_id).chat.messages.append({"role": "assistant", "content": "bg reply"})
+            return True
+
+        ctx1_id = self.session._active_ctx.ctx_id
+        self.chat.ask = slow_ask
+        code, res = self._req("POST", "/api/chat/send", {"text": "long task"})
+        self.assertEqual(code, 200)
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        # Creating a new chat while chat 1 is running MUST NOT stop chat 1
+        code, new_res = self._req("POST", "/api/chat/new", {"background": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(new_res.get("backgrounded"))
+        bg_id = new_res.get("bg_ctx_id")
+        self.assertEqual(bg_id, ctx1_id)
+        self.assertFalse(self.session.busy)
+        self.assertEqual(self.session.chat.messages, [])
+
+        # Chat 1 is visible in bg_chats as busy
+        _, st = self._req("GET", "/api/state")
+        bg_list = st.get("bg_chats") or []
+        self.assertEqual(len(bg_list), 1)
+        self.assertEqual(bg_list[0]["ctx_id"], ctx1_id)
+        self.assertTrue(bg_list[0]["busy"])
+
+        # Allow chat 1 to finish while we are still viewing chat 2
+        gate.set()
+        bg_ctx = self.session._get_ctx(ctx1_id)
+        self.assertIsNotNone(bg_ctx)
+        bg_ctx.worker.join(timeout=3.0)
+        self.assertFalse(bg_ctx.busy)
+        self.assertTrue(bg_ctx.done_unread)
+        self.assertEqual(self.session.chat.messages, [])
+
+        # Switch back into chat 1 and confirm its completed reply is intact
+        code, sw = self._req("POST", "/api/sessions/switch-ctx", {"ctx_id": ctx1_id})
+        self.assertEqual(code, 200)
+        self.assertTrue(sw.get("ok"))
+        self.assertTrue(any(m.get("content") == "bg reply" for m in self.session.chat.messages))
+
     def test_run_command_approval_has_preview_and_no_say_leak(self):
         long_cmd = (
             "python3 - <<'PY'\n"
