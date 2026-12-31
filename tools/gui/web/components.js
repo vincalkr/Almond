@@ -287,7 +287,10 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
           `<button class="msg-action-btn" data-action="undo-last" title="${escapeHtml(t("act_undo_tip"))}">${escapeHtml(t("act_undo"))}</button>` +
           `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
           `</div>`
-        : `<div class="msg-actions"><button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button></div>`;
+        : `<div class="msg-actions">` +
+          `<button class="msg-action-btn" data-action="edit-at" data-msg-idx="${idx}" title="${escapeHtml(t("act_edit_from_tip"))}">${escapeHtml(t("act_edit"))}</button>` +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
+          `</div>`;
       html.push(
         `<div class="msg msg-user">` +
         `<div class="msg-bubble">${imgsHtml}${renderUserText(m.text)}</div>` +
