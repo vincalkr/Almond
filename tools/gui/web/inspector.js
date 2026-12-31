@@ -583,11 +583,13 @@ export function renderArtifactsTab(store) {
   return (
     `<div class="panel-card">` +
     `<div class="panel-title"><span>${escapeHtml(t("art_title"))}</span>` +
-    `<div class="row-gap">` +
-    `<button class="btn sm" data-action="art-from-chats">${escapeHtml(t("art_from_chats"))}</button>` +
-    `<button class="btn sm" data-action="art-pick-file">${escapeHtml(t("art_open_file"))}</button>` +
-    `<button class="btn sm" data-action="art-refresh">${escapeHtml(t("art_refresh"))}</button>` +
-    `</div></div>` +
+    `<button type="button" class="icon-btn art-refresh-btn" data-action="art-refresh" title="${escapeHtml(t("art_refresh"))}" aria-label="${escapeHtml(t("art_refresh"))}">` +
+    `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>` +
+    `</button></div>` +
+    `<div class="art-actions-row">` +
+    `<button type="button" class="btn sm" data-action="art-from-chats">${escapeHtml(t("art_from_chats"))}</button>` +
+    `<button type="button" class="btn sm" data-action="art-pick-file">${escapeHtml(t("art_open_file"))}</button>` +
+    `</div>` +
     `<div class="field"><input type="text" id="art-search" value="${escapeHtml(s.artifactSearch || "")}" placeholder="${escapeHtml(t("art_search_ph"))}"></div>` +
     `<div class="art-filters">${chips}</div>` +
     `${rows}` +

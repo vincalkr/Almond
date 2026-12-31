@@ -1667,6 +1667,22 @@ body.resizing { cursor: col-resize; user-select: none; }
   align-items: center;
   gap: 6px;
 }
+.art-refresh-btn {
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+}
+.art-refresh-btn svg { width: 13px; height: 13px; }
+.art-actions-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.art-actions-row .btn.sm {
+  justify-content: center;
+  white-space: nowrap;
+}
 .art-item-row .art-item {
   flex: 1;
   min-width: 0;
