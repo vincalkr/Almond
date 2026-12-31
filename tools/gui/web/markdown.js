@@ -4,6 +4,22 @@ import { t } from "./i18n.js";
 
 const _ARTIFACT_EXT_RE = /\.(html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)$/i;
 const _PLAIN_PATH_RE = /(^|[\s(>])((?:file:\/\/|\/|~\/|\.\.?\/)[^\s`<>()[\]"',;]+\.(?:html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)(?:#L\d+(?:-L?\d+)?)?)(?=[\s).,;:!?<]|$)/gi;
+const _PLAIN_URL_RE = /(^|[\s(*_>])(https?:\/\/[^\s<>"'`()[\]]+(?:\([^\s<>"'`()[\]]*\)[^\s<>"'`()[\]]*)*)/gi;
+
+function _autolinkPlainUrls(text, hold) {
+  return text.replace(_PLAIN_URL_RE, (full, prefix, rawUrl) => {
+    let url = rawUrl;
+    let tail = "";
+    while (url.length > 0 && /[.,;:!?]$/.test(url)) {
+      tail = url.slice(-1) + tail;
+      url = url.slice(0, -1);
+    }
+    const decoded = url.replace(/&amp;/g, "&");
+    const safe = safeUrl(decoded);
+    if (!safe || !/^https?:\/\/[^/\s]+/i.test(safe)) return full;
+    return `${prefix}${hold(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${escapeHtml(decoded)}</a>`)}${tail}`;
+  });
+}
 
 function extractPreviewablePath(raw, allowRelative = false) {
   let s = String(raw || "").trim();
@@ -120,6 +136,13 @@ function renderInline(raw) {
   const label = () => escapeHtml(t("tool_preview"));
   let s = String(raw ?? "");
   s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+    const trimmed = code.trim();
+    if (/^https?:\/\/[^\s<>"]+$/i.test(trimmed)) {
+      const safe = safeUrl(trimmed);
+      if (safe) {
+        return hold(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer"><code>${escapeHtml(trimmed)}</code></a>`);
+      }
+    }
     const p = extractPreviewablePath(code, false);
     if (p) {
       const ep = escapeHtml(p);
@@ -163,6 +186,7 @@ function renderInline(raw) {
   s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+  s = _autolinkPlainUrls(s, hold);
   return s.replace(/\x00I(\d+)\x00/g, (_, i) => stash[Number(i)]);
 }
 
@@ -358,6 +382,7 @@ function _renderInlineUserPaths(text) {
     const tip = `${ep} — ${label()}`;
     return `${prefix}${hold(`<a href="#" class="msg-user-inline-ref" data-preview-path="${ep}" title="${tip}">📄 ${name}</a>`)}`;
   });
+  s = _autolinkPlainUrls(s, hold);
   return s.replace(/\x00U(\d+)\x00/g, (_, i) => stash[Number(i)]);
 }
 

@@ -966,6 +966,14 @@ class AlmondApp {
     $("#ref-art-search")?.addEventListener("input", () => this.#renderRefArtifacts());
     $("#ref-art-list")?.addEventListener("click", (e) => this.#handleRefArtifactClick(e));
     this.#initArtifactContextMenu();
+    document.addEventListener("click", (e) => {
+      const link = e.target.closest("a[href]");
+      if (!link || link.hasAttribute("data-preview-path")) return;
+      const href = link.getAttribute("href") || "";
+      if (!/^https?:\/\//i.test(href)) return;
+      e.preventDefault();
+      api.post("/api/url/open", { url: href }).catch((err) => this.#toast(err.message, "err"));
+    });
     $("#btn-art-maximize")?.addEventListener("click", () => this.#toggleArtifactMaximize());
     $(".artifact-modal-head")?.addEventListener("dblclick", (e) => {
       if (!e.target.closest("button")) this.#toggleArtifactMaximize();

@@ -3473,6 +3473,22 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 except OSError as e:
                     return self._send_json({"error": str(e)}, 500)
 
+            if path == "/api/url/open":
+                raw_url = str(body.get("url") or "").strip()
+                parsed = urlparse(raw_url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    return self._send_json({"error": "invalid url"}, 400)
+                try:
+                    if sys.platform == "darwin":
+                        subprocess.Popen(["open", raw_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif sys.platform == "win32":
+                        os.startfile(raw_url)
+                    else:
+                        subprocess.Popen(["xdg-open", raw_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return self._send_json({"ok": True, "url": raw_url})
+                except OSError as e:
+                    return self._send_json({"error": str(e)}, 500)
+
             if path == "/api/fs/pick-file":
                 start = str(body.get("start") or (chat.agent.root if chat.agent else Path.cwd()))
                 title = str(body.get("title") or "Select File")
