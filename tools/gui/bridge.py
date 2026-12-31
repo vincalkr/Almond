@@ -1306,18 +1306,73 @@ class TerminalManager:
         return {"ok": True}
 
 
+class _HookProxy:
+    """Thread-local UI_HOOK[0] dispatcher so concurrent background chats never cross-talk."""
+
+    def __init__(self, default_hook: "GuiHook"):
+        self._default = default_hook
+        self._local = threading.local()
+
+    def set_default(self, hook: "GuiHook"):
+        self._default = hook
+
+    def bind(self, hook: "GuiHook"):
+        self._local.hook = hook
+
+    def unbind(self):
+        self._local.hook = None
+
+    def current(self) -> "GuiHook":
+        h = getattr(self._local, "hook", None)
+        return h if h is not None else self._default
+
+    def __getattr__(self, name: str):
+        return getattr(self.current(), name)
+
+
+class _ChatContext:
+    """Independent state container for one conversation (active or running in background)."""
+
+    def __init__(self, ctx_id: str, chat, hook: "GuiHook"):
+        self.ctx_id = ctx_id
+        self.chat = chat
+        self.hook = hook
+        self.busy = False
+        self.generating = False
+        self.busy_label = ""
+        self.stop_requested = False
+        self.msg_queue: list[dict[str, Any]] = []
+        self.worker: threading.Thread | None = None
+        self.chat_dirty = False
+        self.chat_saved_model = ""
+        self.chat_saved_level: str | None = None
+        self.recalled_turns: list[int] = []
+        self.todos: list[dict[str, Any]] = []
+        self.done_unread = False
+        self.live_stream: dict[str, Any] | None = None
+        self.live_tools: list[dict[str, Any]] = []
+        self.notices: list[dict[str, Any]] = []
+
+
 class GuiHook:
     """Implements the UI_HOOK callback contract expected by almond_cli.py and orchestrator.py."""
 
     echo_stdout = False
 
-    def __init__(self, bus: EventBus, session: "GuiSession"):
+    def __init__(self, bus: EventBus, session: "GuiSession", ctx_id: str = ""):
         self.bus = bus
         self.session = session
+        self.ctx_id = ctx_id
         self._gates_lock = threading.Lock()
         self._pending_gates: dict[str, dict[str, Any]] = {}
         self._tool_t0: dict[str, float] = {}
         self._say_local = threading.local()
+
+    def _ctx(self) -> "_ChatContext | None":
+        return self.session._get_ctx(self.ctx_id)
+
+    def is_active(self) -> bool:
+        return not self.ctx_id or self.session._active_ctx.ctx_id == self.ctx_id
 
     def begin_say_buffer(self) -> list[str]:
         buf: list[str] = []
@@ -1337,10 +1392,18 @@ class GuiHook:
         if isinstance(buf, list):
             buf.append(clean)
             return
-        self.bus.publish("say", {"text": clean, "time": time.strftime("%H:%M:%S")})
+        payload = {"text": clean, "time": time.strftime("%H:%M:%S")}
+        ctx = self._ctx()
+        if ctx is not None and len(clean) >= 180 and not clean.lower().startswith("error"):
+            ctx.notices = (ctx.notices + [payload])[-5:]
+        if self.is_active():
+            self.bus.publish("say", payload)
 
     def on_tasks_changed(self):
-        self.bus.publish("tasks_changed", self.session.tasks_snapshot())
+        ctx = self._ctx()
+        if ctx is not None and self.is_active():
+            ctx.todos = [dict(x) for x in self.session.cli.TODO]
+            self.bus.publish("tasks_changed", self.session.tasks_snapshot())
 
     def on_load_progress(self, model: str, phase: str, elapsed: float, done: bool = False, error: str | None = None):
         payload = {
@@ -1354,58 +1417,104 @@ class GuiHook:
         self.bus.publish("load_progress", payload)
 
     def on_stream_start(self, model: str):
-        # Emit current transcript immediately so the submitted user message (and its reference chip)
-        # and completed tool steps stay visible while the turn / ask_user gates are still running.
-        self.session.emit_messages()
-        orch = getattr(self.session.chat, "orch", None)
-        self.bus.publish("stream_start", {
+        ctx = self._ctx()
+        orch = getattr((ctx.chat if ctx else self.session.chat), "orch", None)
+        payload = {
             "model": model,
             "orch_phase": orch.phase if orch is not None else "",
             "time": time.strftime("%Y-%m-%d %H:%M"),
-        })
+        }
+        if ctx is not None:
+            ctx.live_stream = {
+                "model": model,
+                "orch_phase": payload["orch_phase"],
+                "reasoning": "",
+                "content": "",
+                "toolNote": "",
+                "startedAt": int(time.time() * 1000),
+            }
+            ctx.live_tools = []
+        if self.is_active():
+            # Emit current transcript immediately so the submitted user message (and its reference chip)
+            # and completed tool steps stay visible while the turn / ask_user gates are still running.
+            self.session.emit_messages()
+            self.bus.publish("stream_start", payload)
+        else:
+            self.session.emit_bg_sessions()
 
     def on_stream_delta(self, kind: str, text: str):
-        self.bus.publish("stream_delta", {"kind": kind, "text": text})
+        ctx = self._ctx()
+        if ctx is not None and ctx.live_stream is not None:
+            if kind == "reasoning":
+                ctx.live_stream["reasoning"] += text
+            else:
+                ctx.live_stream["content"] += text
+            ctx.live_stream["toolNote"] = ""
+        if self.is_active():
+            self.bus.publish("stream_delta", {"kind": kind, "text": text})
 
     def on_stream_tool_delta(self, name: str, n_bytes: int):
-        self.bus.publish("stream_tool_delta", {"name": name, "bytes": int(n_bytes)})
+        if self.is_active():
+            self.bus.publish("stream_tool_delta", {"name": name, "bytes": int(n_bytes)})
 
     def on_stream_end(self, msg: dict, end: dict | None, ctx_used: int, max_context: int | None, elapsed: float):
-        norm = _normalize_message(msg, len(self.session.chat.messages) - 1, self.session.cli)
+        ctx = self._ctx()
+        chat_obj = ctx.chat if ctx is not None else self.session.chat
+        if ctx is not None:
+            ctx.live_stream = None
+        if not self.is_active():
+            return
+        norm = _normalize_message(msg, len(chat_obj.messages) - 1, self.session.cli)
         self.bus.publish("stream_end", {
             "message": norm,
             "end": end or {},
             "ctx_used": ctx_used,
             "max_context": max_context,
             "elapsed": round(float(elapsed), 2),
-            "usage": dict(self.session.chat.usage),
+            "usage": dict(chat_obj.usage),
         })
 
     def on_tool_start(self, call_id: str, name: str, args: dict, label: str, detail: str):
         self._tool_t0[call_id] = time.monotonic()
-        self.bus.publish("tool_start", {
+        payload = {
             "id": call_id,
             "name": name,
             "args": args,
             "label": label,
             "detail": detail,
             "is_gui": name in self.session.cli.GUI_NAMES,
-        })
+        }
+        ctx = self._ctx()
+        if ctx is not None:
+            ctx.live_tools.append({**payload, "output": None, "is_error": False, "done": False})
+        if self.is_active():
+            self.bus.publish("tool_start", payload)
+        else:
+            self.session.emit_bg_sessions()
 
     def on_tool_end(self, call_id: str, name: str, output: str, is_error: bool):
         t0 = self._tool_t0.pop(call_id, None)
         elapsed = round(max(0.0, time.monotonic() - t0), 2) if t0 is not None else None
-        self.bus.publish("tool_end", {
+        payload = {
             "id": call_id,
             "name": name,
             "output": output,
             "is_error": bool(is_error),
             "elapsed": elapsed,
-        })
+        }
+        ctx = self._ctx()
+        if ctx is not None:
+            for item in ctx.live_tools:
+                if item.get("id") == call_id:
+                    item.update({"output": output, "is_error": bool(is_error), "done": True, "elapsed": elapsed})
+                    break
+        if self.is_active():
+            self.bus.publish("tool_end", payload)
 
     def on_orch_phase(self, phase: str, detail: str = ""):
-        self.bus.publish("orch_phase", {"phase": phase, "detail": detail})
-        self.session.emit_state()
+        if self.is_active():
+            self.bus.publish("orch_phase", {"phase": phase, "detail": detail})
+            self.session.emit_state()
 
     def _open_gate(self, gate_type: str, payload: dict[str, Any], default_result: Any) -> Any:
         gate_id = uuid.uuid4().hex[:12]
@@ -1414,16 +1523,22 @@ class GuiHook:
         entry = {"info": info, "event": ev, "result": default_result}
         with self._gates_lock:
             self._pending_gates[gate_id] = entry
-        self.bus.publish("gate_open", info)
-        self.session.emit_state()
+        if self.is_active():
+            self.bus.publish("gate_open", info)
+            self.session.emit_state()
+        else:
+            self.session.emit_bg_sessions()
         try:
             ev.wait()
             return entry["result"]
         finally:
             with self._gates_lock:
                 self._pending_gates.pop(gate_id, None)
-            self.bus.publish("gate_closed", {"gate_id": gate_id})
-            self.session.emit_state()
+            if self.is_active():
+                self.bus.publish("gate_closed", {"gate_id": gate_id})
+                self.session.emit_state()
+            else:
+                self.session.emit_bg_sessions()
 
     def pending_gates(self) -> list[dict[str, Any]]:
         with self._gates_lock:
@@ -1477,32 +1592,26 @@ class GuiHook:
 
 
 class GuiSession:
-    """Thread-safe controller wrapping a single almond_cli.Chat instance for the GUI."""
+    """Thread-safe controller supporting one active view and concurrent background chats."""
 
     def __init__(self, chat, cli, token: str):
-        self.chat = chat
         self.cli = cli
         self.token = token
         self.bus = EventBus()
         self.terminal = TerminalManager(self.bus)
-        self.hook = GuiHook(self.bus, self)
         self._lock = threading.Lock()
-        self._busy = False
-        self._generating = False
-        self._busy_label = ""
-        self._stop_requested = False
-        self._msg_queue: list[dict[str, Any]] = []
-        self._worker: threading.Thread | None = None
+        self._ctxs_lock = threading.Lock()
+        self._bg_ctxs: dict[str, _ChatContext] = {}
+        init_id = uuid.uuid4().hex[:8]
+        init_hook = GuiHook(self.bus, self, ctx_id=init_id)
+        self._active_ctx = _ChatContext(init_id, chat, init_hook)
+        self._hook_proxy = _HookProxy(init_hook)
         self._shutdown = threading.Event()
         self._watcher_thread: threading.Thread | None = None
         self._indexing = False
         self._voice_enabled = False
         self._pending_attachments: list[dict[str, Any]] = []
         self._last_jobs_sig = ""
-        self._recalled_turns: list[int] = []
-        self._chat_dirty = False
-        self._chat_saved_model = ""
-        self._chat_saved_level: str | None = None
         self._load_progress: dict[str, Any] | None = None
         self._server_source: str = "default"
         self._server_reachable: bool = False
@@ -1529,10 +1638,10 @@ class GuiSession:
             else:
                 chat.think_lines = DEFAULT_GUI_THINK_LINES
 
-        # Hook into CLI notifications
+        # Hook into CLI notifications via thread-local proxy
         self.cli.JOBS.notify = self._on_bg_notify
         self.cli.SCHEDULE.notify = self._on_bg_notify
-        self.cli.UI_HOOK[0] = self.hook
+        self.cli.UI_HOOK[0] = self._hook_proxy
 
         # Shared download, GGUF model, and precompiled runtime managers
         _gui_dir = str(Path(__file__).resolve().parent)
@@ -1628,9 +1737,221 @@ class GuiSession:
                 pass
 
     @property
+    def chat(self):
+        return self._active_ctx.chat
+
+    @chat.setter
+    def chat(self, value):
+        self._active_ctx.chat = value
+
+    @property
+    def hook(self) -> GuiHook:
+        return self._active_ctx.hook
+
+    @property
+    def _busy(self) -> bool:
+        return self._active_ctx.busy
+
+    @_busy.setter
+    def _busy(self, value: bool):
+        self._active_ctx.busy = bool(value)
+
+    @property
+    def _generating(self) -> bool:
+        return self._active_ctx.generating
+
+    @_generating.setter
+    def _generating(self, value: bool):
+        self._active_ctx.generating = bool(value)
+
+    @property
+    def _busy_label(self) -> str:
+        return self._active_ctx.busy_label
+
+    @_busy_label.setter
+    def _busy_label(self, value: str):
+        self._active_ctx.busy_label = str(value)
+
+    @property
+    def _stop_requested(self) -> bool:
+        return self._active_ctx.stop_requested
+
+    @_stop_requested.setter
+    def _stop_requested(self, value: bool):
+        self._active_ctx.stop_requested = bool(value)
+
+    @property
+    def _msg_queue(self) -> list[dict[str, Any]]:
+        return self._active_ctx.msg_queue
+
+    @_msg_queue.setter
+    def _msg_queue(self, value: list[dict[str, Any]]):
+        self._active_ctx.msg_queue = value
+
+    @property
+    def _worker(self) -> threading.Thread | None:
+        return self._active_ctx.worker
+
+    @_worker.setter
+    def _worker(self, value: threading.Thread | None):
+        self._active_ctx.worker = value
+
+    @property
+    def _chat_dirty(self) -> bool:
+        return self._active_ctx.chat_dirty
+
+    @_chat_dirty.setter
+    def _chat_dirty(self, value: bool):
+        self._active_ctx.chat_dirty = bool(value)
+
+    @property
+    def _chat_saved_model(self) -> str:
+        return self._active_ctx.chat_saved_model
+
+    @_chat_saved_model.setter
+    def _chat_saved_model(self, value: str):
+        self._active_ctx.chat_saved_model = str(value)
+
+    @property
+    def _chat_saved_level(self) -> str | None:
+        return self._active_ctx.chat_saved_level
+
+    @_chat_saved_level.setter
+    def _chat_saved_level(self, value: str | None):
+        self._active_ctx.chat_saved_level = value
+
+    @property
+    def _recalled_turns(self) -> list[int]:
+        return self._active_ctx.recalled_turns
+
+    @_recalled_turns.setter
+    def _recalled_turns(self, value: list[int]):
+        self._active_ctx.recalled_turns = list(value)
+
+    def _get_ctx(self, ctx_id: str) -> _ChatContext | None:
+        if not ctx_id or self._active_ctx.ctx_id == ctx_id:
+            return self._active_ctx
+        with self._ctxs_lock:
+            return self._bg_ctxs.get(ctx_id)
+
+    def _clone_chat(self, src):
+        c = self.cli
+        src_api = src.api
+        if isinstance(src_api, c.Api):
+            new_api = c.Api(src_api.url, getattr(src_api, "key", "") or "")
+        else:
+            new_api = src_api
+        new_chat = c.Chat(new_api, src.a)
+        new_chat.models = list(src.models or [])
+        new_chat.model = dict(src.model) if isinstance(src.model, dict) else src.model
+        new_chat.routed = bool(src.routed)
+        new_chat.level = src.level
+        new_chat.sampling = dict(src.sampling or {})
+        new_chat.system = src.system
+        new_chat.show = bool(src.show)
+        new_chat.think_lines = int(getattr(src, "think_lines", 0) or 0)
+        new_chat.web = bool(src.web)
+        new_chat.gui = bool(src.gui)
+        new_chat.extra = set(src.extra or ())
+        new_chat.tools_chosen = bool(getattr(src, "tools_chosen", False))
+        new_chat.agents_md = bool(getattr(src, "agents_md", False))
+        new_chat.yes = bool(src.yes)
+        new_chat.allow_tmp = bool(src.allow_tmp)
+        new_chat.allowed_dirs = set(src.allowed_dirs or ())
+        new_chat.long = bool(src.long)
+        new_chat.plan = False
+        new_chat.goal = None
+        new_chat.agent = new_chat.new_agent() if src.agent else None
+        if new_chat.agent and src.agent:
+            new_chat.agent.root = src.agent.root
+            new_chat.agent.always = set(src.agent.always or ())
+        new_chat.pending = ""
+        new_chat.images = []
+        new_chat.recalled = []
+        new_chat.date = time.strftime("%Y-%m-%d")
+        return new_chat
+
+    def _ctx_title(self, ctx: _ChatContext) -> str:
+        if ctx.chat.name:
+            return str(ctx.chat.name)
+        for m in ctx.chat.messages:
+            if m.get("role") == "user" and not self.cli.is_almond_note(m):
+                t, _ = _extract_images_and_text(m.get("content"))
+                t = " ".join(t.split())
+                if t:
+                    return t[:42]
+        return "New chat"
+
+    def _bg_chats_snapshot(self) -> list[dict[str, Any]]:
+        with self._ctxs_lock:
+            items = list(self._bg_ctxs.values())
+        out = []
+        for ctx in items:
+            out.append({
+                "ctx_id": ctx.ctx_id,
+                "name": ctx.chat.name or "",
+                "title": self._ctx_title(ctx),
+                "model": (ctx.chat.model or {}).get("id") or ctx.chat_saved_model or "",
+                "busy": bool(ctx.busy),
+                "generating": bool(ctx.generating),
+                "has_gate": bool(ctx.hook.pending_gates()),
+                "done_unread": bool(ctx.done_unread),
+                "messages_count": len(ctx.chat.messages),
+                "turns": sum(1 for m in ctx.chat.messages if m.get("role") == "user" and not self.cli.is_almond_note(m)),
+                "queue_len": len(ctx.msg_queue),
+            })
+        return out
+
+    def emit_bg_sessions(self):
+        self.bus.publish("bg_sessions", {"bg_chats": self._bg_chats_snapshot()})
+        self.bus.publish("sessions_changed", {})
+
+    def _park_active_ctx(self):
+        old = self._active_ctx
+        old.todos = [dict(x) for x in self.cli.TODO]
+        if old.busy or (old.chat.messages and (old.chat_dirty or not old.chat.name)):
+            with self._ctxs_lock:
+                self._bg_ctxs[old.ctx_id] = old
+        elif old.chat.name and old.chat_dirty and old.chat.messages:
+            try:
+                old.chat.save()
+                old.chat_dirty = False
+            except OSError:
+                pass
+
+    def _activate_ctx(self, ctx: _ChatContext):
+        with self._ctxs_lock:
+            self._bg_ctxs.pop(ctx.ctx_id, None)
+        self._active_ctx = ctx
+        self._hook_proxy.set_default(ctx.hook)
+        ctx.done_unread = False
+        self.cli.TODO[:] = [dict(x) for x in ctx.todos]
+        self.bus.publish("ctx_switched", {
+            "ctx_id": ctx.ctx_id,
+            "live_stream": dict(ctx.live_stream) if ctx.live_stream else None,
+            "live_tools": [dict(t) for t in ctx.live_tools],
+            "notices": [dict(n) for n in ctx.notices],
+            "pending_gates": ctx.hook.pending_gates(),
+        })
+        self.emit_messages()
+        self.emit_state()
+        self.bus.publish("sessions_changed", {})
+
+    def switch_ctx(self, ctx_id: str) -> dict[str, Any]:
+        if ctx_id == self._active_ctx.ctx_id:
+            return {"ok": True, "ctx_id": ctx_id}
+        with self._ctxs_lock:
+            target = self._bg_ctxs.get(ctx_id)
+        if target is None:
+            return {"ok": False, "error": "background chat not found"}
+        self._park_active_ctx()
+        self._activate_ctx(target)
+        return {"ok": True, "ctx_id": target.ctx_id, "name": target.chat.name or ""}
+
+    @property
     def busy(self) -> bool:
         with self._lock:
-            return self._busy
+            return self._active_ctx.busy
 
     def _set_busy(self, val: bool, label: str = ""):
         with self._lock:
@@ -1949,6 +2270,8 @@ class GuiSession:
             "tasks": self.tasks_snapshot(),
             "queue": self.queue_snapshot(),
             "pending_gates": self.hook.pending_gates(),
+            "ctx_id": self._active_ctx.ctx_id,
+            "bg_chats": self._bg_chats_snapshot(),
             "commands": [
                 {"name": n, "args": args, "desc": desc}
                 for n, args, desc in c.COMMANDS
@@ -2106,106 +2429,132 @@ class GuiSession:
             return not self._busy
 
     def _spawn_turn(self, item: dict[str, Any]):
-        def _run():
-            current = item
-            while current is not None:
-                ok = False
-                stopped = False
-                is_command = False
-                skip_emit_msgs = False
-                try:
-                    self.emit_state()
-                    text = str(current.get("text") or "")
-                    stripped = text.lstrip()
-                    images = current.get("images") or None
-                    attachments = current.get("attachments") or []
-                    is_command = bool(stripped.startswith("/") and not images and not attachments)
-                    if is_command:
-                        msgs_before = len(self.chat.messages)
-                        parts = self._split_slash(stripped)
-                        cmd_name = parts[0] if parts else ""
-                        cmd_arg = parts[1] if parts else ""
-                        res = self._run_slash_command(stripped)
-                        if res == "cleared":
-                            skip_emit_msgs = True
-                        if (cmd_name == "retry" or (cmd_name in ("goal", "plan") and cmd_arg not in ("", "on", "off", "clear"))) and len(self.chat.messages) > msgs_before:
-                            is_command = False
-                        ok = True
-                    else:
-                        tgt = str(current.get("target_model") or "").strip()
-                        keep_cur = bool(current.get("keep_current_model"))
-                        cur_mid = (self.chat.model or {}).get("id") or ""
-                        if tgt and tgt != cur_mid:
-                            self.chat.pick(tgt)
-                            if tgt == self._chat_saved_model and self._chat_saved_level in self.chat.values():
-                                self.chat.level = self._chat_saved_level
-                        if not self.chat.model:
-                            self.hook.on_say("error: no model loaded; select a model first")
-                            ok = False
-                            continue
-                        if tgt or keep_cur or self._chat_saved_model:
-                            self._chat_saved_model = ""
-                            self._chat_saved_level = None
-                        self._chat_dirty = True
-                        self.emit_state()
-                        prefix_parts = []
-                        if self.chat.pending:
-                            prefix_parts.append(self.chat.pending)
-                            self.chat.pending = ""
-                            self._recalled_turns = []
-                        for att in attachments:
-                            aname = att.get("name") or "file"
-                            acontent = att.get("text") or ""
-                            if att.get("is_ref") and acontent:
-                                prefix_parts.append(f"{acontent}\n")
-                            elif acontent:
-                                prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
-                        merged_imgs = list(self.chat.images) + list(images or [])
-                        self.chat.images = []
-                        full_text = ("\n".join(prefix_parts) + "\n" + text) if prefix_parts else text
-                        ok = bool(self.chat.ask(full_text, images=merged_imgs or None))
-                        stopped = bool(self.chat.stopped)
-                        if self.chat.messages:
-                            try:
-                                self.chat.save()
-                                self._chat_dirty = False
-                            except OSError:
-                                pass
-                except Exception as e:
-                    self.hook.on_say(f"error: {e}")
-                    ok = False
-                finally:
-                    self.bus.publish("turn_done", {
-                        "ok": ok,
-                        "stopped": stopped,
-                        "is_command": is_command,
-                        "messages_count": len(self.chat.messages),
-                        "name": self.chat.name or "",
-                    })
-                    if not skip_emit_msgs:
-                        self.emit_messages()
-                with self._lock:
-                    if self._msg_queue and not self._shutdown.is_set():
-                        current = self._msg_queue.pop(0)
-                        self._stop_requested = False
-                        self._busy_label = "thinking"
-                        next_q = list(self._msg_queue)
-                    else:
-                        current = None
-                        self._busy = False
-                        self._generating = False
-                        self._busy_label = ""
-                        next_q = []
-                if current is not None:
-                    self.bus.publish("queue_changed", {"queue": [
-                        {"id": q["id"], "text": q["text"], "n_images": len(q.get("images") or []),
-                         "n_attachments": len(q.get("attachments") or [])}
-                        for q in next_q
-                    ]})
-            self.emit_state()
+        ctx = self._active_ctx
 
-        self._worker = threading.Thread(target=_run, daemon=True, name="almond-gui-turn")
-        self._worker.start()
+        def _run():
+            self._hook_proxy.bind(ctx.hook)
+            current = item
+            try:
+                while current is not None:
+                    ok = False
+                    stopped = False
+                    is_command = False
+                    skip_emit_msgs = False
+                    is_view = (ctx is self._active_ctx)
+                    try:
+                        if is_view:
+                            self.emit_state()
+                        text = str(current.get("text") or "")
+                        stripped = text.lstrip()
+                        images = current.get("images") or None
+                        attachments = current.get("attachments") or []
+                        is_command = bool(stripped.startswith("/") and not images and not attachments)
+                        if is_command:
+                            msgs_before = len(ctx.chat.messages)
+                            parts = self._split_slash(stripped)
+                            cmd_name = parts[0] if parts else ""
+                            cmd_arg = parts[1] if parts else ""
+                            if ctx is self._active_ctx:
+                                res = self._run_slash_command(stripped)
+                            else:
+                                res = ctx.chat.command(stripped)
+                            if res == "cleared":
+                                skip_emit_msgs = True
+                            if (cmd_name == "retry" or (cmd_name in ("goal", "plan") and cmd_arg not in ("", "on", "off", "clear"))) and len(ctx.chat.messages) > msgs_before:
+                                is_command = False
+                            ok = True
+                        else:
+                            tgt = str(current.get("target_model") or "").strip()
+                            keep_cur = bool(current.get("keep_current_model"))
+                            cur_mid = (ctx.chat.model or {}).get("id") or ""
+                            if tgt and tgt != cur_mid:
+                                ctx.chat.pick(tgt)
+                                if tgt == ctx.chat_saved_model and ctx.chat_saved_level in ctx.chat.values():
+                                    ctx.chat.level = ctx.chat_saved_level
+                            if not ctx.chat.model:
+                                ctx.hook.on_say("error: no model loaded; select a model first")
+                                ok = False
+                                continue
+                            if tgt or keep_cur or ctx.chat_saved_model:
+                                ctx.chat_saved_model = ""
+                                ctx.chat_saved_level = None
+                            ctx.chat_dirty = True
+                            if ctx is self._active_ctx:
+                                self.emit_state()
+                            prefix_parts = []
+                            if ctx.chat.pending:
+                                prefix_parts.append(ctx.chat.pending)
+                                ctx.chat.pending = ""
+                                ctx.recalled_turns = []
+                            for att in attachments:
+                                aname = att.get("name") or "file"
+                                acontent = att.get("text") or ""
+                                if att.get("is_ref") and acontent:
+                                    prefix_parts.append(f"{acontent}\n")
+                                elif acontent:
+                                    prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
+                            merged_imgs = list(ctx.chat.images) + list(images or [])
+                            ctx.chat.images = []
+                            full_text = ("\n".join(prefix_parts) + "\n" + text) if prefix_parts else text
+                            ok = bool(ctx.chat.ask(full_text, images=merged_imgs or None))
+                            stopped = bool(ctx.chat.stopped)
+                            if ctx.chat.messages:
+                                try:
+                                    ctx.chat.save()
+                                    ctx.chat_dirty = False
+                                except OSError:
+                                    pass
+                    except Exception as e:
+                        ctx.hook.on_say(f"error: {e}")
+                        ok = False
+                    finally:
+                        ctx.live_stream = None
+                        if ctx is self._active_ctx:
+                            self.bus.publish("turn_done", {
+                                "ok": ok,
+                                "stopped": stopped,
+                                "is_command": is_command,
+                                "messages_count": len(ctx.chat.messages),
+                                "name": ctx.chat.name or "",
+                            })
+                            if not skip_emit_msgs:
+                                self.emit_messages()
+                        else:
+                            self.emit_bg_sessions()
+                    with self._lock:
+                        if ctx.msg_queue and not self._shutdown.is_set():
+                            current = ctx.msg_queue.pop(0)
+                            ctx.stop_requested = False
+                            ctx.busy_label = "thinking"
+                            next_q = list(ctx.msg_queue)
+                        else:
+                            current = None
+                            ctx.busy = False
+                            ctx.generating = False
+                            ctx.busy_label = ""
+                            next_q = []
+                    if current is not None and ctx is self._active_ctx:
+                        self.bus.publish("queue_changed", {"queue": [
+                            {"id": q["id"], "text": q["text"], "n_images": len(q.get("images") or []),
+                             "n_attachments": len(q.get("attachments") or [])}
+                            for q in next_q
+                        ]})
+                if ctx is self._active_ctx:
+                    self.emit_state()
+                else:
+                    ctx.done_unread = True
+                    self.bus.publish("bg_done", {
+                        "ctx_id": ctx.ctx_id,
+                        "name": ctx.chat.name or "",
+                        "title": self._ctx_title(ctx),
+                        "stopped": stopped,
+                    })
+                    self.emit_bg_sessions()
+            finally:
+                self._hook_proxy.unbind()
+
+        ctx.worker = threading.Thread(target=_run, daemon=True, name=f"almond-gui-turn-{ctx.ctx_id}")
+        ctx.worker.start()
 
     def free_gpu(self, cmd: str = "") -> dict:
         if not self.chat.routed:
@@ -2532,24 +2881,67 @@ class GuiSession:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def load_session(self, f: Path) -> dict:
+    def load_session(self, f: Path, background: bool = False) -> dict:
         """Load a saved conversation immediately WITHOUT switching/reloading the running model.
 
-        Avoids overwriting the previously viewed conversation's saved `model` field unless the user
-        actually modified it (`_chat_dirty`).
+        If a live background chat already holds `f.stem`, activates it directly so its running
+        stream/tools/gates are restored untouched. When `background=True` and the current chat
+        is busy, parks the current chat in background instead of stopping it.
         """
+        with self._ctxs_lock:
+            live_bg = next((c for c in self._bg_ctxs.values() if c.chat.name == f.stem), None)
+        if live_bg is not None:
+            self._park_active_ctx()
+            self._activate_ctx(live_bg)
+            return {
+                "ok": True,
+                "name": f.stem,
+                "ctx_id": live_bg.ctx_id,
+                "chat_model": live_bg.chat_saved_model or ((live_bg.chat.model or {}).get("id") or ""),
+                "current_model": (live_bg.chat.model or {}).get("id") or "",
+                "model_mismatch": bool(
+                    live_bg.chat_saved_model
+                    and (not live_bg.chat.model or live_bg.chat_saved_model != live_bg.chat.model.get("id"))
+                ),
+            }
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"could not read session: {e}"}
+        if background and self.busy:
+            self._park_active_ctx()
+            new_id = uuid.uuid4().hex[:8]
+            new_hook = GuiHook(self.bus, self, ctx_id=new_id)
+            new_chat = self._clone_chat(self._active_ctx.chat)
+            new_ctx = _ChatContext(new_id, new_chat, new_hook)
+            new_chat.load(f, keep_model=True)
+            new_ctx.chat_saved_model = str(d.get("model") or "")
+            new_ctx.chat_saved_level = d.get("level")
+            new_ctx.todos = [dict(x) for x in self.cli.TODO]
+            self._activate_ctx(new_ctx)
+            cur_mid = (new_chat.model or {}).get("id") or ""
+            mismatch = bool(new_ctx.chat_saved_model and (not cur_mid or new_ctx.chat_saved_model != cur_mid))
+            return {
+                "ok": True,
+                "name": f.stem,
+                "ctx_id": new_ctx.ctx_id,
+                "backgrounded": True,
+                "chat_model": new_ctx.chat_saved_model,
+                "current_model": cur_mid,
+                "model_mismatch": mismatch,
+            }
         if self._chat_dirty and self.chat.messages and self.chat.name != f.stem:
             try:
                 self.chat.save()
             except OSError:
                 pass
-        try:
-            d = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            return {"ok": False, "error": f"could not read session: {e}"}
         # Prevent Chat.load() from re-saving a clean browsed conversation with the currently active model.
         self.chat.messages = []
         self.chat.load(f, keep_model=True)
+        self._active_ctx.todos = [dict(x) for x in self.cli.TODO]
+        self._active_ctx.live_stream = None
+        self._active_ctx.live_tools = []
+        self._active_ctx.notices = []
         self._chat_saved_model = str(d.get("model") or "")
         self._chat_saved_level = d.get("level")
         self._chat_dirty = False
@@ -2557,17 +2949,34 @@ class GuiSession:
         self.chat.pending = ""
         cur_mid = (self.chat.model or {}).get("id") or ""
         mismatch = bool(self._chat_saved_model and (not cur_mid or self._chat_saved_model != cur_mid))
+        self.bus.publish("ctx_switched", {
+            "ctx_id": self._active_ctx.ctx_id,
+            "live_stream": None,
+            "live_tools": [],
+            "notices": [],
+            "pending_gates": self.hook.pending_gates(),
+        })
         self.emit_messages()
         self.emit_state()
         return {
             "ok": True,
             "name": f.stem,
+            "ctx_id": self._active_ctx.ctx_id,
             "chat_model": self._chat_saved_model,
             "current_model": cur_mid,
             "model_mismatch": mismatch,
         }
 
-    def new_chat(self) -> dict:
+    def new_chat(self, background: bool = False) -> dict:
+        if background and self.busy:
+            old_id = self._active_ctx.ctx_id
+            self._park_active_ctx()
+            new_id = uuid.uuid4().hex[:8]
+            new_hook = GuiHook(self.bus, self, ctx_id=new_id)
+            new_chat = self._clone_chat(self._active_ctx.chat)
+            new_ctx = _ChatContext(new_id, new_chat, new_hook)
+            self._activate_ctx(new_ctx)
+            return {"saved": None, "backgrounded": True, "bg_ctx_id": old_id, "ctx_id": new_id}
         saved = self.chat.save() if (self._chat_dirty and self.chat.messages) else None
         self.chat.messages = []
         self.chat.ctx_used = 0
@@ -2579,12 +2988,23 @@ class GuiSession:
         self._chat_dirty = False
         self._chat_saved_model = ""
         self._chat_saved_level = None
+        self._active_ctx.todos = []
+        self._active_ctx.live_stream = None
+        self._active_ctx.live_tools = []
+        self._active_ctx.notices = []
         self.cli.TODO.clear()
         self.cli._notify_tasks_changed()
         self.chat.date = time.strftime("%Y-%m-%d")
+        self.bus.publish("ctx_switched", {
+            "ctx_id": self._active_ctx.ctx_id,
+            "live_stream": None,
+            "live_tools": [],
+            "notices": [],
+            "pending_gates": [],
+        })
         self.emit_messages()
         self.emit_state()
-        return {"saved": saved}
+        return {"saved": saved, "ctx_id": self._active_ctx.ctx_id}
 
     def revert_last(self) -> dict:
         ag = self.chat.agent
@@ -2657,9 +3077,12 @@ class GuiSession:
 
     def sessions_list(self) -> list[dict]:
         rows = self.chat.saved()
+        with self._ctxs_lock:
+            bg_by_name = {c.chat.name: c for c in self._bg_ctxs.values() if c.chat.name}
         out = []
         for f, d in rows:
             n = sum(1 for m in d.get("messages", []) if m.get("role") == "user" and not self.cli.is_almond_note(m))
+            bg = bg_by_name.get(f.stem)
             out.append({
                 "name": f.stem,
                 "model": d.get("model", "?"),
@@ -2667,6 +3090,10 @@ class GuiSession:
                 "ctx_used": d.get("ctx_used", 0),
                 "mtime": int(f.stat().st_mtime),
                 "active": f.stem == self.chat.name,
+                "ctx_id": bg.ctx_id if bg is not None else (self._active_ctx.ctx_id if f.stem == self.chat.name else ""),
+                "busy": bool(bg.busy) if bg is not None else bool(f.stem == self.chat.name and self.busy),
+                "has_gate": bool(bg.hook.pending_gates()) if bg is not None else bool(f.stem == self.chat.name and self.hook.pending_gates()),
+                "done_unread": bool(bg.done_unread) if bg is not None else False,
             })
         return out
 
@@ -3076,12 +3503,15 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
 
             if path == "/api/chat/new":
                 force = bool(body.get("force"))
+                background = bool(body.get("background", not force))
                 if session.busy:
-                    if not force:
+                    if force:
+                        if not session.stop_and_wait(timeout=5.0):
+                            return self._send_json({"error": "Still stopping the current turn; please wait a moment."}, 409)
+                        return self._send_json(session.new_chat(background=False))
+                    if not background:
                         return self._send_json({"error": "busy"}, 409)
-                    if not session.stop_and_wait(timeout=5.0):
-                        return self._send_json({"error": "Still stopping the current turn; please wait a moment."}, 409)
-                return self._send_json(session.new_chat())
+                return self._send_json(session.new_chat(background=background))
 
             if path == "/api/chat/clear":
                 session.bus.publish("clear_view", {})
@@ -3158,18 +3588,31 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     item["text"], images=item.get("images"), attachments=item.get("attachments"), send_now=True
                 ))
 
+            if path == "/api/sessions/switch-ctx":
+                ctx_id = str(body.get("ctx_id") or "").strip()
+                res = session.switch_ctx(ctx_id)
+                return self._send_json(res, 200 if res.get("ok") else 404)
+
             if path == "/api/sessions/load":
                 force = bool(body.get("force"))
-                if session.busy:
-                    if not force:
-                        return self._send_json({"error": "busy"}, 409)
+                background = bool(body.get("background", not force))
+                name = str(body.get("name") or "")
+                if session.busy and force:
                     if not session.stop_and_wait(timeout=5.0):
                         return self._send_json({"error": "Still stopping the current turn; please wait a moment."}, 409)
-                name = str(body.get("name") or "")
+                    background = False
+                elif session.busy and not background:
+                    return self._send_json({"error": "busy"}, 409)
+                with session._ctxs_lock:
+                    live_bg = next((c for c in session._bg_ctxs.values() if c.chat.name == name or c.ctx_id == name), None)
+                if live_bg is not None:
+                    session._park_active_ctx()
+                    session._activate_ctx(live_bg)
+                    return self._send_json({"ok": True, "ctx_id": live_bg.ctx_id, "name": live_bg.chat.name or ""})
                 f = chat.saved_one(name)
                 if f is None:
                     return self._send_json({"error": f"session {name!r} not found"}, 404)
-                res = session.load_session(f)
+                res = session.load_session(f, background=background)
                 return self._send_json(res, 200 if res.get("ok") else 400)
 
             if path == "/api/sessions/rename":

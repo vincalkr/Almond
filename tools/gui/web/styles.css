@@ -582,6 +582,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 .session-item:hover { background: var(--bg-hover); }
 .session-item.active { background: var(--bg-active); }
 .session-item-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 13px;
   font-weight: 500;
   color: var(--text);
@@ -589,6 +592,36 @@ body.resizing { cursor: col-resize; user-select: none; }
   overflow: hidden;
   text-overflow: ellipsis;
   padding-right: 48px;
+}
+.session-item-title > span.title-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-badge-live {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--warn);
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+.session-badge-live.gate {
+  width: auto;
+  height: 15px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  color: #111;
+  background: var(--warn);
+}
+.session-badge-live.done {
+  background: var(--ok);
+  animation: none;
+}
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
 }
 .session-item-meta {
   font-size: 11px;
@@ -2470,6 +2503,9 @@ body.resizing { cursor: col-resize; user-select: none; }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+.stat-grid.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .stat-box {
   background: var(--bg-elev);
