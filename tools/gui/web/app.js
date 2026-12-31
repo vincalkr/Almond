@@ -971,6 +971,17 @@ class AlmondApp {
         } else if (this.#store.get("server")?.busy) {
           api.post("/api/chat/stop");
         }
+      } else if ((e.ctrlKey || e.metaKey) && !$("#artifact-modal")?.classList.contains("hidden")) {
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          this.#stepArtifactZoom(1);
+        } else if (e.key === "-" || e.key === "_") {
+          e.preventDefault();
+          this.#stepArtifactZoom(-1);
+        } else if (e.key === "0") {
+          e.preventDefault();
+          this.#setArtifactZoom(100);
+        }
       }
     });
   }
@@ -1070,6 +1081,7 @@ class AlmondApp {
         ...data,
         mode: prev?.mode || defaultMode,
         viewport: prev?.viewport || "desktop",
+        zoom: this.#getSavedArtifactZoom(),
         cacheBust: Date.now(),
       };
       this.#store.set({ viewer }, "change");
@@ -1078,6 +1090,80 @@ class AlmondApp {
       this.#renderArtifactViewer();
     } catch (err) {
       this.#toast(err.message, "err");
+    }
+  }
+
+  #getSavedArtifactZoom() {
+    const steps = [50, 60, 70, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+    try {
+      const n = Number(localStorage.getItem("almond_art_zoom"));
+      if (steps.includes(n)) return n;
+    } catch {}
+    return 100;
+  }
+
+  #setArtifactZoom(zoom) {
+    const v = this.#store.get("viewer");
+    if (!v) return;
+    const clamped = Math.max(50, Math.min(200, Math.round(zoom)));
+    try { localStorage.setItem("almond_art_zoom", String(clamped)); } catch {}
+    this.#store.set({ viewer: { ...v, zoom: clamped } }, "change");
+    this.#applyArtifactZoom(clamped);
+  }
+
+  #stepArtifactZoom(dir) {
+    const steps = [50, 60, 70, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+    const v = this.#store.get("viewer");
+    if (!v) return;
+    const cur = v.zoom || 100;
+    let idx = steps.indexOf(cur);
+    if (idx < 0) {
+      idx = steps.findIndex((s) => s >= cur);
+      if (idx < 0) idx = steps.length - 1;
+    }
+    const nextIdx = Math.max(0, Math.min(steps.length - 1, idx + dir));
+    this.#setArtifactZoom(steps[nextIdx]);
+  }
+
+  #applyArtifactZoom(zoom) {
+    const v = this.#store.get("viewer");
+    const z = (zoom || 100) / 100;
+    const valBtn = $("#art-controls [data-art-zoom='reset']");
+    if (valBtn) valBtn.textContent = `${zoom}%`;
+
+    const body = $("#art-body");
+    if (!body) return;
+    const fr = body.querySelector(".art-iframe");
+    const slot = body.querySelector(".art-zoom-slot");
+    if (fr && slot) {
+      const vp = v?.viewport || "desktop";
+      if (vp === "desktop") {
+        slot.style.width = "100%";
+        slot.style.height = "100%";
+        fr.style.width = z === 1 ? "100%" : `${100 / z}%`;
+        fr.style.height = z === 1 ? "100%" : `${100 / z}%`;
+        fr.style.transform = z === 1 ? "" : `scale(${z})`;
+        fr.style.transformOrigin = "top left";
+      } else {
+        const baseW = vp === "tablet" ? 768 : 390;
+        slot.style.width = `${Math.round(baseW * z)}px`;
+        slot.style.height = "100%";
+        fr.style.width = `${baseW}px`;
+        fr.style.height = z === 1 ? "100%" : `${100 / z}%`;
+        fr.style.transform = z === 1 ? "" : `scale(${z})`;
+        fr.style.transformOrigin = "top left";
+      }
+      return;
+    }
+    const code = body.querySelector(".art-code-view");
+    if (code) code.style.zoom = z === 1 ? "" : `${zoom}%`;
+    const md = body.querySelector(".art-md-view");
+    if (md) md.style.zoom = z === 1 ? "" : `${zoom}%`;
+    const img = body.querySelector(".art-img-stage img");
+    if (img) {
+      img.style.zoom = z === 1 ? "" : `${zoom}%`;
+      img.style.maxWidth = z > 1 ? "none" : "";
+      img.style.maxHeight = z > 1 ? "none" : "";
     }
   }
 
@@ -1123,6 +1209,16 @@ class AlmondApp {
         `<button class="btn sm ${v.viewport === "mobile" ? "primary" : ""}" data-art-vp="mobile">${escapeHtml(t("art_mobile"))}</button>`,
       );
     }
+    if (v.kind !== "pdf") {
+      const z = v.zoom || 100;
+      controls.push(
+        `<div class="art-zoom-group">` +
+        `<button class="btn sm art-zoom-btn" data-art-zoom="out" title="${escapeHtml(t("art_zoom_out"))}">−</button>` +
+        `<button class="btn sm art-zoom-val" data-art-zoom="reset" title="${escapeHtml(t("art_zoom_reset"))}">${z}%</button>` +
+        `<button class="btn sm art-zoom-btn" data-art-zoom="in" title="${escapeHtml(t("art_zoom_in"))}">+</button>` +
+        `</div>`,
+      );
+    }
     if (v.text != null) {
       controls.push(`<button class="btn sm" data-art-act="copy">${escapeHtml(t("act_copy"))}</button>`);
     }
@@ -1142,10 +1238,10 @@ class AlmondApp {
         const encRel = v.rel.split("/").map(encodeURIComponent).join("/");
         body.innerHTML =
           `<div class="art-iframe-wrap">` +
-          `<iframe class="art-iframe ${vpCls}" sandbox="allow-scripts" src="/api/workspace/${tok}/${encRel}?v=${v.cacheBust}"></iframe>` +
+          `<div class="art-zoom-slot"><iframe class="art-iframe ${vpCls}" sandbox="allow-scripts" src="/api/workspace/${tok}/${encRel}?v=${v.cacheBust}"></iframe></div>` +
           `</div>`;
       } else {
-        body.innerHTML = `<div class="art-iframe-wrap"><iframe class="art-iframe ${vpCls}" sandbox="allow-scripts" id="art-srcdoc-frame"></iframe></div>`;
+        body.innerHTML = `<div class="art-iframe-wrap"><div class="art-zoom-slot"><iframe class="art-iframe ${vpCls}" sandbox="allow-scripts" id="art-srcdoc-frame"></iframe></div></div>`;
         const fr = $("#art-srcdoc-frame");
         if (fr) fr.srcdoc = v.text || "";
       }
@@ -1158,11 +1254,20 @@ class AlmondApp {
     } else {
       body.innerHTML = `<pre class="art-code-view"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
     }
+    this.#applyArtifactZoom(v.zoom || 100);
   }
 
   async #handleArtifactControl(e) {
     const v = this.#store.get("viewer");
     if (!v) return;
+    const zoomBtn = e.target.closest("[data-art-zoom]");
+    if (zoomBtn) {
+      const zAct = zoomBtn.dataset.artZoom;
+      if (zAct === "in") this.#stepArtifactZoom(1);
+      else if (zAct === "out") this.#stepArtifactZoom(-1);
+      else if (zAct === "reset") this.#setArtifactZoom(100);
+      return;
+    }
     const modeBtn = e.target.closest("[data-art-mode]");
     if (modeBtn) {
       this.#store.set({ viewer: { ...v, mode: modeBtn.dataset.artMode } }, "change");
