@@ -925,6 +925,7 @@ class AlmondApp {
     $("#art-controls")?.addEventListener("click", (e) => this.#handleArtifactControl(e));
     $("#ref-art-search")?.addEventListener("input", () => this.#renderRefArtifacts());
     $("#ref-art-list")?.addEventListener("click", (e) => this.#handleRefArtifactClick(e));
+    this.#initArtifactContextMenu();
     $("#btn-art-maximize")?.addEventListener("click", () => this.#toggleArtifactMaximize());
     $(".artifact-modal-head")?.addEventListener("dblclick", (e) => {
       if (!e.target.closest("button")) this.#toggleArtifactMaximize();
@@ -997,6 +998,7 @@ class AlmondApp {
         e.preventDefault();
         this.#newChat();
       } else if (e.key === "Escape") {
+        this.#hideArtifactContextMenu();
         const openModals = $$(".modal-backdrop:not(.hidden)");
         if (openModals.length) {
           openModals.forEach((m) => m.classList.add("hidden"));
@@ -1660,6 +1662,71 @@ class AlmondApp {
     } else if (act === "delete") {
       await this.#deleteArtifact(v.path, v.name || v.path);
     }
+  }
+
+  #hideArtifactContextMenu() {
+    $("#art-ctx-menu")?.classList.add("hidden");
+  }
+
+  #initArtifactContextMenu() {
+    const menu = $("#art-ctx-menu");
+    if (!menu) return;
+    document.addEventListener("contextmenu", (e) => {
+      const target = e.target.closest("[data-preview-path]");
+      if (!target) {
+        this.#hideArtifactContextMenu();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const rawPath = target.dataset.previewPath || "";
+      const name = rawPath.split(/[\\/]/).pop() || rawPath;
+      menu.innerHTML =
+        `<button type="button" class="ctx-menu-item" role="menuitem" data-ctx-act="preview">👁 ${escapeHtml(t("tool_preview"))}</button>` +
+        `<button type="button" class="ctx-menu-item" role="menuitem" data-ctx-act="copy-ref">📋 ${escapeHtml(t("art_copy_ref"))}</button>` +
+        `<button type="button" class="ctx-menu-item" role="menuitem" data-ctx-act="attach">📎 ${escapeHtml(t("art_attach"))}</button>`;
+      menu.dataset.path = rawPath;
+      menu.dataset.name = name;
+      menu.classList.remove("hidden");
+      const mw = menu.offsetWidth || 210;
+      const mh = menu.offsetHeight || 110;
+      const x = Math.max(6, Math.min(window.innerWidth - mw - 6, e.clientX));
+      const y = Math.max(6, Math.min(window.innerHeight - mh - 6, e.clientY));
+      menu.style.left = `${x}px`;
+      menu.style.top = `${y}px`;
+    });
+    menu.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-ctx-act]");
+      if (!btn) return;
+      const act = btn.dataset.ctxAct;
+      const rawPath = menu.dataset.path || "";
+      const name = menu.dataset.name || rawPath;
+      this.#hideArtifactContextMenu();
+      if (!rawPath) return;
+      if (act === "preview") {
+        await this.#openArtifactViewer(rawPath);
+      } else if (act === "copy-ref") {
+        const ref = `\`${rawPath}\``;
+        try {
+          await navigator.clipboard.writeText(ref);
+          this.#toast(t("art_ref_copied"), "ok");
+        } catch (err) {
+          this.#toast(err.message, "err");
+        }
+      } else if (act === "attach") {
+        const ext = (name.includes(".") ? name.split(".").pop() : "").toLowerCase();
+        const isImg = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"].includes(ext);
+        await this.#attachArtifactRef(rawPath, name, isImg ? "image" : "text", 0, "");
+      }
+    });
+    document.addEventListener("click", (e) => {
+      if (!menu.classList.contains("hidden") && !e.target.closest("#art-ctx-menu")) {
+        this.#hideArtifactContextMenu();
+      }
+    });
+    window.addEventListener("blur", () => this.#hideArtifactContextMenu());
+    window.addEventListener("resize", () => this.#hideArtifactContextMenu());
+    $("#chat-scroll")?.addEventListener("scroll", () => this.#hideArtifactContextMenu(), { passive: true });
   }
 
   async #openRefArtifactModal() {
