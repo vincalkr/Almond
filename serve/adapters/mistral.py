@@ -191,6 +191,8 @@ class MistralMMI1Vision:
         self.max_tokens = int(vcfg.get("max_tokens") or 3080)
         self._meta: dict[str, tuple[int, int, int, int]] = {}  # path -> (w, h, nx, ny)
         self._starts: list[int] = []
+        # Eagerly import PIL so PyInstaller onefile builds never lazy-load it after a binary upgrade.
+        from PIL import Image as _Image, ImageOps as _ImageOps  # noqa: F401
 
     def active(self):
         return contextlib.nullcontext(self)
