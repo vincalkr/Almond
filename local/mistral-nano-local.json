@@ -49,6 +49,7 @@
     "ALMOND_MISTRAL_COL_DOWN": "1",
     "ALMOND_MISTRAL_STRIDED_WMMA": "1",
     "ALMOND_MISTRAL_Q8_FAST": "1",
+    "ALMOND_MISTRAL_FUSE": "1",
     "ALMOND_H2D_COUNTER": "local/h2d-mistral.bin"
   }
 }

@@ -179,4 +179,15 @@ void launch_argmax_rows(hipStream_t s, const float* logits, int T, int V, int32_
 void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int want_k, float max_delta,
                            float* out_vals, int32_t* out_ids, int32_t* out_cnt);
 
+// Opt-in (ALMOND_MISTRAL_FUSE=1) zero-loss launch fusions for decode/verify (T=1..4, exact FP32 X).
+// Returns true if the fused kernel ran; caller falls back to separate calls otherwise.
+bool launch_gdp_proj_fused(hipStream_t s, const DevMat& wqkv, const DevMat& wgate,
+                           const DevMat& walpha, const DevMat& wbeta,
+                           const float* X, int T,
+                           float* y_qkv, float* y_gate, float* y_alpha, float* y_beta);
+bool launch_qkv_fused(hipStream_t s, const DevMat& wq, const DevMat& wk, const DevMat& wv,
+                      const float* X, int T, float* y_q, float* y_k, float* y_v);
+bool launch_linear_relu2_fused(hipStream_t s, const DevMat& W, const float* X, int T,
+                               float clamp_scale, float* Y);
+
 }  // namespace almond::mistral

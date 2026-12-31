@@ -483,6 +483,7 @@ public:
     int64_t stat_vram_exps = 0, stat_cpu_exps = 0;
     bool prof = std::getenv("ALMOND_MISTRAL_PROF") != nullptr;
     bool mtp_tail = (std::getenv("ALMOND_MISTRAL_MTP_TAIL") && std::getenv("ALMOND_MISTRAL_MTP_TAIL")[0] == '1');
+    bool use_fuse = (std::getenv("ALMOND_MISTRAL_FUSE") && std::getenv("ALMOND_MISTRAL_FUSE")[0] == '1');
     bool adapt_vram = (std::getenv("ALMOND_MISTRAL_ADAPT") && std::getenv("ALMOND_MISTRAL_ADAPT")[0] == '1');
     int adapt_max = [] {
         const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_MAX");
@@ -1650,8 +1651,10 @@ public:
                     const int ct = std::min(WORK_UBATCH, T - off);
                     float* st = dc.streams + (size_t) off * 3 * E;
                     launch_hc_wide_read_norm(s, st, lg.hc_ffn_read, lg.ffn_norm, ct, E, hp.rms_eps, dc.x_norm);
-                    launch_linear(s, dc.blas, dc.sc, lg.ffn_up_shexp, dc.x_norm, ct, dc.shared_hid);
-                    launch_clamped_relu2_inplace(s, dc.shared_hid, ct * F, hp.clamp_scale);
+                    if (!use_fuse || !launch_linear_relu2_fused(s, lg.ffn_up_shexp, dc.x_norm, ct, hp.clamp_scale, dc.shared_hid)) {
+                        launch_linear(s, dc.blas, dc.sc, lg.ffn_up_shexp, dc.x_norm, ct, dc.shared_hid);
+                        launch_clamped_relu2_inplace(s, dc.shared_hid, ct * F, hp.clamp_scale);
+                    }
                     launch_linear(s, dc.blas, dc.sc, lg.ffn_down_shexp, dc.shared_hid, ct, dc.shared_out);
                     launch_hc_wide_write(s, st, lg.hc_ffn_ret, lg.hc_ffn_write, dc.shared_out, ct, E);
                 }
@@ -1921,9 +1924,11 @@ public:
         const HParams& hp = host.hp;
         hipStream_t s = dc.stream;
 
-        launch_linear(s, dc.blas, dc.sc, lg.wq, normed, T, dc.sp_q);
-        launch_linear(s, dc.blas, dc.sc, lg.wk, normed, T, dc.sp_k);
-        launch_linear(s, dc.blas, dc.sc, lg.wv, normed, T, dc.sp_v);
+        if (!use_fuse || !launch_qkv_fused(s, lg.wq, lg.wk, lg.wv, normed, T, dc.sp_q, dc.sp_k, dc.sp_v)) {
+            launch_linear(s, dc.blas, dc.sc, lg.wq, normed, T, dc.sp_q);
+            launch_linear(s, dc.blas, dc.sc, lg.wk, normed, T, dc.sp_k);
+            launch_linear(s, dc.blas, dc.sc, lg.wv, normed, T, dc.sp_v);
+        }
 
         // Indexer projections (q_in = LayerNorm(normed), k = LayerNorm(idx_k @ normed), w = idx_proj @ normed)
         launch_layer_norm(s, normed, lg.idx_q_norm_w, lg.idx_q_norm_b, T, hp.n_embd, hp.ln_eps, dc.idx_qin);
@@ -2061,10 +2066,13 @@ public:
                     launch_hc_wide_read_norm(s, st, lg.hc_attn_read, lg.attn_norm, ct, E, hp.rms_eps, dc->x_norm);
                     if (lg.mixer == MixerKind::GDP) {
                         const auto tg0 = Clock::now();
-                        launch_linear(s, dc->blas, dc->sc, lg.wqkv, dc->x_norm, ct, dc->qkv);
-                        launch_linear(s, dc->blas, dc->sc, lg.wgate, dc->x_norm, ct, dc->gate);
-                        launch_linear(s, dc->blas, dc->sc, lg.ssm_alpha, dc->x_norm, ct, dc->decay);
-                        launch_linear(s, dc->blas, dc->sc, lg.ssm_beta, dc->x_norm, ct, dc->beta);
+                        if (!use_fuse || !launch_gdp_proj_fused(s, lg.wqkv, lg.wgate, lg.ssm_alpha, lg.ssm_beta,
+                                                                dc->x_norm, ct, dc->qkv, dc->gate, dc->decay, dc->beta)) {
+                            launch_linear(s, dc->blas, dc->sc, lg.wqkv, dc->x_norm, ct, dc->qkv);
+                            launch_linear(s, dc->blas, dc->sc, lg.wgate, dc->x_norm, ct, dc->gate);
+                            launch_linear(s, dc->blas, dc->sc, lg.ssm_alpha, dc->x_norm, ct, dc->decay);
+                            launch_linear(s, dc->blas, dc->sc, lg.ssm_beta, dc->x_norm, ct, dc->beta);
+                        }
                         if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_lin += ms_since(tg0); }
                         const auto tg1 = Clock::now();
 
@@ -2097,8 +2105,10 @@ public:
                         const int ct = std::min(WORK_UBATCH, T - off);
                         float* st = dc->streams + (size_t) off * 3 * E;
                         launch_hc_wide_read_norm(s, st, lg.hc_ffn_read, lg.ffn_norm, ct, E, hp.rms_eps, dc->x_norm);
-                        launch_linear(s, dc->blas, dc->sc, lg.ffn_up, dc->x_norm, ct, dc->ffn_mid);
-                        launch_clamped_relu2_inplace(s, dc->ffn_mid, ct * ff, hp.clamp_scale);
+                        if (!use_fuse || !launch_linear_relu2_fused(s, lg.ffn_up, dc->x_norm, ct, hp.clamp_scale, dc->ffn_mid)) {
+                            launch_linear(s, dc->blas, dc->sc, lg.ffn_up, dc->x_norm, ct, dc->ffn_mid);
+                            launch_clamped_relu2_inplace(s, dc->ffn_mid, ct * ff, hp.clamp_scale);
+                        }
                         launch_linear(s, dc->blas, dc->sc, lg.ffn_down, dc->ffn_mid, ct, dc->ffn_out);
                         launch_hc_wide_write(s, st, lg.hc_ffn_ret, lg.hc_ffn_write, dc->ffn_out, ct, E);
                     }
