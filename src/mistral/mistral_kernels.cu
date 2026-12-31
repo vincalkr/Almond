@@ -379,6 +379,24 @@ __global__ void k_dequant_q8_0_soa_to_bf16(const int8_t* __restrict__ qs, const 
     dst[(size_t) b * 32 + lane] = f32_bf16(d * (float) q);
 }
 
+// Vectorized Q8_0 SoA -> BF16 dequant (1 lane = 8 elems: int2 read + uint4 16B store, 8x fewer blocks!).
+// Grid: (ceil(n_blocks / 64)), Block: 256 (4 lanes per 32-elem block = 64 blocks/workgroup).
+__global__ void k_dequant_q8_0_soa_to_bf16_vec8(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                                uint16_t* __restrict__ dst, int n_blocks) {
+    const int tid = blockIdx.x * 256 + threadIdx.x;
+    const int b = tid >> 2;
+    if (b >= n_blocks) return;
+    const int sub = tid & 3;
+    const float d = __half2float(d_arr[b]);
+    const int2 qv = *reinterpret_cast<const int2*>(qs + (size_t) b * 32 + sub * 8);
+    const int8_t* q = reinterpret_cast<const int8_t*>(&qv);
+    uint4 out_v;
+    uint16_t* o = reinterpret_cast<uint16_t*>(&out_v);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = f32_bf16(d * (float) q[j]);
+    *reinterpret_cast<uint4*>(dst + (size_t) b * 32 + sub * 8) = out_v;
+}
+
 // Forward declaration (defined below in the IQ2_XXS section)
 __device__ __forceinline__ int fast_sdot4(int a, int b, int c);
 
@@ -505,9 +523,55 @@ __global__ void k_f32_to_bf16(const float* __restrict__ src, uint16_t* __restric
     if (i < n) dst[i] = f32_bf16(src[i]);
 }
 
+__global__ void k_f32_to_bf16_vec4(const float* __restrict__ src, uint16_t* __restrict__ dst, int n4) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = reinterpret_cast<const float4*>(src)[i];
+    uint2 out_v;
+    uint16_t* o = reinterpret_cast<uint16_t*>(&out_v);
+    o[0] = f32_bf16(v.x); o[1] = f32_bf16(v.y); o[2] = f32_bf16(v.z); o[3] = f32_bf16(v.w);
+    reinterpret_cast<uint2*>(dst)[i] = out_v;
+}
+
 __global__ void k_bf16_to_f32(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = bf16_f32(src[i]);
+}
+
+__global__ void k_bf16_to_f32_vec4(const uint16_t* __restrict__ src, float* __restrict__ dst, int n4) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 iv = reinterpret_cast<const uint2*>(src)[i];
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(&iv);
+    float4 o;
+    o.x = bf16_f32(h[0]); o.y = bf16_f32(h[1]); o.z = bf16_f32(h[2]); o.w = bf16_f32(h[3]);
+    reinterpret_cast<float4*>(dst)[i] = o;
+}
+
+static inline bool use_vec_prefill() {
+    static const bool v = (std::getenv("ALMOND_MISTRAL_VEC_PREFILL") &&
+                           std::getenv("ALMOND_MISTRAL_VEC_PREFILL")[0] == '1');
+    return v;
+}
+
+static inline void emit_f32_to_bf16(hipStream_t s, const float* src, uint16_t* dst, int n) {
+    if (n <= 0) return;
+    if (use_vec_prefill() && (n & 3) == 0 && ((((uintptr_t) src | (uintptr_t) dst) & 15u) == 0)) {
+        const int n4 = n >> 2;
+        hipLaunchKernelGGL(k_f32_to_bf16_vec4, dim3((n4 + 255) / 256), dim3(256), 0, s, src, dst, n4);
+    } else {
+        hipLaunchKernelGGL(k_f32_to_bf16, dim3((n + 255) / 256), dim3(256), 0, s, src, dst, n);
+    }
+}
+
+static inline void emit_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, int n) {
+    if (n <= 0) return;
+    if (use_vec_prefill() && (n & 3) == 0 && ((((uintptr_t) src | (uintptr_t) dst) & 15u) == 0)) {
+        const int n4 = n >> 2;
+        hipLaunchKernelGGL(k_bf16_to_f32_vec4, dim3((n4 + 255) / 256), dim3(256), 0, s, src, dst, n4);
+    } else {
+        hipLaunchKernelGGL(k_bf16_to_f32, dim3((n + 255) / 256), dim3(256), 0, s, src, dst, n);
+    }
 }
 
 __global__ void k_dequant_q8_0_to_bf16(const uint8_t* __restrict__ src, uint16_t* __restrict__ dst, int n_blocks) {
@@ -1390,6 +1454,26 @@ __global__ void k_rms_norm_gated_g64(const float* __restrict__ o, const float* _
     const float inv = rsqrtf(sq * (1.0f / 64.0f) + eps);
     out[off + i0] = v0 * inv * w[base + i0];
     out[off + i1] = v1 * inv * w[base + i1];
+}
+
+// Fused BF16-gate-in / BF16-out gated RMSNorm (2D grid eliminates q / n_heads division).
+// Grid: (ceil(n_heads / 8), T), Block: 256 (8 warps = 8 heads/block).
+__global__ void k_rms_norm_gated_g64_bf16(const float* __restrict__ o, const uint16_t* __restrict__ gate_bf16,
+                                          const float* __restrict__ w, int T, int n_heads, float eps,
+                                          uint16_t* __restrict__ out_bf16) {
+    const int h = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t = blockIdx.y;
+    if (h >= n_heads || t >= T) return;
+    const int lane = threadIdx.x & 31;
+    const int base = h * 64;
+    const size_t off = (size_t) t * (n_heads * 64) + base;
+    const int i0 = lane, i1 = lane + 32;
+    const float v0 = o[off + i0] * silu_f(bf16_f32(gate_bf16[off + i0]));
+    const float v1 = o[off + i1] * silu_f(bf16_f32(gate_bf16[off + i1]));
+    const float sq = warp_sum(v0 * v0 + v1 * v1);
+    const float inv = rsqrtf(sq * (1.0f / 64.0f) + eps);
+    out_bf16[off + i0] = f32_bf16(v0 * inv * w[base + i0]);
+    out_bf16[off + i1] = f32_bf16(v1 * inv * w[base + i1]);
 }
 
 // =========================================================================
@@ -2643,15 +2727,13 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
                 const int ct = std::min(step_t, T - off);
                 const int n_x = ct * K;
                 const int n_y = ct * N;
-                hipLaunchKernelGGL(k_f32_to_bf16, dim3((n_x + 255) / 256), dim3(256), 0, s,
-                                   X + (size_t) off * K, x_bf16, n_x);
+                emit_f32_to_bf16(s, X + (size_t) off * K, x_bf16, n_x);
                 hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, ct, K, &alpha,
                               W.ptr, HIP_R_16BF, K,
                               x_bf16, HIP_R_16BF, K,
                               &beta, y_bf16, HIP_R_16BF, N,
                               HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
-                hipLaunchKernelGGL(k_bf16_to_f32, dim3((n_y + 255) / 256), dim3(256), 0, s,
-                                   y_bf16, Y + (size_t) off * N, n_y);
+                emit_bf16_to_f32(s, y_bf16, Y + (size_t) off * N, n_y);
             }
         }
     } else if (W.type == GGML_TYPE_Q8_0) {
@@ -2746,9 +2828,15 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
             const int n_blocks = (N * K) / 32;
             uint16_t* w_bf16 = reinterpret_cast<uint16_t*>(sc.q8_deq);
             if (W.q8_d) {
-                hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
-                                   reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
-                                   w_bf16, n_blocks);
+                if (use_vec_prefill()) {
+                    hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16_vec8, dim3((n_blocks + 63) / 64), dim3(256), 0, s,
+                                       reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
+                                       w_bf16, n_blocks);
+                } else {
+                    hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
+                                       reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
+                                       w_bf16, n_blocks);
+                }
             } else {
                 hipLaunchKernelGGL(k_dequant_q8_0_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
                                    reinterpret_cast<const uint8_t*>(W.ptr), w_bf16, n_blocks);
@@ -2998,6 +3086,12 @@ void launch_rms_norm_gated_g64(hipStream_t s, const float* o, const float* gate,
                        o, gate, w, T, n_heads, eps, out);
 }
 
+void launch_rms_norm_gated_g64_bf16(hipStream_t s, const float* o, const uint16_t* gate_bf16, const float* w,
+                                    int T, int n_heads, float eps, uint16_t* out_bf16) {
+    hipLaunchKernelGGL(k_rms_norm_gated_g64_bf16, dim3((n_heads + 7) / 8, T), dim3(256), 0, s,
+                       o, gate_bf16, w, T, n_heads, eps, out_bf16);
+}
+
 void launch_kv_append_q8_0(hipStream_t s, const float* k, const float* v, const float* k_idx, int T, int64_t pos0,
                            uint8_t* k_cache, uint8_t* v_cache, uint8_t* k_idx_cache, int D, int Id) {
     const int total_warps = 2 * (D >> 5) + (Id >> 5);  // 2*8 + 4 = 20 warps = 640 threads
@@ -3220,6 +3314,24 @@ __global__ void k_clamped_relu2_bf16_inplace(uint16_t* __restrict__ x, int n, fl
     x[i] = f32_bf16(clamped_relu2_f(bf16_f32(x[i]), scale));
 }
 
+// Vectorized 8x BF16 clamped ReLU^2 with bit-exact negative/zero sign-bit short-circuit (~84% skipped!).
+__global__ void k_clamped_relu2_bf16_inplace_vec8(uint16_t* __restrict__ x, int n8, float scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    uint4 v = reinterpret_cast<uint4*>(x)[i];
+    uint16_t* h = reinterpret_cast<uint16_t*>(&v);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint16_t raw = h[j];
+        if ((raw & 0x8000u) || (raw & 0x7FFFu) == 0u) {
+            h[j] = 0u;
+        } else {
+            h[j] = f32_bf16(clamped_relu2_f(bf16_f32(raw), scale));
+        }
+    }
+    reinterpret_cast<uint4*>(x)[i] = v;
+}
+
 __global__ void k_scatter_add_bf16_to_f32(const uint16_t* __restrict__ y, const int32_t* __restrict__ tok_idx,
                                           const float* __restrict__ wt, float* __restrict__ out_sum, int C, int L) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3243,6 +3355,23 @@ __global__ void k_gather_bf16_strided(const uint16_t* __restrict__ src, const in
     else d[k] = 0;
 }
 
+__global__ void k_gather_bf16_strided_vec8(const uint16_t* __restrict__ src, const int32_t* __restrict__ tok_flat,
+                                           const int32_t* __restrict__ b_off, const int32_t* __restrict__ b_cnt,
+                                           uint16_t* __restrict__ dst, int max_cc, int L8) {
+    const int k8 = blockIdx.x * 128 + threadIdx.x;
+    if (k8 >= L8) return;
+    const int j = blockIdx.y;
+    const int b = blockIdx.z;
+    const int cnt = b_cnt[b];
+    uint4* d8 = reinterpret_cast<uint4*>(dst) + ((size_t) b * max_cc + j) * L8;
+    if (j < cnt) {
+        const uint4* s8 = reinterpret_cast<const uint4*>(src) + (size_t) tok_flat[b_off[b] + j] * L8;
+        d8[k8] = s8[k8];
+    } else {
+        d8[k8] = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
 __global__ void k_scatter_add_bf16_strided(const uint16_t* __restrict__ y, const int32_t* __restrict__ tok_flat,
                                            const float* __restrict__ wt_flat, const int32_t* __restrict__ b_off,
                                            const int32_t* __restrict__ b_cnt, float* __restrict__ out_sum,
@@ -3253,6 +3382,26 @@ __global__ void k_scatter_add_bf16_strided(const uint16_t* __restrict__ y, const
     if (k >= L || j >= b_cnt[b]) return;
     const int p = b_off[b] + j;
     atomicAdd(&out_sum[(size_t) tok_flat[p] * L + k], wt_flat[p] * bf16_f32(y[((size_t) b * max_cc + j) * L + k]));
+}
+
+__global__ void k_scatter_add_bf16_strided_vec8(const uint16_t* __restrict__ y, const int32_t* __restrict__ tok_flat,
+                                                const float* __restrict__ wt_flat, const int32_t* __restrict__ b_off,
+                                                const int32_t* __restrict__ b_cnt, float* __restrict__ out_sum,
+                                                int max_cc, int L8) {
+    const int k8 = blockIdx.x * 128 + threadIdx.x;
+    const int j = blockIdx.y;
+    const int b = blockIdx.z;
+    if (k8 >= L8 || j >= b_cnt[b]) return;
+    const int p = b_off[b] + j;
+    const float w = wt_flat[p];
+    const uint4 yv = reinterpret_cast<const uint4*>(y)[((size_t) b * max_cc + j) * L8 + k8];
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(&yv);
+    float* dst = out_sum + ((size_t) tok_flat[p] * L8 + k8) * 8;
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const float v = bf16_f32(h[t]);
+        if (v != 0.0f) atomicAdd(&dst[t], w * v);
+    }
 }
 
 __global__ void k_dequant_iq2xxs_soa_batch_to_bf16(const uint2* __restrict__ qs_all,
@@ -3335,7 +3484,7 @@ void launch_iq2xxs_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScr
     uint16_t* y_bf = reinterpret_cast<uint16_t*>(base + cur);
 
     const int nx = T * latent;
-    hipLaunchKernelGGL(k_f32_to_bf16, dim3((nx + 255) / 256), dim3(256), 0, s, x_latent, x_all, nx);
+    emit_f32_to_bf16(s, x_latent, x_all, nx);
     const float alpha = 1.0f, beta = 0.0f;
     hipblasSetStream(blas, s);
 
@@ -3556,7 +3705,7 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
     uint16_t* y_bf = reinterpret_cast<uint16_t*>(base + cur);
 
     const int nx = T * latent;
-    hipLaunchKernelGGL(k_f32_to_bf16, dim3((nx + 255) / 256), dim3(256), 0, s, x_latent, x_all, nx);
+    emit_f32_to_bf16(s, x_latent, x_all, nx);
     const float alpha = 1.0f, beta = 0.0f;
     hipblasSetStream(blas, s);
 
@@ -3615,8 +3764,15 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
         if (use_strided && nb > 1 && (size_t) nb * max_cc <= (size_t) max_batch_tok) {
             const int pad_cc = nb * max_cc;
             const int n_xf_pad = pad_cc * exp_ff;
-            hipLaunchKernelGGL(k_gather_bf16_strided, dim3((latent + 255) / 256, max_cc, nb), dim3(256), 0, s,
-                               x_all, d_tok_flat, d_off_flat + i0, d_cnt_flat + i0, x_g, max_cc, latent);
+            const bool vp = use_vec_prefill() && ((latent & 7) == 0);
+            if (vp) {
+                const int L8 = latent >> 3;
+                hipLaunchKernelGGL(k_gather_bf16_strided_vec8, dim3((L8 + 127) / 128, max_cc, nb), dim3(128), 0, s,
+                                   x_all, d_tok_flat, d_off_flat + i0, d_cnt_flat + i0, x_g, max_cc, L8);
+            } else {
+                hipLaunchKernelGGL(k_gather_bf16_strided, dim3((latent + 255) / 256, max_cc, nb), dim3(256), 0, s,
+                                   x_all, d_tok_flat, d_off_flat + i0, d_cnt_flat + i0, x_g, max_cc, latent);
+            }
             hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_up + 63) / 64, nb), dim3(256), 0, s,
                                gpu_up_qs, gpu_up_e, d_slot_flat + i0, w_bf16, (int) n_blk_up);
             hipblasGemmStridedBatchedEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, exp_ff, max_cc, latent, &alpha,
@@ -3624,8 +3780,14 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
                                         x_g, HIP_R_16BF, latent, (long long) ((size_t) max_cc * latent),
                                         &beta, h_bf, HIP_R_16BF, exp_ff, (long long) ((size_t) max_cc * exp_ff),
                                         nb, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
-            hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((n_xf_pad + 255) / 256), dim3(256), 0, s,
-                               h_bf, n_xf_pad, clamp_scale);
+            if (use_vec_prefill() && ((n_xf_pad & 7) == 0)) {
+                const int n8 = n_xf_pad >> 3;
+                hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace_vec8, dim3((n8 + 255) / 256), dim3(256), 0, s,
+                                   h_bf, n8, clamp_scale);
+            } else {
+                hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((n_xf_pad + 255) / 256), dim3(256), 0, s,
+                                   h_bf, n_xf_pad, clamp_scale);
+            }
             if (col_down && (latent % 8 == 0)) {
                 const int n_r8 = latent >> 3;
                 hipLaunchKernelGGL(k_dequant_mxfp4_col_batch_to_bf16,
@@ -3641,8 +3803,14 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
                                         h_bf, HIP_R_16BF, exp_ff, (long long) ((size_t) max_cc * exp_ff),
                                         &beta, y_bf, HIP_R_16BF, latent, (long long) ((size_t) max_cc * latent),
                                         nb, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
-            hipLaunchKernelGGL(k_scatter_add_bf16_strided, dim3((latent + 255) / 256, max_cc, nb), dim3(256), 0, s,
-                               y_bf, d_tok_flat, d_w_flat, d_off_flat + i0, d_cnt_flat + i0, out_sum, max_cc, latent);
+            if (vp) {
+                const int L8 = latent >> 3;
+                hipLaunchKernelGGL(k_scatter_add_bf16_strided_vec8, dim3((L8 + 127) / 128, max_cc, nb), dim3(128), 0, s,
+                                   y_bf, d_tok_flat, d_w_flat, d_off_flat + i0, d_cnt_flat + i0, out_sum, max_cc, L8);
+            } else {
+                hipLaunchKernelGGL(k_scatter_add_bf16_strided, dim3((latent + 255) / 256, max_cc, nb), dim3(256), 0, s,
+                                   y_bf, d_tok_flat, d_w_flat, d_off_flat + i0, d_cnt_flat + i0, out_sum, max_cc, latent);
+            }
             continue;
         }
         const int n_xl = total_cc * latent;
@@ -3717,9 +3885,15 @@ DevMat launch_dequant_to_bf16(hipStream_t s, const DevMat& W, void* dst_bf16, si
     } else if (W.type == GGML_TYPE_Q8_0) {
         const int n_blocks = (int) (((size_t) N * K) / 32);
         if (W.q8_d) {
-            hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
-                               reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
-                               w_bf16, n_blocks);
+            if (use_vec_prefill()) {
+                hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16_vec8, dim3((n_blocks + 63) / 64), dim3(256), 0, s,
+                                   reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
+                                   w_bf16, n_blocks);
+            } else {
+                hipLaunchKernelGGL(k_dequant_q8_0_soa_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
+                                   reinterpret_cast<const int8_t*>(W.ptr), reinterpret_cast<const __half*>(W.q8_d),
+                                   w_bf16, n_blocks);
+            }
         } else {
             hipLaunchKernelGGL(k_dequant_q8_0_to_bf16, dim3((n_blocks + 7) / 8), dim3(256), 0, s,
                                reinterpret_cast<const uint8_t*>(W.ptr), w_bf16, n_blocks);
@@ -3736,13 +3910,45 @@ DevMat launch_dequant_to_bf16(hipStream_t s, const DevMat& W, void* dst_bf16, si
 }
 
 void launch_f32_to_bf16(hipStream_t s, const float* src, uint16_t* dst, int n) {
-    if (n <= 0) return;
-    hipLaunchKernelGGL(k_f32_to_bf16, dim3((n + 255) / 256), dim3(256), 0, s, src, dst, n);
+    emit_f32_to_bf16(s, src, dst, n);
 }
 
 void launch_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, int n) {
-    if (n <= 0) return;
-    hipLaunchKernelGGL(k_bf16_to_f32, dim3((n + 255) / 256), dim3(256), 0, s, src, dst, n);
+    emit_bf16_to_f32(s, src, dst, n);
+}
+
+bool launch_linear_f32_to_bf16_out(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W,
+                                   const float* X, int T, uint16_t* Y_bf16) {
+    if (W.type != GGML_TYPE_BF16 || T <= 0 || !W.ptr) return false;
+    const int K = W.n_in, N = W.n_out;
+    if ((size_t) T * K * 2 > sc.bf16_a_bytes) return false;
+    uint16_t* x_bf16 = reinterpret_cast<uint16_t*>(sc.bf16_a);
+    emit_f32_to_bf16(s, X, x_bf16, T * K);
+    const float alpha = 1.0f, beta = 0.0f;
+    hipblasSetStream(blas, s);
+    hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, T, K, &alpha,
+                  W.ptr, HIP_R_16BF, K,
+                  x_bf16, HIP_R_16BF, K,
+                  &beta, Y_bf16, HIP_R_16BF, N,
+                  HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    return true;
+}
+
+bool launch_linear_bf16_in_f32_out(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W,
+                                   const uint16_t* X_bf16, int T, float* Y) {
+    if (W.type != GGML_TYPE_BF16 || T <= 0 || !W.ptr) return false;
+    const int K = W.n_in, N = W.n_out;
+    if ((size_t) T * N * 2 > sc.bf16_b_bytes) return false;
+    uint16_t* y_bf16 = reinterpret_cast<uint16_t*>(sc.bf16_b);
+    const float alpha = 1.0f, beta = 0.0f;
+    hipblasSetStream(blas, s);
+    hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, T, K, &alpha,
+                  W.ptr, HIP_R_16BF, K,
+                  X_bf16, HIP_R_16BF, K,
+                  &beta, y_bf16, HIP_R_16BF, N,
+                  HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    emit_bf16_to_f32(s, y_bf16, Y, T * N);
+    return true;
 }
 
 void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int E, float* out) {

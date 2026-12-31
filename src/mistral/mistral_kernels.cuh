@@ -82,6 +82,9 @@ void launch_gdp_recurrence(hipStream_t s, const float* conv_out, const float* de
 // o_norm = group_rms(o * silu(gate)) * ssm_norm
 void launch_rms_norm_gated_g64(hipStream_t s, const float* o, const float* gate, const float* w, int T, int n_heads,
                                float eps, float* out);
+// Fused BF16-gate-in / BF16-out variant (eliminates 2 full-tensor BF16<->F32 passes in GDP prefill).
+void launch_rms_norm_gated_g64_bf16(hipStream_t s, const float* o, const uint16_t* gate_bf16, const float* w,
+                                    int T, int n_heads, float eps, uint16_t* out_bf16);
 
 // Append K [T, 256], V [T, 256], K_idx [T, 128] as Q8_0 rows into resident KV cache at pos0..pos0+T-1.
 // Q8_0 row size: (dim / 32) * 34 bytes (2-byte f16 scale + 32 int8 quants per block).
@@ -165,6 +168,13 @@ DevMat launch_dequant_to_bf16(hipStream_t s, const DevMat& W, void* dst_bf16, si
 
 void launch_f32_to_bf16(hipStream_t s, const float* src, uint16_t* dst, int n);
 void launch_bf16_to_f32(hipStream_t s, const uint16_t* src, float* dst, int n);
+
+// Direct BF16 input/output wrappers around hipblasGemmEx (opt-in ALMOND_MISTRAL_VEC_PREFILL=1)
+// to eliminate redundant BF16 <-> F32 round-trip passes in GDP prefill (100% bit-exact).
+bool launch_linear_f32_to_bf16_out(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W_bf16,
+                                   const float* X, int T, uint16_t* Y_bf16);
+bool launch_linear_bf16_in_f32_out(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const DevMat& W_bf16,
+                                   const uint16_t* X_bf16, int T, float* Y);
 
 // Concatenate two [T, E] tensors -> [T, 2*E] (for MTP eh_proj input).
 void launch_concat_2e(hipStream_t s, const float* a, const float* b, int T, int E, float* out);

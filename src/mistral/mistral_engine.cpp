@@ -484,6 +484,8 @@ public:
     bool prof = std::getenv("ALMOND_MISTRAL_PROF") != nullptr;
     bool mtp_tail = (std::getenv("ALMOND_MISTRAL_MTP_TAIL") && std::getenv("ALMOND_MISTRAL_MTP_TAIL")[0] == '1');
     bool use_fuse = (std::getenv("ALMOND_MISTRAL_FUSE") && std::getenv("ALMOND_MISTRAL_FUSE")[0] == '1');
+    bool use_vec_prefill = (std::getenv("ALMOND_MISTRAL_VEC_PREFILL") &&
+                            std::getenv("ALMOND_MISTRAL_VEC_PREFILL")[0] == '1');
     bool adapt_vram = (std::getenv("ALMOND_MISTRAL_ADAPT") && std::getenv("ALMOND_MISTRAL_ADAPT")[0] == '1');
     int adapt_max = [] {
         const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_MAX");
@@ -2018,8 +2020,12 @@ public:
                     const int ct = std::min(WORK_UBATCH, T - off);
                     launch_hc_wide_read_norm(s, dc->streams + (size_t) off * 3 * E, lg.hc_attn_read, lg.attn_norm,
                                              ct, E, hp.rms_eps, dc->x_norm);
-                    launch_linear(s, dc->blas, dc->sc, wg_bf, dc->x_norm, ct, dc->gate);
-                    launch_f32_to_bf16(s, dc->gate, dc->gdp_gate_all + (size_t) off * GI, ct * GI);
+                    if (!use_vec_prefill ||
+                        !launch_linear_f32_to_bf16_out(s, dc->blas, dc->sc, wg_bf, dc->x_norm, ct,
+                                                       dc->gdp_gate_all + (size_t) off * GI)) {
+                        launch_linear(s, dc->blas, dc->sc, wg_bf, dc->x_norm, ct, dc->gate);
+                        launch_f32_to_bf16(s, dc->gate, dc->gdp_gate_all + (size_t) off * GI, ct * GI);
+                    }
                 }
                 if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_lin += ms_since(tg0); }
 
@@ -2041,10 +2047,16 @@ public:
                                           hp.gdp_heads, dc->gdp_o, nullptr);
                     if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_rec += ms_since(tgb); }
                     const auto tgc = Clock::now();
-                    launch_bf16_to_f32(s, dc->gdp_gate_all + (size_t) off * GI, dc->gate, ct * GI);
-                    launch_rms_norm_gated_g64(s, dc->gdp_o, dc->gate, lg.ssm_norm, ct, hp.gdp_heads, hp.rms_eps,
-                                              dc->gdp_onorm);
-                    launch_f32_to_bf16(s, dc->gdp_onorm, dc->gdp_onorm_all + (size_t) off * GI, ct * GI);
+                    if (use_vec_prefill) {
+                        launch_rms_norm_gated_g64_bf16(s, dc->gdp_o, dc->gdp_gate_all + (size_t) off * GI,
+                                                       lg.ssm_norm, ct, hp.gdp_heads, hp.rms_eps,
+                                                       dc->gdp_onorm_all + (size_t) off * GI);
+                    } else {
+                        launch_bf16_to_f32(s, dc->gdp_gate_all + (size_t) off * GI, dc->gate, ct * GI);
+                        launch_rms_norm_gated_g64(s, dc->gdp_o, dc->gate, lg.ssm_norm, ct, hp.gdp_heads, hp.rms_eps,
+                                                  dc->gdp_onorm);
+                        launch_f32_to_bf16(s, dc->gdp_onorm, dc->gdp_onorm_all + (size_t) off * GI, ct * GI);
+                    }
                     if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_lin += ms_since(tgc); }
                 }
 
@@ -2053,8 +2065,12 @@ public:
                 DevMat wo_bf = launch_dequant_to_bf16(s, lg.wo, dc->sc.q8_deq, dc->sc.q8_deq_bytes);
                 for (int off = 0; off < T; off += WORK_UBATCH) {
                     const int ct = std::min(WORK_UBATCH, T - off);
-                    launch_bf16_to_f32(s, dc->gdp_onorm_all + (size_t) off * GI, dc->gdp_onorm, ct * GI);
-                    launch_linear(s, dc->blas, dc->sc, wo_bf, dc->gdp_onorm, ct, dc->mixer_out);
+                    if (!use_vec_prefill ||
+                        !launch_linear_bf16_in_f32_out(s, dc->blas, dc->sc, wo_bf,
+                                                       dc->gdp_onorm_all + (size_t) off * GI, ct, dc->mixer_out)) {
+                        launch_bf16_to_f32(s, dc->gdp_onorm_all + (size_t) off * GI, dc->gdp_onorm, ct * GI);
+                        launch_linear(s, dc->blas, dc->sc, wo_bf, dc->gdp_onorm, ct, dc->mixer_out);
+                    }
                     launch_hc_wide_write(s, dc->streams + (size_t) off * 3 * E, lg.hc_attn_ret, lg.hc_attn_write,
                                          dc->mixer_out, ct, E);
                 }
