@@ -785,7 +785,7 @@ class AlmondApp {
 
     $("#session-list").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-sess-act]");
-      const item = e.target.closest("[data-sess-name]");
+      const item = e.target.closest("[data-sess-name], [data-bg-ctx]");
       if (!item) return;
       const name = item.dataset.sessName;
       if (btn) {
