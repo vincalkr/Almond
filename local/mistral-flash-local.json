@@ -52,6 +52,8 @@
     "ALMOND_MISTRAL_MTP_TAIL": "1",
     "ALMOND_MISTRAL_GLOBAL_PROF": "1",
     "ALMOND_MISTRAL_ADAPT": "1",
+    "ALMOND_MISTRAL_VEC_PREFILL": "1",
+    "ALMOND_MISTRAL_FUSE": "1",
     "ALMOND_H2D_COUNTER": "local/h2d-mistral-flash.bin"
   }
 }
