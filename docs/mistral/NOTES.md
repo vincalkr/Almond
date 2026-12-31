@@ -46,6 +46,24 @@ Measured on 2x AMD RX 7900 XTX (`gfx1100`, 24 GiB each, factory clocks/voltage; 
 | `20,20` / `spec=2` | 6,602 / 566 | 6,255 / 1,425 | 586.1 | 52.75 |
 | **`22,18` / `spec=2`** | **6,542 / 1,138** | **6,314 / 854** | **632.2** | **53.82** |
 
+## Opt-In Kernel Optimizations (`feature/mistral-nano-tephra-opts`)
+
+Measured on `UD-Q4_K_XL` (`--gpus 0,1 --layer-split 22,18 --reserve-gb 0.25 --ctx 262144 --ubatch 4096 --threads 12 --spec-steps 2`, `ALMOND_MISTRAL_MTP_TAIL=1`, `12,729` VRAM + `2,119` CPU experts). All flags are opt-in and leave the default path unchanged:
+
+- **`ALMOND_MISTRAL_COL_DOWN=1`** (zero quality loss, 0 extra VRAM): bit-exact column-major repack of MXFP4 `down` experts at load (`repack_mxfp4_down_col`), zero-skipping decode/grouped kernels (`k_mxfp4_down_col_soa`, `k_mxfp4_down_col_soa_grouped<4/8>`) exploiting `ReLU^2` sparsity, safe `mxfp4_scale_nib_e8m0` scaling, and 2D-grid `k_dequant_mxfp4_col_batch_to_bf16` directly in `HIPBLAS_OP_N` layout.
+- **`ALMOND_MISTRAL_STRIDED_WMMA=1`** (zero quality loss): sorts active prefill experts by pair count `cc` and replaces the serial `hipblasGemmEx` loop inside `launch_mxfp4_moe_vram_soa_wmma` with `hipblasGemmStridedBatchedEx` (up to 16 experts/call) + 3D-grid `k_gather_bf16_strided` / `k_scatter_add_bf16_strided` (no padding corruption).
+- **`ALMOND_MISTRAL_Q8_SDOT4=1`** (`+0.014`–`+0.017` PPL, opt-in): quantizes `X` to `Q8_0` (`k_quant_f32_to_q8_soa`) and runs RDNA3 `fast_sdot4` (`k_gemv_q8_0_soa_sudot4_exact<1..4>`, `k_gemv_q8_0_soa_sudot4_batched<8>`) for `Q8_0` SoA dense linears and `output.weight`.
+
+| Config | PPL (`4,088` tok) | `1K` warm (`pp / tg`) | `4K` warm (`pp / tg`) | `16K` cold `pp` |
+|---|---:|---:|---:|---:|
+| Baseline (`0 / 0 / 0`) | `7.0223` (`31.6 s`) | `932.2 / 54.89` (`66/155`) | `1,304.2 / 55.09` (`74/180`) | — |
+| `COL_DOWN=1` | `7.0226` (`29.3 s`) | `907.9 / 61.86` (`66/155`) | `1,293.8 / 60.22` (`74/180`) | `1,174.9` |
+| **`COL_DOWN=1 STRIDED_WMMA=1`** | **`7.0226`** (`+0.0003`) | **`1,075.1 / 61.74`** (`66/155`) | **`1,348.5 / 62.42`** (`78/183`) | **`1,222.0`** |
+| `Q8_SDOT4=1` | `7.0391` (`29.0 s`) | `932.5 / 57.21` (`66/155`) | — | — |
+| `COL_DOWN=1 STRIDED_WMMA=1 Q8_SDOT4=1` | `7.0359` (`+0.0136`) | `1,077.5 / 62.09–63.68` | `1,331.5 / 64.02–67.55` | — |
+
+Isolated `ALMOND_MISTRAL_PROF=1` deltas (`1K` warm): `COL_DOWN=1` cut `moe.mxfp4` decode `731.4 -> 488.3–516.0 ms` (`-29%..-33%`); `STRIDED_WMMA=1` cut `moe.mxfp4` prompt `590.9 -> 402.1 ms` (`-31.9%`); `Q8_SDOT4=1` cut `head` `135.9 -> 94.3 ms` (`-30.6%`), `gdp_lin` `533.2 -> 485.2 ms` (`-9.0%`), and `dense` `63.4 -> 54.9 ms` (`-13.4%`). On unseen `OPTIMIZATION_PLAYBOOK.md` (`1K`) calibrated from a disjoint `16K`-token profile, `ALMOND_MISTRAL_GLOBAL_PROF=1` raised VRAM expert hits from `86.2%` to `99.53%` (`cpu_w` `529.2 -> 32.6 ms`, `PROF=1` decode `39.93 -> 51.54 tok/s`); non-`PROF` `tg` stayed `~61.7 tok/s` because CPU MoE was already overlapped with GPU execution.
+
 ## Architecture Notes
 
 - 40 hybrid layers (32 GDP P=3 Householder recurrent layers with fused `wq+wk+wv` `[16896, 3072]` + 8 Sparse MQA DSA top-2048 layers with Lightning Indexer and exact parallelized 4-pass MSB radix top-k), 3-stream HyperConnections, 28 Latent-Shortcut MXFP4 MoE layers (`512` experts, top-10, `latent=768`, `exp_ff=4096`, `max(16*tanh(x/16), 0)^2`), 4 dense FFN layers, 8 no-FFN layers, plus `blk.40` MTP.

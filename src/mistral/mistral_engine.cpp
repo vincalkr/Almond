@@ -119,6 +119,7 @@ struct LayerGpu {
 
     // Routed experts (MXFP4 or IQ2_XXS) split between VRAM (16-byte aligned SoA) and CPU RAM
     ggml_type exp_type = GGML_TYPE_MXFP4;
+    bool col_down = false;
     int n_vram_exps = 0;
     uint4* gpu_up_qs = nullptr;        // MXFP4: [n_vram_exps, exp_ff, latent/32]
     uint8_t* gpu_up_e = nullptr;       // MXFP4: [n_vram_exps, exp_ff, latent/32]
@@ -1097,6 +1098,36 @@ public:
                 std::memcpy(dst_qs + b * 16, blk + 1, 16);
             }
         };
+        // Bit-exact column-major MXFP4 repacker for zero-skipping ReLU^2 down projection (0 extra bytes!)
+        auto repack_mxfp4_down_col = [&](const uint8_t* src, uint8_t* dst_qs_col, uint8_t* dst_e_col) {
+            const int L = hp.moe_latent;
+            const int F = hp.exp_ff;
+            const int nb = F >> 5;
+            const int half_L = L >> 1;
+            for (int c = 0; c < F; ++c) {
+                const int b = c >> 5;
+                const int j = c & 31;
+                const int boff = 1 + (j & 15);
+                const bool hi = (j >= 16);
+                uint8_t* out_c = dst_qs_col + (size_t) c * half_L;
+                for (int p = 0; p < half_L; ++p) {
+                    const uint8_t byte0 = src[((size_t) (2 * p) * nb + b) * 17 + boff];
+                    const uint8_t byte1 = src[((size_t) (2 * p + 1) * nb + b) * 17 + boff];
+                    const uint8_t n0 = hi ? (byte0 >> 4) : (byte0 & 0x0Fu);
+                    const uint8_t n1 = hi ? (byte1 >> 4) : (byte1 & 0x0Fu);
+                    out_c[p] = (uint8_t) (n0 | (n1 << 4));
+                }
+            }
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* out_e = dst_e_col + (size_t) b * L;
+                for (int r = 0; r < L; ++r) {
+                    out_e[r] = src[((size_t) r * nb + b) * 17];
+                }
+            }
+        };
+        const char* col_env = std::getenv("ALMOND_MISTRAL_COL_DOWN");
+        const bool want_col_down = (col_env && col_env[0] == '1') &&
+                                   (hp.moe_latent % 256 == 0) && (hp.exp_ff % 512 == 0);
         // AoS (66-byte blocks) -> SoA (8x uint2 qs + uint16 d) repacker for IQ2_XXS
         auto repack_iq2xxs_one = [&](const uint8_t* src, size_t n_blocks, uint2* dst_qs, uint16_t* dst_d) {
             for (size_t b = 0; b < n_blocks; ++b) {
@@ -1238,13 +1269,20 @@ public:
                                     repack_mxfp4_one(lg.host_up_exps + (size_t) e * up_blks * blk_sz, up_blks,
                                                      reinterpret_cast<uint8_t*>(uqs.data()) + (size_t) s * up_blks * 16,
                                                      ue.data() + (size_t) s * up_blks);
-                                    repack_mxfp4_one(lg.host_down_exps + (size_t) e * dn_blks * blk_sz, dn_blks,
-                                                     reinterpret_cast<uint8_t*>(dqs.data()) + (size_t) s * dn_blks * 16,
-                                                     de.data() + (size_t) s * dn_blks);
+                                    if (want_col_down) {
+                                        repack_mxfp4_down_col(lg.host_down_exps + (size_t) e * dn_blks * blk_sz,
+                                                              reinterpret_cast<uint8_t*>(dqs.data()) + (size_t) s * dn_blks * 16,
+                                                              de.data() + (size_t) s * dn_blks);
+                                    } else {
+                                        repack_mxfp4_one(lg.host_down_exps + (size_t) e * dn_blks * blk_sz, dn_blks,
+                                                         reinterpret_cast<uint8_t*>(dqs.data()) + (size_t) s * dn_blks * 16,
+                                                         de.data() + (size_t) s * dn_blks);
+                                    }
                                 }
                             });
                         }
                         for (auto& th : ths) th.join();
+                        lg.col_down = want_col_down;
                         lg.gpu_up_qs = (uint4*) dc.dalloc(uqs.size() * sizeof(uint4));
                         lg.gpu_up_e = (uint8_t*) dc.dalloc(ue.size());
                         lg.gpu_down_qs = (uint4*) dc.dalloc(dqs.size() * sizeof(uint4));
@@ -1658,12 +1696,27 @@ public:
             const bool use_wmma = (T >= 512 && dc.sc.q8_deq_bytes >= (size_t) 64 * 1024 * 1024 &&
                                    std::getenv("ALMOND_MISTRAL_NO_WMMA_MOE") == nullptr);
             if (use_wmma) {
+                static const bool use_strided_wmma = (std::getenv("ALMOND_MISTRAL_STRIDED_WMMA") &&
+                                                      std::getenv("ALMOND_MISTRAL_STRIDED_WMMA")[0] == '1');
                 static thread_local std::vector<int32_t> h_slot, h_off, h_cnt;
+                static thread_local std::vector<std::pair<int32_t, int32_t>> h_order;
                 h_slot.clear(); h_off.clear(); h_cnt.clear();
-                int flat_n = 0;
+                h_order.clear();
                 for (int e = 0; e < hp.n_experts; ++e) {
                     int p = head[e];
                     if (p < 0) continue;
+                    int c = 0;
+                    for (int q = p; q >= 0; q = nxt[q]) ++c;
+                    h_order.emplace_back(c, e);
+                }
+                if (use_strided_wmma) {
+                    std::sort(h_order.begin(), h_order.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+                }
+                int flat_n = 0;
+                for (const auto& [exp_c, e] : h_order) {
+                    (void) exp_c;
+                    int p = head[e];
                     const int off0 = flat_n;
                     while (p >= 0) {
                         dc.h_pin_grp_toks[flat_n] = p / K;
@@ -1684,6 +1737,14 @@ public:
                                              hipMemcpyHostToDevice, s));
                     HIP_CHECK(hipMemcpyAsync(dc.d_grp_w, dc.h_pin_grp_w, (size_t) flat_n * sizeof(float),
                                              hipMemcpyHostToDevice, s));
+                    if (use_strided_wmma) {
+                        std::memcpy(dc.h_pin_grp_pairs, h_off.data(), (size_t) n_sl * sizeof(int32_t));
+                        std::memcpy(dc.h_pin_grp_cnt, h_cnt.data(), (size_t) n_sl * sizeof(int32_t));
+                        HIP_CHECK(hipMemcpyAsync(dc.d_grp_pairs, dc.h_pin_grp_pairs, (size_t) n_sl * sizeof(int32_t),
+                                                 hipMemcpyHostToDevice, s));
+                        HIP_CHECK(hipMemcpyAsync(dc.d_grp_cnt, dc.h_pin_grp_cnt, (size_t) n_sl * sizeof(int32_t),
+                                                 hipMemcpyHostToDevice, s));
+                    }
                 }
                 const auto tp1 = Clock::now();
                 if (m.is_iq) {
@@ -1699,7 +1760,8 @@ public:
                                                    h_slot.data(), h_off.data(), h_cnt.data(), (int) h_slot.size(),
                                                    dc.d_grp_slot,
                                                    dc.d_grp_toks, dc.d_grp_w,
-                                                   dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+                                                   dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum, lg.col_down,
+                                                   dc.d_grp_pairs, dc.d_grp_cnt, use_strided_wmma);
                 }
                 psync();
                 if (prof) t_moe_mxfp4 += ms_since(tp1);
@@ -1734,7 +1796,7 @@ public:
                         launch_mxfp4_moe_vram_soa_grouped(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
                                                           dc.d_grp_slot, dc.d_grp_toks, dc.d_grp_pairs, dc.d_grp_w,
                                                           dc.d_grp_cnt, ng, dc.latent_in, T, L, F, hp.clamp_scale,
-                                                          dc.latent_sum, zero_out);
+                                                          dc.latent_sum, zero_out, lg.col_down);
                     }
                     psync();
                     if (prof) t_moe_mxfp4 += ms_since(tp1);
@@ -1796,7 +1858,7 @@ public:
             } else {
                 launch_mxfp4_moe_vram_soa(s, dc.sc, lg.gpu_up_qs, lg.gpu_up_e, lg.gpu_down_qs, lg.gpu_down_e,
                                           lg.d_exp_vram_idx, dc.latent_in, dc.topk_ids, dc.topk_w, T, K, L, F,
-                                          hp.clamp_scale, dc.latent_sum);
+                                          hp.clamp_scale, dc.latent_sum, lg.col_down);
             }
             psync();
             if (prof) t_moe_mxfp4 += ms_since(tp1);

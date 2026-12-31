@@ -108,7 +108,7 @@ void launch_mxfp4_moe_vram_soa(hipStream_t s, GpuScratch& sc,
                                const uint4* gpu_down_qs, const uint8_t* gpu_down_e,
                                const int32_t* exp_vram_idx, const float* x_latent, const int32_t* topk_ids,
                                const float* topk_w, int T, int top_k, int latent, int exp_ff, float clamp_scale,
-                               float* out_sum);
+                               float* out_sum, bool col_down = false);
 
 void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
                                        const uint4* gpu_up_qs, const uint8_t* gpu_up_e,
@@ -116,7 +116,7 @@ void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
                                        const int32_t* d_grp_slot, const int32_t* d_grp_toks, const int32_t* d_grp_pairs,
                                        const float* d_grp_w, const int32_t* d_grp_cnt, int n_groups,
                                        const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
-                                       float* out_sum, bool zero_out = true);
+                                       float* out_sum, bool zero_out = true, bool col_down = false);
 
 // Aligned SoA IQ2_XXS VRAM experts (qs: 8x uint2 per 256-val block, d: 1x __half per 256-val block).
 void launch_iq2xxs_moe_vram_soa(hipStream_t s, GpuScratch& sc,
@@ -155,7 +155,9 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
                                     const int32_t* d_slot_flat,
                                     const int32_t* d_tok_flat, const float* d_w_flat,
                                     const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
-                                    float* out_sum);
+                                    float* out_sum, bool col_down = false,
+                                    const int32_t* d_off_flat = nullptr, const int32_t* d_cnt_flat = nullptr,
+                                    bool strided_batched = false);
 
 // Dequantize a quantized DevMat (Q8_0, IQ4_NL, Q6_K) once into dst_bf16 and return a BF16 DevMat view.
 // Returns `W` unchanged if already BF16 or if `dst_bytes < N * K * 2`.
