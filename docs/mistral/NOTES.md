@@ -248,3 +248,25 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
   - `0.005` (official NemoChonk value) and `0.02` tie at `31/36` (`86.1%`); `0.05` dropped 1 `ifeval` task with more tokens and truncations (`3`).
   - Zero malformed tool calls and zero loops on all three values at short context, confirming the earlier loops/echoes came from very long `IQ2_XXS` context (`159K–227K`) + the fixed `MistralRewriter` / missing `[TOOL_RESULTS]` stop IDs.
   - **Switched default to `min_p: 0.05` on both Nano and Flash (2026-12-22)**: at long context (`111,737` tokens on `mistral-5-nano`), `0.005` let a cross-lingual synonym leak into Italian (`"Non ho执行ato il push."`). This matches `antirez/ds4` (`DS4_DEFAULT_MIN_P 0.05f`, `docs/MODELS.md`: *"cuts down on stray words in other languages, especially in long replies"*). Override per session with `/set min_p 0.005` if needed.
+
+## Vectorized Prefill & Direct BF16 GDP GEMMs (`ALMOND_MISTRAL_VEC_PREFILL=1`, 2026-12-31)
+
+- Opt-in flag `ALMOND_MISTRAL_VEC_PREFILL=1` (`src/mistral/mistral_kernels.cuh`, `src/mistral/mistral_kernels.cu`, `src/mistral/mistral_engine.cpp`), enabled in `local/mistral-nano-local.json` after GPU verification on `2× RX 7900 XTX` (`--layer-split 24,16 --ubatch 4096 --spec-steps 2`, with `MTP_TAIL=1 COL_DOWN=1 STRIDED_WMMA=1 Q8_FAST=1 FUSE=1`).
+- Changes (all bit-exact BF16/FP32 equivalents):
+  - `k_dequant_q8_0_soa_to_bf16_vec8` (`int2` read + `uint4` store, 8× fewer blocks).
+  - `k_f32_to_bf16_vec4` / `k_bf16_to_f32_vec4` wired into `emit_f32_to_bf16` / `emit_bf16_to_f32` (including MXFP4 and IQ2_XXS WMMA paths).
+  - `k_clamped_relu2_bf16_inplace_vec8` (`uint4` + sign-bit short-circuit for `<= 0`).
+  - `k_gather_bf16_strided_vec8` / `k_scatter_add_bf16_strided_vec8` (`uint4` + skip zero `atomicAdd`).
+  - `launch_linear_f32_to_bf16_out`, `launch_linear_bf16_in_f32_out`, and `launch_rms_norm_gated_g64_bf16` (2D grid), removing all 6 redundant `F32 <-> BF16` round-trip passes in GDP prefill.
+- Measured A/B (`m_long.i32`, `build-hip-fused/almond-engine`, 32/32 identical greedy `ids:` on 1K, 4K, and 16K):
+
+| Prompt | `VEC_PREFILL=0` (ms / tok/s) | `VEC_PREFILL=1` (ms / tok/s) | Delta |
+|---|---:|---:|---:|
+| `1K` cold | `1,291.5 ms` / `792.9` | `1,262.6 ms` / `811.0` | `-28.9 ms` (`+2.3%`) |
+| `1K` warm | `923.8 ms` / `1,108.5` | `898.6 ms` / `1,139.6` | `-25.2 ms` (`+2.8%`) |
+| `4K` cold | `3,315.9 ms` / `1,235.3` | `3,232.0 ms` / `1,267.3` | `-83.9 ms` (`+2.6%`) |
+| `4K` warm | `3,018.0 ms` / `1,357.2` | `2,972.6 ms` / `1,377.9` | `-45.4 ms` (`+1.5%`) |
+| `16K` | `13,292.4 ms` / `1,232.6` | `12,926.2 ms` / `1,267.5` | `-366.2 ms` (`+2.8%`) |
+
+- `PROF=1` warm (`4K`, `VEC_PREFILL=0 -> 1`): `shexp` `193.5 -> 158.7 ms` (`-18.0%`), `post` `59.4 -> 49.7 ms` (`-16.3%`), `dense` `92.7 -> 84.1 ms` (`-9.3%`), `sparse` `468.0 -> 459.6 ms` (`-1.8%`), `gdp_lin` `927.8 -> 917.3 ms` (`-1.1%`).
+- `PPL` (`m_ppl_pb.i32`, 4,088 scored tokens, `--ppl-ctx 1024`): `VEC_PREFILL=0` `7.0221` (`30.6 s`) vs `VEC_PREFILL=1` `7.0223` (`29.0 s`, `+0.0002`, `-5.2%` wall time; first run `7.0333`, within LRU/atomicAdd nondeterminism).
