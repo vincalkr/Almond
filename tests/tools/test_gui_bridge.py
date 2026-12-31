@@ -829,6 +829,77 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertFalse(st["gui_use"])
         self.assertFalse(st["orch"]["enabled"])
 
+    def test_instant_slash_commands_bypass_queue_and_buffer(self):
+        q = self.session.bus.subscribe()
+
+        def drain():
+            out = []
+            while not q.empty():
+                _, ev, data = q.get_nowait()
+                out.append((ev, data))
+            return out
+
+        try:
+            # 1) /stats with attachments or leading space runs immediately as command, never hits the LLM
+            self.api.requests.clear()
+            drain()
+            code, res = self._req("POST", "/api/chat/send", {
+                "text": "  /STATS",
+                "attachments": [{"name": "a.txt", "text": "hello"}],
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(res.get("status"), "command")
+            self.assertEqual(self.api.requests, [])
+            evs = drain()
+            self.assertTrue(any(e == "open_tab" and d.get("tab") == "monitor" for e, d in evs))
+
+            # 2) While generating/busy, /stats executes immediately without queueing or interrupting
+            with self.session._lock:
+                self.session._busy = True
+                self.session._generating = True
+            try:
+                drain()
+                code, res = self._req("POST", "/api/chat/send", {"text": "/stats"})
+                self.assertEqual(code, 200)
+                self.assertEqual(res.get("status"), "command")
+                self.assertEqual(self.session._msg_queue, [])
+                evs = drain()
+                self.assertTrue(any(e == "open_tab" and d.get("tab") == "monitor" for e, d in evs))
+
+                code, _ = self._req("POST", "/api/chat/command", {"command": "/stats"})
+                self.assertEqual(code, 200)
+                code, err = self._req("POST", "/api/chat/command", {"command": "/compact"})
+                self.assertEqual(code, 409)
+                self.assertEqual(err.get("error"), "busy")
+            finally:
+                with self.session._lock:
+                    self.session._busy = False
+                    self.session._generating = False
+
+            # 3) "/" alone buffers all commands into a single say() event instead of 50+ toasts
+            drain()
+            self._req("POST", "/api/chat/command", {"command": "/"})
+            say_evs = [d.get("text", "") for e, d in drain() if e == "say"]
+            self.assertEqual(len(say_evs), 1)
+            self.assertIn("/stats", say_evs[0])
+            self.assertIn("/help", say_evs[0])
+
+            # 4) Uppercase /HELP succeeds (normalized to lowercase before delegating)
+            drain()
+            self._req("POST", "/api/chat/command", {"command": "/HELP"})
+            say_evs = [d.get("text", "") for e, d in drain() if e == "say"]
+            self.assertEqual(len(say_evs), 1)
+            self.assertNotIn("unknown command", say_evs[0].lower())
+
+            # 5) /system emits confirmation notice
+            drain()
+            self._req("POST", "/api/chat/command", {"command": "/system Be concise"})
+            say_evs = [d.get("text", "") for e, d in drain() if e == "say"]
+            self.assertTrue(any("updated" in s.lower() for s in say_evs))
+            self.assertEqual(self.chat.system, "Be concise")
+        finally:
+            self.session.bus.unsubscribe(q)
+
     def test_run_command_approval_has_preview_and_no_say_leak(self):
         long_cmd = (
             "python3 - <<'PY'\n"
