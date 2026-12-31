@@ -351,7 +351,7 @@ def _workspace_root(chat) -> Path:
     return (chat.agent.root if chat.agent else Path.cwd()).resolve()
 
 
-def _resolve_allowed_artifact(chat, raw_path: str) -> Path | None:
+def _resolve_allowed_artifact(chat, raw_path: str, allow_user_refs: bool = True) -> Path | None:
     if not raw_path:
         return None
     cwd = _workspace_root(chat)
@@ -378,6 +378,13 @@ def _resolve_allowed_artifact(chat, raw_path: str) -> Path | None:
         resolved == tmp_dir or tmp_dir in resolved.parents
     ):
         return resolved
+    if allow_user_refs and resolved.suffix.lower() in _ARTIFACT_KINDS:
+        try:
+            msgs = chat.full_history() if hasattr(chat, "full_history") else (getattr(chat, "messages", None) or [])
+        except Exception:
+            msgs = getattr(chat, "messages", None) or []
+        if str(resolved) in _extract_user_ref_paths(msgs, cwd):
+            return resolved
     return None
 
 
@@ -560,6 +567,41 @@ _CMD_PY_WRITE_RE = re.compile(
 )
 
 
+_USER_REF_TAG_RE = re.compile(
+    r'\[Reference artifact(?: from session "[^"]*")?:\s*`?([^\n`]+?)`?'
+    r'(?:\s+\(\d+(?:[.,]\d+)?\s*(?:B|KB|MB|GB|KiB|MiB|GiB)\))?\s+—\s+[^\n]+\]'
+)
+_USER_BACKTICK_PATH_RE = re.compile(r'`((?:/|~/|[A-Za-z]:[\\/])[^`\n]+\.[A-Za-z0-9]{1,12})`')
+
+
+def _extract_user_ref_paths(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
+    out: set[str] = set()
+    for m in msgs:
+        if m.get("role") != "user":
+            continue
+        text, _ = _extract_images_and_text(m.get("content"))
+        if not text or text.lstrip().startswith("[Almond, not the user]"):
+            continue
+        cands: list[str] = []
+        for rm in _USER_REF_TAG_RE.finditer(text):
+            cands.append(rm.group(1).strip())
+        for bm in _USER_BACKTICK_PATH_RE.finditer(text):
+            cands.append(bm.group(1).strip())
+        for p_str in cands:
+            if not p_str:
+                continue
+            p = Path(os.path.expanduser(p_str))
+            if not p.is_absolute():
+                p = cwd / p
+            try:
+                rp = p.resolve()
+            except OSError:
+                continue
+            if rp.is_file() and rp.suffix.lower() in _ARTIFACT_KINDS:
+                out.add(str(rp))
+    return out
+
+
 def _extract_artifact_paths_from_messages(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
     paths: set[str] = set()
     tool_names = {"write_file", "edit_file", "edit_files", "apply_patch"}
@@ -639,6 +681,7 @@ def _extract_artifact_paths_from_messages(msgs: list[dict[str, Any]], cwd: Path)
             continue
         if rp.is_file() and rp.suffix.lower() in _ARTIFACT_KINDS:
             out.add(str(rp))
+    out.update(_extract_user_ref_paths(msgs, cwd))
     return out
 
 
@@ -674,7 +717,7 @@ def all_artifacts_payload(chat, include_current: bool = False) -> dict[str, Any]
         except OSError:
             sess_cwd = cwd
         for fp_str in _extract_artifact_paths_from_messages(msgs, sess_cwd):
-            resolved = _resolve_allowed_artifact(chat, fp_str)
+            resolved = _resolve_allowed_artifact(chat, fp_str, allow_user_refs=False)
             if resolved is None:
                 continue
             try:
@@ -713,7 +756,12 @@ def all_artifacts_payload(chat, include_current: bool = False) -> dict[str, Any]
 
 def artifacts_payload(chat) -> dict[str, Any]:
     cwd = _workspace_root(chat)
-    from_chat_set = _extract_chat_artifact_paths(chat)
+    try:
+        msgs = chat.full_history() if hasattr(chat, "full_history") else (getattr(chat, "messages", None) or [])
+    except Exception:
+        msgs = getattr(chat, "messages", None) or []
+    user_ref_set = _extract_user_ref_paths(msgs, cwd)
+    from_chat_set = _extract_artifact_paths_from_messages(msgs, cwd)
     seen: dict[str, dict[str, Any]] = {}
 
     for fp_str in from_chat_set:
@@ -743,6 +791,7 @@ def artifacts_payload(chat) -> dict[str, Any]:
                 "size": int(st.st_size),
                 "mtime": int(st.st_mtime),
                 "from_chat": True,
+                "is_ref": key in user_ref_set,
                 "in_cwd": in_cwd,
             }
         except OSError:
@@ -1215,6 +1264,9 @@ class GuiHook:
         self.bus.publish("load_progress", payload)
 
     def on_stream_start(self, model: str):
+        # Emit current transcript immediately so the submitted user message (and its reference chip)
+        # and completed tool steps stay visible while the turn / ask_user gates are still running.
+        self.session.emit_messages()
         orch = getattr(self.session.chat, "orch", None)
         self.bus.publish("stream_start", {
             "model": model,
@@ -3237,7 +3289,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
 
             if path == "/api/artifact/delete":
                 raw_p = str(body.get("path") or "").strip()
-                target = _resolve_allowed_artifact(session.chat, raw_p)
+                target = _resolve_allowed_artifact(session.chat, raw_p, allow_user_refs=False)
                 if target is None:
                     return self._send_json({"error": "forbidden or not found"}, 403)
                 trashed = False
