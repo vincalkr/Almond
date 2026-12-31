@@ -865,9 +865,13 @@ class GuiBridgeTest(unittest.TestCase):
                 self.assertEqual(self.session._msg_queue, [])
                 evs = drain()
                 self.assertTrue(any(e == "open_tab" and d.get("tab") == "monitor" for e, d in evs))
+                self.assertFalse(any(e == "turn_done" for e, _ in evs))
 
                 code, _ = self._req("POST", "/api/chat/command", {"command": "/stats"})
                 self.assertEqual(code, 200)
+                code, err = self._req("POST", "/api/chat/command", {"command": "/models"})
+                self.assertEqual(code, 409)
+                self.assertEqual(err.get("error"), "busy")
                 code, err = self._req("POST", "/api/chat/command", {"command": "/compact"})
                 self.assertEqual(code, 409)
                 self.assertEqual(err.get("error"), "busy")
