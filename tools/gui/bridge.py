@@ -1921,7 +1921,9 @@ class GuiSession:
                         for att in attachments:
                             aname = att.get("name") or "file"
                             acontent = att.get("text") or ""
-                            if acontent:
+                            if att.get("is_ref") and acontent:
+                                prefix_parts.append(f"{acontent}\n")
+                            elif acontent:
                                 prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
                         merged_imgs = list(self.chat.images) + list(images or [])
                         self.chat.images = []

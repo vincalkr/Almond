@@ -298,3 +298,98 @@ export function renderMarkdown(md) {
 
   return `<div class="md">${out.join("")}</div>`;
 }
+
+const _USER_REF_RE = /^\[Reference artifact(?: from session "([^"]*)")?:\s*`?([^\n`]+?)`?(?:\s+\((\d+(?:[.,]\d+)?\s*(?:B|KB|MB|GB|KiB|MiB|GiB))\))?\s+—\s+[^\n]+\](?:\n+|$)/;
+const _USER_FILE_RE = /^([^\n`<>:]{1,200}\.[A-Za-z0-9]{1,12}):\n```\n([\s\S]*?)\n```(?:\n+|$)/;
+
+function _fmtShortBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function _renderRefChip(rawPath, sizeLabel = "", sourceChat = "") {
+  const ep = escapeHtml(rawPath);
+  const name = escapeHtml(artifactBasename(rawPath));
+  const tipParts = [rawPath];
+  if (sourceChat) tipParts.push(sourceChat);
+  if (sizeLabel) tipParts.push(sizeLabel);
+  tipParts.push(t("tool_preview"));
+  const tip = escapeHtml(tipParts.join(" · "));
+  const meta = sizeLabel ? `<span class="msg-user-ref-meta">${escapeHtml(sizeLabel)}</span>` : "";
+  return (
+    `<button type="button" class="msg-user-ref-chip" data-preview-path="${ep}" title="${tip}">` +
+    `<span aria-hidden="true">📄</span>` +
+    `<span class="msg-user-ref-name">${name}</span>` +
+    `${meta}</button>`
+  );
+}
+
+function _renderInlineUserPaths(text) {
+  const stash = [];
+  const hold = (html) => {
+    const id = `\x00U${stash.length}\x00`;
+    stash.push(html);
+    return id;
+  };
+  const label = () => escapeHtml(t("tool_preview"));
+  let s = String(text ?? "");
+  s = s.replace(/`([^`\n]+)`/g, (full, code) => {
+    const p = extractPreviewablePath(code, false);
+    if (!p) return full;
+    const ep = escapeHtml(p);
+    const name = escapeHtml(artifactBasename(p));
+    const tip = `${ep} — ${label()}`;
+    return hold(`<a href="#" class="msg-user-inline-ref" data-preview-path="${ep}" title="${tip}">📄 ${name}</a>`);
+  });
+  s = escapeHtml(s);
+  s = s.replace(_PLAIN_PATH_RE, (full, prefix, pathTxt) => {
+    const rawPath = pathTxt.replace(/&amp;/g, "&");
+    const artPath = extractPreviewablePath(rawPath, false);
+    if (!artPath) return full;
+    const ep = escapeHtml(artPath);
+    const name = escapeHtml(artifactBasename(artPath));
+    const tip = `${ep} — ${label()}`;
+    return `${prefix}${hold(`<a href="#" class="msg-user-inline-ref" data-preview-path="${ep}" title="${tip}">📄 ${name}</a>`)}`;
+  });
+  return s.replace(/\x00U(\d+)\x00/g, (_, i) => stash[Number(i)]);
+}
+
+export function renderUserText(raw) {
+  let rest = String(raw ?? "").replace(/\r\n/g, "\n");
+  if (!rest) return "";
+  const chips = [];
+  while (rest) {
+    const rm = rest.match(_USER_REF_RE);
+    if (rm) {
+      chips.push(_renderRefChip(rm[2].trim(), rm[3] || "", rm[1] || ""));
+      rest = rest.slice(rm[0].length);
+      continue;
+    }
+    const fm = rest.match(_USER_FILE_RE);
+    if (fm) {
+      const fname = fm[1].trim();
+      const body = fm[2];
+      const innerRef = body.trim().match(_USER_REF_RE);
+      if (innerRef) {
+        chips.push(_renderRefChip(innerRef[2].trim(), innerRef[3] || "", innerRef[1] || ""));
+      } else {
+        chips.push(
+          `<details class="msg-user-file">` +
+          `<summary><span aria-hidden="true">📄</span>` +
+          `<span class="msg-user-ref-name">${escapeHtml(fname)}</span>` +
+          `<span class="msg-user-ref-meta">${escapeHtml(_fmtShortBytes(body.length))}</span></summary>` +
+          `<pre>${escapeHtml(body)}</pre>` +
+          `</details>`
+        );
+      }
+      rest = rest.slice(fm[0].length);
+      continue;
+    }
+    break;
+  }
+  const attsHtml = chips.length ? `<div class="msg-user-atts">${chips.join("")}</div>` : "";
+  const bodyHtml = rest ? `<div class="msg-user-text">${_renderInlineUserPaths(rest)}</div>` : "";
+  return `${attsHtml}${bodyHtml}`;
+}

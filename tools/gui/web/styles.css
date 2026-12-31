@@ -664,6 +664,102 @@ body.resizing { cursor: col-resize; user-select: none; }
   cursor: zoom-in;
   object-fit: cover;
 }
+.msg-user-atts {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 6px;
+  white-space: normal;
+}
+.msg-user-atts:last-child { margin-bottom: 0; }
+.msg-user-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(229, 161, 88, 0.35);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.msg-user-ref-chip:hover {
+  border-color: var(--accent);
+  background: rgba(229, 161, 88, 0.2);
+}
+.msg-user-ref-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.msg-user-ref-meta {
+  color: var(--text-3);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.msg-user-file {
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft, var(--bg-hover));
+  overflow: hidden;
+}
+.msg-user-file summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.msg-user-file summary::-webkit-details-marker { display: none; }
+.msg-user-file summary:hover { background: var(--bg-hover); }
+.msg-user-file pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-2);
+}
+.msg-user-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg-user-inline-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(229, 161, 88, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  text-decoration: none;
+  vertical-align: baseline;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.msg-user-inline-ref:hover {
+  border-color: var(--accent);
+  background: rgba(229, 161, 88, 0.2);
+}
 .msg-actions {
   display: flex;
   gap: 4px;

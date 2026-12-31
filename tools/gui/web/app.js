@@ -1809,6 +1809,7 @@ class AlmondApp {
     if (!rawPath) return false;
     const cur = [...this.#store.get("attachments")];
     const tok = encodeURIComponent(getToken());
+    const agentOn = Boolean(this.#store.get("server")?.agent);
     try {
       if (kind === "image") {
         const resp = await fetch(`/api/artifact/raw?path=${encodeURIComponent(rawPath)}&token=${tok}`);
@@ -1825,16 +1826,17 @@ class AlmondApp {
         this.#toast(t("art_ref_attached", { name: name || rawPath }), "ok");
         return true;
       }
-      if (size > 200000) {
+      if (agentOn || size > 200000) {
         const fromNote = sourceChat ? ` from session "${sourceChat}"` : "";
-        const refText = `[Reference artifact${fromNote}: ${rawPath} (${fmtBytes(size)}) — read or inspect this file directly if needed.]`;
-        cur.push({ kind: "file", name: name || rawPath, text: refText, chars: refText.length });
+        const sizeNote = size > 0 ? ` (${fmtBytes(size)})` : "";
+        const refText = `[Reference artifact${fromNote}: \`${rawPath}\`${sizeNote} — read or inspect this file directly if needed.]`;
+        cur.push({ kind: "file", name: name || rawPath, path: rawPath, text: refText, chars: refText.length, is_ref: true });
         this.#store.set({ attachments: cur }, "attachments");
-        this.#toast(t("art_ref_linked", { name: name || rawPath }), "ok");
+        this.#toast(t("art_ref_attached", { name: name || rawPath }), "ok");
         return true;
       }
       const out = await api.post("/api/attachments/read", { path: rawPath });
-      cur.push({ kind: "file", name: out.name || name || rawPath, text: out.text, chars: out.chars });
+      cur.push({ kind: "file", name: out.name || name || rawPath, path: rawPath, text: out.text, chars: out.chars });
       this.#store.set({ attachments: cur }, "attachments");
       this.#toast(t("art_ref_attached", { name: out.name || name || rawPath }), "ok");
       return true;
@@ -2521,8 +2523,8 @@ class AlmondApp {
     row.classList.remove("hidden");
     row.innerHTML = atts.map((a, i) =>
       `<div class="att-chip">` +
-      (a.kind === "image" ? `<img src="${escapeHtml(a.dataUrl)}" alt="">` : `<span>📄</span>`) +
-      `<span title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>` +
+      (a.kind === "image" ? `<img src="${escapeHtml(a.dataUrl)}" alt="">` : `<span>${a.is_ref ? "🔗" : "📄"}</span>`) +
+      `<span title="${escapeHtml(a.path || a.name)}">${escapeHtml(a.name)}</span>` +
       `<button type="button" data-att-rm="${i}">×</button>` +
       `</div>`
     ).join("");
@@ -3025,7 +3027,11 @@ class AlmondApp {
     const text = ta.value.trim();
     const atts = this.#store.get("attachments");
     const images = atts.filter((a) => a.kind === "image").map((a) => a.dataUrl);
-    const files = atts.filter((a) => a.kind === "file").map((a) => ({ name: a.name, text: a.text }));
+    const files = atts.filter((a) => a.kind === "file").map((a) => ({
+      name: a.name,
+      text: a.text,
+      ...(a.is_ref ? { is_ref: true, path: a.path || "" } : {}),
+    }));
     if (!text && !images.length && !files.length) return;
 
     const sv = this.#store.get("server");

@@ -1,6 +1,6 @@
 // tools/gui/web/components.js — Pure HTML component builders for chat stream, gates, tools, and sparklines.
 
-import { escapeHtml, renderMarkdown, renderUnifiedDiff } from "./markdown.js";
+import { escapeHtml, renderMarkdown, renderUnifiedDiff, renderUserText } from "./markdown.js";
 import { fmtTok } from "./store.js";
 import { t } from "./i18n.js";
 
@@ -185,7 +185,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
         : `<div class="msg-actions"><button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button></div>`;
       html.push(
         `<div class="msg msg-user">` +
-        `<div class="msg-bubble">${imgsHtml}${escapeHtml(m.text)}</div>` +
+        `<div class="msg-bubble">${imgsHtml}${renderUserText(m.text)}</div>` +
         `${actions}` +
         `</div>`
       );
