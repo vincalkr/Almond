@@ -980,6 +980,45 @@ class GuiBridgeTest(unittest.TestCase):
         # ctx_used must shrink so should_compact() is NOT falsely triggered on the next send
         self.assertLess(self.chat.ctx_used, 20000)
 
+    def test_switch_session_while_model_loading_syncs_loaded_model(self):
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        (self.chats_dir / "saved-while-load.json").write_text(json.dumps({
+            "model": "mistral-5-flash",
+            "messages": [{"role": "user", "content": "hi from saved"}],
+            "ctx_used": 10,
+            "agent": True,
+        }), encoding="utf-8")
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_pick(model):
+            entered.set()
+            gate.wait(timeout=5.0)
+            origin.chat.model = {"id": model, "max_context": 262144}
+            origin.chat.models = [{"id": model, "status": {"value": "loaded"}}]
+
+        origin = self.session._active_ctx
+        origin.chat.pick = slow_pick
+        code, _ = self._req("POST", "/api/models/pick", {"model": "mistral-5-flash"})
+        self.assertEqual(code, 200)
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        # Switching to a saved chat while model is loading must succeed immediately
+        code, res = self._req("POST", "/api/sessions/load", {"name": "saved-while-load", "background": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(self.session.chat.name, "saved-while-load")
+        self.assertFalse(self.session.busy)
+
+        # When model loading finishes, the active chat receives the loaded model and no ghost bg ctx remains
+        gate.set()
+        deadline = time.monotonic() + 3.0
+        while origin.busy and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(origin.busy)
+        self.assertEqual((self.session.chat.model or {}).get("id"), "mistral-5-flash")
+        self.assertEqual(self.session._bg_chats_snapshot(), [])
+
     def test_run_command_approval_has_preview_and_no_say_leak(self):
         long_cmd = (
             "python3 - <<'PY'\n"
