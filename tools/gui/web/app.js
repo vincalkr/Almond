@@ -899,6 +899,7 @@ class AlmondApp {
     $(".artifact-modal-head")?.addEventListener("dblclick", (e) => {
       if (!e.target.closest("button")) this.#toggleArtifactMaximize();
     });
+    this.#initArtifactResize();
 
     // Modals & Command Palette
     $$("[data-close-modal]").forEach((btn) =>
@@ -1174,13 +1175,93 @@ class AlmondApp {
   #applyArtifactMaximize(maxed) {
     const m = $("#artifact-modal .artifact-modal");
     const btn = $("#btn-art-maximize");
-    if (m) m.classList.toggle("maximized", maxed);
+    if (m) {
+      m.classList.toggle("maximized", maxed);
+      if (maxed) {
+        m.style.width = "";
+        m.style.height = "";
+      } else {
+        this.#applySavedArtifactSize();
+      }
+    }
     if (btn) {
       btn.setAttribute("aria-pressed", maxed ? "true" : "false");
       btn.title = t(maxed ? "art_restore" : "art_maximize");
       btn.querySelector(".ico-max")?.classList.toggle("hidden", maxed);
       btn.querySelector(".ico-min")?.classList.toggle("hidden", !maxed);
     }
+  }
+
+  #clampArtifactSize(w, h) {
+    const maxW = Math.max(480, Math.floor(window.innerWidth * 0.98));
+    const maxH = Math.max(320, Math.floor(window.innerHeight * 0.96));
+    return {
+      w: Math.max(480, Math.min(maxW, Math.round(w))),
+      h: Math.max(320, Math.min(maxH, Math.round(h))),
+    };
+  }
+
+  #applySavedArtifactSize() {
+    const m = $("#artifact-modal .artifact-modal");
+    if (!m || m.classList.contains("maximized")) return;
+    try {
+      const raw = localStorage.getItem("almond_art_size");
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Number.isFinite(parsed?.w) && Number.isFinite(parsed?.h)) {
+        const { w, h } = this.#clampArtifactSize(parsed.w, parsed.h);
+        m.classList.add("custom-size");
+        m.style.width = `${w}px`;
+        m.style.height = `${h}px`;
+      }
+    } catch {}
+  }
+
+  #initArtifactResize() {
+    const modal = $("#artifact-modal .artifact-modal");
+    if (!modal) return;
+    $$("[data-art-resize]", modal).forEach((handle) => {
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || modal.classList.contains("maximized")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const dir = handle.dataset.artResize;
+        const rect = modal.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startW = rect.width;
+        const startH = rect.height;
+        let lastSize = { w: startW, h: startH };
+        modal.classList.add("resizing", "custom-size");
+        try { handle.setPointerCapture(e.pointerId); } catch {}
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          // Modal is flex-centered, so each pixel of edge drag changes total size by 2px.
+          let nextW = startW;
+          let nextH = startH;
+          if (dir.includes("e")) nextW = startW + dx * 2;
+          if (dir.includes("w")) nextW = startW - dx * 2;
+          if (dir.includes("s")) nextH = startH + dy * 2;
+          if (dir.includes("n")) nextH = startH - dy * 2;
+          lastSize = this.#clampArtifactSize(nextW, nextH);
+          modal.style.width = `${lastSize.w}px`;
+          modal.style.height = `${lastSize.h}px`;
+        };
+        const onUp = () => {
+          modal.classList.remove("resizing");
+          handle.removeEventListener("pointermove", onMove);
+          handle.removeEventListener("pointerup", onUp);
+          handle.removeEventListener("pointercancel", onUp);
+          try { handle.releasePointerCapture(e.pointerId); } catch {}
+          try { localStorage.setItem("almond_art_size", JSON.stringify(lastSize)); } catch {}
+        };
+        handle.addEventListener("pointermove", onMove);
+        handle.addEventListener("pointerup", onUp);
+        handle.addEventListener("pointercancel", onUp);
+      });
+    });
   }
 
   #toggleArtifactMaximize() {

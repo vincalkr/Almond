@@ -1712,6 +1712,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 
 /* Artifact Viewer Modal */
 .modal.modal-wide {
+  position: relative;
   width: min(1140px, 94vw);
   height: min(86vh, 840px);
   max-height: 92vh;
@@ -1719,12 +1720,56 @@ body.resizing { cursor: col-resize; user-select: none; }
   flex-direction: column;
   transition: width 140ms ease, height 140ms ease, border-radius 140ms ease;
 }
+.modal.modal-wide.custom-size {
+  max-width: 98vw;
+  max-height: 96vh;
+}
+.modal.modal-wide.resizing {
+  transition: none;
+  user-select: none;
+}
+.modal.modal-wide.resizing .art-iframe,
+.modal.modal-wide.resizing .art-pdf {
+  pointer-events: none;
+}
 .modal.modal-wide.maximized {
   width: 98vw;
   height: 96vh;
   max-width: none;
   max-height: 96vh;
   border-radius: var(--radius-sm);
+}
+.modal.modal-wide.maximized .art-resize-handle {
+  display: none;
+}
+.art-resize-handle {
+  position: absolute;
+  z-index: 20;
+  touch-action: none;
+}
+.art-resize-handle.h-n  { top: 0; left: 14px; right: 14px; height: 7px; cursor: ns-resize; }
+.art-resize-handle.h-s  { bottom: 0; left: 14px; right: 14px; height: 7px; cursor: ns-resize; }
+.art-resize-handle.h-e  { right: 0; top: 14px; bottom: 14px; width: 7px; cursor: ew-resize; }
+.art-resize-handle.h-w  { left: 0; top: 14px; bottom: 14px; width: 7px; cursor: ew-resize; }
+.art-resize-handle.h-ne { top: 0; right: 0; width: 16px; height: 16px; cursor: nesw-resize; }
+.art-resize-handle.h-nw { top: 0; left: 0; width: 16px; height: 16px; cursor: nwse-resize; }
+.art-resize-handle.h-se { bottom: 0; right: 0; width: 16px; height: 16px; cursor: nwse-resize; }
+.art-resize-handle.h-sw { bottom: 0; left: 0; width: 16px; height: 16px; cursor: nesw-resize; }
+.art-resize-handle.h-se::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid var(--text-3);
+  border-bottom: 2px solid var(--text-3);
+  border-bottom-right-radius: 2px;
+  opacity: 0.45;
+  transition: opacity var(--transition);
+}
+.art-resize-handle.h-se:hover::after {
+  opacity: 0.9;
 }
 .modal.modal-wide.maximized .art-iframe-wrap {
   padding: 4px;
