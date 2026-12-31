@@ -1456,6 +1456,26 @@ __global__ void k_rms_norm_gated_g64(const float* __restrict__ o, const float* _
     out[off + i1] = v1 * inv * w[base + i1];
 }
 
+// Fused BF16-gate-in / BF16-out gated RMSNorm (2D grid eliminates q / n_heads division).
+// Grid: (ceil(n_heads / 8), T), Block: 256 (8 warps = 8 heads/block).
+__global__ void k_rms_norm_gated_g64_bf16(const float* __restrict__ o, const uint16_t* __restrict__ gate_bf16,
+                                          const float* __restrict__ w, int T, int n_heads, float eps,
+                                          uint16_t* __restrict__ out_bf16) {
+    const int h = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int t = blockIdx.y;
+    if (h >= n_heads || t >= T) return;
+    const int lane = threadIdx.x & 31;
+    const int base = h * 64;
+    const size_t off = (size_t) t * (n_heads * 64) + base;
+    const int i0 = lane, i1 = lane + 32;
+    const float v0 = o[off + i0] * silu_f(bf16_f32(gate_bf16[off + i0]));
+    const float v1 = o[off + i1] * silu_f(bf16_f32(gate_bf16[off + i1]));
+    const float sq = warp_sum(v0 * v0 + v1 * v1);
+    const float inv = rsqrtf(sq * (1.0f / 64.0f) + eps);
+    out_bf16[off + i0] = f32_bf16(v0 * inv * w[base + i0]);
+    out_bf16[off + i1] = f32_bf16(v1 * inv * w[base + i1]);
+}
+
 // =========================================================================
 // Q8_0 KV Cache, Lightning Indexer, and Sparse MQA FlashAttention
 // =========================================================================
@@ -3064,6 +3084,12 @@ void launch_rms_norm_gated_g64(hipStream_t s, const float* o, const float* gate,
     const int n_groups = T * n_heads;
     hipLaunchKernelGGL(k_rms_norm_gated_g64, dim3((n_groups + 7) / 8), dim3(256), 0, s,
                        o, gate, w, T, n_heads, eps, out);
+}
+
+void launch_rms_norm_gated_g64_bf16(hipStream_t s, const float* o, const uint16_t* gate_bf16, const float* w,
+                                    int T, int n_heads, float eps, uint16_t* out_bf16) {
+    hipLaunchKernelGGL(k_rms_norm_gated_g64_bf16, dim3((n_heads + 7) / 8, T), dim3(256), 0, s,
+                       o, gate_bf16, w, T, n_heads, eps, out_bf16);
 }
 
 void launch_kv_append_q8_0(hipStream_t s, const float* k, const float* v, const float* k_idx, int T, int64_t pos0,

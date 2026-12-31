@@ -82,6 +82,9 @@ void launch_gdp_recurrence(hipStream_t s, const float* conv_out, const float* de
 // o_norm = group_rms(o * silu(gate)) * ssm_norm
 void launch_rms_norm_gated_g64(hipStream_t s, const float* o, const float* gate, const float* w, int T, int n_heads,
                                float eps, float* out);
+// Fused BF16-gate-in / BF16-out variant (eliminates 2 full-tensor BF16<->F32 passes in GDP prefill).
+void launch_rms_norm_gated_g64_bf16(hipStream_t s, const float* o, const uint16_t* gate_bf16, const float* w,
+                                    int T, int n_heads, float eps, uint16_t* out_bf16);
 
 // Append K [T, 256], V [T, 256], K_idx [T, 128] as Q8_0 rows into resident KV cache at pos0..pos0+T-1.
 // Q8_0 row size: (dim / 32) * 34 bytes (2-byte f16 scale + 32 int8 quants per block).

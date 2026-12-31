@@ -2047,10 +2047,16 @@ public:
                                           hp.gdp_heads, dc->gdp_o, nullptr);
                     if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_rec += ms_since(tgb); }
                     const auto tgc = Clock::now();
-                    launch_bf16_to_f32(s, dc->gdp_gate_all + (size_t) off * GI, dc->gate, ct * GI);
-                    launch_rms_norm_gated_g64(s, dc->gdp_o, dc->gate, lg.ssm_norm, ct, hp.gdp_heads, hp.rms_eps,
-                                              dc->gdp_onorm);
-                    launch_f32_to_bf16(s, dc->gdp_onorm, dc->gdp_onorm_all + (size_t) off * GI, ct * GI);
+                    if (use_vec_prefill) {
+                        launch_rms_norm_gated_g64_bf16(s, dc->gdp_o, dc->gdp_gate_all + (size_t) off * GI,
+                                                       lg.ssm_norm, ct, hp.gdp_heads, hp.rms_eps,
+                                                       dc->gdp_onorm_all + (size_t) off * GI);
+                    } else {
+                        launch_bf16_to_f32(s, dc->gdp_gate_all + (size_t) off * GI, dc->gate, ct * GI);
+                        launch_rms_norm_gated_g64(s, dc->gdp_o, dc->gate, lg.ssm_norm, ct, hp.gdp_heads, hp.rms_eps,
+                                                  dc->gdp_onorm);
+                        launch_f32_to_bf16(s, dc->gdp_onorm, dc->gdp_onorm_all + (size_t) off * GI, ct * GI);
+                    }
                     if (prof) { HIP_CHECK(hipStreamSynchronize(s)); t_gdp_lin += ms_since(tgc); }
                 }
 
