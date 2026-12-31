@@ -152,13 +152,14 @@ else
         fi
     fi
 
-    rm -rf "$APP_LIB_DIR"
     mkdir -p "$APP_LIB_DIR" "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$ICON_PNG_DIR"
-    install -m 755 "$TAURI_BIN" "${APP_LIB_DIR}/almond-desktop"
+    install -m 755 "$TAURI_BIN" "${APP_LIB_DIR}/almond-desktop.new"
+    mv -f "${APP_LIB_DIR}/almond-desktop.new" "${APP_LIB_DIR}/almond-desktop"
 
     SIDECAR_SRC="$(find_sidecar_bin "$TAURI_BIN" || true)"
     if [ -n "$SIDECAR_SRC" ]; then
-        install -m 755 "$SIDECAR_SRC" "${APP_LIB_DIR}/almond-bridge"
+        install -m 755 "$SIDECAR_SRC" "${APP_LIB_DIR}/almond-bridge.new"
+        mv -f "${APP_LIB_DIR}/almond-bridge.new" "${APP_LIB_DIR}/almond-bridge"
         SIDECAR_INSTALLED="${APP_LIB_DIR}/almond-bridge"
     fi
 
