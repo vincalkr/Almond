@@ -1512,6 +1512,44 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .tool-preview-btn:hover { background: rgba(229, 161, 88, 0.24); }
 
+/* Inline artifact preview links in chat markdown */
+.md-art-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: baseline;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.md code.md-art-path {
+  cursor: pointer;
+  color: var(--accent);
+  border-color: rgba(229, 161, 88, 0.35);
+}
+.md code.md-art-path:hover {
+  background: rgba(229, 161, 88, 0.14);
+  border-color: var(--accent);
+}
+.md-art-preview-btn {
+  margin-right: 0;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.md a.md-art-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: rgba(229, 161, 88, 0.45);
+  text-underline-offset: 2px;
+}
+.md a.md-art-link:hover {
+  text-decoration-color: var(--accent);
+}
+.md-art-eye {
+  font-size: 0.85em;
+  opacity: 0.85;
+}
+
 /* Git worktree tab */
 .git-branch-row {
   display: flex;

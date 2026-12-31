@@ -1,5 +1,30 @@
 // tools/gui/web/markdown.js — Safe zero-dependency Markdown + syntax highlighter + unified diff renderer.
 
+import { t } from "./i18n.js";
+
+const _ARTIFACT_EXT_RE = /\.(html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)$/i;
+const _PLAIN_PATH_RE = /(^|[\s(>])((?:file:\/\/|\/|~\/|\.\.?\/)[^\s`<>()[\]"',;]+\.(?:html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)(?:#L\d+(?:-L?\d+)?)?)(?=[\s).,;:!?<]|$)/gi;
+
+function extractPreviewablePath(raw, allowRelative = false) {
+  let s = String(raw || "").trim();
+  if (!s || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return "";
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\//i, "");
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      return "";
+    }
+    if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  }
+  s = s.replace(/#L\d+(?:-L?\d+)?$/i, "");
+  if (!s || /[\r\n<>*?|"]/.test(s)) return "";
+  const isAbsOrRel = /^(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/])/.test(s);
+  if (!isAbsOrRel && !(allowRelative && !/^[a-z]+:/i.test(s))) return "";
+  if (!_ARTIFACT_EXT_RE.test(s)) return "";
+  return s;
+}
+
 export function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -86,13 +111,42 @@ function renderInline(raw) {
     stash.push(html);
     return id;
   };
+  const label = () => escapeHtml(t("tool_preview"));
   let s = String(raw ?? "");
-  s = s.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${escapeHtml(code)}</code>`));
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+    const p = extractPreviewablePath(code, false);
+    if (p) {
+      const ep = escapeHtml(p);
+      const lbl = label();
+      return hold(
+        `<span class="md-art-ref">` +
+        `<code class="md-art-path" data-preview-path="${ep}" title="${lbl}">${escapeHtml(code)}</code>` +
+        `<button type="button" class="tool-preview-btn md-art-preview-btn" data-preview-path="${ep}" title="${lbl}">👁 ${lbl}</button>` +
+        `</span>`
+      );
+    }
+    return hold(`<code>${escapeHtml(code)}</code>`);
+  });
   s = escapeHtml(s);
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-    const safe = safeUrl(url);
-    if (!safe) return `${label} (${url})`;
-    return `<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, text, url) => {
+    const rawUrl = url.replace(/&amp;/g, "&");
+    const artPath = extractPreviewablePath(rawUrl, true);
+    if (artPath) {
+      const ep = escapeHtml(artPath);
+      const lbl = label();
+      return hold(`<a href="#" class="md-art-link" data-preview-path="${ep}" title="${lbl}">${text} <span class="md-art-eye" aria-hidden="true">👁</span></a>`);
+    }
+    const safe = safeUrl(rawUrl);
+    if (!safe) return `${text} (${url})`;
+    return hold(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+  });
+  s = s.replace(_PLAIN_PATH_RE, (full, prefix, pathTxt) => {
+    const rawPath = pathTxt.replace(/&amp;/g, "&");
+    const artPath = extractPreviewablePath(rawPath, false);
+    if (!artPath) return full;
+    const ep = escapeHtml(artPath);
+    const lbl = label();
+    return `${prefix}${hold(`<a href="#" class="md-art-link" data-preview-path="${ep}" title="${lbl}">${pathTxt} <span class="md-art-eye" aria-hidden="true">👁</span></a>`)}`;
   });
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
