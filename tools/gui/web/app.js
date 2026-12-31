@@ -2435,12 +2435,12 @@ class AlmondApp {
     $("#btn-send-now").classList.toggle("hidden", !generating);
     const sendBtn = $("#btn-send");
     sendBtn.disabled = loading;
-    sendBtn.textContent = generating ? t("btn_queue") : loading ? t("btn_loading") : t("btn_send");
-    $("#composer-hint").textContent = generating
-      ? t("hint_generating")
-      : loading
-        ? t("btn_loading")
-        : t("hint_idle");
+    const attachBtn = $("#btn-attach");
+    if (attachBtn) attachBtn.disabled = loading;
+    const micBtn = $("#btn-mic");
+    if (micBtn) micBtn.disabled = loading;
+    sendBtn.textContent = generating ? t("btn_queue") : t("btn_send");
+    $("#composer-hint").textContent = generating ? t("hint_generating") : t("hint_idle");
   }
 
   #renderAttachments() {
