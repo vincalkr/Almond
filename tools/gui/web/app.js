@@ -735,9 +735,22 @@ class AlmondApp {
         }
         return;
       }
+      const sv = this.#store.get("server");
+      if (sv?.name === name) return;
+      let force = false;
+      if (sv?.busy) {
+        if (!sv.generating) {
+          this.#toast(t("switch_chat_loading"), "err");
+          return;
+        }
+        const hasGate = (this.#store.get("pendingGates") || []).length > 0;
+        const msgKey = hasGate ? "switch_chat_gate_confirm" : "switch_chat_busy_confirm";
+        if (!confirm(t(msgKey, { name }))) return;
+        force = true;
+      }
       try {
         this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "" }, "notices");
-        await api.post("/api/sessions/load", { name });
+        await api.post("/api/sessions/load", { name, ...(force ? { force: true } : {}) });
         await this.#refreshSessions();
       } catch (err) {
         this.#toast(err.message, "err");
@@ -3137,9 +3150,21 @@ class AlmondApp {
   }
 
   async #newChat() {
+    const sv = this.#store.get("server");
+    let force = false;
+    if (sv?.busy) {
+      if (!sv.generating) {
+        this.#toast(t("switch_chat_loading"), "err");
+        return;
+      }
+      const hasGate = (this.#store.get("pendingGates") || []).length > 0;
+      const msgKey = hasGate ? "new_chat_gate_confirm" : "new_chat_busy_confirm";
+      if (!confirm(t(msgKey))) return;
+      force = true;
+    }
     try {
       this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "" }, "notices");
-      await api.post("/api/chat/new");
+      await api.post("/api/chat/new", force ? { force: true } : {});
       this.#refreshSessions();
     } catch (err) {
       this.#toast(err.message, "err");

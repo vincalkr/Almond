@@ -1929,6 +1929,17 @@ class GuiSession:
                 self._msg_queue.clear()
             self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
 
+    def stop_and_wait(self, timeout: float = 5.0) -> bool:
+        self.stop(clear_queue=True)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._busy:
+                    return True
+            time.sleep(0.03)
+        with self._lock:
+            return not self._busy
+
     def _spawn_turn(self, item: dict[str, Any]):
         def _run():
             current = item
@@ -2855,8 +2866,12 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(session.edit_last())
 
             if path == "/api/chat/new":
+                force = bool(body.get("force"))
                 if session.busy:
-                    return self._send_json({"error": "busy"}, 409)
+                    if not force:
+                        return self._send_json({"error": "busy"}, 409)
+                    if not session.stop_and_wait(timeout=5.0):
+                        return self._send_json({"error": "Still stopping the current turn; please wait a moment."}, 409)
                 return self._send_json(session.new_chat())
 
             if path == "/api/chat/clear":
@@ -2935,8 +2950,12 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 ))
 
             if path == "/api/sessions/load":
+                force = bool(body.get("force"))
                 if session.busy:
-                    return self._send_json({"error": "busy"}, 409)
+                    if not force:
+                        return self._send_json({"error": "busy"}, 409)
+                    if not session.stop_and_wait(timeout=5.0):
+                        return self._send_json({"error": "Still stopping the current turn; please wait a moment."}, 409)
                 name = str(body.get("name") or "")
                 f = chat.saved_one(name)
                 if f is None:
