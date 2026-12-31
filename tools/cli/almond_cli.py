@@ -2684,7 +2684,7 @@ class Agent:
     (never the whole tool: it would open the whole disk); --auto-approve also covers /tmp, and /allow DIR adds a
     trusted directory for the session. Other paths outside always ask."""
 
-    def __init__(self, yes: bool = False, web: bool = False, extra=(), allow_tmp: bool = False, allowed_dirs=()):
+    def __init__(self, yes: bool = False, web: bool = False, extra=(), allow_tmp: bool = True, allowed_dirs=()):
         self.root, self.yes, self.always, self.allowed_paths, self.web = Path.cwd().resolve(), yes, set(), set(), web
         self.allow_tmp = bool(allow_tmp)
         self.allowed_dirs: set[Path] = {Path(d).expanduser().resolve() for d in allowed_dirs}
@@ -4254,7 +4254,7 @@ class Chat:
         self.instr = None                       # (the instruction files read for this conversation, once)
         self.yes, self.stopped = a.yes, False
         self._cancel_requested = False
-        self.allow_tmp = bool(getattr(a, "allow_tmp", False))
+        self.allow_tmp = bool(getattr(a, "allow_tmp", True))
         self.allowed_dirs: set[Path] = set()
         self.orch = ORCH.Orchestrator.from_args(a)
         self.agent = self.new_agent() if a.agent or self.gui or self.orch.active else None
@@ -7647,7 +7647,8 @@ def main() -> int:
                     help=f"with --agent: up to {LONG_STEPS} steps per turn instead of {AGENT_STEPS} (/long switches it; "
                          "env ALMOND_LONG_TASK=1)")
     g3.add_argument("--auto-approve", "--yes", dest="yes", action="store_true", help="with --agent (--yes: the old name): do not ask before a write, an edit, a command or /tmp (other paths outside still ask)")
-    g3.add_argument("--allow-tmp", dest="allow_tmp", action="store_true", help="with --agent: allow reads/writes inside /tmp without asking even without --auto-approve")
+    g3.add_argument("--allow-tmp", dest="allow_tmp", action="store_true", default=True, help="with --agent: allow reads/writes inside /tmp without asking (on by default)")
+    g3.add_argument("--no-allow-tmp", dest="allow_tmp", action="store_false", help="with --agent: ask before reads/writes inside /tmp")
     g_orch.add_argument("--orch", action="store_true",
                         help="enable the orchestrator using local/orchestrator.json (and any --planner/--executor overrides)")
     g_orch.add_argument("--planner", metavar="MODEL", default=None,
