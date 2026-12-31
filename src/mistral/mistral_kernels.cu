@@ -313,6 +313,94 @@ __global__ void k_dequant_q8_0_soa_to_bf16(const int8_t* __restrict__ qs, const 
     dst[(size_t) b * 32 + lane] = f32_bf16(d * (float) q);
 }
 
+// Forward declaration (defined below in the IQ2_XXS section)
+__device__ __forceinline__ int fast_sdot4(int a, int b, int c);
+
+// Opt-in (ALMOND_MISTRAL_Q8_SDOT4=1) RDNA3 hardware sudot4 SoA Q8_0 GEMV (4x smaller X reads, ~6x fewer VALU ops).
+template <int T_EXACT>
+__global__ void k_gemv_q8_0_soa_sudot4_exact(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                             const int* __restrict__ Xq, const float* __restrict__ Xd,
+                                             float* __restrict__ Y, int K, int N) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    const int nb = K >> 5;
+    const int nh = K >> 4;
+    const int4* wrow = reinterpret_cast<const int4*>(qs + (size_t) row * K);
+    const __half* drow = d_arr + (size_t) row * nb;
+    const int4* xq4 = reinterpret_cast<const int4*>(Xq);
+
+    float acc[T_EXACT];
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) acc[t] = 0.0f;
+
+    for (int h = lane; h < nh; h += WARP) {
+        const int4 wv = wrow[h];
+        const int bi = h >> 1;
+        const float dw = __half2float(drow[bi]);
+        #pragma unroll
+        for (int t = 0; t < T_EXACT; ++t) {
+            const int4 xv = xq4[(size_t) t * nh + h];
+            int sumi = fast_sdot4(wv.x, xv.x, 0);
+            sumi = fast_sdot4(wv.y, xv.y, sumi);
+            sumi = fast_sdot4(wv.z, xv.z, sumi);
+            sumi = fast_sdot4(wv.w, xv.w, sumi);
+            acc[t] += (dw * Xd[(size_t) t * nb + bi]) * (float) sumi;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T_EXACT; ++t) {
+        float v = warp_sum(acc[t]);
+        if (lane == 0) Y[(size_t) t * N + row] = v;
+    }
+}
+
+template <int MAX_T>
+__global__ void k_gemv_q8_0_soa_sudot4_batched(const int8_t* __restrict__ qs, const __half* __restrict__ d_arr,
+                                               const int* __restrict__ Xq, const float* __restrict__ Xd,
+                                               float* __restrict__ Y, int K, int N, int T) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= N) return;
+
+    const int nb = K >> 5;
+    const int nh = K >> 4;
+    const int4* wrow = reinterpret_cast<const int4*>(qs + (size_t) row * K);
+    const __half* drow = d_arr + (size_t) row * nb;
+    const int4* xq4 = reinterpret_cast<const int4*>(Xq);
+
+    float acc[MAX_T];
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    for (int h = lane; h < nh; h += WARP) {
+        const int4 wv = wrow[h];
+        const int bi = h >> 1;
+        const float dw = __half2float(drow[bi]);
+        #pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < T) {
+                const int4 xv = xq4[(size_t) t * nh + h];
+                int sumi = fast_sdot4(wv.x, xv.x, 0);
+                sumi = fast_sdot4(wv.y, xv.y, sumi);
+                sumi = fast_sdot4(wv.z, xv.z, sumi);
+                sumi = fast_sdot4(wv.w, xv.w, sumi);
+                acc[t] += (dw * Xd[(size_t) t * nb + bi]) * (float) sumi;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t < T) {
+            float v = warp_sum(acc[t]);
+            if (lane == 0) Y[(size_t) t * N + row] = v;
+        }
+    }
+}
+
 // Multi-token Q8_0 GEMV (AoS fallback): reads each W row ONCE for all T tokens!
 template <int MAX_T>
 __global__ void k_gemv_q8_0_batched(const uint8_t* __restrict__ W, const float* __restrict__ X,
@@ -1761,6 +1849,161 @@ __global__ void k_mxfp4_up_soa(const uint4* __restrict__ gpu_up_qs, const uint8_
     }
 }
 
+__device__ __forceinline__ float mxfp4_scale_nib_e8m0(uint32_t nib, uint8_t e) {
+    const float raw = __uint_as_float(((nib & 7u) << 22) | ((nib & 8u) << 28));
+    if (__builtin_expect(e <= 128u, 1)) {
+        return raw * __uint_as_float(((uint32_t) e + 126u) << 23);
+    }
+    const float s = raw * __uint_as_float((128u + 126u) << 23);
+    return s * __uint_as_float(((uint32_t) (e - 128u) + 127u) << 23);
+}
+
+// Column-major zero-skipping MXFP4 down projection (ReLU^2 ~84% exact zeros -> ~4.8x less VRAM traffic!).
+// qs_col: [slot, exp_ff, latent/2] bytes (2 consecutive rows packed per byte: low=2p, high=2p+1)
+// e_col:  [slot, exp_ff/32, latent] bytes (exact original E8M0 scale byte per (32-col block, row))
+// Grid: (ceil(latent / 768), T * top_k, exp_ff / 512), Block: 96 (3 wave32 warps * 256 rows/warp)
+__global__ void k_mxfp4_down_col_soa(const uint4* __restrict__ gpu_down_qs, const uint8_t* __restrict__ gpu_down_e,
+                                     const int32_t* __restrict__ exp_vram_idx, const float* __restrict__ hid,
+                                     const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_w,
+                                     int T, int top_k, int latent, int exp_ff, float* __restrict__ out_sum) {
+    const int pair = blockIdx.y;
+    const int tok = pair / top_k;
+    if (tok >= T) return;
+    const int exp = topk_ids[pair];
+    const int slot = exp_vram_idx[exp];
+    if (slot < 0) return;
+
+    const int chunk = blockIdx.z;  // 512 columns = 16 scale blocks per chunk
+    const int g0 = chunk * 16;
+    const int c0 = chunk * 512;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x >> 5;
+    const int n_r8 = latent >> 3;
+    const int r8 = (blockIdx.x * n_warps + warp_id) * 32 + lane;
+
+    __shared__ float s_raw[512];
+    __shared__ uint32_t s_mask[16];
+    const float* h_ptr = hid + (size_t) pair * exp_ff + c0;
+    for (int g = warp_id; g < 16; g += n_warps) {
+        const float v = h_ptr[g * 32 + lane];
+        s_raw[g * 32 + lane] = v;
+        const uint32_t m = (uint32_t) __ballot(v != 0.0f);
+        if (lane == 0) s_mask[g] = m;
+    }
+    __syncthreads();
+    if (r8 >= n_r8) return;
+
+    const uint32_t* qs_u32 = reinterpret_cast<const uint32_t*>(gpu_down_qs) + (size_t) slot * exp_ff * n_r8;
+    const uint2* e_u2 = reinterpret_cast<const uint2*>(gpu_down_e) + (size_t) slot * (exp_ff >> 5) * n_r8;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int g = 0; g < 16; ++g) {
+        uint32_t m = s_mask[g];
+        if (!m) continue;
+        const uint2 eu = e_u2[(size_t) (g0 + g) * n_r8 + r8];
+        const uint8_t* eb = reinterpret_cast<const uint8_t*>(&eu);
+        const int c_base = (g0 + g) * 32;
+        const int s_base = g * 32;
+        while (m) {
+            const int j = __ffs(m) - 1;
+            m &= m - 1;
+            const float hv = s_raw[s_base + j];
+            const uint32_t u = qs_u32[(size_t) (c_base + j) * n_r8 + r8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc[k] += hv * mxfp4_scale_nib_e8m0((u >> (4 * k)) & 0x0Fu, eb[k]);
+            }
+        }
+    }
+    const float w_pair = topk_w[pair];
+    const int r_base = r8 << 3;
+    float* dst = out_sum + (size_t) tok * latent + r_base;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (acc[k] != 0.0f) atomicAdd(&dst[k], w_pair * acc[k]);
+    }
+}
+
+// Grouped variant of column-major zero-skipping MXFP4 down projection (T = 2..511).
+// Templated on MAX_C (4 for speculative verify T<=4, 8 otherwise) to halve VGPR & LDS pressure!
+// Grid: (ceil(latent / 768), n_groups, exp_ff / 512), Block: 96
+template <int MAX_C>
+__global__ void k_mxfp4_down_col_soa_grouped(const uint4* __restrict__ gpu_down_qs, const uint8_t* __restrict__ gpu_down_e,
+                                             const int32_t* __restrict__ grp_slot, const int32_t* __restrict__ grp_toks,
+                                             const int32_t* __restrict__ grp_pairs, const float* __restrict__ grp_w,
+                                             const int32_t* __restrict__ grp_cnt, const float* __restrict__ hid,
+                                             int n_groups, int latent, int exp_ff, float* __restrict__ out_sum) {
+    const int grp = blockIdx.y;
+    if (grp >= n_groups) return;
+    const int slot = grp_slot[grp];
+    const int cnt = grp_cnt[grp];
+    const int chunk = blockIdx.z;
+    const int g0 = chunk * 16;
+    const int c0 = chunk * 512;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x >> 5;
+    const int n_r8 = latent >> 3;
+    const int r8 = (blockIdx.x * n_warps + warp_id) * 32 + lane;
+
+    __shared__ float s_raw[MAX_C][512];
+    __shared__ uint32_t s_mask[16];
+    for (int g = warp_id; g < 16; g += n_warps) {
+        uint32_t m = 0u;
+        for (int c = 0; c < cnt; ++c) {
+            const int pr = grp_pairs[grp * 8 + c];
+            const float v = hid[(size_t) pr * exp_ff + c0 + g * 32 + lane];
+            s_raw[c][g * 32 + lane] = v;
+            m |= (uint32_t) __ballot(v != 0.0f);
+        }
+        if (lane == 0) s_mask[g] = m;
+    }
+    __syncthreads();
+    if (r8 >= n_r8) return;
+
+    const uint32_t* qs_u32 = reinterpret_cast<const uint32_t*>(gpu_down_qs) + (size_t) slot * exp_ff * n_r8;
+    const uint2* e_u2 = reinterpret_cast<const uint2*>(gpu_down_e) + (size_t) slot * (exp_ff >> 5) * n_r8;
+
+    float acc[MAX_C][8];
+    #pragma unroll
+    for (int ci = 0; ci < MAX_C; ++ci)
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) acc[ci][k] = 0.0f;
+
+    for (int g = 0; g < 16; ++g) {
+        uint32_t m = s_mask[g];
+        if (!m) continue;
+        const uint2 eu = e_u2[(size_t) (g0 + g) * n_r8 + r8];
+        const uint8_t* eb = reinterpret_cast<const uint8_t*>(&eu);
+        const int c_base = (g0 + g) * 32;
+        const int s_base = g * 32;
+        while (m) {
+            const int j = __ffs(m) - 1;
+            m &= m - 1;
+            const uint32_t u = qs_u32[(size_t) (c_base + j) * n_r8 + r8];
+            float wf[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) wf[k] = mxfp4_scale_nib_e8m0((u >> (4 * k)) & 0x0Fu, eb[k]);
+            for (int ci = 0; ci < cnt; ++ci) {
+                const float hv = s_raw[ci][s_base + j];
+                if (hv == 0.0f) continue;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[ci][k] += hv * wf[k];
+            }
+        }
+    }
+    const int r_base = r8 << 3;
+    for (int ci = 0; ci < cnt; ++ci) {
+        const float w_pair = grp_w[grp * 8 + ci];
+        float* dst = out_sum + (size_t) grp_toks[grp * 8 + ci] * latent + r_base;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (acc[ci][k] != 0.0f) atomicAdd(&dst[k], w_pair * acc[ci][k]);
+        }
+    }
+}
+
 // Coalesced 4-lanes/block SoA MXFP4 down projection + weighted atomicAdd (decode / small T)
 // Each warp computes 4 consecutive output rows per pass, cutting hid L0 reads by 4x!
 // Grid: ((latent + 15) / 16, T * top_k), Block: 128 (4 warps * 4 rows = 16 rows/block)
@@ -2351,7 +2594,36 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
             if (W.q8_d && (K & 31) == 0) {
                 const int8_t* qs = reinterpret_cast<const int8_t*>(W.ptr);
                 const __half* da = reinterpret_cast<const __half*>(W.q8_d);
-                if (T == 1) {
+                static const bool use_q8_sdot4 = (std::getenv("ALMOND_MISTRAL_Q8_SDOT4") &&
+                                                  std::getenv("ALMOND_MISTRAL_Q8_SDOT4")[0] == '1');
+                if (use_q8_sdot4) {
+                    int8_t* x_q = reinterpret_cast<int8_t*>(sc.bf16_a);
+                    float* x_d = reinterpret_cast<float*>(sc.bf16_b);
+                    for (int off = 0; off < T; off += 8) {
+                        const int ct = std::min(8, T - off);
+                        const int n_xblk = (ct * K) >> 5;
+                        hipLaunchKernelGGL(k_quant_f32_to_q8_soa, dim3((n_xblk + 7) / 8), dim3(256), 0, s,
+                                           X + (size_t) off * K, x_q, x_d, n_xblk);
+                        const int* xqi = reinterpret_cast<const int*>(x_q);
+                        float* y_out = Y + (size_t) off * N;
+                        if (ct == 1) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_sudot4_exact<1>), grid, dim3(128), 0, s,
+                                               qs, da, xqi, x_d, y_out, K, N);
+                        } else if (ct == 2) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_sudot4_exact<2>), grid, dim3(128), 0, s,
+                                               qs, da, xqi, x_d, y_out, K, N);
+                        } else if (ct == 3) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_sudot4_exact<3>), grid, dim3(128), 0, s,
+                                               qs, da, xqi, x_d, y_out, K, N);
+                        } else if (ct == 4) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_sudot4_exact<4>), grid, dim3(128), 0, s,
+                                               qs, da, xqi, x_d, y_out, K, N);
+                        } else {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_sudot4_batched<8>), grid, dim3(128), 0, s,
+                                               qs, da, xqi, x_d, y_out, K, N, ct);
+                        }
+                    }
+                } else if (T == 1) {
                     hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<1>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
                 } else if (T == 2) {
                     hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<2>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
@@ -2691,16 +2963,22 @@ void launch_mxfp4_moe_vram_soa(hipStream_t s, GpuScratch& sc,
                                const uint4* gpu_down_qs, const uint8_t* gpu_down_e,
                                const int32_t* exp_vram_idx, const float* x_latent, const int32_t* topk_ids,
                                const float* topk_w, int T, int top_k, int latent, int exp_ff, float clamp_scale,
-                               float* out_sum) {
+                               float* out_sum, bool col_down) {
     (void) hipMemsetAsync(out_sum, 0, (size_t) T * latent * sizeof(float), s);
     if (!gpu_up_qs || !gpu_down_qs) return;
     const int n_pairs = T * top_k;
     hipLaunchKernelGGL(k_mxfp4_up_soa, dim3((exp_ff + 15) / 16, n_pairs), dim3(128), 0, s,
                        gpu_up_qs, gpu_up_e, exp_vram_idx, x_latent, topk_ids, T, top_k, latent, exp_ff, clamp_scale,
                        sc.moe_hid);
-    hipLaunchKernelGGL(k_mxfp4_down_soa, dim3((latent + 15) / 16, n_pairs), dim3(128), 0, s,
-                       gpu_down_qs, gpu_down_e, exp_vram_idx, sc.moe_hid, topk_ids, topk_w, T, top_k, latent, exp_ff,
-                       out_sum);
+    if (col_down && (latent % 256 == 0) && (exp_ff % 512 == 0)) {
+        hipLaunchKernelGGL(k_mxfp4_down_col_soa, dim3((latent + 767) / 768, n_pairs, exp_ff / 512), dim3(96), 0, s,
+                           gpu_down_qs, gpu_down_e, exp_vram_idx, sc.moe_hid, topk_ids, topk_w, T, top_k, latent,
+                           exp_ff, out_sum);
+    } else {
+        hipLaunchKernelGGL(k_mxfp4_down_soa, dim3((latent + 15) / 16, n_pairs), dim3(128), 0, s,
+                           gpu_down_qs, gpu_down_e, exp_vram_idx, sc.moe_hid, topk_ids, topk_w, T, top_k, latent,
+                           exp_ff, out_sum);
+    }
 }
 
 void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
@@ -2709,15 +2987,28 @@ void launch_mxfp4_moe_vram_soa_grouped(hipStream_t s, GpuScratch& sc,
                                        const int32_t* d_grp_slot, const int32_t* d_grp_toks, const int32_t* d_grp_pairs,
                                        const float* d_grp_w, const int32_t* d_grp_cnt, int n_groups,
                                        const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
-                                       float* out_sum, bool zero_out) {
+                                       float* out_sum, bool zero_out, bool col_down) {
     if (zero_out) (void) hipMemsetAsync(out_sum, 0, (size_t) T * latent * sizeof(float), s);
     if (!gpu_up_qs || !gpu_down_qs || n_groups <= 0) return;
     hipLaunchKernelGGL(k_mxfp4_up_soa_grouped8, dim3((exp_ff + 3) / 4, n_groups), dim3(128), 0, s,
                        gpu_up_qs, gpu_up_e, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_cnt, x_latent,
                        n_groups, latent, exp_ff, clamp_scale, sc.moe_hid);
-    hipLaunchKernelGGL(k_mxfp4_down_soa_grouped8, dim3((latent + 3) / 4, n_groups), dim3(128), 0, s,
-                       gpu_down_qs, gpu_down_e, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_w, d_grp_cnt, sc.moe_hid,
-                       n_groups, latent, exp_ff, out_sum);
+    if (col_down && (latent % 256 == 0) && (exp_ff % 512 == 0)) {
+        dim3 g((latent + 767) / 768, n_groups, exp_ff / 512);
+        if (T <= 4) {
+            hipLaunchKernelGGL((k_mxfp4_down_col_soa_grouped<4>), g, dim3(96), 0, s,
+                               gpu_down_qs, gpu_down_e, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_w, d_grp_cnt,
+                               sc.moe_hid, n_groups, latent, exp_ff, out_sum);
+        } else {
+            hipLaunchKernelGGL((k_mxfp4_down_col_soa_grouped<8>), g, dim3(96), 0, s,
+                               gpu_down_qs, gpu_down_e, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_w, d_grp_cnt,
+                               sc.moe_hid, n_groups, latent, exp_ff, out_sum);
+        }
+    } else {
+        hipLaunchKernelGGL(k_mxfp4_down_soa_grouped8, dim3((latent + 3) / 4, n_groups), dim3(128), 0, s,
+                           gpu_down_qs, gpu_down_e, d_grp_slot, d_grp_toks, d_grp_pairs, d_grp_w, d_grp_cnt, sc.moe_hid,
+                           n_groups, latent, exp_ff, out_sum);
+    }
 }
 
 void launch_iq2xxs_moe_vram_soa(hipStream_t s, GpuScratch& sc,
@@ -2843,6 +3134,32 @@ __global__ void k_scatter_add_bf16_to_f32(const uint16_t* __restrict__ y, const 
     const int c = i / L;
     const int k = i - c * L;
     atomicAdd(&out_sum[(size_t) tok_idx[c] * L + k], wt[c] * bf16_f32(y[i]));
+}
+
+// 3D-grid strided gather/scatter for hipblasGemmStridedBatchedEx (zero integer division, zero padding corruption).
+__global__ void k_gather_bf16_strided(const uint16_t* __restrict__ src, const int32_t* __restrict__ tok_flat,
+                                      const int32_t* __restrict__ b_off, const int32_t* __restrict__ b_cnt,
+                                      uint16_t* __restrict__ dst, int max_cc, int L) {
+    const int k = blockIdx.x * 256 + threadIdx.x;
+    if (k >= L) return;
+    const int j = blockIdx.y;
+    const int b = blockIdx.z;
+    const int cnt = b_cnt[b];
+    uint16_t* d = dst + ((size_t) b * max_cc + j) * L;
+    if (j < cnt) d[k] = src[(size_t) tok_flat[b_off[b] + j] * L + k];
+    else d[k] = 0;
+}
+
+__global__ void k_scatter_add_bf16_strided(const uint16_t* __restrict__ y, const int32_t* __restrict__ tok_flat,
+                                           const float* __restrict__ wt_flat, const int32_t* __restrict__ b_off,
+                                           const int32_t* __restrict__ b_cnt, float* __restrict__ out_sum,
+                                           int max_cc, int L) {
+    const int k = blockIdx.x * 256 + threadIdx.x;
+    const int j = blockIdx.y;
+    const int b = blockIdx.z;
+    if (k >= L || j >= b_cnt[b]) return;
+    const int p = b_off[b] + j;
+    atomicAdd(&out_sum[(size_t) tok_flat[p] * L + k], wt_flat[p] * bf16_f32(y[((size_t) b * max_cc + j) * L + k]));
 }
 
 __global__ void k_dequant_iq2xxs_soa_batch_to_bf16(const uint2* __restrict__ qs_all,
@@ -3075,6 +3392,35 @@ __global__ void k_dequant_mxfp4_soa_batch_to_bf16(const uint4* __restrict__ qs_a
     *reinterpret_cast<uint2*>(dst + 16 + sub * 4) = hi_v;
 }
 
+// Column-major MXFP4 -> BF16 dequantization directly in HIPBLAS_OP_N layout [latent, exp_ff].
+// 2D grid avoids integer division/modulo by n_r8 while keeping 100% coalesced uint4 writes.
+// Grid: (ceil((latent/8) / 32), ceil(exp_ff / 8), nb_experts), Block: (32, 8)
+__global__ void k_dequant_mxfp4_col_batch_to_bf16(const uint4* __restrict__ qs_col_all,
+                                                  const uint8_t* __restrict__ e_col_all,
+                                                  const int32_t* __restrict__ slots,
+                                                  uint16_t* __restrict__ dst_all,
+                                                  int latent, int exp_ff) {
+    const int bi = blockIdx.z;
+    const int slot = slots[bi];
+    const int n_r8 = latent >> 3;
+    const int r8 = blockIdx.x * 32 + threadIdx.x;
+    const int c = blockIdx.y * 8 + threadIdx.y;
+    if (r8 >= n_r8 || c >= exp_ff) return;
+    const int nb = exp_ff >> 5;
+    const uint32_t* qs_u32 = reinterpret_cast<const uint32_t*>(qs_col_all) + (size_t) slot * exp_ff * n_r8;
+    const uint2* e_u2 = reinterpret_cast<const uint2*>(e_col_all) + (size_t) slot * nb * n_r8;
+    const uint32_t u = qs_u32[(size_t) c * n_r8 + r8];
+    const uint2 eu = e_u2[(size_t) (c >> 5) * n_r8 + r8];
+    const uint8_t* eb = reinterpret_cast<const uint8_t*>(&eu);
+    uint16_t out[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out[k] = f32_bf16(mxfp4_scale_nib_e8m0((u >> (4 * k)) & 0x0Fu, eb[k]));
+    }
+    uint16_t* dst = dst_all + ((size_t) bi * exp_ff + c) * latent + (r8 << 3);
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(out);
+}
+
 void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc,
                                     const uint4* gpu_up_qs, const uint8_t* gpu_up_e,
                                     const uint4* gpu_down_qs, const uint8_t* gpu_down_e,
@@ -3082,7 +3428,9 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
                                     const int32_t* d_slot_flat,
                                     const int32_t* d_tok_flat, const float* d_w_flat,
                                     const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
-                                    float* out_sum) {
+                                    float* out_sum, bool col_down,
+                                    const int32_t* d_off_flat, const int32_t* d_cnt_flat,
+                                    bool strided_batched) {
     (void) hipMemsetAsync(out_sum, 0, (size_t) T * latent * sizeof(float), s);
     if (!gpu_up_qs || !gpu_down_qs || !d_slot_flat || n_exps <= 0) return;
 
@@ -3123,13 +3471,21 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
     while (i < n_exps) {
         const int i0 = i;
         const int off0 = h_off[i0];
+        const bool use_strided = strided_batched && d_off_flat && d_cnt_flat;
         int total_cc = 0;
+        int max_cc = 0;
         while (i < n_exps && (i - i0) < batch_b) {
             const int cc = h_cnt[i];
             if (cc <= 0) { ++i; continue; }
-            if (i > i0 && total_cc + cc > max_batch_tok) break;
+            const int new_nb = (i - i0) + 1;
+            const int new_max_cc = std::max(max_cc, cc);
+            if (i > i0) {
+                const int need = use_strided ? (new_nb * new_max_cc) : (total_cc + cc);
+                if (need > max_batch_tok) break;
+            }
             if (h_off[i] != off0 + total_cc) break;
             total_cc += cc;
+            max_cc = new_max_cc;
             ++i;
         }
         const int nb = i - i0;
@@ -3146,14 +3502,54 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
                               &beta, h_bf, HIP_R_16BF, exp_ff, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
                 hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((cc * exp_ff + 255) / 256), dim3(256), 0, s,
                                    h_bf, cc * exp_ff, clamp_scale);
-                hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_dn + 63) / 64, 1), dim3(256), 0, s,
-                                   gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16 + w_elems, (int) n_blk_dn);
-                hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, latent, cc, exp_ff, &alpha,
-                              w_bf16 + w_elems, HIP_R_16BF, exp_ff, h_bf, HIP_R_16BF, exp_ff,
+                if (col_down && (latent % 8 == 0)) {
+                    const int n_r8 = latent >> 3;
+                    hipLaunchKernelGGL(k_dequant_mxfp4_col_batch_to_bf16,
+                                       dim3((n_r8 + 31) / 32, (exp_ff + 7) / 8, 1), dim3(32, 8), 0, s,
+                                       gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16 + w_elems, latent, exp_ff);
+                } else {
+                    hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_dn + 63) / 64, 1), dim3(256), 0, s,
+                                       gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16 + w_elems, (int) n_blk_dn);
+                }
+                hipblasGemmEx(blas, col_down ? HIPBLAS_OP_N : HIPBLAS_OP_T, HIPBLAS_OP_N, latent, cc, exp_ff, &alpha,
+                              w_bf16 + w_elems, HIP_R_16BF, col_down ? latent : exp_ff, h_bf, HIP_R_16BF, exp_ff,
                               &beta, y_bf, HIP_R_16BF, latent, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
                 hipLaunchKernelGGL(k_scatter_add_bf16_to_f32, dim3((cc * latent + 255) / 256), dim3(256), 0, s,
                                    y_bf, d_tok_flat + off0 + c0, d_w_flat + off0 + c0, out_sum, cc, latent);
             }
+            continue;
+        }
+        if (use_strided && nb > 1 && (size_t) nb * max_cc <= (size_t) max_batch_tok) {
+            const int pad_cc = nb * max_cc;
+            const int n_xf_pad = pad_cc * exp_ff;
+            hipLaunchKernelGGL(k_gather_bf16_strided, dim3((latent + 255) / 256, max_cc, nb), dim3(256), 0, s,
+                               x_all, d_tok_flat, d_off_flat + i0, d_cnt_flat + i0, x_g, max_cc, latent);
+            hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_up + 63) / 64, nb), dim3(256), 0, s,
+                               gpu_up_qs, gpu_up_e, d_slot_flat + i0, w_bf16, (int) n_blk_up);
+            hipblasGemmStridedBatchedEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, exp_ff, max_cc, latent, &alpha,
+                                        w_bf16, HIP_R_16BF, latent, (long long) (n_blk_up * 32),
+                                        x_g, HIP_R_16BF, latent, (long long) ((size_t) max_cc * latent),
+                                        &beta, h_bf, HIP_R_16BF, exp_ff, (long long) ((size_t) max_cc * exp_ff),
+                                        nb, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((n_xf_pad + 255) / 256), dim3(256), 0, s,
+                               h_bf, n_xf_pad, clamp_scale);
+            if (col_down && (latent % 8 == 0)) {
+                const int n_r8 = latent >> 3;
+                hipLaunchKernelGGL(k_dequant_mxfp4_col_batch_to_bf16,
+                                   dim3((n_r8 + 31) / 32, (exp_ff + 7) / 8, nb), dim3(32, 8), 0, s,
+                                   gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16, latent, exp_ff);
+            } else {
+                hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_dn + 63) / 64, nb), dim3(256), 0, s,
+                                   gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16, (int) n_blk_dn);
+            }
+            hipblasGemmStridedBatchedEx(blas, col_down ? HIPBLAS_OP_N : HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                        latent, max_cc, exp_ff, &alpha,
+                                        w_bf16, HIP_R_16BF, col_down ? latent : exp_ff, (long long) (n_blk_dn * 32),
+                                        h_bf, HIP_R_16BF, exp_ff, (long long) ((size_t) max_cc * exp_ff),
+                                        &beta, y_bf, HIP_R_16BF, latent, (long long) ((size_t) max_cc * latent),
+                                        nb, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            hipLaunchKernelGGL(k_scatter_add_bf16_strided, dim3((latent + 255) / 256, max_cc, nb), dim3(256), 0, s,
+                               y_bf, d_tok_flat, d_w_flat, d_off_flat + i0, d_cnt_flat + i0, out_sum, max_cc, latent);
             continue;
         }
         const int n_xl = total_cc * latent;
@@ -3175,14 +3571,21 @@ void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScra
         }
         hipLaunchKernelGGL(k_clamped_relu2_bf16_inplace, dim3((n_xf + 255) / 256), dim3(256), 0, s,
                            h_bf, n_xf, clamp_scale);
-        hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_dn + 63) / 64, nb), dim3(256), 0, s,
-                           gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16, (int) n_blk_dn);
+        if (col_down && (latent % 8 == 0)) {
+            const int n_r8 = latent >> 3;
+            hipLaunchKernelGGL(k_dequant_mxfp4_col_batch_to_bf16,
+                               dim3((n_r8 + 31) / 32, (exp_ff + 7) / 8, nb), dim3(32, 8), 0, s,
+                               gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16, latent, exp_ff);
+        } else {
+            hipLaunchKernelGGL(k_dequant_mxfp4_soa_batch_to_bf16, dim3((n_blk_dn + 63) / 64, nb), dim3(256), 0, s,
+                               gpu_down_qs, gpu_down_e, d_slot_flat + i0, w_bf16, (int) n_blk_dn);
+        }
         cur_c = 0;
         for (int b = 0; b < nb; ++b) {
             const int cc = h_cnt[i0 + b];
             if (cc <= 0) continue;
-            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, latent, cc, exp_ff, &alpha,
-                          w_bf16 + (size_t) b * n_blk_dn * 32, HIP_R_16BF, exp_ff,
+            hipblasGemmEx(blas, col_down ? HIPBLAS_OP_N : HIPBLAS_OP_T, HIPBLAS_OP_N, latent, cc, exp_ff, &alpha,
+                          w_bf16 + (size_t) b * n_blk_dn * 32, HIP_R_16BF, col_down ? latent : exp_ff,
                           h_bf + (size_t) cur_c * exp_ff, HIP_R_16BF, exp_ff,
                           &beta, y_bf + (size_t) cur_c * latent, HIP_R_16BF, latent,
                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
