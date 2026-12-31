@@ -572,6 +572,7 @@ class Disk:
         self.folder, self.budget = folder, budget
         self.folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
+        self.run_lock = threading.Lock()
         self.pid, self.current, self.current_keys = None, [], []
 
     def entries(self):
@@ -686,38 +687,67 @@ def _run_disk(self, ids, thinking, tools, max_new, sampling, cancel, force=None)
     ids = list(ids)
     # Capture image identities BEFORE _run_disk_inner consumes self.embeddings.keys (so vision chats persist too).
     img_keys = _key_list(getattr(self.embeddings, "keys", None))
-    with self.fifo:
-        self.ensure_loaded()
-    with disk.lock:
-        if _engine_pid(self) != disk.pid:
-            disk.pid, disk.current, disk.current_keys = _engine_pid(self), [], []
-        e, match_n = disk.best(ids, img_keys)
-        if e is not None and match_n > disk.engine_lcp(ids, img_keys):
+    # Serialize restore -> generate -> save so a queued second chat can never swap the engine's KV cache
+    # before the first chat saves its snapshot (which previously paired a 114K .json with a 10K .bin).
+    with disk.run_lock:
+        with self.fifo:
+            self.ensure_loaded()
+        with disk.lock:
+            if _engine_pid(self) != disk.pid:
+                disk.pid, disk.current, disk.current_keys = _engine_pid(self), [], []
+            e, match_n = disk.best(ids, img_keys)
+            if e is not None and match_n > disk.engine_lcp(ids, img_keys):
+                t0 = time.perf_counter()
+                r = _session(self, "restore", e[2])
+                if r is not None:
+                    if int(r.get("tokens") or 0) < len(e[1]):
+                        print(f"[almond] conversation disk: ignoring short snapshot {e[2].name} "
+                              f"({r.get('tokens')} < {len(e[1])} tokens)", file=sys.stderr, flush=True)
+                        try:
+                            e[2].unlink(missing_ok=True)
+                            e[3].unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    else:
+                        print(f"[almond] conversation disk: resumed {r['tokens']} tokens ({match_n} matched) from "
+                              f"{e[2].name} in {(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
+                        disk.current, disk.current_keys = e[1], e[5]
+        done = False
+        for item in _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force):
+            if item[0] == "done":
+                done = True
+            yield item
+        with disk.lock:
+            disk.current, disk.current_keys = ids, img_keys
+            if not done or not ids:
+                return
+            name = hashlib.sha256(json.dumps([img_keys, ids]).encode()).hexdigest()[:24]
+            b = disk.folder / f"{name}.bin"
+            b_tmp = disk.folder / f"{name}.bin.tmp"
             t0 = time.perf_counter()
-            r = _session(self, "restore", e[2])
-            if r is not None:
-                print(f"[almond] conversation disk: resumed {r['tokens']} tokens ({match_n} matched) from "
-                      f"{e[2].name} in {(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
-                disk.current, disk.current_keys = e[1], e[5]
-    done = False
-    for item in _run_disk_inner(self, ids, thinking, tools, max_new, sampling, cancel, force):
-        if item[0] == "done":
-            done = True
-        yield item
-    with disk.lock:
-        disk.current, disk.current_keys = ids, img_keys
-        if not done or not ids:
-            return
-        name = hashlib.sha256(json.dumps([img_keys, ids]).encode()).hexdigest()[:24]
-        b = disk.folder / f"{name}.bin"
-        t0 = time.perf_counter()
-        r = _session(self, "save", b)
-        if r is None:
-            return
-        (disk.folder / f"{name}.json").write_text(json.dumps({"prompt": ids, "img_keys": img_keys, "at": time.time()}))
-        disk.note_saved(ids, img_keys)
-        print(f"[almond] conversation disk: saved {r['tokens']} tokens, {r['bytes'] / 2**20:.0f} MiB in "
-              f"{(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
+            r = _session(self, "save", b_tmp)
+            if r is None:
+                try:
+                    b_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            if int(r.get("tokens") or 0) < len(ids):
+                print(f"[almond] conversation disk: skip saving short KV ({r.get('tokens')} < {len(ids)} tokens)",
+                      file=sys.stderr, flush=True)
+                try:
+                    b_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            try:
+                os.replace(b_tmp, b)
+            except OSError:
+                return
+            (disk.folder / f"{name}.json").write_text(json.dumps({"prompt": ids, "img_keys": img_keys, "at": time.time()}))
+            disk.note_saved(ids, img_keys)
+            print(f"[almond] conversation disk: saved {r['tokens']} tokens, {r['bytes'] / 2**20:.0f} MiB in "
+                  f"{(time.perf_counter() - t0) * 1000:.0f} ms", file=sys.stderr, flush=True)
 
 
 S.Service.run = _run_disk
