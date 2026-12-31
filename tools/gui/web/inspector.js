@@ -137,6 +137,20 @@ export function renderMonitorTab(store) {
     `<div class="panel-card">` +
     `<div class="panel-title"><span>${escapeHtml(t("mon_engine_live"))}</span>${liveBadge}</div>` +
     `<div class="mono" style="font-size:12.5px;font-weight:600">${escapeHtml(eng.model || server?.model || "-")}</div>` +
+    (state === "reading" && Number(live.prompt_total) > 0
+      ? (() => {
+          const pct = Math.min(100, (Number(live.prompt_read || 0) / Math.max(1, Number(live.prompt_total))) * 100);
+          const pp = Number(live.prefill_tok_s_mean);
+          const ppTxt = Number.isFinite(pp) && pp > 0 ? `${fmtNum(pp, 0)} tok/s` : "";
+          return (
+            `<div class="dim mono" style="font-size:11px;display:flex;justify-content:space-between;margin-top:4px">` +
+            `<span>${pct.toFixed(0)}%</span>` +
+            `<span style="color:var(--warn);font-weight:600">${escapeHtml(ppTxt)}</span>` +
+            `</div>` +
+            `<div class="progress-bar" style="margin:3px 0 6px"><div style="width:${pct.toFixed(1)}%;background:var(--warn)"></div></div>`
+          );
+        })()
+      : "") +
     renderSparkline(hist.tok_s, "var(--accent)") +
     `<div class="stat-grid">` +
     `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_expert_cache"))}</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
