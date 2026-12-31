@@ -194,7 +194,46 @@ function renderSavedAskCard(parsed) {
   );
 }
 
-export function renderMessageList(messages, { showThinking = true, verbose = false, hasTts = false, allowSavedAsk = true } = {}) {
+function _renderSystemNote(text, images) {
+  const raw = String(text || "");
+  const imgsHtml = (images || []).length
+    ? `<div class="note-imgs">${images.map((u) => `<img src="${escapeHtml(u)}" data-action="lightbox" alt="tool image">`).join("")}</div>`
+    : "";
+  const m = raw.match(/^\s*\[Almond,\s*not the user\]\s*([\s\S]*)$/i);
+  if (!m) {
+    return `<div class="msg-system-note">${escapeHtml(raw)}${imgsHtml}</div>`;
+  }
+  const body = (m[1] || "").trim();
+  const badge = `<span class="note-badge">${escapeHtml(t("note_system_badge"))}</span>`;
+
+  const viewMatch = body.match(/^The picture\(s\)\s+view_image\s+read:\s*(.+)$/i);
+  if (viewMatch) {
+    const paths = viewMatch[1].split(/,\s*/).map((p) => p.trim()).filter(Boolean);
+    const chips = paths.map((p) => {
+      const base = p.split(/[\\/]/).pop() || p;
+      return `<span class="note-file-chip" title="${escapeHtml(p)}">${escapeHtml(base)}</span>`;
+    }).join("");
+    return (
+      `<div class="msg-system-note is-meta">` +
+      `<div class="note-head">${badge}<span>${escapeHtml(t("note_view_image"))}</span></div>` +
+      (chips ? `<div class="note-file-list">${chips}</div>` : "") +
+      `${imgsHtml}</div>`
+    );
+  }
+
+  if (/^The screen now:\s*an earlier screenshot,\s*removed to save context/i.test(body)) {
+    return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(t("note_screen_pruned"))}</span></div>${imgsHtml}</div>`;
+  }
+  if (/^The screen now\b/i.test(body)) {
+    return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(t("note_screen"))}</span></div>${imgsHtml}</div>`;
+  }
+  if (/^Earlier turns of this conversation\b/i.test(body)) {
+    return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(t("note_recalled"))}</span></div>${imgsHtml}</div>`;
+  }
+  return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(body)}</span></div>${imgsHtml}</div>`;
+}
+
+export function renderMessageList(messages, { showThinking = false, verbose = false, hasTts = false, allowSavedAsk = true } = {}) {
   const toolResults = new Map();
   const toolElapsed = new Map();
   for (const m of messages) {
@@ -233,12 +272,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
     }
 
     if (m.is_note) {
-      const imgs = (m.images || []).map((u) =>
-        `<img src="${escapeHtml(u)}" data-action="lightbox" alt="tool image" style="max-width:260px;max-height:180px;border-radius:8px;border:1px solid var(--border);cursor:zoom-in">`
-      ).join("");
-      html.push(
-        `<div class="msg-system-note">${escapeHtml(m.text)}${imgs ? `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${imgs}</div>` : ""}</div>`
-      );
+      html.push(_renderSystemNote(m.text, m.images));
       return;
     }
 
@@ -326,7 +360,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
   return html.join("");
 }
 
-export function renderStreamingDraft(stream, liveTools, { showThinking = true } = {}) {
+export function renderStreamingDraft(stream, liveTools, { showThinking = false } = {}) {
   if (!stream && !liveTools?.length) return "";
   const phase = stream?.orch_phase || "";
   const reasoning = stream?.reasoning || "";

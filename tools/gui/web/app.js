@@ -375,7 +375,9 @@ class AlmondApp {
               startedAt: Date.now(),
             },
             liveTools: [],
+            autoScroll: true,
           }, "stream");
+          this.#scrollToBottomDeferred();
         },
         stream_delta: (d) => {
           const cur = this.#store.get("stream") || {
@@ -406,13 +408,15 @@ class AlmondApp {
         },
         tool_start: (d) => {
           const list = [...this.#store.get("liveTools"), { ...d, output: null, is_error: false, done: false }];
-          this.#store.set({ liveTools: list }, "stream");
+          this.#store.set({ liveTools: list, autoScroll: true }, "stream");
+          this.#scrollToBottomDeferred();
         },
         tool_end: (d) => {
           const list = this.#store.get("liveTools").map((t) =>
             t.id === d.id ? { ...t, output: d.output, is_error: d.is_error, done: true, elapsed: d.elapsed ?? null } : t
           );
-          this.#store.set({ liveTools: list }, "stream");
+          this.#store.set({ liveTools: list, autoScroll: true }, "stream");
+          this.#scrollToBottomDeferred();
         },
         gate_open: (g) => {
           const cur = this.#store.get("pendingGates").filter((x) => x.gate_id !== g.gate_id);
@@ -448,6 +452,10 @@ class AlmondApp {
         },
         turn_done: async (d) => {
           this.#store.resetTurnStreams();
+          if (!d?.is_command) {
+            this.#store.set({ autoScroll: true }, "scroll-internal");
+            this.#scrollToBottomDeferred();
+          }
           await this.#refreshSessions();
           if (this.#store.get("inspectorOpen")) {
             const tab = this.#store.get("inspectorTab");
@@ -543,7 +551,7 @@ class AlmondApp {
       this.#renderTasksTabBadge();
       this.#renderComposerState();
       const sv = this.#store.get("server");
-      const showThink = Boolean(sv?.show_thinking ?? true);
+      const showThink = Boolean(sv?.show_thinking ?? !(sv?.agent));
       if (this.#lastShowThinking !== null && showThink !== this.#lastShowThinking) {
         const box = $("#stream-think-box");
         if (box) {
@@ -560,7 +568,7 @@ class AlmondApp {
         this.#lastThinkLines = tl;
         this.#applyThinkLines(tl);
       }
-      const optsSig = `${sv?.show_thinking ?? true}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}|${!(sv?.busy) && !(this.#store.get("pendingGates") || []).length}`;
+      const optsSig = `${sv?.show_thinking ?? !(sv?.agent)}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}|${!(sv?.busy) && !(this.#store.get("pendingGates") || []).length}`;
       if (this.#lastMsgOptsSig && optsSig !== this.#lastMsgOptsSig) {
         this.#renderMessages();
       }
@@ -2462,7 +2470,7 @@ class AlmondApp {
   #msgOpts() {
     const sv = this.#store.get("server");
     return {
-      showThinking: sv?.show_thinking ?? true,
+      showThinking: sv?.show_thinking ?? !(sv?.agent),
       verbose: sv?.verbose ?? false,
       hasTts: sv?.has_tts ?? false,
       allowSavedAsk: !(sv?.busy) && !(this.#store.get("pendingGates") || []).length,
@@ -2506,6 +2514,13 @@ class AlmondApp {
     const opts = this.#msgOpts();
     this.#lastMsgOptsSig = `${opts.showThinking}|${opts.verbose}|${opts.hasTts}|${opts.allowSavedAsk}`;
     el.innerHTML = msgs.length ? renderMessageList(msgs, opts) : "";
+    el.querySelectorAll("img").forEach((img) => {
+      if (!img.complete) {
+        img.addEventListener("load", () => {
+          if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
+        }, { once: true });
+      }
+    });
     if (this.#store.get("autoScroll")) {
       requestAnimationFrame(() => this.#scrollToBottom(false));
     }

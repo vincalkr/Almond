@@ -1499,10 +1499,14 @@ class GuiSession:
         if not hasattr(chat, "recalled"):
             chat.recalled = []
 
-        # Apply persisted GUI thinking preferences unless overridden by CLI flags
+        # Apply persisted GUI thinking preferences unless overridden by CLI flags.
+        # In Agent mode, default show_thinking to OFF until the user opts in.
         prefs = load_ui_prefs()
-        if "show_thinking" in prefs and not getattr(getattr(chat, "a", None), "hide_thinking", False):
-            chat.show = bool(prefs["show_thinking"])
+        if not getattr(getattr(chat, "a", None), "hide_thinking", False):
+            if "show_thinking" in prefs:
+                chat.show = bool(prefs["show_thinking"])
+            elif chat.agent:
+                chat.show = False
         if int(getattr(chat, "think_lines", 0) or 0) == 0:
             if "think_lines" in prefs:
                 chat.think_lines = int(prefs["think_lines"])
@@ -3505,6 +3509,8 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 chat.agent = chat.new_agent() if want else None
                 if not want:
                     session.disable_agent_dependents()
+                elif "show_thinking" not in body and "show_thinking" not in load_ui_prefs() and not getattr(getattr(chat, "a", None), "hide_thinking", False):
+                    chat.show = False
             if "web" in body:
                 chat.web = bool(body["web"])
                 if chat.agent:
