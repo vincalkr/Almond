@@ -46,6 +46,8 @@
   "env": {
     "HIP_VISIBLE_DEVICES": "0,1",
     "ALMOND_MISTRAL_MTP_TAIL": "1",
+    "ALMOND_MISTRAL_COL_DOWN": "1",
+    "ALMOND_MISTRAL_STRIDED_WMMA": "1",
     "ALMOND_H2D_COUNTER": "local/h2d-mistral.bin"
   }
 }
