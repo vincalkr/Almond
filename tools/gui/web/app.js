@@ -330,8 +330,9 @@ class AlmondApp {
       ]);
       this.#store.set({ server: st, pendingGates: st.pending_gates || [] }, "state");
       this.#applyUiPrefs(st.ui_prefs);
-      this.#store.set({ messages: msgs.messages || [] }, "messages");
+      this.#store.set({ messages: msgs.messages || [], autoScroll: true }, "messages");
       this.#store.set({ sessions: sess.sessions || [] }, "sessions");
+      this.#scrollToBottomDeferred();
     } catch (e) {
       this.#toast(t("toast_init_error", { err: e.message }), "err");
     }
@@ -764,9 +765,10 @@ class AlmondApp {
         force = true;
       }
       try {
-        this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "" }, "notices");
+        this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
         await api.post("/api/sessions/load", { name, ...(force ? { force: true } : {}) });
         await this.#refreshSessions();
+        this.#scrollToBottomDeferred();
       } catch (err) {
         this.#toast(err.message, "err");
       }
@@ -2480,6 +2482,9 @@ class AlmondApp {
     const opts = this.#msgOpts();
     this.#lastMsgOptsSig = `${opts.showThinking}|${opts.verbose}|${opts.hasTts}|${opts.allowSavedAsk}`;
     el.innerHTML = msgs.length ? renderMessageList(msgs, opts) : "";
+    if (this.#store.get("autoScroll")) {
+      requestAnimationFrame(() => this.#scrollToBottom(false));
+    }
   }
 
   #renderStream() {
@@ -3318,15 +3323,18 @@ class AlmondApp {
     this.#pendingMismatchAction = null;
     $("#model-mismatch-modal").classList.add("hidden");
     if (!act) return;
+    this.#store.set({ autoScroll: true }, "scroll-internal");
     if (act.kind === "retry") {
       try {
         await api.post("/api/chat/retry", modelOpts);
+        this.#scrollToBottomDeferred();
       } catch (err) {
         this.#toast(err.message, "err");
       }
       return;
     }
     await this.#send(act.sendNow, modelOpts);
+    this.#scrollToBottomDeferred();
   }
 
   async #newChat() {
@@ -3606,6 +3614,7 @@ class AlmondApp {
 
   #scrollToBottom(force) {
     const el = $("#chat-scroll");
+    if (!el) return;
     if (force || this.#store.get("autoScroll")) {
       el.scrollTop = el.scrollHeight;
       if (force) {
@@ -3613,6 +3622,14 @@ class AlmondApp {
         $("#btn-jump-bottom").classList.add("hidden");
       }
     }
+  }
+
+  #scrollToBottomDeferred() {
+    this.#scrollToBottom(true);
+    requestAnimationFrame(() => {
+      this.#scrollToBottom(true);
+      setTimeout(() => this.#scrollToBottom(true), 60);
+    });
   }
 
   #toast(msg, kind = "") {
