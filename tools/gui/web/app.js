@@ -400,11 +400,23 @@ class AlmondApp {
             this.#scheduleStreamRender();
           }
         },
-        stream_end: () => {
-          // Final message arrives in `messages` on turn_done / tool loop
+        stream_end: (d) => {
+          // Final message arrives in `messages` on turn_done / tool loop.
+          // Update ctx_used / usage right away so multi-step agent turns keep the context pill live.
           const cur = this.#store.get("stream");
+          const sv = this.#store.get("server");
           if (cur) {
             this.#store.set({ stream: null }, "stream");
+          }
+          if (sv && d && (typeof d.ctx_used === "number" || d.usage)) {
+            this.#store.set({
+              server: {
+                ...sv,
+                ctx_used: typeof d.ctx_used === "number" ? d.ctx_used : sv.ctx_used,
+                max_context: d.max_context ?? sv.max_context,
+                usage: d.usage ? { ...d.usage } : sv.usage,
+              },
+            }, "ctx");
           }
         },
         tool_start: (d) => {
@@ -609,6 +621,7 @@ class AlmondApp {
         this.#renderInspector();
       }
     });
+    this.#store.on("ctx", () => this.#renderCtxPill());
     this.#store.on("attachments", () => this.#renderAttachments());
   }
 
@@ -2348,12 +2361,20 @@ class AlmondApp {
       }
     });
 
+    this.#renderCtxPill();
+  }
+
+  #renderCtxPill() {
+    const sv = this.#store.get("server");
+    if (!sv) return;
     const maxCtx = sv.max_context || 0;
     const used = sv.ctx_used || 0;
     const pct = maxCtx ? Math.min(100, (used / maxCtx) * 100) : 0;
-    $("#ctx-bar-fill").style.width = `${pct.toFixed(1)}%`;
+    const fill = $("#ctx-bar-fill");
+    if (fill) fill.style.width = `${pct.toFixed(1)}%`;
     const hit = sv.usage?.prompt_tokens ? ` · ${Math.round(100 * sv.usage.cached / sv.usage.prompt_tokens)}%` : "";
-    $("#ctx-label").textContent = `${fmtTok(used)} / ${fmtTok(maxCtx)}${hit}`;
+    const label = $("#ctx-label");
+    if (label) label.textContent = `${fmtTok(used)} / ${fmtTok(maxCtx)}${hit}`;
   }
 
   #renderSidebarFooter() {
