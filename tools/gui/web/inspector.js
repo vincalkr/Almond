@@ -570,6 +570,9 @@ export function renderArtifactsTab(store) {
           `<div class="row-gap" style="gap:5px"><span class="art-name">${escapeHtml(it.name)}</span></div>` +
           `<div class="art-sub">${escapeHtml(it.rel)} · ${fmtBytes(it.size)}</div>` +
           `</div></button>` +
+          `<button type="button" class="art-ref-btn" data-art-attach="${escapeHtml(it.path)}" data-art-name="${escapeHtml(it.name)}" data-art-kind="${escapeHtml(it.kind)}" data-art-size="${it.size}" title="${escapeHtml(t("art_attach"))}" aria-label="${escapeHtml(t("art_attach"))}">` +
+          `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>` +
+          `</button>` +
           `<button type="button" class="art-del-btn" data-art-del="${escapeHtml(it.path)}" data-art-name="${escapeHtml(it.name)}" title="${escapeHtml(t("art_delete"))}" aria-label="${escapeHtml(t("art_delete"))}">` +
           `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>` +
           `</button></div>`
@@ -581,6 +584,7 @@ export function renderArtifactsTab(store) {
     `<div class="panel-card">` +
     `<div class="panel-title"><span>${escapeHtml(t("art_title"))}</span>` +
     `<div class="row-gap">` +
+    `<button class="btn sm" data-action="art-from-chats">${escapeHtml(t("art_from_chats"))}</button>` +
     `<button class="btn sm" data-action="art-pick-file">${escapeHtml(t("art_open_file"))}</button>` +
     `<button class="btn sm" data-action="art-refresh">${escapeHtml(t("art_refresh"))}</button>` +
     `</div></div>` +

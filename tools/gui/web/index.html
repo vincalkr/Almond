@@ -375,6 +375,20 @@
     </div>
   </div>
 
+  <!-- Cross-Session Artifact Reference Modal -->
+  <div class="modal-backdrop hidden" id="ref-artifact-modal" style="align-items:center;padding-top:0">
+    <div class="modal ref-art-modal">
+      <div class="modal-head">
+        <span data-i18n="art_ref_title">Include artifact from another chat</span>
+        <button class="icon-btn" type="button" data-close-modal="ref-artifact-modal">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="field"><input type="text" id="ref-art-search" data-i18n-placeholder="art_ref_search_ph" placeholder="Filter by file, path, or chat…"></div>
+        <div class="art-list" id="ref-art-list"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Image Lightbox -->
   <div class="modal-backdrop hidden" id="lightbox-modal" style="align-items:center;padding-top:0">
     <div class="lightbox">

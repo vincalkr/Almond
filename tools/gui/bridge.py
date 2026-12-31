@@ -560,14 +560,9 @@ _CMD_PY_WRITE_RE = re.compile(
 )
 
 
-def _extract_chat_artifact_paths(chat) -> set[str]:
+def _extract_artifact_paths_from_messages(msgs: list[dict[str, Any]], cwd: Path) -> set[str]:
     paths: set[str] = set()
-    cwd = _workspace_root(chat)
     tool_names = {"write_file", "edit_file", "edit_files", "apply_patch"}
-    try:
-        msgs = chat.full_history() if hasattr(chat, "full_history") else (getattr(chat, "messages", None) or [])
-    except Exception:
-        msgs = getattr(chat, "messages", None) or []
     tool_results: dict[str, str] = {}
     for m in msgs:
         if m.get("role") == "tool" and m.get("tool_call_id"):
@@ -645,6 +640,75 @@ def _extract_chat_artifact_paths(chat) -> set[str]:
         if rp.is_file() and rp.suffix.lower() in _ARTIFACT_KINDS:
             out.add(str(rp))
     return out
+
+
+def _extract_chat_artifact_paths(chat) -> set[str]:
+    cwd = _workspace_root(chat)
+    try:
+        msgs = chat.full_history() if hasattr(chat, "full_history") else (getattr(chat, "messages", None) or [])
+    except Exception:
+        msgs = getattr(chat, "messages", None) or []
+    return _extract_artifact_paths_from_messages(msgs, cwd)
+
+
+def all_artifacts_payload(chat, include_current: bool = False) -> dict[str, Any]:
+    """List artifacts created across saved chats that are accessible from the current session."""
+    cwd = _workspace_root(chat)
+    cur_name = getattr(chat, "name", "") or ""
+    seen: dict[str, dict[str, Any]] = {}
+    try:
+        saved = chat.saved() if hasattr(chat, "saved") else []
+    except Exception:
+        saved = []
+    for f, d in saved:
+        stem = f.stem
+        is_current = bool(cur_name and stem == cur_name)
+        if is_current and not include_current:
+            continue
+        if not isinstance(d, dict):
+            continue
+        msgs = d.get("messages") or []
+        raw_cwd = d.get("cwd") or d.get("root") or ""
+        try:
+            sess_cwd = Path(os.path.expanduser(str(raw_cwd))).resolve() if raw_cwd else cwd
+        except OSError:
+            sess_cwd = cwd
+        for fp_str in _extract_artifact_paths_from_messages(msgs, sess_cwd):
+            resolved = _resolve_allowed_artifact(chat, fp_str)
+            if resolved is None:
+                continue
+            try:
+                rp = resolved.resolve()
+                if not rp.is_file():
+                    continue
+                ext = rp.suffix.lower()
+                kind = _ARTIFACT_KINDS.get(ext)
+                if not kind:
+                    continue
+                key = str(rp)
+                if key in seen:
+                    continue
+                st = rp.stat()
+                in_cwd = rp == cwd or cwd in rp.parents
+                rel = str(rp.relative_to(cwd)) if in_cwd else str(rp)
+                seen[key] = {
+                    "path": key,
+                    "rel": rel,
+                    "name": rp.name,
+                    "kind": kind,
+                    "ext": ext,
+                    "size": int(st.st_size),
+                    "mtime": int(st.st_mtime),
+                    "in_cwd": in_cwd,
+                    "source_chat": stem,
+                    "source_model": str(d.get("model") or ""),
+                    "source_mtime": int(f.stat().st_mtime),
+                    "is_current": is_current,
+                }
+            except OSError:
+                continue
+    items = sorted(seen.values(), key=lambda x: (-x["source_mtime"], -x["mtime"], x["name"]))
+    return {"cwd": str(cwd), "items": items}
 
 
 def artifacts_payload(chat) -> dict[str, Any]:
@@ -2574,6 +2638,9 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(payload, st_code)
             if path == "/api/artifacts":
                 return self._send_json(artifacts_payload(session.chat))
+            if path == "/api/artifacts/all":
+                inc = (query.get("include_current") or ["0"])[0] in ("1", "true", "yes")
+                return self._send_json(all_artifacts_payload(session.chat, include_current=inc))
             if path == "/api/clipboard/image":
                 return self._send_json(_read_clipboard_image())
             if path == "/api/term/status":

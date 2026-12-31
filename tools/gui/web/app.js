@@ -53,6 +53,7 @@ class AlmondApp {
   #termResizeTimer = null;
   #termInputQueue = [];
   #termSending = false;
+  #refArtifacts = [];
 
   constructor() {
     this.#applyTheme(this.#store.get("theme"), false);
@@ -922,6 +923,8 @@ class AlmondApp {
       }
     });
     $("#art-controls")?.addEventListener("click", (e) => this.#handleArtifactControl(e));
+    $("#ref-art-search")?.addEventListener("input", () => this.#renderRefArtifacts());
+    $("#ref-art-list")?.addEventListener("click", (e) => this.#handleRefArtifactClick(e));
     $("#btn-art-maximize")?.addEventListener("click", () => this.#toggleArtifactMaximize());
     $(".artifact-modal-head")?.addEventListener("dblclick", (e) => {
       if (!e.target.closest("button")) this.#toggleArtifactMaximize();
@@ -1576,6 +1579,7 @@ class AlmondApp {
       controls.push(`<button class="btn sm" data-art-act="copy">${escapeHtml(t("act_copy"))}</button>`);
     }
     controls.push(
+      `<button class="btn sm" data-art-act="attach">${escapeHtml(t("art_attach"))}</button>`,
       `<button class="btn sm" data-art-act="refresh">${escapeHtml(t("art_refresh"))}</button>`,
       `<button class="btn sm" data-art-act="open-ext">${escapeHtml(t("art_open_ext"))}</button>`,
       `<button class="btn sm danger" data-art-act="delete">${escapeHtml(t("art_delete"))}</button>`,
@@ -1651,8 +1655,125 @@ class AlmondApp {
       } catch (err) {
         this.#toast(err.message, "err");
       }
+    } else if (act === "attach") {
+      await this.#attachArtifactRef(v.path, v.name || v.path, v.kind || "text", v.size || 0, "");
     } else if (act === "delete") {
       await this.#deleteArtifact(v.path, v.name || v.path);
+    }
+  }
+
+  async #openRefArtifactModal() {
+    const modal = $("#ref-artifact-modal");
+    const list = $("#ref-art-list");
+    if (!modal || !list) return;
+    modal.classList.remove("hidden");
+    const inp = $("#ref-art-search");
+    if (inp) { inp.value = ""; inp.focus(); }
+    list.innerHTML = `<div class="dim" style="font-size:12px"><span class="spinner" style="display:inline-block;width:12px;height:12px;vertical-align:-2px"></span> …</div>`;
+    try {
+      const r = await api.get("/api/artifacts/all");
+      this.#refArtifacts = r.items || [];
+      this.#renderRefArtifacts();
+    } catch (err) {
+      list.innerHTML = `<div class="dim" style="font-size:12px">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  #renderRefArtifacts() {
+    const list = $("#ref-art-list");
+    if (!list) return;
+    const q = ($("#ref-art-search")?.value || "").trim().toLowerCase();
+    const tok = encodeURIComponent(getToken());
+    const items = (this.#refArtifacts || []).filter((it) => {
+      if (!q) return true;
+      return (
+        it.name.toLowerCase().includes(q) ||
+        it.rel.toLowerCase().includes(q) ||
+        (it.source_chat || "").toLowerCase().includes(q) ||
+        (it.source_model || "").toLowerCase().includes(q)
+      );
+    });
+    if (!items.length) {
+      list.innerHTML = `<div class="dim" style="font-size:12px">${escapeHtml(t("art_ref_none"))}</div>`;
+      return;
+    }
+    list.innerHTML = items.map((it) => {
+      const isImg = it.kind === "image" || it.kind === "svg";
+      const thumb = isImg
+        ? `<div class="art-thumb"><img loading="lazy" alt="" src="/api/artifact/raw?path=${encodeURIComponent(it.path)}&token=${tok}"></div>`
+        : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
+      return (
+        `<div class="art-item-row">` +
+        `<button type="button" class="art-item" data-ref-preview="${escapeHtml(it.path)}">` +
+        `${thumb}` +
+        `<div class="art-meta">` +
+        `<div class="row-gap" style="gap:6px;flex-wrap:wrap"><span class="art-name">${escapeHtml(it.name)}</span>` +
+        `<span class="ref-art-src" title="${escapeHtml(it.source_chat || "")}">${escapeHtml(it.source_chat || "")}</span></div>` +
+        `<div class="art-sub">${escapeHtml(it.rel)} · ${fmtBytes(it.size)}</div>` +
+        `</div></button>` +
+        `<button type="button" class="btn sm primary" data-ref-attach="${escapeHtml(it.path)}" data-ref-name="${escapeHtml(it.name)}" data-ref-kind="${escapeHtml(it.kind)}" data-ref-size="${it.size}" data-ref-src="${escapeHtml(it.source_chat || "")}">${escapeHtml(t("art_attach"))}</button>` +
+        `</div>`
+      );
+    }).join("");
+  }
+
+  async #handleRefArtifactClick(e) {
+    const prev = e.target.closest("[data-ref-preview]");
+    if (prev) {
+      await this.#openArtifactViewer(prev.dataset.refPreview);
+      return;
+    }
+    const btn = e.target.closest("[data-ref-attach]");
+    if (!btn) return;
+    const ok = await this.#attachArtifactRef(
+      btn.dataset.refAttach,
+      btn.dataset.refName,
+      btn.dataset.refKind,
+      Number(btn.dataset.refSize) || 0,
+      btn.dataset.refSrc || "",
+    );
+    if (ok) {
+      $("#ref-artifact-modal")?.classList.add("hidden");
+      $("#composer-input")?.focus();
+    }
+  }
+
+  async #attachArtifactRef(rawPath, name, kind, size, sourceChat = "") {
+    if (!rawPath) return false;
+    const cur = [...this.#store.get("attachments")];
+    const tok = encodeURIComponent(getToken());
+    try {
+      if (kind === "image") {
+        const resp = await fetch(`/api/artifact/raw?path=${encodeURIComponent(rawPath)}&token=${tok}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const dataUrl = await new Promise((res, rej) => {
+          const r = new FileReader();
+          r.onload = () => res(r.result);
+          r.onerror = () => rej(new Error("read failed"));
+          r.readAsDataURL(blob);
+        });
+        cur.push({ kind: "image", name: name || "image.png", dataUrl });
+        this.#store.set({ attachments: cur }, "attachments");
+        this.#toast(t("art_ref_attached", { name: name || rawPath }), "ok");
+        return true;
+      }
+      if (size > 200000) {
+        const fromNote = sourceChat ? ` from session "${sourceChat}"` : "";
+        const refText = `[Reference artifact${fromNote}: ${rawPath} (${fmtBytes(size)}) — read or inspect this file directly if needed.]`;
+        cur.push({ kind: "file", name: name || rawPath, text: refText, chars: refText.length });
+        this.#store.set({ attachments: cur }, "attachments");
+        this.#toast(t("art_ref_linked", { name: name || rawPath }), "ok");
+        return true;
+      }
+      const out = await api.post("/api/attachments/read", { path: rawPath });
+      cur.push({ kind: "file", name: out.name || name || rawPath, text: out.text, chars: out.chars });
+      this.#store.set({ attachments: cur }, "attachments");
+      this.#toast(t("art_ref_attached", { name: out.name || name || rawPath }), "ok");
+      return true;
+    } catch (err) {
+      this.#toast(err.message, "err");
+      return false;
     }
   }
 
@@ -2573,6 +2694,19 @@ class AlmondApp {
       return;
     }
 
+    const artAttach = e.target.closest("[data-art-attach]");
+    if (artAttach) {
+      e.stopPropagation();
+      await this.#attachArtifactRef(
+        artAttach.dataset.artAttach,
+        artAttach.dataset.artName,
+        artAttach.dataset.artKind,
+        Number(artAttach.dataset.artSize) || 0,
+        this.#store.get("server")?.chat_name || "",
+      );
+      return;
+    }
+
     const artDel = e.target.closest("[data-art-del]");
     if (artDel) {
       e.stopPropagation();
@@ -2679,6 +2813,8 @@ class AlmondApp {
       this.#loadGit();
     } else if (act === "art-refresh") {
       this.#loadArtifacts();
+    } else if (act === "art-from-chats") {
+      await this.#openRefArtifactModal();
     } else if (act === "art-pick-file") {
       const r = await api.post("/api/fs/pick-file", { title: t("dlg_open_artifact") });
       if (r.path) await this.#openArtifactViewer(r.path);
@@ -3106,6 +3242,7 @@ class AlmondApp {
       { label: t("pal_open_diff"), group: t("pal_grp_inspector"), run: () => this.#openInspector("diff") },
       { label: t("pal_open_git"), group: t("pal_grp_inspector"), run: () => this.#openInspector("git") },
       { label: t("pal_open_artifacts"), group: t("pal_grp_inspector"), run: () => this.#openInspector("artifacts") },
+      { label: t("pal_ref_artifact"), group: t("pal_grp_action"), run: () => this.#openRefArtifactModal() },
       { label: t("pal_toggle_term"), group: t("pal_grp_view"), run: () => this.#toggleTerminal() },
       { label: t("pal_open_tasks"), group: t("pal_grp_inspector"), run: () => this.#openInspector("tasks") },
       { label: t("pal_compact"), group: t("pal_grp_action"), run: () => api.post("/api/chat/compact") },

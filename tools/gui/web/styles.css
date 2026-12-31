@@ -1692,6 +1692,44 @@ body.resizing { cursor: col-resize; user-select: none; }
   background: rgba(239, 68, 68, 0.12);
   border-color: rgba(239, 68, 68, 0.3);
 }
+.art-ref-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: color var(--transition), background var(--transition), border-color var(--transition);
+}
+.art-ref-btn svg { width: 14px; height: 14px; }
+.art-ref-btn:hover {
+  color: var(--accent);
+  background: rgba(229, 161, 88, 0.14);
+  border-color: rgba(229, 161, 88, 0.35);
+}
+.modal.ref-art-modal {
+  width: min(680px, 92vw);
+  max-height: 78vh;
+}
+.ref-art-src {
+  display: inline-block;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .art-thumb {
   width: 38px;
   height: 38px;
