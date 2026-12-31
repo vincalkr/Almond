@@ -5286,7 +5286,10 @@ class Chat:
                     + RESET)
                 return True
             text, imgs = text_of(self.messages[i]["content"]), images_of(self.messages[i]["content"])
+            old_rate = self.token_rate() if self.messages else (1 / 3.5)
             del self.messages[i:]
+            self.ctx_used = (min(self.ctx_used, self.est_tokens(self.wire(), old_rate))
+                             if self.messages and self.ctx_used else 0)
             if cmd == "retry":
                 self.ask(text, images=imgs)
             elif cmd == "edit":
