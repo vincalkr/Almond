@@ -872,6 +872,7 @@ def _guess_mime(p: Path) -> str:
 
 
 _UI_LANGS = {"it", "en", "fr", "de", "es"}
+_UI_THEMES = {"dark", "light", "midnight", "tokyo", "catppuccin", "nord", "gruvbox", "paper"}
 _UI_TABS = {"monitor", "agent", "orch", "diff", "git", "artifacts", "tasks"}
 DEFAULT_GUI_THINK_LINES = 12
 
@@ -882,7 +883,7 @@ def _ui_prefs_path() -> Path:
 
 def _sanitize_ui_prefs(raw: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if raw.get("theme") in ("dark", "light"):
+    if raw.get("theme") in _UI_THEMES:
         out["theme"] = str(raw["theme"])
     if raw.get("lang") in _UI_LANGS:
         out["lang"] = str(raw["lang"])
@@ -3703,8 +3704,9 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
             if rel == "index.html":
                 prefs = load_ui_prefs()
                 html = data.decode("utf-8")
-                if prefs.get("theme") == "light":
-                    html = html.replace('data-theme="dark"', 'data-theme="light"', 1)
+                th = prefs.get("theme")
+                if th in _UI_THEMES and th != "dark":
+                    html = html.replace('data-theme="dark"', f'data-theme="{th}"', 1)
                 css_vars = []
                 if isinstance(prefs.get("sidebar_w"), int):
                     css_vars.append(f"--sidebar-w:{prefs['sidebar_w']}px")

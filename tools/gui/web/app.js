@@ -299,6 +299,7 @@ class AlmondApp {
     applyI18n(document);
     this.#renderTasksTabBadge();
     this.#renderSidebarFooter();
+    this.#renderThemePicker();
     const sel = $("#lang-select");
     if (sel) sel.value = getLang();
     if (rerender) {
@@ -607,9 +608,11 @@ class AlmondApp {
       langSel.value = getLang();
       langSel.addEventListener("change", (e) => this.#applyLang(e.target.value, true));
     }
-    $("#btn-theme").addEventListener("click", () => {
-      const next = this.#store.get("theme") === "dark" ? "light" : "dark";
-      this.#applyTheme(next);
+    $("#btn-theme").addEventListener("click", () => this.#toggleDarkLightTheme());
+    this.#renderThemePicker();
+    $("#theme-picker-grid")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-pick-theme]");
+      if (btn) this.#applyTheme(btn.dataset.pickTheme);
     });
     $("#btn-toggle-sidebar").addEventListener("click", () => this.#toggleSidebar());
     this.#initSidebarResizer();
@@ -1045,21 +1048,75 @@ class AlmondApp {
     });
   }
 
+  static #THEMES = [
+    { id: "dark", label: "Almond Dark", mode: "dark", bg: "#0f1115", card: "#1a1e27", accent: "#e5a158", text: "#e8ecf4", term: { background: "#0d1016", foreground: "#e4e7ee", cursor: "#e5a158", selectionBackground: "rgba(229, 161, 88, 0.28)" } },
+    { id: "light", label: "Almond Light", mode: "light", bg: "#f6f7f9", card: "#ffffff", accent: "#b86c1f", text: "#181c24", term: { background: "#f8f9fb", foreground: "#1e232e", cursor: "#c97a22", selectionBackground: "rgba(229, 161, 88, 0.30)" } },
+    { id: "midnight", label: "Midnight", mode: "dark", bg: "#070b14", card: "#11192b", accent: "#38bdf8", text: "#eaf0fa", term: { background: "#050810", foreground: "#eaf0fa", cursor: "#38bdf8", selectionBackground: "rgba(56, 189, 248, 0.28)" } },
+    { id: "tokyo", label: "Tokyo Night", mode: "dark", bg: "#16161e", card: "#202332", accent: "#7aa2f7", text: "#c0caf5", term: { background: "#12131a", foreground: "#c0caf5", cursor: "#7aa2f7", selectionBackground: "rgba(122, 162, 247, 0.28)" } },
+    { id: "catppuccin", label: "Catppuccin", mode: "dark", bg: "#181825", card: "#242438", accent: "#cba6f7", text: "#cdd6f4", term: { background: "#11111b", foreground: "#cdd6f4", cursor: "#cba6f7", selectionBackground: "rgba(203, 166, 247, 0.28)" } },
+    { id: "nord", label: "Nord", mode: "dark", bg: "#242933", card: "#343b49", accent: "#88c0d0", text: "#eceff4", term: { background: "#1d2129", foreground: "#eceff4", cursor: "#88c0d0", selectionBackground: "rgba(136, 192, 208, 0.28)" } },
+    { id: "gruvbox", label: "Gruvbox", mode: "dark", bg: "#1d2021", card: "#282828", accent: "#fe8019", text: "#ebdbb2", term: { background: "#17191a", foreground: "#ebdbb2", cursor: "#fe8019", selectionBackground: "rgba(254, 128, 25, 0.28)" } },
+    { id: "paper", label: "Warm Paper", mode: "light", bg: "#f5f0e6", card: "#fffdf8", accent: "#b5532a", text: "#2a241c", term: { background: "#ede7d9", foreground: "#2a241c", cursor: "#b5532a", selectionBackground: "rgba(181, 83, 42, 0.24)" } },
+  ];
+
+  #themeInfo(theme) {
+    return AlmondApp.#THEMES.find((x) => x.id === theme) || AlmondApp.#THEMES[0];
+  }
+
+  #toggleDarkLightTheme() {
+    const cur = this.#themeInfo(this.#store.get("theme"));
+    const targetKey = cur.mode === "light" ? "almond_last_dark" : "almond_last_light";
+    const fallback = cur.mode === "light" ? "dark" : "light";
+    let saved = fallback;
+    try { saved = localStorage.getItem(targetKey) || fallback; } catch {}
+    const info = this.#themeInfo(saved);
+    this.#applyTheme(info.mode === cur.mode ? fallback : info.id);
+  }
+
+  #renderThemePicker() {
+    const grid = $("#theme-picker-grid");
+    if (!grid) return;
+    const cur = this.#themeInfo(this.#store.get("theme")).id;
+    grid.innerHTML = AlmondApp.#THEMES.map((th) => {
+      const active = th.id === cur;
+      return (
+        `<button type="button" class="theme-card ${active ? "active" : ""}" role="radio" aria-checked="${active}" data-pick-theme="${th.id}" title="${escapeHtml(th.label)}">` +
+        `<div class="theme-swatch" style="background:${th.bg}">` +
+        `<div class="theme-swatch-bar">` +
+        `<span class="theme-swatch-dot" style="background:${th.accent}"></span>` +
+        `<span class="theme-swatch-line" style="width:45%;background:${th.text};opacity:0.65"></span>` +
+        `</div>` +
+        `<div style="background:${th.card};border-radius:4px;padding:4px 5px;display:flex;flex-direction:column;gap:3px">` +
+        `<span class="theme-swatch-line" style="width:72%;background:${th.text};opacity:0.8"></span>` +
+        `<span class="theme-swatch-line" style="width:48%;background:${th.accent}"></span>` +
+        `</div></div>` +
+        `<div class="theme-card-meta">` +
+        `<span class="theme-card-name">${escapeHtml(th.label)}</span>` +
+        (active ? `<span class="theme-card-check">✓</span>` : `<span class="dim" style="font-size:10px">${escapeHtml(t(th.mode === "light" ? "theme_mode_light" : "theme_mode_dark"))}</span>`) +
+        `</div></button>`
+      );
+    }).join("");
+  }
+
   #applyTheme(theme, persist = true) {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("almond_theme", theme);
-    this.#store.set({ theme }, "theme");
-    if (this.#term) this.#term.options.theme = this.#termTheme(theme);
-    if (persist) this.#savePrefs({ theme });
+    const info = this.#themeInfo(theme);
+    const id = info.id;
+    document.documentElement.dataset.theme = id;
+    try {
+      localStorage.setItem("almond_theme", id);
+      localStorage.setItem(info.mode === "light" ? "almond_last_light" : "almond_last_dark", id);
+    } catch {}
+    this.#store.set({ theme: id }, "theme");
+    this.#renderThemePicker();
+    if (this.#term) this.#term.options.theme = this.#termTheme(id);
+    if (persist) this.#savePrefs({ theme: id });
   }
 
   #termTheme(theme) {
-    if (theme === "light") {
+    const info = this.#themeInfo(theme);
+    if (info.mode === "light") {
       return {
-        background: "#f8f9fb",
-        foreground: "#1e232e",
-        cursor: "#c97a22",
-        selectionBackground: "rgba(229, 161, 88, 0.30)",
+        ...info.term,
         black: "#1e232e",
         red: "#c93b3b",
         green: "#257a49",
@@ -1079,10 +1136,7 @@ class AlmondApp {
       };
     }
     return {
-      background: "#0d1016",
-      foreground: "#e4e7ee",
-      cursor: "#e5a158",
-      selectionBackground: "rgba(229, 161, 88, 0.28)",
+      ...info.term,
       black: "#1a1f2b",
       red: "#f06d6d",
       green: "#56c989",
@@ -3425,7 +3479,12 @@ class AlmondApp {
       { label: t("pal_models_mgr"), group: t("pal_grp_view"), run: () => this.#managers?.open("models") },
       { label: t("pal_runtime_mgr"), group: t("pal_grp_view"), run: () => this.#managers?.open("runtime") },
       { label: t("pal_settings"), group: t("pal_grp_view"), run: () => this.#openSettingsModal() },
-      { label: t("pal_toggle_theme"), group: t("pal_grp_view"), run: () => this.#applyTheme(this.#store.get("theme") === "dark" ? "light" : "dark") },
+      { label: t("pal_toggle_theme"), group: t("pal_grp_view"), run: () => this.#toggleDarkLightTheme() },
+      ...AlmondApp.#THEMES.map((th) => ({
+        label: `${t("srv_theme_label")}: ${th.label}`,
+        group: t("pal_grp_view"),
+        run: () => this.#applyTheme(th.id),
+      })),
       ...SUPPORTED_LANGS.map((l) => ({
         label: `${t("pal_toggle_lang")} → ${l.label}`,
         group: t("pal_grp_view"),
