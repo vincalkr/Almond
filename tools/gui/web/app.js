@@ -920,6 +920,7 @@ class AlmondApp {
         return;
       } else if (act === "todo-toggle") {
         this.#store.set({ todoDockExpanded: !this.#store.get("todoDockExpanded") }, "tasks");
+        if (this.#store.get("autoScroll")) this.#scrollToBottomDeferred();
         return;
       }
       if (act === "q-drop") await api.post("/api/queue/drop", { id });
