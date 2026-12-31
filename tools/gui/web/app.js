@@ -355,6 +355,7 @@ class AlmondApp {
           } else {
             const list = [...this.#store.get("notices"), d].slice(-5);
             this.#store.set({ notices: list }, "stream");
+            this.#scrollToBottomDeferred();
           }
         },
         load_progress: (d) => {
@@ -3269,6 +3270,40 @@ class AlmondApp {
     $("#slash-menu").classList.add("hidden");
   }
 
+  static #INSTANT_SLASH = new Set([
+    "", "stats", "diff", "clear", "ctx", "tokens", "status", "thinking",
+    "cmd", "copy", "queue", "todo", "jobs", "help", "models", "sessions",
+    "hide", "show", "verbose", "voice", "say", "quit", "exit", "q", "system",
+  ]);
+
+  #parseSlash(text) {
+    if (!text.startsWith("/")) return null;
+    const sp = text.indexOf(" ");
+    const cmd = (sp === -1 ? text.slice(1) : text.slice(1, sp)).trim().toLowerCase();
+    const arg = sp === -1 ? "" : text.slice(sp + 1).trim();
+    return { cmd, arg };
+  }
+
+  #isInstantSlash(text) {
+    const p = this.#parseSlash(text);
+    if (!p) return false;
+    if (AlmondApp.#INSTANT_SLASH.has(p.cmd)) return true;
+    if (p.cmd === "history") {
+      const first = p.arg.split(/\s+/)[0] || "";
+      return p.arg !== "drop" && first !== "add";
+    }
+    if (p.cmd === "set") return !p.arg;
+    return false;
+  }
+
+  #isKnownSlash(text) {
+    const p = this.#parseSlash(text);
+    if (!p) return false;
+    if (AlmondApp.#INSTANT_SLASH.has(p.cmd) || p.cmd === "yes") return true;
+    const cmds = this.#store.get("server")?.commands || [];
+    return cmds.some((c) => c.name === p.cmd);
+  }
+
   async #send(sendNow = false, modelOpts = null) {
     const ta = $("#composer-input");
     const text = ta.value.trim();
@@ -3282,8 +3317,25 @@ class AlmondApp {
     if (!text && !images.length && !files.length) return;
 
     const sv = this.#store.get("server");
+    const isInstant = this.#isInstantSlash(text);
+    const hasAtts = images.length > 0 || files.length > 0;
+    const isSlash = isInstant || (text.startsWith("/") && (!hasAtts || this.#isKnownSlash(text)));
+
+    if (isInstant) {
+      this.#hideSlashMenu();
+      ta.value = "";
+      this.#autoGrow(ta);
+      try {
+        await api.post("/api/chat/command", { command: text });
+      } catch (err) {
+        this.#toast(err.message, "err");
+        ta.value = text;
+        this.#autoGrow(ta);
+      }
+      return;
+    }
+
     if (sv?.busy && !sv?.generating) return;
-    const isSlash = text.startsWith("/") && !images.length && !files.length;
     if (isSlash && text.toLowerCase() === "/retry" && !modelOpts && sv?.routed && (!sv.model || sv.model_mismatch)) {
       this.#hideSlashMenu();
       ta.value = "";
@@ -3293,6 +3345,20 @@ class AlmondApp {
     }
     if (!modelOpts && !isSlash && sv?.routed && (!sv.model || sv.model_mismatch)) {
       this.#openMismatchModal({ kind: "send", text, images, files, sendNow });
+      return;
+    }
+
+    if (isSlash && hasAtts) {
+      this.#hideSlashMenu();
+      ta.value = "";
+      this.#autoGrow(ta);
+      try {
+        await api.post("/api/chat/command", { command: text });
+      } catch (err) {
+        this.#toast(err.message, "err");
+        ta.value = text;
+        this.#autoGrow(ta);
+      }
       return;
     }
 

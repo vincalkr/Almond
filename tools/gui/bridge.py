@@ -1317,11 +1317,27 @@ class GuiHook:
         self._gates_lock = threading.Lock()
         self._pending_gates: dict[str, dict[str, Any]] = {}
         self._tool_t0: dict[str, float] = {}
+        self._say_local = threading.local()
+
+    def begin_say_buffer(self) -> list[str]:
+        buf: list[str] = []
+        self._say_local.buf = buf
+        return buf
+
+    def end_say_buffer(self) -> list[str]:
+        buf = getattr(self._say_local, "buf", None)
+        self._say_local.buf = None
+        return buf if isinstance(buf, list) else []
 
     def on_say(self, text: str):
         clean = str(text or "").strip("\r")
-        if clean:
-            self.bus.publish("say", {"text": clean, "time": time.strftime("%H:%M:%S")})
+        if not clean:
+            return
+        buf = getattr(self._say_local, "buf", None)
+        if isinstance(buf, list):
+            buf.append(clean)
+            return
+        self.bus.publish("say", {"text": clean, "time": time.strftime("%H:%M:%S")})
 
     def on_tasks_changed(self):
         self.bus.publish("tasks_changed", self.session.tasks_snapshot())
@@ -1964,9 +1980,56 @@ class GuiSession:
     def messages_snapshot(self) -> list[dict]:
         return [_normalize_message(m, i, self.cli) for i, m in enumerate(self.chat.messages)]
 
+    _INSTANT_SLASH_CMDS = frozenset({
+        "", "stats", "diff", "clear", "ctx", "tokens", "status", "thinking",
+        "cmd", "copy", "queue", "todo", "jobs", "help", "models", "sessions",
+        "hide", "show", "verbose", "voice", "say", "quit", "exit", "q", "system",
+    })
+    _BUFFERED_SLASH_CMDS = frozenset({
+        "", "help", "models", "sessions", "set", "index", "search",
+        "memory", "status", "tokens", "jobs", "history",
+    })
+
+    def _split_slash(self, line: str) -> tuple[str, str] | None:
+        stripped = str(line or "").lstrip()
+        if not stripped.startswith("/"):
+            return None
+        cmd, _, arg = stripped[1:].partition(" ")
+        return cmd.strip().lower(), arg.strip()
+
+    def _is_instant_slash(self, line: str) -> bool:
+        parts = self._split_slash(line)
+        if parts is None:
+            return False
+        cmd, arg = parts
+        if cmd in self._INSTANT_SLASH_CMDS:
+            return True
+        if cmd == "history":
+            return arg != "drop" and arg.split()[:1] != ["add"]
+        if cmd == "set":
+            return not arg
+        return False
+
     def enqueue_or_run(self, text: str, images: list[str] | None = None,
                        attachments: list[dict] | None = None, send_now: bool = False,
                        target_model: str | None = None, keep_current_model: bool = False) -> dict:
+        stripped = str(text or "").lstrip()
+        if self._is_instant_slash(stripped):
+            item_id = uuid.uuid4().hex[:8]
+            try:
+                self._run_slash_command(stripped)
+                ok = True
+            except Exception as e:
+                self.hook.on_say(f"error: {e}")
+                ok = False
+            self.bus.publish("turn_done", {
+                "ok": ok,
+                "stopped": False,
+                "is_command": True,
+                "messages_count": len(self.chat.messages),
+                "name": self.chat.name or "",
+            })
+            return {"status": "command", "id": item_id}
         item = {
             "id": uuid.uuid4().hex[:8],
             "text": text,
@@ -2033,13 +2096,20 @@ class GuiSession:
                 try:
                     self.emit_state()
                     text = str(current.get("text") or "")
+                    stripped = text.lstrip()
                     images = current.get("images") or None
                     attachments = current.get("attachments") or []
-                    is_command = bool(text.startswith("/") and not images and not attachments)
+                    is_command = bool(stripped.startswith("/") and not images and not attachments)
                     if is_command:
-                        res = self._run_slash_command(text)
+                        msgs_before = len(self.chat.messages)
+                        parts = self._split_slash(stripped)
+                        cmd_name = parts[0] if parts else ""
+                        cmd_arg = parts[1] if parts else ""
+                        res = self._run_slash_command(stripped)
                         if res == "cleared":
                             skip_emit_msgs = True
+                        if (cmd_name == "retry" or (cmd_name in ("goal", "plan") and cmd_arg not in ("", "on", "off", "clear"))) and len(self.chat.messages) > msgs_before:
+                            is_command = False
                         ok = True
                     else:
                         tgt = str(current.get("target_model") or "").strip()
@@ -2135,10 +2205,24 @@ class GuiSession:
         self.cli._load_with_progress(self.chat.api, mid, f"reloading {mid}")
         return {"ok": True}
 
+    def _delegate_command(self, cmd: str, norm_line: str):
+        if cmd in self._BUFFERED_SLASH_CMDS:
+            self.hook.begin_say_buffer()
+            try:
+                self.chat.command(norm_line)
+            finally:
+                lines = self.hook.end_say_buffer()
+            if lines:
+                self.hook.on_say("\n".join(lines))
+        else:
+            self.chat.command(norm_line)
+
     def _run_slash_command(self, line: str) -> Any:
-        cmd, _, arg = line[1:].partition(" ")
-        cmd = cmd.strip().lower()
-        arg = arg.strip()
+        parts = self._split_slash(line)
+        if parts is None:
+            return False
+        cmd, arg = parts
+        norm_line = "/" + cmd + (" " + arg if arg else "")
         if cmd in ("quit", "exit", "q"):
             self.hook.on_say("Close the window to exit Almond Desktop.")
             return True
@@ -2148,10 +2232,15 @@ class GuiSession:
             return True
         if cmd == "history":
             if arg == "drop" or arg.split()[:1] == ["add"]:
-                self.chat.command(line)
+                self._delegate_command(cmd, norm_line)
                 self.emit_state()
             else:
                 self.bus.publish("open_tab", {"tab": "diff", "query": arg if (arg and not arg.isdigit()) else ""})
+            return True
+        if cmd == "system":
+            self.chat.command(norm_line)
+            self.hook.on_say("System prompt updated." if arg else "System prompt cleared.")
+            self.emit_state()
             return True
         if cmd == "stats":
             self.bus.publish("open_tab", {"tab": "monitor"})
@@ -2267,7 +2356,18 @@ class GuiSession:
             if arg == "now":
                 with self._lock:
                     n = len(self._msg_queue)
-                self.hook.on_say(f"{n} queued message(s) will send next." if n else "Nothing queued.")
+                    can_drain = bool(n and not self._busy)
+                    first = self._msg_queue.pop(0) if can_drain else None
+                    if can_drain:
+                        self._busy = True
+                        self._generating = True
+                        self._busy_label = "thinking"
+                        self._stop_requested = False
+                if first is not None:
+                    self.bus.publish("queue_changed", {"queue": self.queue_snapshot()})
+                    self._spawn_turn(first)
+                else:
+                    self.hook.on_say(f"{n} queued message(s) will send next." if n else "Nothing queued.")
                 return True
             return True
         if cmd == "free":
@@ -2287,13 +2387,13 @@ class GuiSession:
             return True
         if cmd == "cmd":
             if arg in ("full", "short"):
-                self.chat.command(line)
+                self._delegate_command(cmd, norm_line)
             else:
                 self.hook.on_say(self.cli.LAST_CMD[0] or "No command yet.")
             return True
         if cmd == "copy":
             if any(shutil.which(b) for b in ("wl-copy", "xclip", "xsel")):
-                self.chat.command(line)
+                self._delegate_command(cmd, norm_line)
                 return True
             text = self._last_assistant_text()
             if not text:
@@ -2321,7 +2421,7 @@ class GuiSession:
                 self.hook.on_say("No answer to read aloud yet.")
             return True
         if cmd in ("save", "rename", "delete"):
-            self.chat.command(line)
+            self._delegate_command(cmd, norm_line)
             if cmd == "delete" and self.chat.name is None:
                 self._chat_saved_model = ""
                 self._chat_saved_level = None
@@ -2331,12 +2431,12 @@ class GuiSession:
             self.emit_state()
             return True
         if cmd == "index":
-            self.chat.command(line)
+            self._delegate_command(cmd, norm_line)
             self.bus.publish("docs_changed", {})
             self.emit_state()
             return True
         if cmd == "schedule":
-            self.chat.command(line)
+            self._delegate_command(cmd, norm_line)
             self.bus.publish("tasks_changed", self.tasks_snapshot())
             self.emit_state()
             return True
@@ -2349,7 +2449,7 @@ class GuiSession:
                 self.bus.publish("todo_focus", {})
             return True
         if cmd in ("hide", "show"):
-            self.chat.command(line)
+            self._delegate_command(cmd, norm_line)
             save_ui_prefs({
                 "show_thinking": bool(self.chat.show),
                 "think_lines": int(getattr(self.chat, "think_lines", 0) or 0),
@@ -2357,7 +2457,7 @@ class GuiSession:
             self.emit_state()
             return True
         # Delegate directly to Chat.command for everything else!
-        self.chat.command(line)
+        self._delegate_command(cmd, norm_line)
         if cmd == "agent" and not self.chat.agent:
             self.disable_agent_dependents()
         self.emit_messages()
@@ -2923,6 +3023,13 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 cmd = str(body.get("command") or "").strip()
                 if not cmd.startswith("/"):
                     cmd = "/" + cmd
+                if session._is_instant_slash(cmd):
+                    try:
+                        session._run_slash_command(cmd)
+                        return self._send_json({"ok": True})
+                    except Exception as e:
+                        session.hook.on_say(f"error: {e}")
+                        return self._send_json({"error": str(e)}, 500)
                 if session.busy:
                     return self._send_json({"error": "busy"}, 409)
                 session.run_bg_action("command", lambda: session._run_slash_command(cmd))
