@@ -387,10 +387,7 @@ class AlmondApp {
         stream_tool_delta: (d) => {
           const cur = this.#store.get("stream");
           if (cur) {
-            const name = d.name || "tool";
-            cur.toolNote = d.bytes >= 1024
-              ? t("writing_tool_kb", { name, kb: (d.bytes / 1024).toFixed(1) })
-              : t("writing_tool", { name });
+            cur.toolNote = this.#formatStreamToolNote(d.name, d.bytes);
             this.#scheduleStreamRender();
           }
         },
@@ -2294,6 +2291,45 @@ class AlmondApp {
       `<button type="button" class="del" data-sess-act="delete" title="${escapeHtml(t("delete_to_trash"))}">×</button>` +
       `</div></div>`
     ).join("");
+  }
+
+  #formatStreamToolNote(rawName, bytes = 0) {
+    const name = String(rawName || "").trim();
+    const keyMap = {
+      write_file: "wt_write_file",
+      edit_file: "wt_edit_file",
+      edit_files: "wt_edit_file",
+      apply_patch: "wt_patch",
+      read_file: "wt_read_file",
+      read_document: "wt_read_doc",
+      list_dir: "wt_list_dir",
+      run_command: "wt_command",
+      todo_write: "wt_todo",
+      ask_user: "wt_ask",
+      grep: "wt_search",
+      glob: "wt_find_files",
+      search_docs: "wt_search_docs",
+      symbols: "wt_symbols",
+      git: "wt_git",
+      memory: "wt_memory",
+      recall: "wt_recall",
+      view_image: "wt_image",
+      web_search: "wt_web_search",
+      web_fetch: "wt_web_fetch",
+      job_output: "wt_job",
+      job_stop: "wt_job",
+      schedule: "wt_schedule",
+      schedule_stop: "wt_schedule",
+      hand_back: "wt_hand_back",
+    };
+    const key = keyMap[name] || (name.startsWith("gui_") ? "wt_gui" : "");
+    const kb = bytes >= 1024 ? (bytes / 1024).toFixed(1) : "";
+    if (key) {
+      const label = t(key);
+      return kb ? `${label} (${kb} KB)…` : `${label}…`;
+    }
+    const fallback = name || "tool";
+    return kb ? t("writing_tool_kb", { name: fallback, kb }) : t("writing_tool", { name: fallback });
   }
 
   #scheduleStreamRender() {
