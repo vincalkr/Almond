@@ -2692,15 +2692,29 @@ void launch_linear(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc, const De
                         }
                     }
                 } else if (use_q8_fast && T >= 1 && T <= 4) {
-                    dim3 gf((N + 15) / 16);
-                    if (T == 1) {
-                        hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<1, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
-                    } else if (T == 2) {
-                        hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<2, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
-                    } else if (T == 3) {
-                        hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<3, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                    // Use R=2 NW=8 only when N is large enough to saturate all 96 CUs (e.g. 262K lm_head);
+                    // for smaller matrices, use R=1 NW=4 with factored d to keep 4x higher block count.
+                    if (N >= 32768) {
+                        dim3 gf((N + 15) / 16);
+                        if (T == 1) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<1, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 2) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<2, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 3) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<3, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        } else {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<4, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        }
                     } else {
-                        hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<4, 2, 8>), gf, dim3(256), 0, s, qs, da, X, Y, K, N);
+                        if (T == 1) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<1, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 2) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<2, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        } else if (T == 3) {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<3, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        } else {
+                            hipLaunchKernelGGL((k_gemv_q8_0_soa_exact_fast<4, 1, 4>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
+                        }
                     }
                 } else if (T == 1) {
                     hipLaunchKernelGGL((k_gemv_q8_0_soa_exact<1>), grid, dim3(128), 0, s, qs, da, X, Y, K, N);
