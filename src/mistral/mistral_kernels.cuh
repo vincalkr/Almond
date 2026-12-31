@@ -148,7 +148,9 @@ void launch_iq2xxs_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScr
                                      const int32_t* d_slot_flat,
                                      const int32_t* d_tok_flat, const float* d_w_flat,
                                      const float* x_latent, int T, int latent, int exp_ff, float clamp_scale,
-                                     float* out_sum);
+                                     float* out_sum,
+                                     const int32_t* d_off_flat = nullptr, const int32_t* d_cnt_flat = nullptr,
+                                     bool strided_batched = false);
 
 // Prefill BF16 WMMA batched path for MXFP4 VRAM experts (reuses sc.q8_deq, 0 extra VRAM, E2M1 exact in BF16!).
 void launch_mxfp4_moe_vram_soa_wmma(hipStream_t s, hipblasHandle_t blas, GpuScratch& sc,
@@ -191,13 +193,13 @@ void launch_topk_cand_rows(hipStream_t s, const float* logits, int T, int V, int
 
 // Opt-in (ALMOND_MISTRAL_FUSE=1) zero-loss launch fusions for decode/verify (T=1..4, exact FP32 X).
 // Returns true if the fused kernel ran; caller falls back to separate calls otherwise.
-bool launch_gdp_proj_fused(hipStream_t s, const DevMat& wqkv, const DevMat& wgate,
+bool launch_gdp_proj_fused(hipStream_t s, GpuScratch& sc, const DevMat& wqkv, const DevMat& wgate,
                            const DevMat& walpha, const DevMat& wbeta,
                            const float* X, int T,
                            float* y_qkv, float* y_gate, float* y_alpha, float* y_beta);
 bool launch_qkv_fused(hipStream_t s, const DevMat& wq, const DevMat& wk, const DevMat& wv,
                       const float* X, int T, float* y_q, float* y_k, float* y_v);
-bool launch_linear_relu2_fused(hipStream_t s, const DevMat& W, const float* X, int T,
+bool launch_linear_relu2_fused(hipStream_t s, GpuScratch& sc, const DevMat& W, const float* X, int T,
                                float clamp_scale, float* Y);
 
 }  // namespace almond::mistral

@@ -1653,7 +1653,7 @@ public:
                     const int ct = std::min(WORK_UBATCH, T - off);
                     float* st = dc.streams + (size_t) off * 3 * E;
                     launch_hc_wide_read_norm(s, st, lg.hc_ffn_read, lg.ffn_norm, ct, E, hp.rms_eps, dc.x_norm);
-                    if (!use_fuse || !launch_linear_relu2_fused(s, lg.ffn_up_shexp, dc.x_norm, ct, hp.clamp_scale, dc.shared_hid)) {
+                    if (!use_fuse || !launch_linear_relu2_fused(s, dc.sc, lg.ffn_up_shexp, dc.x_norm, ct, hp.clamp_scale, dc.shared_hid)) {
                         launch_linear(s, dc.blas, dc.sc, lg.ffn_up_shexp, dc.x_norm, ct, dc.shared_hid);
                         launch_clamped_relu2_inplace(s, dc.shared_hid, ct * F, hp.clamp_scale);
                     }
@@ -1758,7 +1758,8 @@ public:
                                                     h_slot.data(), h_off.data(), h_cnt.data(), (int) h_slot.size(),
                                                     dc.d_grp_slot,
                                                     dc.d_grp_toks, dc.d_grp_w,
-                                                    dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum);
+                                                    dc.latent_in, T, L, F, hp.clamp_scale, dc.latent_sum,
+                                                    dc.d_grp_pairs, dc.d_grp_cnt, use_strided_wmma);
                 } else {
                     launch_mxfp4_moe_vram_soa_wmma(s, dc.blas, dc.sc, lg.gpu_up_qs, lg.gpu_up_e,
                                                    lg.gpu_down_qs, lg.gpu_down_e,
@@ -2082,7 +2083,7 @@ public:
                     launch_hc_wide_read_norm(s, st, lg.hc_attn_read, lg.attn_norm, ct, E, hp.rms_eps, dc->x_norm);
                     if (lg.mixer == MixerKind::GDP) {
                         const auto tg0 = Clock::now();
-                        if (!use_fuse || !launch_gdp_proj_fused(s, lg.wqkv, lg.wgate, lg.ssm_alpha, lg.ssm_beta,
+                        if (!use_fuse || !launch_gdp_proj_fused(s, dc->sc, lg.wqkv, lg.wgate, lg.ssm_alpha, lg.ssm_beta,
                                                                 dc->x_norm, ct, dc->qkv, dc->gate, dc->decay, dc->beta)) {
                             launch_linear(s, dc->blas, dc->sc, lg.wqkv, dc->x_norm, ct, dc->qkv);
                             launch_linear(s, dc->blas, dc->sc, lg.wgate, dc->x_norm, ct, dc->gate);
@@ -2121,7 +2122,7 @@ public:
                         const int ct = std::min(WORK_UBATCH, T - off);
                         float* st = dc->streams + (size_t) off * 3 * E;
                         launch_hc_wide_read_norm(s, st, lg.hc_ffn_read, lg.ffn_norm, ct, E, hp.rms_eps, dc->x_norm);
-                        if (!use_fuse || !launch_linear_relu2_fused(s, lg.ffn_up, dc->x_norm, ct, hp.clamp_scale, dc->ffn_mid)) {
+                        if (!use_fuse || !launch_linear_relu2_fused(s, dc->sc, lg.ffn_up, dc->x_norm, ct, hp.clamp_scale, dc->ffn_mid)) {
                             launch_linear(s, dc->blas, dc->sc, lg.ffn_up, dc->x_norm, ct, dc->ffn_mid);
                             launch_clamped_relu2_inplace(s, dc->ffn_mid, ct * ff, hp.clamp_scale);
                         }
