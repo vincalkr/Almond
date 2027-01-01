@@ -350,12 +350,12 @@ class AlmondApp {
         say: (d) => {
           if (!d?.text) return;
           const isErr = d.text.toLowerCase().startsWith("error");
-          if (isErr || d.text.length < 180) {
-            this.#toast(d.text, isErr ? "err" : "");
-          } else {
+          if (d.persist || (!isErr && d.text.length >= 180)) {
             const list = [...this.#store.get("notices"), d].slice(-5);
             this.#store.set({ notices: list }, "stream");
             this.#scrollToBottomDeferred();
+          } else {
+            this.#toast(d.text, isErr ? "err" : "");
           }
         },
         load_progress: (d) => {
@@ -2732,10 +2732,40 @@ class AlmondApp {
     const el = $("#chat-notices");
     if (!el) return;
     const notices = this.#store.get("notices") || [];
-    el.innerHTML = notices.map((n, idx) =>
-      `<div class="msg-system-note">${escapeHtml(n.text)}` +
-      `<button class="icon-btn note-close" type="button" data-dismiss-notice="${idx}" title="×">×</button></div>`
-    ).join("");
+    el.innerHTML = notices.map((n, idx) => {
+      if (n.kind === "step_limit") {
+        const msg = n.can_long
+          ? t("notice_step_limit", { steps: n.steps || 50 })
+          : t("notice_step_limit_long", { steps: n.steps || 1000 });
+        const longBtn = n.can_long
+          ? `<button class="btn btn-sm" type="button" data-notice-action="enable-long-continue" data-notice-idx="${idx}">${escapeHtml(t("notice_enable_long_btn"))}</button>`
+          : "";
+        return (
+          `<div class="msg-system-note is-warn">` +
+          `<div class="note-text">${escapeHtml(msg)}</div>` +
+          `<div class="note-actions">` +
+          `<button class="btn btn-sm btn-primary" type="button" data-notice-action="continue" data-notice-idx="${idx}">${escapeHtml(t("notice_continue_btn"))}</button>` +
+          longBtn +
+          `</div>` +
+          `<button class="icon-btn note-close" type="button" data-dismiss-notice="${idx}" title="×">×</button></div>`
+        );
+      }
+      if (n.kind === "goal_limit") {
+        const msg = t("notice_goal_limit", { rounds: n.rounds || 20 });
+        return (
+          `<div class="msg-system-note is-warn">` +
+          `<div class="note-text">${escapeHtml(msg)}</div>` +
+          `<div class="note-actions">` +
+          `<button class="btn btn-sm btn-primary" type="button" data-notice-action="continue" data-notice-idx="${idx}">${escapeHtml(t("notice_continue_btn"))}</button>` +
+          `</div>` +
+          `<button class="icon-btn note-close" type="button" data-dismiss-notice="${idx}" title="×">×</button></div>`
+        );
+      }
+      return (
+        `<div class="msg-system-note">${escapeHtml(n.text)}` +
+        `<button class="icon-btn note-close" type="button" data-dismiss-notice="${idx}" title="×">×</button></div>`
+      );
+    }).join("");
   }
 
   #renderChat() {
@@ -2866,6 +2896,31 @@ class AlmondApp {
       const list = [...(this.#store.get("notices") || [])];
       list.splice(idx, 1);
       this.#store.set({ notices: list }, "notices");
+      return;
+    }
+    const noticeAct = e.target.closest("[data-notice-action]");
+    if (noticeAct) {
+      const idx = Number(noticeAct.dataset.noticeIdx);
+      const list = [...(this.#store.get("notices") || [])];
+      if (!Number.isNaN(idx)) list.splice(idx, 1);
+      this.#store.set({ notices: list }, "notices");
+      const act = noticeAct.dataset.noticeAction;
+      if (act === "enable-long-continue") {
+        try {
+          await api.post("/api/settings", { long_task: true });
+        } catch (err) {
+          this.#toast(err.message, "err");
+          return;
+        }
+      }
+      if (act === "continue" || act === "enable-long-continue") {
+        const contWord = t("notice_continue_prompt");
+        try {
+          await api.post("/api/chat/send", { text: contWord, images: [], attachments: [], send_now: false });
+        } catch (err) {
+          this.#toast(err.message, "err");
+        }
+      }
       return;
     }
     const preset = e.target.closest("[data-preset]");
