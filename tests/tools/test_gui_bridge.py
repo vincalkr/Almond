@@ -1009,6 +1009,8 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertTrue(res.get("ok"))
         self.assertEqual(self.session.chat.name, "saved-while-load")
         self.assertFalse(self.session.busy)
+        # Empty loading chat parked in background must not appear as a ghost "New chat" in sidebar
+        self.assertEqual(self.session._bg_chats_snapshot(), [])
 
         # When model loading finishes, the active chat receives the loaded model and no ghost bg ctx remains
         gate.set()

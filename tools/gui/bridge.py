@@ -1893,6 +1893,9 @@ class GuiSession:
             items = list(self._bg_ctxs.values())
         out = []
         for ctx in items:
+            # Hide transient empty chats parked only for non-generation actions (e.g. initial model load)
+            if not ctx.chat.messages and not ctx.generating and not ctx.msg_queue and not ctx.hook.pending_gates():
+                continue
             out.append({
                 "ctx_id": ctx.ctx_id,
                 "name": ctx.chat.name or "",
