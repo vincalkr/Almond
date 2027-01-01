@@ -1902,6 +1902,28 @@ COMPACT_NO_TOOL = ("\n\n[Almond] Tools are not run now: a tool call here is drop
 COMPACT_HEAD = "[Notes on the earlier part of this conversation, which was shortened]\n"
 COMPACT_TAIL = "\n[End of the notes; the latest messages follow as they were]"
 
+_CTX_OVERFLOW_RE = re.compile(r"prompt\s*\((\d+)\s*tokens?\).*?context\s*\((\d+)\)", re.IGNORECASE | re.DOTALL)
+
+
+def _is_ctx_overflow_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    if any(k in msg for k in (
+        "leaves no room", "exceeds context", "context length", "context window",
+        "prompt is too long", "maximum context",
+    )):
+        return True
+    return "400" in msg and "prompt" in msg and "context" in msg
+
+
+def _parse_overflow_tokens(msg: str) -> tuple[int, int] | None:
+    m = _CTX_OVERFLOW_RE.search(msg or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1)), int(m.group(2))
+    except ValueError:
+        return None
+
 
 def _tool(name, doc, /, **params):   # positional-only: a tool may have a parameter called name (symbols)
     req = [k for k, v in params.items() if not v.pop("optional", False)]
@@ -4585,6 +4607,10 @@ class Chat:
             _OUT_NL[0] = 1                      # the user's submitted prompt line ended with a single newline
         for step in range(steps):
             calls = self.reply(out)
+            if calls is None and getattr(self, "_last_err_ctx_overflow", False) and len(self.messages) >= 2:
+                self._last_err_ctx_overflow = False
+                if self.compact("prompt exceeded context window"):
+                    calls = self.reply(out)
             if calls is None:
                 if step == 0:
                     self.messages.pop()
@@ -4627,7 +4653,9 @@ class Chat:
             if notes:
                 say(f"{DIM}  {notes.splitlines()[0]}{RESET}")
                 results[-1]["content"] += "\n\n" + notes
-            if self.should_compact(self.est_tokens(results), hard=True):
+            img_est = len(self.agent.images) * max(2200, int(IMAGE_CHARS * self.token_rate() + 1)) \
+                if self.agent.images else 0
+            if self.should_compact(self.est_tokens(results) + img_est, hard=True):
                 self.compact("a tool result does not leave room for the answer")
             self.messages += results
             if self.stopped:                    # e.g. orchestrator executor called hand_back
@@ -4667,6 +4695,7 @@ class Chat:
         reasoning, content, state, end, calls = [], [], None, None, {}
         self.stopped = False
         self._cancel_requested = False
+        self._last_err_ctx_overflow = False
         hook = UI_HOOK[0]
         emit_tty = hook is None or getattr(hook, "echo_stdout", False)
         # the thinking goes with the answer on a terminal; otherwise (-p into a pipe or a file) to stderr, so stdout
@@ -4776,6 +4805,7 @@ class Chat:
                     pass
                 end, self.stopped, calls = {"finish": "stopped"}, True, {}
             else:
+                self._last_err_ctx_overflow = _is_ctx_overflow_error(e)
                 say(f"{RESET}{RED}error: {e}{RESET}")
                 if isinstance(e, ConnectionRefusedError) and self.router_back():
                     say(f"{DIM}the router answers again: send the message again (↑ brings it back){RESET}")
@@ -4970,6 +5000,96 @@ class Chat:
         last = [i for i in range(n) if self.messages[i]["role"] == "assistant"]
         return last[-1] if last else n
 
+    @staticmethod
+    def _strip_images_for_compact(msgs: list) -> tuple[list, int]:
+        """Return a shallow copy of `msgs` with image_url parts replaced by short text placeholders."""
+        out, removed = [], 0
+        for m in msgs:
+            c = m.get("content")
+            if isinstance(c, list):
+                kept = [p for p in c if not (isinstance(p, dict) and p.get("type") == "image_url")]
+                n_img = len(c) - len(kept)
+                if n_img:
+                    removed += n_img
+                    txt = "\n".join(p.get("text", "") for p in kept if isinstance(p, dict) and p.get("type") == "text").strip()
+                    note = f"[{n_img} image{'s' if n_img != 1 else ''} omitted during compaction]"
+                    nm = dict(m, content=f"{txt}\n{note}" if txt else note)
+                    out.append(nm)
+                    continue
+            out.append(m)
+        return out, removed
+
+    @staticmethod
+    def _trim_tools_for_compact(msgs: list, max_chars: int = 1200) -> tuple[list, int]:
+        """Return a copy of `msgs` with oversized tool result texts shortened for compaction."""
+        out, trimmed = [], 0
+        keep_head = max(200, max_chars // 2)
+        keep_tail = max(120, max_chars // 3)
+        for m in msgs:
+            c = m.get("content")
+            if m.get("role") == "tool" and isinstance(c, str) and len(c) > max_chars:
+                trimmed += 1
+                out.append(dict(m, content=c[:keep_head] + "\n...[truncated for compaction]...\n" + c[-keep_tail:]))
+            else:
+                out.append(m)
+        return out, trimmed
+
+    def _drop_oldest_for_compact(self, msgs: list, target_tokens: int, rate: float) -> tuple[list, int]:
+        """Drop oldest non-system turn groups (keeping assistant+tool pairs intact) until under target_tokens."""
+        sys_prefix = msgs[:1] if msgs and msgs[0].get("role") == "system" else []
+        rest = list(msgs[len(sys_prefix):])
+        dropped = 0
+        while len(rest) > 2 and self.est_tokens(sys_prefix + rest, rate) > target_tokens:
+            # Drop one logical unit from the front without leaving orphaned tool results.
+            rest.pop(0)
+            dropped += 1
+            while len(rest) > 2 and rest[0].get("role") == "tool":
+                rest.pop(0)
+                dropped += 1
+        cur = sys_prefix + rest
+        # Last resort: if even the remaining <= 2 messages exceed target_tokens, shrink their text proportionally.
+        est = self.est_tokens(cur, rate)
+        if est > target_tokens and rest:
+            budget_chars = max(1000, int(max(512, target_tokens - self.est_tokens(sys_prefix, rate)) / max(rate, 0.1)))
+            per = max(400, budget_chars // len(rest))
+            shrunk = []
+            for m in rest:
+                c = m.get("content")
+                if isinstance(c, str) and len(c) > per:
+                    h = max(200, per // 2)
+                    t = max(100, per // 3)
+                    shrunk.append(dict(m, content=c[:h] + "\n...[truncated for compaction]...\n" + c[-t:]))
+                else:
+                    shrunk.append(m)
+            cur = sys_prefix + shrunk
+        return cur, dropped
+
+    def _fit_compact_hist(self, hist: list, target_tokens: int, rate: float,
+                          stage: int = 0) -> tuple[list, int, list[str]]:
+        """Progressively shrink `hist` for compaction without mutating self.messages:
+        stage 1 strips images, stage 2 trims oversized tool outputs, stage 3 drops oldest turns."""
+        cur = hist
+        notes: list[str] = []
+        if stage < 1:
+            cur, n_img = self._strip_images_for_compact(cur)
+            stage = 1
+            if n_img:
+                notes.append(f"omitted {n_img} image{'s' if n_img != 1 else ''}")
+            if self.est_tokens(cur, rate) <= target_tokens:
+                return cur, stage, notes
+        if stage < 2:
+            cur, n_tr = self._trim_tools_for_compact(cur, max_chars=1200)
+            stage = 2
+            if n_tr:
+                notes.append(f"trimmed {n_tr} large tool output{'s' if n_tr != 1 else ''}")
+            if self.est_tokens(cur, rate) <= target_tokens:
+                return cur, stage, notes
+        cur, n_drop = self._drop_oldest_for_compact(cur, target_tokens, rate)
+        stage = 3
+        if n_drop:
+            notes.append(f"skipped {n_drop} oldest message{'s' if n_drop != 1 else ''} in summary input")
+        return cur, stage, notes
+
     def compact(self, reason: str = "") -> bool:
         """The summary from the model at the end of the conversation it holds, then the conversation rebuilt as the
         summary plus the recent tail.  The full history is kept in local/chats/compacted/."""
@@ -4981,11 +5101,23 @@ class Chat:
             return False
         say(f"\n{MAGENTA}COMPACTING{RESET} {DIM}({reason}){RESET}")
         before, used = len(self.messages), self.ctx_used
+        rate = self.token_rate()
         tail = self.tail_start()
         req = COMPACT_PROMPT + (f"\n\nWhy now: {reason}" if reason else "")
         hist = self.wire()
         if hist and hist[-1].get("tool_calls"):   # a call still waiting for its results: in the tail, not summarized
             hist = hist[:-1]
+        ctx = int(self.model.get("max_context") or 0)
+        need_room = min(COMPACT_SUMMARY_MAX + 1024, max(2048, ctx // 6)) if ctx > 0 else 0
+        req_est = self.est_tokens([{"role": "user", "content": req}], rate)
+        target_tokens = max(2048, ctx - need_room - req_est) if ctx > 0 else 0
+        shrink_stage = 0
+        # Only alter `hist` proactively when the full history does not leave safe room for the summary
+        # (in the normal 85% soft-compact case, `hist` stays untouched so the server's KV prefix stays warm).
+        if ctx > 0 and max(self.ctx_used, self.est_tokens(hist, rate)) + req_est > ctx - need_room:
+            hist, shrink_stage, notes = self._fit_compact_hist(hist, target_tokens, rate, stage=shrink_stage)
+            if notes:
+                say(f"{DIM}  compaction input adjusted to fit context ({', '.join(notes)}){RESET}")
         body = {"model": self.model["id"], "stream": True,
                 "messages": hist + [{"role": "user", "content": req}], "max_tokens": COMPACT_SUMMARY_MAX}
         if self.agent:                          # the same tools: the system turn, and so the server's cache, unchanged
@@ -5001,23 +5133,62 @@ class Chat:
         try:
             # a model in the middle of agent work may answer the request with a tool call (seen: Qwen3.8 writing a
             # todo_write, the summary then empty): asked again with the call refused (same tools, so the cached
-            # prefix holds), then with no tools offered at all
-            for attempt in range(3):
+            # prefix holds), then with no tools offered at all.
+            # If the server rejects the compaction prompt for exceeding context (estimation error or tight budget),
+            # progressively shrink `hist` and retry instead of deadlocking the conversation.
+            tool_attempt = 0
+            overflow_retries = 0
+            cur_req = req
+            while tool_attempt < 3:
                 called = False
                 end_finish = None
                 # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply)
                 r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "")
-                for kind, v in self.api.stream(body):
-                    if kind == "content":
-                        summary.append(v)
-                        r.write(v)
-                    elif kind == "tool":        # a tool call while summarizing: the summary stops before it
-                        called = True
-                        break
-                    elif kind == "end":
-                        end_finish = v.get("finish") or v.get("finish_reason")
-                        if v.get("usage"):
-                            self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                try:
+                    for kind, v in self.api.stream(body):
+                        if kind == "content":
+                            summary.append(v)
+                            r.write(v)
+                        elif kind == "tool":        # a tool call while summarizing: the summary stops before it
+                            called = True
+                            break
+                        elif kind == "end":
+                            end_finish = v.get("finish") or v.get("finish_reason")
+                            if v.get("usage"):
+                                self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                except RuntimeError as e:
+                    r.end()
+                    if _is_ctx_overflow_error(e) and overflow_retries < 4:
+                        overflow_retries += 1
+                        summary = []
+                        try:
+                            self.api.live.close()
+                        except Exception:
+                            pass
+                        parsed = _parse_overflow_tokens(str(e))
+                        if parsed and parsed[0] > 0 and parsed[1] > 0:
+                            actual_p, actual_ctx = parsed
+                            total_chars = max(1, self._chars(hist + [{"role": "user", "content": cur_req}]))
+                            rate = max(rate, actual_p / total_chars)
+                            eff_need = min(COMPACT_SUMMARY_MAX + 1024, max(2048, actual_ctx // 6))
+                            cur_req_est = self.est_tokens([{"role": "user", "content": cur_req}], rate)
+                            next_target = max(1024, actual_ctx - eff_need - cur_req_est)
+                            target_tokens = min(target_tokens, next_target) if target_tokens else next_target
+                        else:
+                            rate = max(rate, 1 / 3.5)
+                            cur_est = max(1, self.est_tokens(hist, rate))
+                            next_target = max(1024, int(cur_est * 0.72))
+                            target_tokens = min(target_tokens, next_target) if target_tokens else next_target
+                        # Advance at least one shrink stage (or drop oldest on stage 3) so the payload strictly shrinks.
+                        hist, shrink_stage, notes = self._fit_compact_hist(hist, target_tokens, rate, stage=shrink_stage)
+                        if not notes and shrink_stage == 3:
+                            cur_est = max(1, self.est_tokens(hist, rate))
+                            hist, _ = self._drop_oldest_for_compact(hist, max(512, int(cur_est * 0.7)), rate)
+                            notes = ["trimmed further to fit context"]
+                        say(f"{RESET}{DIM}  compaction retry {overflow_retries}: {', '.join(notes) or 'shortened payload'}{RESET}")
+                        body["messages"] = hist + [{"role": "user", "content": cur_req}]
+                        continue
+                    raise
                 r.end()
                 if not called or "".join(summary).strip():
                     break
@@ -5026,10 +5197,12 @@ class Chat:
                 except Exception:
                     pass
                 summary = []
-                if attempt == 0:
-                    body["messages"] = body["messages"][:-1] + [{"role": "user", "content": req + COMPACT_NO_TOOL}]
+                if tool_attempt == 0:
+                    cur_req = req + COMPACT_NO_TOOL
+                    body["messages"] = hist + [{"role": "user", "content": cur_req}]
                 else:
                     body["tool_choice"] = "none"
+                tool_attempt += 1
         except KeyboardInterrupt:
             self.bar.done()
             try:
@@ -5049,7 +5222,6 @@ class Chat:
             say(f"{RESET}{RED}compaction: the summary was empty{why}; the conversation is as it was{RESET}")
             return False
         # the full history first, beside the chats (not one of them: --chats and /sessions list local/chats/*.json)
-        rate = self.token_rate()                # the history's own rate, before it is replaced
         name = self.save()
         keep = CHATS / "compacted"
         keep.mkdir(parents=True, exist_ok=True)
