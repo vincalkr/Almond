@@ -2475,9 +2475,10 @@ class GuiSession:
                     should_stop = False
                     start = False
             else:
+                cur_mid = (self.chat.model or {}).get("id") or ""
                 self._busy = True
                 self._generating = True
-                self._busy_label = "thinking"
+                self._busy_label = "loading" if (target_model and target_model != cur_mid) else "thinking"
                 self._stop_requested = False
                 should_stop = False
                 start = True
@@ -2551,10 +2552,14 @@ class GuiSession:
                             keep_cur = bool(current.get("keep_current_model"))
                             cur_mid = (ctx.chat.model or {}).get("id") or ""
                             if tgt and tgt != cur_mid:
+                                ctx.busy_label = "loading"
+                                if ctx is self._active_ctx:
+                                    self.emit_state()
                                 try:
                                     ctx.chat.pick(tgt)
                                 except SystemExit as e:
                                     raise RuntimeError(str(e))
+                                ctx.busy_label = "thinking"
                                 self.sync_server_state(ctx.chat)
                                 if tgt == ctx.chat_saved_model and ctx.chat_saved_level in ctx.chat.values():
                                     ctx.chat.level = ctx.chat_saved_level
