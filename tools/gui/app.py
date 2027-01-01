@@ -76,8 +76,8 @@ def _dispatch_embedded_server(argv: list[str]) -> int | None:
         return 2
     import importlib
     mod_name = _ADAPTER_MODS[rest[0]]
-    mod = importlib.import_module(mod_name)
     sys.argv = [f"{rest[0]}.py", *rest[1:]]
+    mod = importlib.import_module(mod_name)
     return int(mod.S.main() or 0)
 
 
