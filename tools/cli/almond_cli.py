@@ -5100,6 +5100,9 @@ class Chat:
             say(f"{RED}no model loaded{RESET}")
             return False
         say(f"\n{MAGENTA}COMPACTING{RESET} {DIM}({reason}){RESET}")
+        hook = UI_HOOK[0]
+        if hook is not None and hasattr(hook, "on_compact_start"):
+            hook.on_compact_start(self.model["id"], reason)
         before, used = len(self.messages), self.ctx_used
         rate = self.token_rate()
         tail = self.tail_start()
@@ -5117,7 +5120,10 @@ class Chat:
         if ctx > 0 and max(self.ctx_used, self.est_tokens(hist, rate)) + req_est > ctx - need_room:
             hist, shrink_stage, notes = self._fit_compact_hist(hist, target_tokens, rate, stage=shrink_stage)
             if notes:
-                say(f"{DIM}  compaction input adjusted to fit context ({', '.join(notes)}){RESET}")
+                note_s = ", ".join(notes)
+                say(f"{DIM}  compaction input adjusted to fit context ({note_s}){RESET}")
+                if hook is not None and hasattr(hook, "on_compact_status"):
+                    hook.on_compact_status(note_s)
         body = {"model": self.model["id"], "stream": True,
                 "messages": hist + [{"role": "user", "content": req}], "max_tokens": COMPACT_SUMMARY_MAX}
         if self.agent:                          # the same tools: the system turn, and so the server's cache, unchanged
@@ -5146,9 +5152,14 @@ class Chat:
                 r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "")
                 try:
                     for kind, v in self.api.stream(body):
-                        if kind == "content":
+                        if kind == "reasoning":
+                            if hook is not None:
+                                hook.on_stream_delta("reasoning", v)
+                        elif kind == "content":
                             summary.append(v)
                             r.write(v)
+                            if hook is not None:
+                                hook.on_stream_delta("content", v)
                         elif kind == "tool":        # a tool call while summarizing: the summary stops before it
                             called = True
                             break
@@ -5185,7 +5196,10 @@ class Chat:
                             cur_est = max(1, self.est_tokens(hist, rate))
                             hist, _ = self._drop_oldest_for_compact(hist, max(512, int(cur_est * 0.7)), rate)
                             notes = ["trimmed further to fit context"]
-                        say(f"{RESET}{DIM}  compaction retry {overflow_retries}: {', '.join(notes) or 'shortened payload'}{RESET}")
+                        retry_note = f"retry {overflow_retries}: {', '.join(notes) or 'shortened payload'}"
+                        say(f"{RESET}{DIM}  compaction {retry_note}{RESET}")
+                        if hook is not None and hasattr(hook, "on_compact_status"):
+                            hook.on_compact_status(retry_note)
                         body["messages"] = hist + [{"role": "user", "content": cur_req}]
                         continue
                     raise
@@ -5209,16 +5223,22 @@ class Chat:
                 self.api.live.close()
             except Exception:
                 pass
+            if hook is not None and hasattr(hook, "on_compact_end"):
+                hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}\n{DIM}[compaction stopped: the conversation is as it was]{RESET}")
             return False
         except (RuntimeError, OSError, http.client.HTTPException) as e:
             self.bar.done()
+            if hook is not None and hasattr(hook, "on_compact_end"):
+                hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}{RED}compaction failed: {e}; the conversation is as it was{RESET}")
             return False
         self.bar.done()
         text = "".join(summary).strip()
         if not text:
             why = " (reached max_tokens while thinking)" if end_finish == "length" else ""
+            if hook is not None and hasattr(hook, "on_compact_end"):
+                hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}{RED}compaction: the summary was empty{why}; the conversation is as it was{RESET}")
             return False
         # the full history first, beside the chats (not one of them: --chats and /sessions list local/chats/*.json)
@@ -5238,6 +5258,8 @@ class Chat:
         self.messages = [{"role": "user", "content": COMPACT_HEAD + text + COMPACT_TAIL + jobs}] + self.messages[tail:]
         self.ctx_used = self.est_tokens(self.wire(), rate)
         self.save()
+        if hook is not None and hasattr(hook, "on_compact_end"):
+            hook.on_compact_end(True, self.ctx_used, self.model.get("max_context"), dict(self.usage))
         say(f"{RESET}\n{DIM}[compacted in {time.time() - t0:.0f} s: {before} messages, ~{used} tokens -> the summary + "
             f"{before - tail} recent messages, ~{self.ctx_used} tokens; the full history in {keep}]{RESET}")
         return True
