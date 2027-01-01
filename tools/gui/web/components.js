@@ -363,12 +363,39 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
   return html.join("");
 }
 
+export function formatStreamPhase(raw) {
+  if (!raw) return "";
+  if (raw === "compacting") return t("phase_compacting");
+  return raw;
+}
+
+export function renderBusyBanner(label, model = "") {
+  const keyMap = {
+    compacting: "busy_compacting",
+    loading: "busy_loading",
+    restarting: "busy_restarting",
+  };
+  const text = keyMap[label] ? t(keyMap[label]) : (label || t("stream_working"));
+  const badge = label === "compacting" ? t("phase_compacting") : "";
+  return (
+    `<div class="msg msg-assistant" id="busy-banner" data-busy-label="${escapeHtml(label || "")}">` +
+    `<div class="msg-head">` +
+    `<span class="spinner" style="width:11px;height:11px;color:var(--accent)"></span>` +
+    (model ? `<span class="msg-model-tag">${escapeHtml(model)}</span>` : "") +
+    (badge ? `<span class="msg-phase-tag">${escapeHtml(badge)}</span>` : "") +
+    `<span class="dim">${escapeHtml(text)}</span>` +
+    `</div></div>`
+  );
+}
+
 export function renderStreamingDraft(stream, liveTools, { showThinking = false } = {}) {
   if (!stream && !liveTools?.length) return "";
-  const phase = stream?.orch_phase || "";
+  const phase = formatStreamPhase(stream?.orch_phase || "");
   const reasoning = stream?.reasoning || "";
   const content = stream?.content || "";
-  const toolNote = stream?.toolNote || (!reasoning && !content && !liveTools?.length ? t("stream_working") : "");
+  const toolNote = stream?.toolNote || (!reasoning && !content && !liveTools?.length
+    ? (stream?.is_compact ? t("busy_compacting") : t("stream_working"))
+    : "");
   const head =
     `<div class="msg-head">` +
     `<span class="spinner" style="width:11px;height:11px;color:var(--accent)"></span>` +

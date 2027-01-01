@@ -1392,6 +1392,9 @@ class GuiHook:
         if isinstance(buf, list):
             buf.append(clean)
             return
+        # Suppress CLI-only agent hint on session load (top bar Agent pill already reflects state)
+        if clean.startswith("an agent conversation: the agent is on"):
+            return
         payload = {"text": clean, "time": time.strftime("%H:%M:%S")}
         ctx = self._ctx()
         if ctx is not None and len(clean) >= 180 and not clean.lower().startswith("error"):
@@ -1415,6 +1418,60 @@ class GuiHook:
         }
         self.session._load_progress = None if (done and not error) else payload
         self.bus.publish("load_progress", payload)
+
+    def on_compact_start(self, model: str, reason: str = ""):
+        ctx = self._ctx()
+        payload = {
+            "model": model,
+            "orch_phase": "compacting",
+            "toolNote": reason or "",
+            "is_compact": True,
+            "time": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        if ctx is not None:
+            ctx.busy_label = "compacting"
+            ctx.live_stream = {
+                "model": model,
+                "orch_phase": "compacting",
+                "reasoning": "",
+                "content": "",
+                "toolNote": reason or "",
+                "is_compact": True,
+                "startedAt": int(time.time() * 1000),
+            }
+            ctx.live_tools = []
+        if self.is_active():
+            self.session.emit_state()
+            self.bus.publish("stream_start", payload)
+        else:
+            self.session.emit_bg_sessions()
+
+    def on_compact_status(self, note: str):
+        ctx = self._ctx()
+        if ctx is not None and ctx.live_stream is not None:
+            ctx.live_stream["toolNote"] = note
+        if self.is_active():
+            self.bus.publish("stream_note", {"note": note})
+
+    def on_compact_end(self, ok: bool, ctx_used: int = 0, max_context: int | None = None, usage: dict | None = None):
+        ctx = self._ctx()
+        if ctx is not None:
+            ctx.live_stream = None
+            if ctx.busy_label == "compacting" and ctx.generating:
+                ctx.busy_label = "thinking"
+        if not self.is_active():
+            self.session.emit_bg_sessions()
+            return
+        self.bus.publish("stream_end", {
+            "message": None,
+            "end": {"compact": True, "ok": bool(ok)},
+            "ctx_used": ctx_used,
+            "max_context": max_context,
+            "usage": dict(usage) if isinstance(usage, dict) else None,
+        })
+        if ok:
+            self.session.emit_messages()
+        self.session.emit_state()
 
     def on_stream_start(self, model: str):
         ctx = self._ctx()

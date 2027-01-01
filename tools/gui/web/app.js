@@ -4,7 +4,7 @@ import { api, connectSSE, getToken } from "./api.js";
 import { AppStore, fmtBytes, fmtNum, fmtRelTime, fmtTok } from "./store.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { SUPPORTED_LANGS, applyI18n, getLang, setLang, t } from "./i18n.js";
-import { renderGateCard, renderMessageList, renderStreamingDraft, renderTodoListItems, renderToolCard, todoStats } from "./components.js";
+import { formatStreamPhase, renderBusyBanner, renderGateCard, renderMessageList, renderStreamingDraft, renderTodoListItems, renderToolCard, todoStats } from "./components.js";
 import {
   renderAgentTab,
   renderArtifactsTab,
@@ -372,13 +372,21 @@ class AlmondApp {
               orch_phase: d.orch_phase || "",
               reasoning: "",
               content: "",
-              toolNote: "",
+              toolNote: d.toolNote || "",
+              is_compact: Boolean(d.is_compact),
               startedAt: Date.now(),
             },
             liveTools: [],
             autoScroll: true,
           }, "stream");
           this.#scrollToBottomDeferred();
+        },
+        stream_note: (d) => {
+          const cur = this.#store.get("stream");
+          if (cur) {
+            cur.toolNote = d?.note || "";
+            this.#scheduleStreamRender();
+          }
         },
         stream_delta: (d) => {
           const cur = this.#store.get("stream") || {
@@ -387,10 +395,11 @@ class AlmondApp {
             reasoning: "",
             content: "",
             toolNote: "",
+            is_compact: false,
           };
           if (d.kind === "reasoning") cur.reasoning += d.text;
           else cur.content += d.text;
-          cur.toolNote = "";
+          if (!cur.is_compact) cur.toolNote = "";
           this.#scheduleStreamRender();
         },
         stream_tool_delta: (d) => {
@@ -590,6 +599,9 @@ class AlmondApp {
       this.#renderTasksStrip();
       this.#renderTasksTabBadge();
       this.#renderComposerState();
+      if (!this.#store.get("stream") && !(this.#store.get("liveTools") || []).length) {
+        this.#renderStream();
+      }
       const sv = this.#store.get("server");
       const showThink = Boolean(sv?.show_thinking ?? !(sv?.agent));
       if (this.#lastShowThinking !== null && showThink !== this.#lastShowThinking) {
@@ -2601,6 +2613,16 @@ class AlmondApp {
     const opts = this.#msgOpts();
 
     if (!stream && !liveTools.length) {
+      const sv = this.#store.get("server");
+      const busyLabel = sv?.busy ? (sv.busy_label || "thinking") : "";
+      if (busyLabel && busyLabel !== "loading") {
+        const existing = $("#busy-banner");
+        if (!existing || existing.dataset.busyLabel !== busyLabel) {
+          slot.innerHTML = renderBusyBanner(busyLabel, sv?.model || "");
+          if (this.#store.get("autoScroll")) this.#scrollToBottom(false);
+        }
+        return;
+      }
       if (slot.innerHTML) slot.innerHTML = "";
       this.#lastStreamReasoning = "";
       this.#lastStreamContent = "";
@@ -2630,7 +2652,7 @@ class AlmondApp {
     }
     const phaseEl = $("#stream-phase");
     if (phaseEl) {
-      const pText = stream?.orch_phase || "";
+      const pText = formatStreamPhase(stream?.orch_phase || "");
       phaseEl.classList.toggle("hidden", !pText);
       if (phaseEl.textContent !== pText) phaseEl.textContent = pText;
     }
@@ -2638,7 +2660,9 @@ class AlmondApp {
     const content = stream?.content || "";
     const noteEl = $("#stream-tool-note");
     if (noteEl) {
-      const nText = stream?.toolNote || (!reasoning && !content && !liveTools.length ? t("stream_working") : "");
+      const nText = stream?.toolNote || (!reasoning && !content && !liveTools.length
+        ? (stream?.is_compact ? t("busy_compacting") : t("stream_working"))
+        : "");
       noteEl.classList.toggle("hidden", !nText);
       if (noteEl.textContent !== nText) noteEl.textContent = nText;
     }
