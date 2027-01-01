@@ -4,6 +4,9 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -22,6 +25,17 @@ struct VisionEncoded {
     int ny = 0;
     int n_embd = 3072;
     std::vector<float> embd;  // [ny * nx, n_embd]
+};
+
+// Existing Card 0 scratch buffers reused for zero-VRAM-cost GPU Pixtral ViT (ALMOND_MISTRAL_VISION_GPU=1).
+struct VisionGpuCtx {
+    int hip_id = 0;
+    hipStream_t stream = nullptr;
+    hipblasHandle_t blas = nullptr;
+    void* scratch_a = nullptr;
+    size_t bytes_a = 0;
+    void* scratch_b = nullptr;
+    size_t bytes_b = 0;
 };
 
 // Native Pixtral ViT vision encoder for Mistral 5 Nano (mmproj-BF16.gguf).
@@ -45,6 +59,10 @@ public:
 
     // Resize (INTER_AREA float32) and encode RGB image -> [ny * nx, n_out_] float embeddings.
     bool encode(const Mmi1Picture& pic, VisionEncoded& out, std::string& err);
+
+    // Opt-in (ALMOND_MISTRAL_VISION_GPU=1) layer-streamed GPU encoder reusing existing Card 0 scratch
+    // (0 extra VRAM, 0 experts evicted); automatically falls back to CPU encode() if unsupported or tight.
+    bool encode_gpu(const Mmi1Picture& pic, const VisionGpuCtx& g, VisionEncoded& out, std::string& err);
 
 private:
     struct Layer {

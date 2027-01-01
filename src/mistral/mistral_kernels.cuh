@@ -217,4 +217,17 @@ bool launch_qkv_fused(hipStream_t s, const DevMat& wq, const DevMat& wk, const D
 bool launch_linear_relu2_fused(hipStream_t s, GpuScratch& sc, const DevMat& W, const float* X, int T,
                                float clamp_scale, float* Y);
 
+// Opt-in (ALMOND_MISTRAL_VISION_GPU=1) Pixtral ViT GPU kernels (zero extra VRAM, runs inside existing scratch).
+void launch_rms_norm_f32_to_bf16(hipStream_t s, const float* x, const float* w, int T, int D, float eps,
+                                 uint16_t* out_bf16);
+void launch_pixtral_rope_2d_bf16(hipStream_t s, uint16_t* x, const int32_t* pos_h, const int32_t* pos_w,
+                                 int N, int H, int D, float theta);
+bool launch_vit_flash_attn_bf16(hipStream_t s, const uint16_t* Q, const uint16_t* K, const uint16_t* V,
+                                uint16_t* O, int N, int H, int D, float scale);
+void launch_swiglu_bf16_inplace(hipStream_t s, uint16_t* h1, const uint16_t* h3, int n);
+void launch_vit_patch_merge_bf16(hipStream_t s, const float* x_f32, const int32_t* merge_idx,
+                                 uint16_t* out_bf16, int N_m, int m2, int D);
+void launch_add_bias_gelu_bf16_inplace(hipStream_t s, uint16_t* x, const float* bias, int T, int D, bool gelu_tanh);
+void launch_add_bias_f32_inplace(hipStream_t s, float* x, const float* bias, int T, int D);
+
 }  // namespace almond::mistral

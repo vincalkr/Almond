@@ -163,6 +163,7 @@ struct DevCtx {
 
     // Reusable activation buffers [MAX_UBATCH, ...]
     float* streams = nullptr;        // [MAX_UBATCH, 3, E]
+    size_t streams_bytes = 0;
     float* x_norm = nullptr;         // [MAX_UBATCH, E]
     float* shortcut = nullptr;       // [MAX_UBATCH, E]
     float* mixer_out = nullptr;      // [MAX_UBATCH, E]
@@ -522,6 +523,13 @@ public:
         const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_MAX");
         return e ? std::max(0, std::atoi(e)) : 0;
     }();
+    int adapt_decode = [] {
+        const char* e = std::getenv("ALMOND_MISTRAL_ADAPT_DECODE");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    bool lazy_mtp = (std::getenv("ALMOND_MISTRAL_LAZY_MTP") && std::getenv("ALMOND_MISTRAL_LAZY_MTP")[0] == '1');
+    bool use_vision_gpu = (std::getenv("ALMOND_MISTRAL_VISION_GPU") &&
+                           std::getenv("ALMOND_MISTRAL_VISION_GPU")[0] == '1');
     int64_t stat_adapt_swaps = 0;
     double t_gdp_lin = 0, t_gdp_rec = 0, t_sparse = 0, t_dense = 0, t_moe_gpu = 0, t_moe_cpu = 0, t_head = 0, t_mtp = 0;
     double t_moe_pre = 0, t_moe_mxfp4 = 0, t_moe_pcie = 0, t_moe_shexp = 0, t_moe_post = 0;
@@ -806,7 +814,8 @@ public:
 
         const int buf_ubatch = std::clamp(o.ubatch, WORK_UBATCH, MAX_UBATCH);
         // Full buf_ubatch buffers (sized strictly to --ubatch so smaller configs pay zero extra VRAM!)
-        dc.streams = (float*) dc.dalloc((size_t) buf_ubatch * 3 * E * sizeof(float));
+        dc.streams_bytes = (size_t) buf_ubatch * 3 * E * sizeof(float);
+        dc.streams = (float*) dc.dalloc(dc.streams_bytes);
         dc.topk_ids = (int32_t*) dc.dalloc((size_t) buf_ubatch * hp.top_k * sizeof(int32_t));
         dc.topk_w = (float*) dc.dalloc((size_t) buf_ubatch * hp.top_k * sizeof(float));
         dc.latent_in = (float*) dc.dalloc((size_t) buf_ubatch * hp.moe_latent * sizeof(float));
@@ -3088,16 +3097,42 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
     };
 
     const int n_spec = (E.mtp_ready && E.o.spec_steps > 0) ? std::min(E.o.spec_steps, MAX_SPEC - 1) : 0;
+    int64_t last_adapt_tok = 0;
     if (n_spec > 0) {
         const int Em = hp.n_embd;
         std::vector<int32_t> win, acc, mtp_toks, lkp;
         std::vector<float> mtp_hs;
+        // Opt-in ALMOND_MISTRAL_LAZY_MTP=1: defer MTP catch-up during n-gram lookup streaks so lookup hits
+        // pay ZERO blk.52 CPU/GPU cost, then catch up all deferred pairs in a single batched run_mtp() call.
+        std::vector<int32_t> lazy_toks;
+        std::vector<float> lazy_hs;
+        auto lazy_push = [&](const float* h_ptr, int32_t tok_id) {
+            lazy_toks.push_back(tok_id);
+            lazy_hs.insert(lazy_hs.end(), h_ptr, h_ptr + Em);
+        };
+        auto lazy_flush = [&](bool need_pred) -> int32_t {
+            int32_t pred = 0;
+            const int total = (int) lazy_toks.size();
+            for (int off = 0; off < total; off += WORK_UBATCH) {
+                const int ct = std::min(WORK_UBATCH, total - off);
+                const bool last_c = (off + ct == total);
+                pred = E.run_mtp(lazy_hs.data() + (size_t) off * Em, lazy_toks.data() + off, ct, E.mtp_len,
+                                 false, need_pred && last_c);
+                E.mtp_len += ct;
+            }
+            lazy_toks.clear();
+            lazy_hs.clear();
+            return pred;
+        };
+        if (E.lazy_mtp) lazy_push(E.last_h_host.data(), t);
         int pend_keep = 1;  // number of pending MTP pairs (accepted drafts + current token t)
         for (;;) {
             win.assign(1, t);
             if (lookup_draft(lkp, MAX_SPEC - 1)) {
-                // Zero-GPU-cost n-gram lookup match! Skip MTP drafting on this step; catch up MTP KV lazily if needed.
-                if (pend_keep > 1) {
+                if (E.lazy_mtp) {
+                    // Truly zero-cost lookup step: only flush if pending queue grows large
+                    if ((int) lazy_toks.size() >= WORK_UBATCH) (void) lazy_flush(false);
+                } else if (pend_keep > 1) {
                     mtp_toks.resize(pend_keep);
                     mtp_hs.resize((size_t) pend_keep * Em);
                     for (int i = 0; i < pend_keep - 1; ++i) mtp_toks[i] = acc[i];
@@ -3114,7 +3149,9 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
             } else {
                 // Fused MTP catch-up + first draft in ONE call (avoids extra LM-head read & extra MTP pass!)
                 int32_t d;
-                if (pend_keep > 1) {
+                if (E.lazy_mtp) {
+                    d = lazy_flush(true);
+                } else if (pend_keep > 1) {
                     mtp_toks.resize(pend_keep);
                     mtp_hs.resize((size_t) pend_keep * Em);
                     for (int i = 0; i < pend_keep - 1; ++i) mtp_toks[i] = acc[i];
@@ -3152,11 +3189,22 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
             for (int i = 0; i < keep && go; ++i) go = out(acc[i]);
             if (!go) {
                 // Keep MTP KV caught up for next turn's prefix reuse
-                if (keep > 1) {
+                if (E.lazy_mtp) {
+                    for (int i = 0; i < keep - 1; ++i) lazy_push(E.prev_h_buf.data() + (size_t) i * Em, win[i + 1]);
+                    if (!lazy_toks.empty()) (void) lazy_flush(false);
+                } else if (keep > 1) {
                     E.run_mtp(E.prev_h_buf.data(), win.data() + 1, keep - 1, E.mtp_len, false, false);
                     E.mtp_len += keep - 1;
                 }
                 break;
+            }
+            if (E.lazy_mtp) {
+                for (int i = 0; i < keep - 1; ++i) lazy_push(E.prev_h_buf.data() + (size_t) i * Em, acc[i]);
+                lazy_push(E.last_h_host.data(), acc.back());
+            }
+            if (E.adapt_vram && E.adapt_decode > 0 && gr.produced - last_adapt_tok >= E.adapt_decode) {
+                E.adapt_vram_cache();
+                last_adapt_tok = gr.produced;
             }
             pend_keep = keep;
             t = acc.back();
@@ -3166,6 +3214,10 @@ GenOut generate(MistralEngine& E, int32_t first, const Sampling& s, int max_new,
             E.trunk_forward(&t, 1, 1, false, &am, (lg_now() && !fast_topk) ? &lg : nullptr);
             t = pick(0);
             if (!out(t)) break;
+            if (E.adapt_vram && E.adapt_decode > 0 && gr.produced - last_adapt_tok >= E.adapt_decode) {
+                E.adapt_vram_cache();
+                last_adapt_tok = gr.produced;
+            }
         }
     }
     E.use_fast_topk = false;
@@ -3329,7 +3381,16 @@ bool image_request(MistralEngine& E, const std::string& file, const std::vector<
             }
         }
         if (enc_ptr == nullptr) {
-            if (!E.vision.encode(pic, enc_new, why)) return false;
+            bool enc_ok = false;
+            if (E.use_vision_gpu && !E.devs.empty()) {
+                DevCtx& dc0 = *E.devs[0];
+                VisionGpuCtx g{dc0.hip_id, dc0.stream, dc0.blas,
+                               dc0.streams, dc0.streams_bytes, dc0.sc.q8_deq, dc0.sc.q8_deq_bytes};
+                enc_ok = E.vision.encode_gpu(pic, g, enc_new, why);
+            } else {
+                enc_ok = E.vision.encode(pic, enc_new, why);
+            }
+            if (!enc_ok) return false;
             if (E.vis_cache_max > 0) {
                 while (E.vis_cache.size() >= E.vis_cache_max) E.vis_cache.erase(E.vis_cache.begin());
                 E.vis_cache.push_back({hsh, key, pic.width, pic.height, pic.rgb.size(), std::move(enc_new)});

@@ -4861,4 +4861,243 @@ bool launch_linear_relu2_fused(hipStream_t s, GpuScratch& sc, const DevMat& W, c
     return false;
 }
 
+// =========================================================================
+// Opt-in (ALMOND_MISTRAL_VISION_GPU=1) Pixtral ViT GPU Kernels
+// Reuses existing Card 0 scratch buffers (dc.streams + dc.sc.q8_deq): 0 extra VRAM!
+// =========================================================================
+
+__global__ void k_rms_norm_f32_to_bf16(const float* __restrict__ x, const float* __restrict__ w,
+                                       int T, int D, float eps, uint16_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float* xr = x + (size_t) t * D;
+    uint16_t* yr = out + (size_t) t * D;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float v = xr[i];
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    __shared__ float sm[8];
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < (int) (blockDim.x >> 5); ++k) tot += sm[k];
+        sm[0] = rsqrtf(tot / (float) D + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        yr[i] = f32_bf16(xr[i] * inv * w[i]);
+    }
+}
+
+void launch_rms_norm_f32_to_bf16(hipStream_t s, const float* x, const float* w, int T, int D, float eps,
+                                 uint16_t* out_bf16) {
+    if (T <= 0 || D <= 0) return;
+    hipLaunchKernelGGL(k_rms_norm_f32_to_bf16, dim3(T), dim3(256), 0, s, x, w, T, D, eps, out_bf16);
+}
+
+// Pixtral 2D interleaved RoPE in-place on [N, H, D] BF16 (matches ggml_rope_ext mode=0 in mistral_vision.cpp).
+__global__ void k_pixtral_rope_2d_bf16(uint16_t* __restrict__ x, const int32_t* __restrict__ pos_h,
+                                       const int32_t* __restrict__ pos_w, int N, int H, int D,
+                                       float theta, float odd_scale) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int p = threadIdx.x;
+    const int half = D >> 1;
+    const int q_half = half >> 1;
+    if (t >= N || h >= H || p >= half) return;
+    uint16_t* row = x + ((size_t) t * H + h) * D;
+    int idx0;
+    float angle;
+    if (p < q_half) {
+        const int k = p;
+        idx0 = k * 2;
+        angle = (float) pos_h[t] * powf(theta, -2.0f * (float) k / (float) half);
+    } else {
+        const int k = p - q_half;
+        idx0 = half + k * 2;
+        angle = (float) pos_w[t] * odd_scale * powf(theta, -2.0f * (float) k / (float) half);
+    }
+    float sn, cs;
+    sincosf(angle, &sn, &cs);
+    const float v0 = bf16_f32(row[idx0]);
+    const float v1 = bf16_f32(row[idx0 + 1]);
+    row[idx0]     = f32_bf16(v0 * cs - v1 * sn);
+    row[idx0 + 1] = f32_bf16(v0 * sn + v1 * cs);
+}
+
+void launch_pixtral_rope_2d_bf16(hipStream_t s, uint16_t* x, const int32_t* pos_h, const int32_t* pos_w,
+                                 int N, int H, int D, float theta) {
+    if (N <= 0 || H <= 0 || D <= 0) return;
+    const float odd_scale = std::pow(theta, -2.0f / (float) D);
+    hipLaunchKernelGGL(k_pixtral_rope_2d_bf16, dim3(N, H), dim3(D / 2), 0, s,
+                       x, pos_h, pos_w, N, H, D, theta, odd_scale);
+}
+
+// Bidirectional tiled FlashAttention for Pixtral ViT: Q, K, V, O in [N, H, D] BF16, FP32 online softmax.
+// 4 warps/block (4 queries/block), BK=32 cooperative 128-bit LDS tiles -> 0 extra N*N VRAM!
+template <int D>
+__global__ void k_vit_flash_attn_bf16(const uint16_t* __restrict__ Q, const uint16_t* __restrict__ K,
+                                      const uint16_t* __restrict__ V, uint16_t* __restrict__ O,
+                                      int N, int H, float scale) {
+    constexpr int ELEMS = D / 32;
+    constexpr int BK = 32;
+    constexpr int U4_PER_ROW = D / 8;
+
+    const int h = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int q_idx = blockIdx.x * 4 + warp_id;
+
+    float qv[ELEMS];
+    float acc[ELEMS];
+    #pragma unroll
+    for (int e = 0; e < ELEMS; ++e) acc[e] = 0.0f;
+    if (q_idx < N) {
+        const uint16_t* qp = Q + ((size_t) q_idx * H + h) * D + lane * ELEMS;
+        #pragma unroll
+        for (int e = 0; e < ELEMS; ++e) qv[e] = bf16_f32(qp[e]);
+    } else {
+        #pragma unroll
+        for (int e = 0; e < ELEMS; ++e) qv[e] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    __shared__ uint16_t sK[BK][D];
+    __shared__ uint16_t sV[BK][D];
+    const uint4* K4 = reinterpret_cast<const uint4*>(K);
+    const uint4* V4 = reinterpret_cast<const uint4*>(V);
+    uint4* sK4 = reinterpret_cast<uint4*>(sK);
+    uint4* sV4 = reinterpret_cast<uint4*>(sV);
+
+    for (int k0 = 0; k0 < N; k0 += BK) {
+        for (int idx = threadIdx.x; idx < BK * U4_PER_ROW; idx += 128) {
+            const int kr = idx / U4_PER_ROW;
+            const int kc = idx - kr * U4_PER_ROW;
+            const int gk = k0 + kr;
+            if (gk < N) {
+                const size_t goff = ((size_t) gk * H + h) * U4_PER_ROW + kc;
+                sK4[idx] = K4[goff];
+                sV4[idx] = V4[goff];
+            } else {
+                sK4[idx] = make_uint4(0u, 0u, 0u, 0u);
+                sV4[idx] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if (q_idx < N) {
+            const int kend = min(BK, N - k0);
+            for (int j = 0; j < kend; ++j) {
+                const uint16_t* kj = &sK[j][lane * ELEMS];
+                float dot = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < ELEMS; ++e) dot += qv[e] * bf16_f32(kj[e]);
+                dot = warp_sum(dot) * scale;
+                const float m_new = fmaxf(m_i, dot);
+                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                const float p = expf(dot - m_new);
+                l_i = l_i * alpha + p;
+                const uint16_t* vj = &sV[j][lane * ELEMS];
+                #pragma unroll
+                for (int e = 0; e < ELEMS; ++e) acc[e] = acc[e] * alpha + p * bf16_f32(vj[e]);
+                m_i = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_idx < N) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        uint16_t* op = O + ((size_t) q_idx * H + h) * D + lane * ELEMS;
+        #pragma unroll
+        for (int e = 0; e < ELEMS; ++e) op[e] = f32_bf16(acc[e] * inv_l);
+    }
+}
+
+bool launch_vit_flash_attn_bf16(hipStream_t s, const uint16_t* Q, const uint16_t* K, const uint16_t* V,
+                                uint16_t* O, int N, int H, int D, float scale) {
+    if (N <= 0 || H <= 0) return true;
+    const dim3 g((N + 3) / 4, H);
+    if (D == 128) {
+        hipLaunchKernelGGL((k_vit_flash_attn_bf16<128>), g, dim3(128), 0, s, Q, K, V, O, N, H, scale);
+        return true;
+    }
+    if (D == 64) {
+        hipLaunchKernelGGL((k_vit_flash_attn_bf16<64>), g, dim3(128), 0, s, Q, K, V, O, N, H, scale);
+        return true;
+    }
+    return false;
+}
+
+__global__ void k_swiglu_bf16_inplace(uint16_t* __restrict__ h1, const uint16_t* __restrict__ h3, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    h1[i] = f32_bf16(silu_f(bf16_f32(h1[i])) * bf16_f32(h3[i]));
+}
+
+void launch_swiglu_bf16_inplace(hipStream_t s, uint16_t* h1, const uint16_t* h3, int n) {
+    if (n <= 0) return;
+    hipLaunchKernelGGL(k_swiglu_bf16_inplace, dim3((n + 255) / 256), dim3(256), 0, s, h1, h3, n);
+}
+
+__global__ void k_vit_patch_merge_bf16(const float* __restrict__ x_f32, const int32_t* __restrict__ merge_idx,
+                                       uint16_t* __restrict__ out_bf16, int N_m, int m2, int D) {
+    const size_t total = (size_t) N_m * (size_t) D * (size_t) m2;
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const size_t dm2 = (size_t) D * (size_t) m2;
+    const int m = (int) (i / dm2);
+    const int rem = (int) (i - (size_t) m * dm2);
+    const int d = rem / m2;
+    const int s = rem - d * m2;
+    const int src_tok = merge_idx[(size_t) m * m2 + s];
+    out_bf16[i] = f32_bf16(x_f32[(size_t) src_tok * D + d]);
+}
+
+void launch_vit_patch_merge_bf16(hipStream_t s, const float* x_f32, const int32_t* merge_idx,
+                                 uint16_t* out_bf16, int N_m, int m2, int D) {
+    const size_t total = (size_t) N_m * (size_t) D * (size_t) m2;
+    if (total == 0) return;
+    hipLaunchKernelGGL(k_vit_patch_merge_bf16, dim3((unsigned int) ((total + 255) / 256)), dim3(256), 0, s,
+                       x_f32, merge_idx, out_bf16, N_m, m2, D);
+}
+
+__global__ void k_add_bias_gelu_bf16_inplace(uint16_t* __restrict__ x, const float* __restrict__ bias,
+                                             int T, int D, bool gelu_tanh) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * D) return;
+    float v = bf16_f32(x[i]);
+    if (bias) v += bias[i % D];
+    if (gelu_tanh) {
+        v = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+    } else {
+        v = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+    }
+    x[i] = f32_bf16(v);
+}
+
+void launch_add_bias_gelu_bf16_inplace(hipStream_t s, uint16_t* x, const float* bias, int T, int D, bool gelu_tanh) {
+    const int n = T * D;
+    if (n <= 0) return;
+    hipLaunchKernelGGL(k_add_bias_gelu_bf16_inplace, dim3((n + 255) / 256), dim3(256), 0, s, x, bias, T, D, gelu_tanh);
+}
+
+__global__ void k_add_bias_f32_inplace(float* __restrict__ x, const float* __restrict__ bias, int T, int D) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * D) return;
+    x[i] += bias[i % D];
+}
+
+void launch_add_bias_f32_inplace(hipStream_t s, float* x, const float* bias, int T, int D) {
+    const int n = T * D;
+    if (n <= 0 || !bias) return;
+    hipLaunchKernelGGL(k_add_bias_f32_inplace, dim3((n + 255) / 256), dim3(256), 0, s, x, bias, T, D);
+}
+
 }  // namespace almond::mistral
