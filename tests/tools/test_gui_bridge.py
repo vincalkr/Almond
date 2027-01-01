@@ -1509,6 +1509,60 @@ class GuiBridgeTest(unittest.TestCase):
                 else:
                     os.environ["ALMOND_ENGINE_BIN"] = orig_exe
 
+    def test_send_with_no_model_clears_busy_without_looping(self):
+        """Sending when no model is loaded must emit the error once and clear busy/generating (no infinite loop)."""
+        self.session.chat.model = None
+        notices: list[str] = []
+        orig_on_say = self.session.hook.on_say
+        def _capture_say(text: str):
+            notices.append(text)
+            orig_on_say(text)
+        self.session.hook.on_say = _capture_say
+        try:
+            st, res = self._req("POST", "/api/chat/send", {"text": "hello without model"})
+            self.assertEqual(st, 200)
+            self.assertEqual(res["status"], "started")
+            deadline = time.monotonic() + 3.0
+            while self.session.busy and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(self.session.busy, "worker must exit and clear busy when no model is loaded")
+            self.assertFalse(self.session._generating)
+            self.assertEqual(
+                [n for n in notices if "no model loaded" in n],
+                ["error: no model loaded; select a model first"],
+            )
+        finally:
+            self.session.hook.on_say = orig_on_say
+
+    def test_load_session_during_startup_keeps_single_ctx_and_syncs_routed(self):
+        """Opening a saved chat while router startup is still running must not park an empty startup ctx."""
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        saved = self.chats_dir / "20270101-1156-saved-chat.json"
+        saved.write_text(json.dumps({
+            "model": "qwen-test",
+            "level": "high",
+            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+        }), encoding="utf-8")
+        self.session.chat.model = None
+        self.session.chat.models = []
+        self.session.chat.routed = False
+        self.session._set_busy(True, "starting")
+        try:
+            res = self.session.load_session(saved, background=True)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res.get("backgrounded"))
+            self.assertEqual(len(self.session._bg_ctxs), 0)
+            # Startup finishes and refreshes active session + syncs contexts
+            self.session.chat.refresh()
+            self.session.sync_server_state(self.session.chat)
+        finally:
+            self.session._set_busy(False, "")
+        snap = self.session.state_snapshot()
+        self.assertTrue(snap["routed"])
+        self.assertGreater(len(snap["models"]), 0)
+        self.assertEqual(snap["chat_saved_model"], "qwen-test")
+        self.assertTrue(snap["model_mismatch"])
+
 
 if __name__ == "__main__":
     unittest.main()

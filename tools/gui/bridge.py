@@ -2215,6 +2215,7 @@ class GuiSession:
                 )
                 if loaded is not None:
                     self.chat.model = loaded
+                self.sync_server_state(self.chat)
             except Exception as e:
                 err_msg = str(e)
 
@@ -2226,6 +2227,22 @@ class GuiSession:
             "server": self.server_info(),
             "state": self.state_snapshot(),
         }
+
+    def sync_server_state(self, src_chat=None):
+        """Propagate server routing/model list (and loaded model when unset) across active and background contexts."""
+        src = src_chat or self.chat
+        models_copy = list(getattr(src, "models", []) or [])
+        routed = bool(getattr(src, "routed", False))
+        loaded = getattr(src, "model", None)
+        with self._ctxs_lock:
+            ctxs = [self._active_ctx] + list(self._bg_ctxs.values())
+        for c in ctxs:
+            if c.chat is src:
+                continue
+            c.chat.routed = routed
+            c.chat.models = list(models_copy)
+            if loaded is not None and not c.chat.model:
+                c.chat.model = loaded
 
     def state_snapshot(self) -> dict[str, Any]:
         chat = self.chat
@@ -2534,42 +2551,46 @@ class GuiSession:
                             keep_cur = bool(current.get("keep_current_model"))
                             cur_mid = (ctx.chat.model or {}).get("id") or ""
                             if tgt and tgt != cur_mid:
-                                ctx.chat.pick(tgt)
+                                try:
+                                    ctx.chat.pick(tgt)
+                                except SystemExit as e:
+                                    raise RuntimeError(str(e))
+                                self.sync_server_state(ctx.chat)
                                 if tgt == ctx.chat_saved_model and ctx.chat_saved_level in ctx.chat.values():
                                     ctx.chat.level = ctx.chat_saved_level
                             if not ctx.chat.model:
                                 ctx.hook.on_say("error: no model loaded; select a model first")
                                 ok = False
-                                continue
-                            if tgt or keep_cur or ctx.chat_saved_model:
-                                ctx.chat_saved_model = ""
-                                ctx.chat_saved_level = None
-                            ctx.chat_dirty = True
-                            if ctx is self._active_ctx:
-                                self.emit_state()
-                            prefix_parts = []
-                            if ctx.chat.pending:
-                                prefix_parts.append(ctx.chat.pending)
-                                ctx.chat.pending = ""
-                                ctx.recalled_turns = []
-                            for att in attachments:
-                                aname = att.get("name") or "file"
-                                acontent = att.get("text") or ""
-                                if att.get("is_ref") and acontent:
-                                    prefix_parts.append(f"{acontent}\n")
-                                elif acontent:
-                                    prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
-                            merged_imgs = list(ctx.chat.images) + list(images or [])
-                            ctx.chat.images = []
-                            full_text = ("\n".join(prefix_parts) + "\n" + text) if prefix_parts else text
-                            ok = bool(ctx.chat.ask(full_text, images=merged_imgs or None))
-                            stopped = bool(ctx.chat.stopped)
-                            if ctx.chat.messages:
-                                try:
-                                    ctx.chat.save()
-                                    ctx.chat_dirty = False
-                                except OSError:
-                                    pass
+                            else:
+                                if tgt or keep_cur or ctx.chat_saved_model:
+                                    ctx.chat_saved_model = ""
+                                    ctx.chat_saved_level = None
+                                ctx.chat_dirty = True
+                                if ctx is self._active_ctx:
+                                    self.emit_state()
+                                prefix_parts = []
+                                if ctx.chat.pending:
+                                    prefix_parts.append(ctx.chat.pending)
+                                    ctx.chat.pending = ""
+                                    ctx.recalled_turns = []
+                                for att in attachments:
+                                    aname = att.get("name") or "file"
+                                    acontent = att.get("text") or ""
+                                    if att.get("is_ref") and acontent:
+                                        prefix_parts.append(f"{acontent}\n")
+                                    elif acontent:
+                                        prefix_parts.append(f"{aname}:\n```\n{acontent}\n```\n")
+                                merged_imgs = list(ctx.chat.images) + list(images or [])
+                                ctx.chat.images = []
+                                full_text = ("\n".join(prefix_parts) + "\n" + text) if prefix_parts else text
+                                ok = bool(ctx.chat.ask(full_text, images=merged_imgs or None))
+                                stopped = bool(ctx.chat.stopped)
+                                if ctx.chat.messages:
+                                    try:
+                                        ctx.chat.save()
+                                        ctx.chat_dirty = False
+                                    except OSError:
+                                        pass
                     except Exception as e:
                         ctx.hook.on_say(f"error: {e}")
                         ok = False
@@ -2983,7 +3004,7 @@ class GuiSession:
             d = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
             return {"ok": False, "error": f"could not read session: {e}"}
-        if background and self.busy:
+        if background and self.busy and (self._generating or self._busy_label != "starting"):
             self._park_active_ctx()
             new_id = uuid.uuid4().hex[:8]
             new_hook = GuiHook(self.bus, self, ctx_id=new_id)
@@ -3043,7 +3064,7 @@ class GuiSession:
         }
 
     def new_chat(self, background: bool = False) -> dict:
-        if background and self.busy:
+        if background and self.busy and (self._generating or self._busy_label != "starting"):
             old_id = self._active_ctx.ctx_id
             self._park_active_ctx()
             new_id = uuid.uuid4().hex[:8]

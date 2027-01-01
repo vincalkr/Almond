@@ -296,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
             chat.started = cli.start_router(api, api.port, a.ctx, a.session_log, mode=srv_mode)
             session._server_reachable = True
             session.set_startup_progress("router", "", time.monotonic() - t0, done=True)
-            chat.refresh()
+            session.chat.refresh()
+            session.sync_server_state(session.chat)
             session.emit_state()
             return True
         except (SystemExit, Exception) as e:
@@ -322,34 +323,37 @@ def main(argv: list[str] | None = None) -> int:
                     session.hook.on_say(f"error: --mcp-config: {e}")
 
             if api.up():
-                chat.refresh()
+                active = session.chat
+                active.refresh()
                 # Attach an already-loaded model without triggering /models/load.
                 # Only auto-load a model when the user explicitly passed -m or --orch.
-                loaded = next((x for x in chat.models if (x.get("status") or {}).get("value") == "loaded"), None)
+                loaded = next((x for x in active.models if (x.get("status") or {}).get("value") == "loaded"), None)
                 if loaded is not None:
-                    chat.model = loaded
+                    active.model = loaded
                 if a.model:
-                    chat.pick(a.model)
-                elif chat.orch.active and a.resume is None:
-                    chat.pick(chat.orch.cfg.planner)
-                    if not (a.nothink or a.think_max or a.think_level) and chat.orch.cfg.planner_think:
-                        chat.set_level(chat.orch.cfg.planner_think)
-                if chat.model is not None:
+                    active.pick(a.model)
+                elif active.orch.active and a.resume is None:
+                    active.pick(active.orch.cfg.planner)
+                    if not (a.nothink or a.think_max or a.think_level) and active.orch.cfg.planner_think:
+                        active.set_level(active.orch.cfg.planner_think)
+                if active.model is not None:
                     if a.nothink:
-                        chat.set_level("off")
+                        active.set_level("off")
                     elif a.think_max:
-                        chat.set_level(chat.values()[-1] if chat.values() else "max")
+                        active.set_level(active.values()[-1] if active.values() else "max")
                     elif a.think_level:
-                        chat.set_level(a.think_level)
+                        active.set_level(a.think_level)
+                session.sync_server_state(active)
                 if a.resume is not None:
-                    f = chat.saved_one(a.resume) if a.resume else next(
-                        (f for f, d in chat.saved() if not a.model or not chat.model or d.get("model") == chat.model["id"]), None)
+                    f = active.saved_one(a.resume) if a.resume else next(
+                        (f for f, d in active.saved() if not a.model or not active.model or d.get("model") == active.model["id"]), None)
                     if f:
                         session.load_session(f)
         except Exception as e:
             session.hook.on_say(f"error: startup: {e}")
         finally:
-            session._set_busy(False, "")
+            if session._busy_label == "starting":
+                session._set_busy(False, "")
             session.emit_messages()
             session.emit_state()
 
