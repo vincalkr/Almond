@@ -294,3 +294,51 @@ Shares the exact native `nemochonk` path inside `build-hip-fused/almond-engine` 
 - `PPL` (`m_ppl_pb.i32`, 4,088 scored tokens, `--ppl-ctx 1024`, `ADAPT=0`): `BASE` `6.5574` (`84.2 s`) vs `ALL` **`6.5559`** (`74.2 s`, `-0.0015`, `-11.9%` wall time).
 - **Config decision (`local/mistral-flash-local.json`)**: enabled `ALMOND_MISTRAL_VEC_PREFILL=1` and `ALMOND_MISTRAL_FUSE=1`; kept `ALMOND_MISTRAL_STRIDED_WMMA=1` and `ALMOND_MISTRAL_Q6K_FAST=1` opt-in. Kept `--layer-split 27,25` so existing disk conversation caches remain valid (`29,23` measured `+1.7%` pp and `43.13 tg`, optional future switch).
 - **Nano non-regression** (`4K`, `24,16`, `spec=2`, warm rep 2): `2,983.9 ms` (`1,372.7 tok/s`), exact `32/32` greedy `ids:` parity.
+
+## Mistral 5 Flash CPU MoE Packing, BF16 PCIe Xfer, Dynamic PCIe Streaming & GPU Vision (2027-01-01)
+
+- Implemented opt-in flags on `feature/mistral-flash-pcie-and-cpu-opts` (`079830d`, `13efa0d`), verified on `2× RX 7900 XTX` (`--layer-split 27,25 --ubatch 8192 --threads 12 --spec-steps 1 --expert-profile local/mistral-flash-profile.bin`, `m_long.i32`, `5,777` VRAM + `13,167` CPU experts):
+  - `ALMOND_MISTRAL_CPU_OPT=1` (`ALMOND_MISTRAL_IB_TILE=7`, default): fused `up -> clamped_relu2 -> packed BF16 [K32][cnt][32]`, `O(N)` counting sort + LPT descending scheduling, parallel `f32->bf16` input conversion.
+  - `ALMOND_MISTRAL_BF16_XFER=1`: halves prefill D2H (`latent_in`) and H2D (`cpu_out`) PCIe transfers (`T >= 128`), reusing `dc.latent_cpu` (`0` extra VRAM).
+  - `ALMOND_MISTRAL_PCIE_STREAM=1` (`ALMOND_MISTRAL_PCIE_FRAC=0.80`, `ALMOND_MISTRAL_PCIE_DEV1_FRAC=0.45`): dynamic double-buffered PCIe streaming of heavy CPU `IQ2_XXS` experts (`T >= 512`) via dedicated `copy_stream` + direct AoS 66B -> BF16 dequant (`k_dequant_iq2xxs_aos_to_bf16`) inside `sc.q8_deq` (`0` extra VRAM).
+  - `ALMOND_MISTRAL_VISION_GPU=1`: full 30L Pixtral ViT on GPU Card 0 (BF16 WMMA, 2D RoPE, tiled FlashAttention, SwiGLU, 2×2 patch merger, GELU adapter) reusing idle `dc.streams + dc.sc.q8_deq` (`0` extra VRAM, automatic CPU fallback).
+  - `ALMOND_MISTRAL_LAZY_MTP=1` and `ALMOND_MISTRAL_ADAPT_DECODE=N`: kept opt-in (no clear win on short 128-token non-lookup decode).
+
+### Measured `4K` warm (`rep 1`, `gen=64`, `ADAPT=1`)
+
+| Config | Prompt (`ms` / `tok/s`) | `cpu_w` (`ms`) | `pcie` (`ms` `[n]`) | Decode (`tok/s`) |
+|---|---:|---:|---:|---:|
+| `BASE` | `10,977.4 ms` / `373.1` | — | — | `19.05` |
+| `BF16_XFER=1` | `10,233.4 ms` / `400.3` (`+7.3%`) | — | — | `20.65` |
+| `CPU_OPT=1 IB_TILE=4` | `9,860.0 ms` / `415.4` (`+11.3%`) | — | — | `15.96` |
+| `CPU_OPT=1 IB_TILE=7` | `9,810.1 ms` / `417.5` (`+11.9%`) | — | — | `22.14` |
+| `CPU_OPT=1 IB_TILE=14` | `9,989.4 ms` / `410.0` (`+9.9%`) | — | — | `24.46` |
+| `PCIE_STREAM=0.30` | `9,698.7 ms` / `422.3` (`+13.2%`) | `2,383.7` | `255.7` `[484]` | `19.26` |
+| `PCIE_STREAM=0.45` | `9,325.1 ms` / `439.2` (`+17.7%`) | `1,967.4` | `381.3` `[806]` | `21.49` |
+| `PCIE_STREAM=0.60` | `9,148.7 ms` / `447.7` (`+20.0%`) | `1,705.0` | `481.3` `[1,168]` | `20.60` |
+| `CPU_OPT+BF16_XFER` | `9,554.6 ms` / `428.7` (`+14.9%`) | `2,611.4` | — | `23.58` |
+| `ALL P0.60 D1=0.00` | `8,883.6 ms` / `461.1` (`+23.6%`) | `1,702.1` | `439.0` `[1,166]` | `16.97` |
+| `ALL P0.75 D1=0.00` | `8,507.3 ms` / `481.5` (`+29.1%`) | `1,328.3` | `437.8` `[1,260]` | `20.32` |
+| `ALL P0.75 D1=0.00 MIN_C=24` | `8,498.4 ms` / `482.0` (`+29.2%`) | `1,371.6` | `401.0` `[1,804]` | `24.32` |
+| **`ALL P0.75 D1=0.15`** | **`8,159.7 ms` / `502.0` (`+34.5%`)** | **`866.3`** | `683.7` `[1,396]` | `20.90` |
+
+### Measured `16K` (`gen=128`, `ADAPT=1`) & `PPL` (`m_ppl_pb.i32`, `4,088` tok, `ADAPT=0`)
+
+| Config | Prompt (`ms` / `tok/s`) | `cpu_w` (`ms`) | `pcie` (`ms` `[n]`) | Decode (`tok/s`) | `PPL` (`wall`) |
+|---|---:|---:|---:|---:|---:|
+| `BASE_RECHECK` | `42,224.6 ms` / `388.0` | `14,552.0` | — | `24.65` | `6.5477` (`94.7 s`) |
+| `CPU_OPT+BF16_XFER` | `38,383.0 ms` / `426.9` (`+10.0%`) | `11,671.3` | — | `24.98` | `6.5524` (`87.6 s`) / `6.5427` (`92.9 s`) |
+| `ALL P0.60 D1=0.00` | `37,579.1 ms` / `436.0` (`+12.4%`) | `10,211.5` | `1,001.0` `[2,225]` | `26.42` | — |
+| `ALL P0.75 D1=0.00` | `32,913.3 ms` / `497.8` (`+28.3%`) | `5,851.6` | `1,092.5` `[3,351]` | `25.14` | — |
+| `ALL P0.75 D1=0.15` (`BF16_XFER=0`) | `32,305.0 ms` / `507.2` (`+30.7%`) | `4,063.4` | `1,563.5` `[3,578]` | `25.00` | — |
+| `ALL P0.75 D1=0.15` | `31,716.1 ms` / `516.6` (`+33.1%`) | `3,901.8` | `1,504.5` `[3,575]` | `24.75` | `6.5629` (`87.0 s`) |
+| `ALL P0.75 D1=0.30` | `30,300.5 ms` / `540.7` (`+39.4%`) | `2,222.8` | `2,112.3` `[3,915]` | **`28.18`** | `6.5590` (`93.5 s`, `PCIE_ONLY`) |
+| **`ALL P0.80 D1=0.45`** | **`29,531.4 ms` / `554.8` (`+43.0%`)** | **`799.1`** | `2,985.0` `[4,859]` | **`28.10`** | **`6.5507` (`88.1 s`)** |
+| `ALL P0.80 D1=0.45 + LAZY_MTP=1` | `29,478.8 ms` / `555.8` | `972.1` | `3,006.9` `[4,858]` | `25.55` | — |
+| `ALL P0.80 D1=0.45 + ADAPT_DECODE=256` | `29,481.8 ms` / `555.7` | `835.5` | `2,992.4` `[4,859]` | `27.50` | — |
+| `ALL P0.85 D1=0.60` | `29,995.1 ms` / `546.2` | `137.8` | `4,347.9` `[5,936]` | `24.89` | — |
+| `ALL P0.90 D1=0.75` | `32,543.1 ms` / `503.5` | `37.4` | `6,985.9` `[7,214]` | `28.09` | — |
+
+- **Vision GPU (`ALMOND_MISTRAL_VISION_GPU=1`)**: on `mgr_models_dark.png` (`1428×896`, `6,528` patches -> `1,632` tokens), CPU encoded in `12,327.4 ms` vs GPU **`4,865.4 ms`** (**`2.53×` faster**, `0` extra VRAM); both correctly identify the screenshot (*"Models & Runtime"* / *"Models &"*).
+- **Config decision (`local/mistral-flash-local.json`)**: enabled `ALMOND_MISTRAL_CPU_OPT=1`, `ALMOND_MISTRAL_IB_TILE=7`, `ALMOND_MISTRAL_BF16_XFER=1`, `ALMOND_MISTRAL_PCIE_STREAM=1`, `ALMOND_MISTRAL_PCIE_FRAC=0.80`, `ALMOND_MISTRAL_PCIE_DEV1_FRAC=0.45`, and `ALMOND_MISTRAL_VISION_GPU=1`.
+- **Nano non-regression** (`4K`, `24,16`, `spec=2`, warm rep 2): `2,903.0 ms` (`1,411.0 tok/s`), decode `54.30 tok/s` (prior `2,983.9 ms` / `1,372.7 tok/s`).
