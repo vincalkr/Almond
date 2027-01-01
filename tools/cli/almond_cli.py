@@ -4599,15 +4599,20 @@ class Chat:
         out = out or sys.stdout
         content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": u}} for u in images] \
             if images else text
+        pre_compact_failed = False
         if self.messages and self.should_compact(self.est_tokens([{"role": "user", "content": content}])):
-            self.compact("the conversation fills the context, before a new user turn")
+            if not self.compact("the conversation fills the context, before a new user turn"):
+                pre_compact_failed = True
+        if pre_compact_failed and self.should_compact(self.est_tokens([{"role": "user", "content": content}]), hard=True):
+            return False
         self.messages.append({"role": "user", "content": content, "time": time.strftime("%Y-%m-%d %H:%M")})
         steps = (LONG_STEPS if self.long else AGENT_STEPS) if self.agent else 1
         if TTY:
             _OUT_NL[0] = 1                      # the user's submitted prompt line ended with a single newline
         for step in range(steps):
             calls = self.reply(out)
-            if calls is None and getattr(self, "_last_err_ctx_overflow", False) and len(self.messages) >= 2:
+            if (calls is None and getattr(self, "_last_err_ctx_overflow", False)
+                    and len(self.messages) >= 2 and not (step == 0 and pre_compact_failed)):
                 self._last_err_ctx_overflow = False
                 if self.compact("prompt exceeded context window"):
                     calls = self.reply(out)
@@ -5126,7 +5131,7 @@ class Chat:
                     hook.on_compact_status(note_s)
         body = {"model": self.model["id"], "stream": True,
                 "messages": hist + [{"role": "user", "content": req}], "max_tokens": COMPACT_SUMMARY_MAX}
-        if self.agent:                          # the same tools: the system turn, and so the server's cache, unchanged
+        if self.agent and shrink_stage == 0:    # keep tools only when prefix is untouched so the server's KV cache holds
             body["tools"] = self.agent.tools()
         if self.level:
             body["reasoning_effort"] = self.level
@@ -5134,6 +5139,7 @@ class Chat:
         # cap thinking without changing reasoning_effort, so the server's KV prefix stays warm and never runs out of room
         cur_b = body.get("reasoning_budget_tokens")
         body["reasoning_budget_tokens"] = min(int(cur_b), COMPACT_THINK_MAX) if cur_b else COMPACT_THINK_MAX
+        emit_tty = hook is None or getattr(hook, "echo_stdout", False)
         summary, t0 = [], time.time()
         self.bar.run(self.model["id"], self.ctx_used, self.model.get("max_context"))
         try:
@@ -5148,8 +5154,9 @@ class Chat:
             while tool_attempt < 3:
                 called = False
                 end_finish = None
-                # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply)
-                r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "")
+                # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply);
+                # skip stdout rendering when running under a non-TTY GUI hook (avoids BrokenPipeError on closed stdout).
+                r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "") if emit_tty else None
                 try:
                     for kind, v in self.api.stream(body):
                         if kind == "reasoning":
@@ -5157,7 +5164,8 @@ class Chat:
                                 hook.on_stream_delta("reasoning", v)
                         elif kind == "content":
                             summary.append(v)
-                            r.write(v)
+                            if r is not None:
+                                r.write(v)
                             if hook is not None:
                                 hook.on_stream_delta("content", v)
                         elif kind == "tool":        # a tool call while summarizing: the summary stops before it
@@ -5168,7 +5176,8 @@ class Chat:
                             if v.get("usage"):
                                 self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
                 except RuntimeError as e:
-                    r.end()
+                    if r is not None:
+                        r.end()
                     if _is_ctx_overflow_error(e) and overflow_retries < 4:
                         overflow_retries += 1
                         summary = []
@@ -5196,6 +5205,8 @@ class Chat:
                             cur_est = max(1, self.est_tokens(hist, rate))
                             hist, _ = self._drop_oldest_for_compact(hist, max(512, int(cur_est * 0.7)), rate)
                             notes = ["trimmed further to fit context"]
+                        if shrink_stage > 0:
+                            body.pop("tools", None)
                         retry_note = f"retry {overflow_retries}: {', '.join(notes) or 'shortened payload'}"
                         say(f"{RESET}{DIM}  compaction {retry_note}{RESET}")
                         if hook is not None and hasattr(hook, "on_compact_status"):
@@ -5203,7 +5214,8 @@ class Chat:
                         body["messages"] = hist + [{"role": "user", "content": cur_req}]
                         continue
                     raise
-                r.end()
+                if r is not None:
+                    r.end()
                 if not called or "".join(summary).strip():
                     break
                 try:
@@ -5229,6 +5241,10 @@ class Chat:
             return False
         except (RuntimeError, OSError, http.client.HTTPException) as e:
             self.bar.done()
+            try:
+                self.api.live.close()
+            except Exception:
+                pass
             if hook is not None and hasattr(hook, "on_compact_end"):
                 hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}{RED}compaction failed: {e}; the conversation is as it was{RESET}")

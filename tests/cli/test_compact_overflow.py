@@ -159,6 +159,90 @@ class TestCompactOverflowRecovery(unittest.TestCase):
         img_est = max(2200, int(cli.IMAGE_CHARS * chat.token_rate() + 1))
         self.assertTrue(chat.should_compact(50 + img_est, hard=True))
 
+    def test_compact_gui_hook_skips_stdout_render(self):
+        """Under a non-TTY GUI hook (echo_stdout=False), compact() must not write to sys.stdout."""
+        api = _FakeApi(max_tokens=16000)
+        chat = self._make_chat(api, max_ctx=16000)
+        chat.messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "World"},
+        ]
+        chat.bar.write.side_effect = BrokenPipeError("stdout pipe closed in Tauri bridge")
+        hook = mock.MagicMock()
+        hook.echo_stdout = False
+        prev_hook = cli.UI_HOOK[0]
+        cli.UI_HOOK[0] = hook
+        try:
+            ok = chat.compact("gui compact")
+        finally:
+            cli.UI_HOOK[0] = prev_hook
+        self.assertTrue(ok)
+        chat.bar.write.assert_not_called()
+        hook.on_compact_start.assert_called_once()
+        hook.on_stream_delta.assert_any_call("content", "Summary of prior conversation.")
+        hook.on_compact_end.assert_called_once()
+        self.assertTrue(hook.on_compact_end.call_args.args[0])
+
+    def test_compact_closes_live_socket_on_stream_error(self):
+        """If streaming fails mid-compaction, compact() closes api.live so the server cancels generation."""
+        api = _FakeApi(max_tokens=16000)
+
+        def _broken_stream(_body):
+            yield "reasoning", "thinking..."
+            raise OSError("connection dropped")
+
+        api.stream = _broken_stream
+        chat = self._make_chat(api, max_ctx=16000)
+        chat.messages = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        ok = chat.compact("err test")
+        self.assertFalse(ok)
+        api.live.close.assert_called_once()
+
+    def test_compact_omits_tools_when_history_was_shrunk(self):
+        """When shrink_stage > 0 (KV prefix already broken), compact() omits tools to avoid spurious tool calls."""
+        api = _FakeApi(max_tokens=16000, img_tokens=2000, chars_per_tok=3.0)
+        chat = self._make_chat(api, max_ctx=16000)
+        fake_agent = mock.MagicMock()
+        fake_agent.tools.return_value = [{"type": "function", "function": {"name": "todo_write"}}]
+        fake_agent.on.return_value = set()
+        fake_agent.extra = set()
+        fake_agent.root = Path(self.tmp.name)
+        fake_agent.web = False
+        fake_agent.gui = False
+        chat.agent = fake_agent
+        for i in range(6):
+            chat.messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Shot {i} " + ("x" * 1500)},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                ],
+            })
+            chat.messages.append({"role": "assistant", "content": f"Checked {i}."})
+        chat.ctx_used = 15990
+        ok = chat.compact("context full")
+        self.assertTrue(ok)
+        self.assertNotIn("tools", api.calls[0])
+
+    def test_ask_once_does_not_duplicate_compact_on_hard_failure(self):
+        """If pre-turn compact() fails while context is at hard limit, ask_once() returns False without retrying."""
+        api = _FakeApi(max_tokens=16000)
+        chat = self._make_chat(api, max_ctx=16000)
+        chat.messages = [
+            {"role": "user", "content": "Old turn"},
+            {"role": "assistant", "content": "Old reply"},
+        ]
+        chat.ctx_used = 15990
+        with mock.patch.object(chat, "compact", return_value=False) as m_compact:
+            ok = chat.ask_once("continue", out=io.StringIO())
+        self.assertFalse(ok)
+        m_compact.assert_called_once()
+        self.assertEqual(len(api.calls), 0)
+        self.assertEqual(len(chat.messages), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
