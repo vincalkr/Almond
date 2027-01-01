@@ -1589,6 +1589,24 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertEqual(seen_labels, ["loading"])
         self.assertEqual(self.session.state_snapshot()["busy_label"], "")
 
+    def test_step_limit_and_goal_limit_persist_as_chat_notices(self):
+        """Step/goal limit messages must be stored in ctx.notices with persist=True so GUI shows them in chat."""
+        q = self.session.bus.subscribe()
+        try:
+            self.session.hook.on_say("[the agent stopped after 50 steps; /long for more]")
+            self.session.hook.on_say("[goal not reached after 20 rounds; send a message to go on, /goal clear to drop it]")
+            notices = self.session._active_ctx.notices
+            self.assertEqual(len(notices), 2)
+            self.assertTrue(notices[0]["persist"])
+            self.assertEqual(notices[0]["kind"], "step_limit")
+            self.assertEqual(notices[0]["steps"], 50)
+            self.assertTrue(notices[0]["can_long"])
+            self.assertTrue(notices[1]["persist"])
+            self.assertEqual(notices[1]["kind"], "goal_limit")
+            self.assertEqual(notices[1]["rounds"], 20)
+        finally:
+            self.session.bus.unsubscribe(q)
+
 
 if __name__ == "__main__":
     unittest.main()

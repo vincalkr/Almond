@@ -1396,8 +1396,26 @@ class GuiHook:
         if clean.startswith("an agent conversation: the agent is on"):
             return
         payload = {"text": clean, "time": time.strftime("%H:%M:%S")}
+        m_step = re.match(r"^\[the agent stopped after (\d+) steps", clean)
+        m_goal = re.match(r"^\[goal not reached after (\d+) rounds", clean)
+        if m_step:
+            payload.update({
+                "persist": True,
+                "kind": "step_limit",
+                "steps": int(m_step.group(1)),
+                "can_long": "/long for more" in clean,
+            })
+        elif m_goal:
+            payload.update({
+                "persist": True,
+                "kind": "goal_limit",
+                "rounds": int(m_goal.group(1)),
+            })
         ctx = self._ctx()
-        if ctx is not None and len(clean) >= 180 and not clean.lower().startswith("error"):
+        if ctx is not None and (
+            payload.get("persist")
+            or (len(clean) >= 180 and not clean.lower().startswith("error"))
+        ):
             ctx.notices = (ctx.notices + [payload])[-5:]
         if self.is_active():
             self.bus.publish("say", payload)

@@ -1178,6 +1178,20 @@ body.resizing { cursor: col-resize; user-select: none; }
   border-color: var(--border);
   background: var(--bg-panel);
 }
+.msg-system-note.is-warn {
+  white-space: normal;
+  padding: 10px 36px 10px 12px;
+  border-style: solid;
+  border-color: var(--warn, #d97706);
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, var(--bg-elev));
+  color: var(--text-1);
+}
+.msg-system-note .note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
 .note-head {
   display: flex;
   align-items: center;
