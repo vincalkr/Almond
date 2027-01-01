@@ -25,16 +25,19 @@ public:
         const uint8_t* up_exps = nullptr;    // base of blk.L.ffn_up_exps.weight (MXFP4 or IQ2_XXS)
         const uint8_t* down_exps = nullptr;  // base of blk.L.ffn_down_exps.weight (MXFP4 or IQ2_XXS)
         bool is_iq2xxs = false;              // false = MXFP4 (17 B / 32), true = IQ2_XXS (66 B / 256)
+        int n_experts = 512;                 // total expert count (for O(N) counting sort)
         int latent = 768;
         int exp_ff = 4096;
         float clamp_scale = 16.0f;
         int n_tokens = 0;
         int top_k = 10;
-        const float* x_latent = nullptr;     // [n_tokens, latent]
+        const float* x_latent = nullptr;     // [n_tokens, latent] FP32 (when x_latent_bf16 == nullptr)
+        const uint16_t* x_latent_bf16 = nullptr; // optional [n_tokens, latent] BF16 input (ALMOND_MISTRAL_BF16_XFER=1)
         const int32_t* topk_ids = nullptr;   // [n_tokens, top_k]
         const float* topk_w = nullptr;       // [n_tokens, top_k]
         const uint8_t* on_gpu = nullptr;     // [n_experts] 1 if on GPU, 0 if CPU executes it
-        float* out_sum = nullptr;            // [n_tokens, latent], zero-initialized by run()
+        float* out_sum = nullptr;            // [n_tokens, latent] FP32 output (when out_sum_bf16 == nullptr)
+        uint16_t* out_sum_bf16 = nullptr;    // optional [n_tokens, latent] BF16 output (ALMOND_MISTRAL_BF16_XFER=1)
         int cpu_hits = 0;                    // filled with number of (token, expert) pairs run on CPU
     };
 
@@ -81,7 +84,13 @@ private:
     std::vector<float> x_d_;           // [n_tokens, latent/32] input block scales
     std::vector<int32_t> x_sum_;       // [n_tokens, latent/32] input block int8 sums
     std::vector<uint16_t> x_bf16_;     // [n_tokens, latent] BF16 activations (AVX-512 BF16 prefill)
+    const uint16_t* x_bf16_ptr_ = nullptr; // points to job.x_latent_bf16 or x_bf16_.data()
     bool use_bf16_ = false;            // true when prefill uses native _mm512_dpbf16_ps
+    bool need_par_x_bf16_ = false;     // true when workers convert job.x_latent -> x_bf16_ in parallel
+    bool cpu_opt_ = false;             // opt-in ALMOND_MISTRAL_CPU_OPT=1
+    int ib_tile_opt_ = 7;              // ALMOND_MISTRAL_IB_TILE (4, 7, or 14; default 7 when cpu_opt_)
+    std::vector<int> exp_cnt_;         // counting-sort scratch [n_experts]
+    std::vector<int> exp_off_;         // counting-sort scratch [n_experts + 1]
     std::vector<int8_t> h_q8_;         // [tasks_.size(), exp_ff] quantized hidden (2-phase mode)
     std::vector<float> h_d_;           // [tasks_.size(), exp_ff/32] hidden block scales (2-phase mode)
     std::vector<int32_t> h_sum_;       // [tasks_.size(), exp_ff/32] hidden block sums (2-phase mode)
@@ -89,6 +98,7 @@ private:
     std::atomic<int> next_item_{0};
     std::atomic<int> next_down_{0};
     std::atomic<int> up_rem_{0};
+    std::atomic<int> prep_rem_{0};
     int mode_ = 0;                     // 0 = 2-phase row-parallel grouped, 1 = expert-grouped task-parallel
     bool async_active_ = false;
 };
