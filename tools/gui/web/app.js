@@ -647,7 +647,10 @@ class AlmondApp {
     });
     this.#store.on("notices", () => this.#renderNotices());
     this.#store.on("sessions", () => this.#renderSessions());
-    this.#store.on("load", () => this.#renderLoadBanner());
+    this.#store.on("load", () => {
+      this.#renderLoadBanner();
+      this.#renderStream();
+    });
     this.#store.on("tasks", () => {
       this.#renderTasksStrip();
       this.#renderTasksTabBadge();
@@ -2614,8 +2617,10 @@ class AlmondApp {
 
     if (!stream && !liveTools.length) {
       const sv = this.#store.get("server");
+      const lp = this.#store.get("loadProgress");
+      const isLoading = Boolean(lp && !lp.done && !lp.error);
       const busyLabel = sv?.busy ? (sv.busy_label || "thinking") : "";
-      if (busyLabel && busyLabel !== "loading") {
+      if (busyLabel && busyLabel !== "loading" && !isLoading) {
         const existing = $("#busy-banner");
         if (!existing || existing.dataset.busyLabel !== busyLabel) {
           slot.innerHTML = renderBusyBanner(busyLabel, sv?.model || "");

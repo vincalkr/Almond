@@ -1563,6 +1563,32 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertEqual(snap["chat_saved_model"], "qwen-test")
         self.assertTrue(snap["model_mismatch"])
 
+    def test_busy_label_is_loading_while_switching_model_on_send(self):
+        """When send triggers a model load via target_model, busy_label must be 'loading' instead of 'thinking'."""
+        seen_labels: list[str] = []
+        entered = threading.Event()
+        release = threading.Event()
+        orig_pick = self.session.chat.pick
+
+        def _slow_pick(name: str):
+            seen_labels.append(self.session._busy_label)
+            entered.set()
+            release.wait(timeout=3.0)
+            return orig_pick(name)
+
+        self.session.chat.model = None
+        self.api.script = [{"content": "Ready and answered."}]
+        with mock.patch.object(self.session.chat, "pick", side_effect=_slow_pick):
+            st, res = self._req("POST", "/api/chat/send", {"text": "hi", "target_model": "qwen-test"})
+            self.assertEqual(st, 200)
+            self.assertEqual(res["status"], "started")
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertEqual(self.session.state_snapshot()["busy_label"], "loading")
+            release.set()
+            self.assertTrue(self._wait_idle())
+        self.assertEqual(seen_labels, ["loading"])
+        self.assertEqual(self.session.state_snapshot()["busy_label"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
