@@ -45,6 +45,8 @@ ARGS_TAG = "[ARGS]"
 EOS_STR = "</s>"
 
 S.IM_END = EOS_STR
+S.REASONING_CLOSE = "\n" + THINK_CLOSE + "\n\n"
+S.REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n" + THINK_CLOSE + "\n\n"
 _svc_init = S.Service.__init__
 
 

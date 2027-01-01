@@ -20,24 +20,29 @@ class MistralStreamingTest(unittest.TestCase):
     def setUpClass(cls):
         cls._orig_f = (F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish)
         cls._orig_s = S.OutputParser
+        cls._orig_rc = (S.REASONING_CLOSE, S.REASONING_WRAP_UP)
         from serve.adapters import mistral as M
         cls.M = M
         # Save patched hooks so we can restore clean OutputParser for any later tests in the same process
         cls._patched_f = (F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish)
         cls._patched_s = S.OutputParser
+        cls._patched_rc = (S.REASONING_CLOSE, S.REASONING_WRAP_UP)
 
     @classmethod
     def tearDownClass(cls):
         F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish = cls._orig_f
         S.OutputParser = cls._orig_s
+        S.REASONING_CLOSE, S.REASONING_WRAP_UP = cls._orig_rc
 
     def setUp(self):
         F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish = self._patched_f
         S.OutputParser = self._patched_s
+        S.REASONING_CLOSE, S.REASONING_WRAP_UP = self._patched_rc
 
     def tearDown(self):
         F.OutputParser.__init__, F.OutputParser.feed, F.OutputParser.finish = self._orig_f
         S.OutputParser = self._orig_s
+        S.REASONING_CLOSE, S.REASONING_WRAP_UP = self._orig_rc
 
     def test_streaming_tool_call_incremental_events(self):
         parser = F.OutputParser(thinking=True, tools=[], stream_tools=True)
@@ -118,6 +123,25 @@ class MistralStreamingTest(unittest.TestCase):
         self.assertIn("<tool_call>", out2)
         self.assertIn("<function=write_file>", out2)
         self.assertIn("<parameter=path>\nx.txt\n</parameter>", out2)
+
+    def test_reasoning_wrap_up_uses_mistral_think_close(self):
+        self.assertIn("[/THINK]", S.REASONING_CLOSE)
+        self.assertNotIn("</think>", S.REASONING_CLOSE)
+        self.assertIn("[/THINK]", S.REASONING_WRAP_UP)
+        self.assertNotIn("</think>", S.REASONING_WRAP_UP)
+
+        parser = F.OutputParser(thinking=True, tools=[], stream_tools=True)
+        evs1 = parser.feed("[THINK]internal plan")
+        evs2 = parser.feed(S.REASONING_WRAP_UP)
+        self.assertEqual(parser.state, "content")
+        self.assertFalse(parser.mistral_rw.reasoning)
+        self.assertEqual(parser.mistral_rw.mode, "text")
+        evs3 = parser.feed("Clean summary text.")
+        evs4 = parser.finish("stop")
+        all_evs = evs1 + evs2 + evs3 + evs4
+        content = "".join(e.text for e in all_evs if e.kind == "content")
+        self.assertEqual(content, "Clean summary text.")
+        self.assertNotIn("</think>", content)
 
 
 if __name__ == "__main__":
