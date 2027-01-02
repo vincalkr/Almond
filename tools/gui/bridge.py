@@ -1816,6 +1816,7 @@ class GuiSession:
         self._load_progress: dict[str, Any] | None = None
         self._server_source: str = "default"
         self._server_reachable: bool = False
+        self._archived_cache: dict[tuple[str, str, bool], dict[str, Any]] = {}
 
         # Ensure attributes normally set inside Chat.loop() exist in GUI mode
         if not hasattr(chat, "pending"):
@@ -2393,6 +2394,7 @@ class GuiSession:
         c = self.cli
         ag = chat.agent
         orch = getattr(chat, "orch", None)
+        compacted_meta = self._compacted_meta()
         model_id = (chat.model or {}).get("id") or ""
         max_ctx = (chat.model or {}).get("max_context") or 0
         levels = [
@@ -2471,6 +2473,8 @@ class GuiSession:
             "has_tts": self._has_tts(),
             "has_checkpoint": bool(ag and ag.ckpt.last()),
             "recalled_turns": list(self._recalled_turns),
+            "compacted_count": compacted_meta["count"],
+            "compacted_sig": compacted_meta["sig"],
             "pending_bytes": len(chat.pending or ""),
             "chat_saved_model": self._chat_saved_model,
             "model_loaded": bool(chat.model),
@@ -2526,6 +2530,101 @@ class GuiSession:
 
     def emit_messages(self):
         self.bus.publish("messages", {"messages": self.messages_snapshot()})
+
+    def _compacted_meta(self) -> dict[str, Any]:
+        name = getattr(self.chat, "name", "") or ""
+        if not name:
+            return {"count": 0, "sig": "", "files": []}
+        try:
+            files = self.cli.compacted_of(name)
+        except Exception:
+            return {"count": 0, "sig": "", "files": []}
+        if not files:
+            return {"count": 0, "sig": "", "files": []}
+        parts = []
+        for f in files:
+            try:
+                st = f.stat()
+                parts.append(f"{f.name}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                continue
+        if not parts:
+            return {"count": 0, "sig": "", "files": []}
+        return {"count": len(parts), "sig": f"{name}|" + "|".join(parts), "files": files}
+
+    def archived_messages_payload(self, include_images: bool = False) -> dict[str, Any]:
+        """Read-only archived messages kept in local/chats/compacted/ before compactions.
+
+        Never touches `self.chat.messages` or model context.
+        """
+        meta = self._compacted_meta()
+        name = getattr(self.chat, "name", "") or ""
+        if not meta["count"]:
+            return {
+                "chat_name": name,
+                "sig": "",
+                "compacted_count": 0,
+                "include_images": bool(include_images),
+                "image_count": 0,
+                "messages": [],
+            }
+        key = (name, meta["sig"], bool(include_images))
+        cached = self._archived_cache.get(key)
+        if cached is not None:
+            return cached
+
+        out: list[dict[str, Any]] = []
+        omitted_images = 0
+        seq = 0
+        max_tool_chars = 8000
+        for f in meta["files"]:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            ms = d.get("messages") or []
+            for m in ms:
+                if not isinstance(m, dict):
+                    continue
+                nm = _normalize_message(m, seq, self.cli)
+                nm["archived"] = True
+                if not include_images and nm.get("images"):
+                    omitted_images += len(nm["images"])
+                    nm["archived_image_count"] = len(nm["images"])
+                    nm["images"] = []
+                if nm.get("role") == "tool" and len(nm.get("text") or "") > max_tool_chars:
+                    nm["text"] = nm["text"][:max_tool_chars] + "\n… [truncated in archive view]"
+                out.append(nm)
+                seq += 1
+            st = f.stem[-15:]
+            when = f"{st[:4]}-{st[4:6]}-{st[6:8]} {st[9:11]}:{st[11:13]}" if st[8:9] == "-" else ""
+            out.append({
+                "id": seq,
+                "role": "_compacted",
+                "text": "",
+                "images": [],
+                "time": "",
+                "model": "",
+                "is_note": False,
+                "is_compact": True,
+                "when": when,
+                "archived": True,
+            })
+            seq += 1
+
+        payload = {
+            "chat_name": name,
+            "sig": meta["sig"],
+            "compacted_count": meta["count"],
+            "include_images": bool(include_images),
+            "image_count": omitted_images,
+            "messages": out,
+        }
+        # Keep only a small cache so switching chats stays fast without leaking RAM on large image backups.
+        if len(self._archived_cache) >= 4:
+            self._archived_cache.clear()
+        self._archived_cache[key] = payload
+        return payload
 
     def messages_snapshot(self) -> list[dict]:
         return [_normalize_message(m, i, self.cli) for i, m in enumerate(self.chat.messages)]
@@ -3577,6 +3676,9 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 return self._send_json(session.state_snapshot())
             if path == "/api/messages":
                 return self._send_json({"messages": session.messages_snapshot()})
+            if path == "/api/chat/archived":
+                inc_imgs = (query.get("images") or ["0"])[0] in ("1", "true", "yes")
+                return self._send_json(session.archived_messages_payload(include_images=inc_imgs))
             if path == "/api/sessions":
                 return self._send_json({"sessions": session.sessions_list()})
             if path == "/api/models":

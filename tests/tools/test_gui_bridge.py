@@ -1651,6 +1651,77 @@ class GuiBridgeTest(unittest.TestCase):
         st, abs_esc = self._req("POST", "/api/files/read", {"path": "/etc/passwd"})
         self.assertEqual(st, 403)
 
+    def test_archived_messages_before_compaction(self):
+        self.chat.name = "compacted-demo"
+        keep = self.chats_dir / "compacted"
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / "compacted-demo-20270101-125153.json").write_text(json.dumps({
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Old question with screenshot"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "Old reply",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                    }],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "x" * 9000},
+            ],
+        }), encoding="utf-8")
+        self.chat.messages = [
+            {"role": "user", "content": cli.COMPACT_HEAD + "Summary text" + cli.COMPACT_TAIL},
+            {"role": "assistant", "content": "Active reply"},
+        ]
+
+        st_code, state = self._req("GET", "/api/state")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(state["compacted_count"], 1)
+        self.assertTrue(state["compacted_sig"].startswith("compacted-demo|"))
+
+        # Live /api/messages MUST stay strictly untouched (no archived messages leaked into context).
+        st_code, live = self._req("GET", "/api/messages")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(len(live["messages"]), 2)
+        self.assertTrue(all(not m.get("archived") for m in live["messages"]))
+
+        # Archived payload omits base64 images by default and truncates huge tool outputs.
+        st_code, arch = self._req("GET", "/api/chat/archived")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(arch["compacted_count"], 1)
+        self.assertFalse(arch["include_images"])
+        self.assertEqual(arch["image_count"], 1)
+        msgs = arch["messages"]
+        self.assertEqual(len(msgs), 4)  # 3 archived messages + 1 _compacted divider
+        self.assertTrue(all(m.get("archived") for m in msgs))
+        self.assertEqual(msgs[0]["text"], "Old question with screenshot")
+        self.assertEqual(msgs[0]["images"], [])
+        self.assertEqual(msgs[0]["archived_image_count"], 1)
+        self.assertIn("truncated in archive view", msgs[2]["text"])
+        self.assertLess(len(msgs[2]["text"]), 8100)
+        self.assertEqual(msgs[3]["role"], "_compacted")
+        self.assertEqual(msgs[3]["when"], "2027-01-01 12:51")
+
+        # On-demand ?images=1 restores inline images.
+        st_code, arch_img = self._req("GET", "/api/chat/archived?images=1")
+        self.assertEqual(st_code, 200)
+        self.assertTrue(arch_img["include_images"])
+        self.assertEqual(arch_img["image_count"], 0)
+        self.assertEqual(arch_img["messages"][0]["images"], ["data:image/png;base64,AAAA"])
+
+        # Cache hit check
+        cached_a = self.session.archived_messages_payload(include_images=False)
+        cached_b = self.session.archived_messages_payload(include_images=False)
+        self.assertIs(cached_a, cached_b)
+
 
 if __name__ == "__main__":
     unittest.main()

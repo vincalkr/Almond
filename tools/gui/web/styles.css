@@ -1273,6 +1273,59 @@ body.resizing { cursor: col-resize; user-select: none; }
   background: rgba(192, 132, 252, 0.25);
 }
 
+/* Archived pre-compaction history (read-only, outside model context) */
+.archived-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 10px;
+}
+.archived-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid rgba(192, 132, 252, 0.28);
+  border-radius: 8px;
+  background: rgba(192, 132, 252, 0.06);
+  font-size: 11.5px;
+  color: var(--purple);
+}
+.archived-bar-label {
+  min-width: 0;
+  font-weight: 500;
+}
+.archived-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.archived-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.msg.is-archived,
+.msg-system-note.is-archived {
+  opacity: 0.78;
+}
+.msg.is-archived:hover,
+.msg-system-note.is-archived:hover {
+  opacity: 0.96;
+}
+.archived-img-pill {
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-3);
+  font-size: 11px;
+}
+
 /* Thinking accordion */
 .think-box {
   width: 100%;

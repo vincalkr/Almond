@@ -233,7 +233,9 @@ function _renderSystemNote(text, images) {
   return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(body)}</span></div>${imgsHtml}</div>`;
 }
 
-export function renderMessageList(messages, { showThinking = false, verbose = false, hasTts = false, allowSavedAsk = true } = {}) {
+export function renderMessageList(messages, { showThinking = false, verbose = false, hasTts = false, allowSavedAsk = true, scope = "live" } = {}) {
+  const isArchiveScope = scope === "archived";
+  const scopeAttr = isArchiveScope ? ` data-msg-scope="archived"` : "";
   const toolResults = new Map();
   const toolElapsed = new Map();
   for (const m of messages) {
@@ -257,6 +259,8 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
   const html = [];
   messages.forEach((m, idx) => {
     if (m.role === "tool") return;
+    const isArchived = isArchiveScope || Boolean(m.archived);
+    const archivedCls = isArchived ? " is-archived" : "";
 
     if (m.role === "_compacted") {
       html.push(`<div class="msg-compact-divider">${escapeHtml(t("compacted_conv", { when: m.when || "" }).trim())}</div>`);
@@ -266,7 +270,7 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
     if (m.is_compact) {
       html.push(
         `<div class="msg-compact-divider">${escapeHtml(t("summary_kept"))}</div>` +
-        `<div class="msg-system-note">${escapeHtml(m.text)}</div>`
+        `<div class="msg-system-note${archivedCls}">${escapeHtml(m.text)}</div>`
       );
       return;
     }
@@ -280,20 +284,27 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
       const imgsHtml = m.images?.length
         ? `<div class="msg-user-imgs">${m.images.map((u) => `<img src="${escapeHtml(u)}" data-action="lightbox" alt="attached">`).join("")}</div>`
         : "";
-      const actions = idx === lastUserIdx
+      const omittedPill = m.archived_image_count
+        ? `<div class="archived-img-pill">${escapeHtml(t("archived_imgs_omitted", { n: m.archived_image_count }))}</div>`
+        : "";
+      const actions = isArchived
+        ? `<div class="msg-actions">` +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}"${scopeAttr}>${escapeHtml(t("act_copy"))}</button>` +
+          `</div>`
+        : idx === lastUserIdx
         ? `<div class="msg-actions">` +
           `<button class="msg-action-btn" data-action="edit-last" title="${escapeHtml(t("act_edit_tip"))}">${escapeHtml(t("act_edit"))}</button>` +
           `<button class="msg-action-btn" data-action="retry-last" title="${escapeHtml(t("act_retry_tip"))}">${escapeHtml(t("act_retry"))}</button>` +
           `<button class="msg-action-btn" data-action="undo-last" title="${escapeHtml(t("act_undo_tip"))}">${escapeHtml(t("act_undo"))}</button>` +
-          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}"${scopeAttr}>${escapeHtml(t("act_copy"))}</button>` +
           `</div>`
         : `<div class="msg-actions">` +
           `<button class="msg-action-btn" data-action="edit-at" data-msg-idx="${idx}" title="${escapeHtml(t("act_edit_from_tip"))}">${escapeHtml(t("act_edit"))}</button>` +
-          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}"${scopeAttr}>${escapeHtml(t("act_copy"))}</button>` +
           `</div>`;
       html.push(
-        `<div class="msg msg-user">` +
-        `<div class="msg-bubble">${imgsHtml}${renderUserText(m.text)}</div>` +
+        `<div class="msg msg-user${archivedCls}">` +
+        `<div class="msg-bubble">${imgsHtml}${omittedPill}${renderUserText(m.text)}</div>` +
         `${actions}` +
         `</div>`
       );
@@ -301,7 +312,7 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
     }
 
     if (m.role === "assistant") {
-      const isLast = idx === lastAsstIdx;
+      const isLast = !isArchived && idx === lastAsstIdx;
       const head =
         `<div class="msg-head">` +
         `<span class="msg-model-tag">${escapeHtml(m.model || "assistant")}</span>` +
@@ -319,7 +330,7 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
         const elapsed = toolElapsed.has(tc.id) ? toolElapsed.get(tc.id) : null;
         if (tc.name === "ask_user") {
           const parsed = _parseAskUserArgs(tc.args);
-          if (allowSavedAsk && idx === lastNonToolIdx && _isUnansweredAskResult(res) && parsed.question) {
+          if (!isArchived && allowSavedAsk && idx === lastNonToolIdx && _isUnansweredAskResult(res) && parsed.question) {
             return renderSavedAskCard(parsed);
           }
           const isErr = typeof res === "string" && (res.startsWith("error:") || res.startsWith("denied"));
@@ -347,20 +358,48 @@ export function renderMessageList(messages, { showThinking = false, verbose = fa
       const hasCode = Boolean(m.text?.includes("```"));
       const actions = (m.text || m.reasoning)
         ? `<div class="msg-footer"><div class="msg-actions" style="opacity:${isLast ? 1 : ""}">` +
-          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
-          (hasCode ? `<button class="msg-action-btn" data-action="copy-code" data-msg-idx="${idx}">${escapeHtml(t("act_copy_code"))}</button>` : "") +
-          (hasTts && m.text ? `<button class="msg-action-btn" data-action="speak-msg" data-msg-idx="${idx}">🔊 ${escapeHtml(t("act_speak"))}</button>` : "") +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}"${scopeAttr}>${escapeHtml(t("act_copy"))}</button>` +
+          (hasCode ? `<button class="msg-action-btn" data-action="copy-code" data-msg-idx="${idx}"${scopeAttr}>${escapeHtml(t("act_copy_code"))}</button>` : "") +
+          (!isArchived && hasTts && m.text ? `<button class="msg-action-btn" data-action="speak-msg" data-msg-idx="${idx}">🔊 ${escapeHtml(t("act_speak"))}</button>` : "") +
           `</div></div>`
         : "";
 
       html.push(
-        `<div class="msg msg-assistant ${isLast ? "last" : ""}">` +
+        `<div class="msg msg-assistant${isLast ? " last" : ""}${archivedCls}">` +
         `${head}${think}${body}${tools}${actions}` +
         `</div>`
       );
     }
   });
   return html.join("");
+}
+
+export function renderArchivedSection(archived, { expanded = true, loading = false, showThinking = false, verbose = false } = {}) {
+  const msgs = archived?.messages || [];
+  if (!msgs.length && !loading) return "";
+  const count = Number(archived?.compacted_count || 0);
+  const imgCount = Number(archived?.image_count || 0);
+  const imgBtn = imgCount > 0 && !archived?.include_images
+    ? `<button class="btn sm" type="button" data-action="load-archived-images">${escapeHtml(t("archived_load_imgs", { n: imgCount }))}</button>`
+    : "";
+  const toggleBtn = msgs.length
+    ? `<button class="btn sm" type="button" data-action="toggle-archived">${escapeHtml(t(expanded ? "archived_hide" : "archived_show"))}</button>`
+    : "";
+  const label = loading && !msgs.length
+    ? t("archived_loading")
+    : t("archived_banner", { n: count || 1 });
+  const body = expanded && msgs.length
+    ? `<div class="archived-list">${renderMessageList(msgs, { showThinking, verbose, hasTts: false, allowSavedAsk: false, scope: "archived" })}</div>`
+    : "";
+  return (
+    `<div class="archived-wrap">` +
+    `<div class="archived-bar">` +
+    `<span class="archived-bar-label">${escapeHtml(label)}</span>` +
+    `<span class="archived-bar-actions">${imgBtn}${toggleBtn}</span>` +
+    `</div>` +
+    `${body}` +
+    `</div>`
+  );
 }
 
 export function formatStreamPhase(raw) {
