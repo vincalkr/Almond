@@ -43,7 +43,7 @@ def _rate(mb, compact: bool = False) -> str:
 
 
 def _gb(b):
-    return "-" if b is None else f"{b / 1e9:.1f}"
+    return "-" if b is None else f"{b / (1024 ** 3):.1f}"
 
 
 def _hist(h: dict, key: str) -> list[float]:
@@ -136,20 +136,20 @@ def hardware_text(m: dict) -> str:
     lines = []
     h2d = hw.get("gpu_h2d_mb") or []
     for i, g in enumerate(hw.get("gpus") or []):
-        lines.append(f"GPU {g.get('index')}  {_f(g.get('util')):>3}%  VRAM {_gb(g.get('mem_used')):>5} GB  "
+        lines.append(f"GPU {g.get('index')}  {_f(g.get('util')):>3}%  VRAM {_gb(g.get('mem_used')):>5} GiB  "
                      f"{_f(g.get('temp')):>3} °C" + (f"  {_f(g.get('power')):>3} W" if g.get("power") is not None else "")
                      + (f"  {pcie_text(g.get('pcie'))}" if g.get("pcie") else "")
                      + (f"  H2D {_rate(h2d[i])}" if i < len(h2d) else ""))
     if not hw.get("gpus") and hw.get("gpu_pcie"):
         lines.append(f"GPU    {pcie_text(hw.get('gpu_pcie'))}")
-    lines.append(f"GPUs   {_f(hw.get('gpu_util'))}%  VRAM {_gb(hw.get('gpu_mem_used'))} / {_gb(hw.get('gpu_mem_total'))} GB"
+    lines.append(f"GPUs   {_f(hw.get('gpu_util'))}%  VRAM {_gb(hw.get('gpu_mem_used'))} / {_gb(hw.get('gpu_mem_total'))} GiB"
                  f"  {_f(hw.get('gpu_power'))} W" + (f" of {_f(hw.get('gpu_power_limit'))}" if hw.get("gpu_power_limit") else ""))
     if hw.get("gpu_pcie_width"):
         lines.append(f"PCIe   Gen{hw.get('gpu_pcie_gen_max') or hw.get('gpu_pcie_gen')} x{hw.get('gpu_pcie_width')}"
                      f"  {_rate(hw.get('gpu_pcie_rx_mb'))} to the GPU"
                      + (f" ({hw['pcie_source']})" if hw.get("pcie_source") else ""))
     lines.append(f"CPU    {_f(hw.get('cpu'))}%" + (f" of {st.get('threads')} threads" if st.get("threads") else ""))
-    lines.append(f"RAM    {_gb(hw.get('ram_used'))} / {_gb(hw.get('ram_total'))} GB")
+    lines.append(f"RAM    {_gb(hw.get('ram_used'))} / {_gb(hw.get('ram_total'))} GiB")
     lines.append(f"Disk   read {_rate(hw.get('disk_read_mb'))}, write {_rate(hw.get('disk_write_mb'))}")
     pt_line = power_tune_text(hw.get("power_tune"))
     if pt_line:
