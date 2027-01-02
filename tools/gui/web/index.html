@@ -436,6 +436,65 @@
     </div>
   </div>
 
+  <!-- Unlock Password-Protected Chat Modal -->
+  <div class="modal-backdrop hidden" id="unlock-chat-modal" style="align-items:center;padding-top:0">
+    <div class="modal" style="max-width:400px">
+      <div class="modal-head">
+        <span data-i18n="lock_unlock_title">Locked chat</span>
+        <button class="icon-btn" type="button" data-close-modal="unlock-chat-modal">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+        <div class="dim" id="unlock-chat-sub" style="font-size:12.5px"></div>
+        <div class="field">
+          <label for="unlock-chat-pw" data-i18n="lock_password_label">Password</label>
+          <input type="password" id="unlock-chat-pw" autocomplete="current-password">
+        </div>
+        <div class="lock-modal-err hidden" id="unlock-chat-err"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" type="button" data-close-modal="unlock-chat-modal" data-i18n="cancel_btn">Cancel</button>
+        <button class="btn primary" id="btn-unlock-chat-ok" type="button" data-i18n="lock_unlock_btn">Unlock</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manage Chat Password Modal -->
+  <div class="modal-backdrop hidden" id="chat-lock-modal" style="align-items:center;padding-top:0">
+    <div class="modal" style="max-width:420px">
+      <div class="modal-head">
+        <span id="chat-lock-title" data-i18n="lock_manage_title">Chat password</span>
+        <button class="icon-btn" type="button" data-close-modal="chat-lock-modal">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+        <div class="dim" id="chat-lock-sub" style="font-size:12.5px"></div>
+        <div class="field hidden" id="chat-lock-cur-wrap">
+          <label for="chat-lock-cur" data-i18n="lock_current_pw_label">Current password</label>
+          <input type="password" id="chat-lock-cur" autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label for="chat-lock-new" data-i18n="lock_new_pw_label">New password</label>
+          <input type="password" id="chat-lock-new" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="chat-lock-confirm" data-i18n="lock_confirm_pw_label">Confirm password</label>
+          <input type="password" id="chat-lock-confirm" autocomplete="new-password">
+        </div>
+        <div class="dim" style="font-size:11px" data-i18n="lock_app_note">Protects opening this chat in the GUI (hashed with scrypt). Messages on disk remain plain JSON.</div>
+        <div class="lock-modal-err hidden" id="chat-lock-err"></div>
+      </div>
+      <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <div class="row-gap">
+          <button class="btn danger hidden" id="btn-chat-lock-remove" type="button" data-i18n="lock_remove_btn">Remove password</button>
+          <button class="btn hidden" id="btn-chat-lock-now" type="button" data-i18n="lock_now_btn">Lock now</button>
+        </div>
+        <div class="row-gap">
+          <button class="btn" type="button" data-close-modal="chat-lock-modal" data-i18n="cancel_btn">Cancel</button>
+          <button class="btn primary" id="btn-chat-lock-save" type="button" data-i18n="lock_set_btn">Set password</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Image Lightbox -->
   <div class="modal-backdrop hidden" id="lightbox-modal" style="align-items:center;padding-top:0">
     <div class="lightbox">

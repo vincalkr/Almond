@@ -9,6 +9,7 @@ import base64
 import codecs
 import collections
 import difflib
+import hashlib
 import hmac
 import http.client
 import json
@@ -168,6 +169,39 @@ def _safe_json_val(v: Any) -> Any:
     if isinstance(v, (set, tuple)):
         return list(v)
     return v
+
+
+def _chat_lock_record(d: Any) -> dict[str, Any] | None:
+    if not isinstance(d, dict):
+        return None
+    lock = d.get("password_lock")
+    if isinstance(lock, dict) and lock.get("alg") == "scrypt" and lock.get("salt") and lock.get("hash"):
+        return lock
+    return None
+
+
+def _hash_chat_password(password: str) -> dict[str, Any]:
+    salt = secrets.token_bytes(16)
+    n, r, p = 16384, 8, 1
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return {"alg": "scrypt", "n": n, "r": r, "p": p, "salt": salt.hex(), "hash": dk.hex()}
+
+
+def _verify_chat_password(password: str, lock: dict[str, Any] | None) -> bool:
+    if not isinstance(lock, dict) or not password:
+        return False
+    if lock.get("alg") != "scrypt":
+        return False
+    try:
+        salt = bytes.fromhex(str(lock["salt"]))
+        expected = bytes.fromhex(str(lock["hash"]))
+        n = int(lock.get("n") or 16384)
+        r = int(lock.get("r") or 8)
+        p = int(lock.get("p") or 1)
+        got = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return hmac.compare_digest(got, expected)
 
 
 def _fmt_sse(seq: int | None, event: str, data: dict[str, Any]) -> bytes:
@@ -760,7 +794,7 @@ def _find_source_chats_for_refs(chat, needed: set[str], cur_name: str) -> dict[s
         stem = f.stem
         if cur_name and stem == cur_name:
             continue
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or _chat_lock_record(d) is not None:
             continue
         msgs = d.get("messages") or []
         raw_cwd = d.get("cwd") or d.get("root") or ""
@@ -893,7 +927,7 @@ def all_artifacts_payload(chat, include_current: bool = False) -> dict[str, Any]
         is_current = bool(cur_name and stem == cur_name)
         if is_current and not include_current:
             continue
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or (not is_current and _chat_lock_record(d) is not None):
             continue
         msgs = d.get("messages") or []
         raw_cwd = d.get("cwd") or d.get("root") or ""
@@ -1817,6 +1851,7 @@ class GuiSession:
         self._server_source: str = "default"
         self._server_reachable: bool = False
         self._archived_cache: dict[tuple[str, str, bool], dict[str, Any]] = {}
+        self._unlocked_chats: dict[str, str] = {}
 
         # Ensure attributes normally set inside Chat.loop() exist in GUI mode
         if not hasattr(chat, "pending"):
@@ -2076,6 +2111,7 @@ class GuiSession:
         new_chat.pending = ""
         new_chat.images = []
         new_chat.recalled = []
+        new_chat.password_lock = None
         new_chat.date = time.strftime("%Y-%m-%d")
         return new_chat
 
@@ -2123,12 +2159,15 @@ class GuiSession:
         if old.busy or (old.chat.messages and (old.chat_dirty or not old.chat.name)):
             with self._ctxs_lock:
                 self._bg_ctxs[old.ctx_id] = old
-        elif old.chat.name and old.chat_dirty and old.chat.messages:
-            try:
-                old.chat.save()
-                old.chat_dirty = False
-            except OSError:
-                pass
+        else:
+            if old.chat.name and old.chat_dirty and old.chat.messages:
+                try:
+                    old.chat.save()
+                    old.chat_dirty = False
+                except OSError:
+                    pass
+            if old.chat.name and getattr(old.chat, "password_lock", None):
+                self._unlocked_chats.pop(old.chat.name, None)
 
     def _activate_ctx(self, ctx: _ChatContext):
         with self._ctxs_lock:
@@ -2473,6 +2512,7 @@ class GuiSession:
             "has_tts": self._has_tts(),
             "has_checkpoint": bool(ag and ag.ckpt.last()),
             "recalled_turns": list(self._recalled_turns),
+            "chat_locked": bool(_chat_lock_record({"password_lock": getattr(chat, "password_lock", None)})),
             "compacted_count": compacted_meta["count"],
             "compacted_sig": compacted_meta["sig"],
             "pending_bytes": len(chat.pending or ""),
@@ -3279,9 +3319,13 @@ class GuiSession:
                 self.chat.save()
             except OSError:
                 pass
+        prev_name = self.chat.name
+        prev_locked = bool(getattr(self.chat, "password_lock", None))
         # Prevent Chat.load() from re-saving a clean browsed conversation with the currently active model.
         self.chat.messages = []
         self.chat.load(f, keep_model=True)
+        if prev_name and prev_locked and prev_name != f.stem:
+            self._unlocked_chats.pop(prev_name, None)
         self._active_ctx.todos = [dict(x) for x in self.cli.TODO]
         self._active_ctx.live_stream = None
         self._active_ctx.live_tools = []
@@ -3322,9 +3366,12 @@ class GuiSession:
             self._activate_ctx(new_ctx)
             return {"saved": None, "backgrounded": True, "bg_ctx_id": old_id, "ctx_id": new_id}
         saved = self.chat.save() if (self._chat_dirty and self.chat.messages) else None
+        if self.chat.name and getattr(self.chat, "password_lock", None):
+            self._unlocked_chats.pop(self.chat.name, None)
         self.chat.messages = []
         self.chat.ctx_used = 0
         self.chat.name = None
+        self.chat.password_lock = None
         self.chat.usage = self.cli.usage_new()
         self.chat.pending = ""
         self.chat.images = []
@@ -3461,6 +3508,7 @@ class GuiSession:
         for f, d in rows:
             n = sum(1 for m in d.get("messages", []) if m.get("role") == "user" and not self.cli.is_almond_note(m))
             bg = bg_by_name.get(f.stem)
+            lock = _chat_lock_record(d)
             out.append({
                 "name": f.stem,
                 "model": d.get("model", "?"),
@@ -3468,6 +3516,8 @@ class GuiSession:
                 "ctx_used": d.get("ctx_used", 0),
                 "mtime": int(f.stat().st_mtime),
                 "active": f.stem == self.chat.name,
+                "locked": lock is not None,
+                "unlocked": bool(lock is not None and (f.stem == self.chat.name or self._unlocked_chats.get(f.stem) == lock.get("hash"))),
                 "ctx_id": bg.ctx_id if bg is not None else (self._active_ctx.ctx_id if f.stem == self.chat.name else ""),
                 "busy": bool(bg.busy) if bg is not None else bool(f.stem == self.chat.name and self.busy),
                 "has_gate": bool(bg.hook.pending_gates()) if bg is not None else bool(f.stem == self.chat.name and self.hook.pending_gates()),
@@ -3986,6 +4036,17 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
 
             if path == "/api/sessions/switch-ctx":
                 ctx_id = str(body.get("ctx_id") or "").strip()
+                pw = str(body.get("password") or "")
+                target_ctx = session._get_ctx(ctx_id)
+                if target_ctx is not None:
+                    lock = _chat_lock_record({"password_lock": getattr(target_ctx.chat, "password_lock", None)})
+                    tname = target_ctx.chat.name or ""
+                    if lock is not None and tname and session._unlocked_chats.get(tname) != lock.get("hash") and target_ctx is not session._active_ctx:
+                        if not pw:
+                            return self._send_json({"error": "password_required", "locked": True, "name": tname}, 423)
+                        if not _verify_chat_password(pw, lock):
+                            return self._send_json({"error": "invalid_password", "locked": True, "name": tname}, 403)
+                        session._unlocked_chats[tname] = str(lock["hash"])
                 res = session.switch_ctx(ctx_id)
                 return self._send_json(res, 200 if res.get("ok") else 404)
 
@@ -3993,6 +4054,7 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 force = bool(body.get("force"))
                 background = bool(body.get("background", not force))
                 name = str(body.get("name") or "")
+                pw = str(body.get("password") or "")
                 if session.busy and force:
                     if not session.stop_and_wait(timeout=5.0):
                         return self._send_json({"error": "Still stopping the current turn; please wait a moment."}, 409)
@@ -4002,20 +4064,119 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                 with session._ctxs_lock:
                     live_bg = next((c for c in session._bg_ctxs.values() if c.chat.name == name or c.ctx_id == name), None)
                 if live_bg is not None:
+                    lock = _chat_lock_record({"password_lock": getattr(live_bg.chat, "password_lock", None)})
+                    tname = live_bg.chat.name or name
+                    if lock is not None and session._unlocked_chats.get(tname) != lock.get("hash"):
+                        if not pw:
+                            return self._send_json({"error": "password_required", "locked": True, "name": tname}, 423)
+                        if not _verify_chat_password(pw, lock):
+                            return self._send_json({"error": "invalid_password", "locked": True, "name": tname}, 403)
+                        session._unlocked_chats[tname] = str(lock["hash"])
                     session._park_active_ctx()
                     session._activate_ctx(live_bg)
                     return self._send_json({"ok": True, "ctx_id": live_bg.ctx_id, "name": live_bg.chat.name or ""})
                 f = chat.saved_one(name)
                 if f is None:
                     return self._send_json({"error": f"session {name!r} not found"}, 404)
+                try:
+                    d_disk = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    d_disk = {}
+                lock = _chat_lock_record(d_disk)
+                if lock is not None and f.stem != chat.name and session._unlocked_chats.get(f.stem) != lock.get("hash"):
+                    if not pw:
+                        return self._send_json({"error": "password_required", "locked": True, "name": f.stem}, 423)
+                    if not _verify_chat_password(pw, lock):
+                        return self._send_json({"error": "invalid_password", "locked": True, "name": f.stem}, 403)
+                    session._unlocked_chats[f.stem] = str(lock["hash"])
                 res = session.load_session(f, background=background)
                 return self._send_json(res, 200 if res.get("ok") else 400)
 
+            if path == "/api/sessions/lock":
+                name = str(body.get("name") or "").strip()
+                action = str(body.get("action") or "set").strip().lower()
+                pw = str(body.get("password") or "")
+                cur_pw = str(body.get("current_password") or "")
+                lock_now = bool(body.get("lock_now", False))
+                if not name and chat.name:
+                    name = chat.name
+                elif not name and chat.messages:
+                    name = chat.save()
+                if not name:
+                    return self._send_json({"error": "No saved chat selected."}, 400)
+                f = chat.saved_one(name)
+                if f is None:
+                    return self._send_json({"error": f"session {name!r} not found"}, 404)
+                try:
+                    d_disk = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    return self._send_json({"error": str(e)}, 500)
+                existing = _chat_lock_record(d_disk)
+                is_active = f.stem == chat.name
+                if action == "lock":
+                    if existing is None:
+                        return self._send_json({"error": "This chat has no password set."}, 400)
+                    session._unlocked_chats.pop(f.stem, None)
+                    if is_active:
+                        session.new_chat(background=False)
+                    session.bus.publish("sessions_changed", {})
+                    return self._send_json({"ok": True, "name": f.stem, "locked": True, "closed": is_active})
+                if action == "remove":
+                    if existing is None:
+                        return self._send_json({"ok": True, "name": f.stem, "locked": False})
+                    if not _verify_chat_password(cur_pw, existing):
+                        return self._send_json({"error": "invalid_password", "locked": True, "name": f.stem}, 403)
+                    d_disk.pop("password_lock", None)
+                    f.write_text(json.dumps(d_disk, ensure_ascii=False, indent=1), encoding="utf-8")
+                    session._unlocked_chats.pop(f.stem, None)
+                    if is_active:
+                        chat.password_lock = None
+                    with session._ctxs_lock:
+                        for bg in session._bg_ctxs.values():
+                            if bg.chat.name == f.stem:
+                                bg.chat.password_lock = None
+                    session.emit_state()
+                    session.bus.publish("sessions_changed", {})
+                    return self._send_json({"ok": True, "name": f.stem, "locked": False})
+                if action == "set":
+                    if not pw:
+                        return self._send_json({"error": "Password cannot be empty."}, 400)
+                    if existing is not None and not _verify_chat_password(cur_pw, existing):
+                        return self._send_json({"error": "invalid_password", "locked": True, "name": f.stem}, 403)
+                    new_lock = _hash_chat_password(pw)
+                    d_disk["password_lock"] = new_lock
+                    f.write_text(json.dumps(d_disk, ensure_ascii=False, indent=1), encoding="utf-8")
+                    if is_active:
+                        chat.password_lock = new_lock
+                    with session._ctxs_lock:
+                        for bg in session._bg_ctxs.values():
+                            if bg.chat.name == f.stem:
+                                bg.chat.password_lock = new_lock
+                    if lock_now:
+                        session._unlocked_chats.pop(f.stem, None)
+                        if is_active:
+                            session.new_chat(background=False)
+                    elif is_active:
+                        session._unlocked_chats[f.stem] = str(new_lock["hash"])
+                    else:
+                        session._unlocked_chats.pop(f.stem, None)
+                    session.emit_state()
+                    session.bus.publish("sessions_changed", {})
+                    return self._send_json({"ok": True, "name": f.stem, "locked": True, "closed": bool(lock_now and is_active)})
+                return self._send_json({"error": f"Unknown lock action: {action}"}, 400)
+
             if path == "/api/sessions/rename":
                 name = str(body.get("name") or "").strip()
+                pw = str(body.get("password") or "")
                 if not name:
                     return self._send_json({"error": "empty name"}, 400)
                 old = chat.name
+                old_lock = _chat_lock_record({"password_lock": getattr(chat, "password_lock", None)})
+                if old and old_lock is not None and session._unlocked_chats.get(old) != old_lock.get("hash"):
+                    if not pw:
+                        return self._send_json({"error": "password_required", "locked": True, "name": old}, 423)
+                    if not _verify_chat_password(pw, old_lock):
+                        return self._send_json({"error": "invalid_password", "locked": True, "name": old}, 403)
                 chat.name = None
                 new = chat.save(name)
                 session._chat_dirty = False
@@ -4025,14 +4186,27 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                         old_f.unlink()
                     for k in c.compacted_of(old):
                         k.rename(k.with_name(new + k.name[len(old):]))
+                    if old in session._unlocked_chats:
+                        session._unlocked_chats[new] = session._unlocked_chats.pop(old)
                 session.emit_state()
                 return self._send_json({"ok": True, "name": new})
 
             if path == "/api/sessions/delete":
                 name = str(body.get("name") or "").strip()
+                pw = str(body.get("password") or "")
                 f = chat.saved_one(name)
                 if f is None:
                     return self._send_json({"error": f"session {name!r} not found"}, 404)
+                try:
+                    d_disk = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    d_disk = {}
+                lock = _chat_lock_record(d_disk)
+                if lock is not None and f.stem != chat.name and session._unlocked_chats.get(f.stem) != lock.get("hash"):
+                    if not pw:
+                        return self._send_json({"error": "password_required", "locked": True, "name": f.stem}, 423)
+                    if not _verify_chat_password(pw, lock):
+                        return self._send_json({"error": "invalid_password", "locked": True, "name": f.stem}, 403)
                 kept = c.compacted_of(f.stem)
                 if shutil.which("gio"):
                     subprocess.run(["gio", "trash", str(f), *map(str, kept)], check=False)
@@ -4040,8 +4214,10 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     f.unlink(missing_ok=True)
                     for k in kept:
                         k.unlink(missing_ok=True)
+                session._unlocked_chats.pop(f.stem, None)
                 if f.stem == chat.name:
                     chat.messages, chat.ctx_used, chat.name = [], 0, None
+                    chat.password_lock = None
                     chat.usage = c.usage_new()
                 session.emit_messages()
                 session.emit_state()
