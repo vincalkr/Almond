@@ -1,0 +1,107 @@
+name: Publish Engine Runtime Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_id:
+        description: "Runtime ID (e.g. rocm10-gfx1100)"
+        required: true
+        default: "rocm10-gfx1100"
+      engine_version:
+        description: "Engine version / release tag suffix (e.g. 0.1.0)"
+        required: true
+      label:
+        description: "Display label in Almond Desktop"
+        required: false
+        default: "ROCm 10.2 · RX 7900 XTX (gfx1100)"
+      gpu_arch:
+        description: "AMD GPU target architecture (e.g. gfx1100)"
+        required: false
+        default: "gfx1100"
+      engine_path:
+        description: "Path to prebuilt almond-engine binary on the runner"
+        required: false
+        default: "build-hip-fused/almond-engine"
+      include_extras:
+        description: "Also package Whisper, Piper, and MAI-UI optional modules"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "runtime-*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    name: Package Runtime (${{ inputs.runtime_id || 'rocm10-gfx1100' }})
+    # Building HIP/ROCm kernels requires an AMD ROCm runner or self-hosted builder.
+    runs-on: [self-hosted, linux, rocm]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build engine if not present
+        run: |
+          if [ ! -x "${{ inputs.engine_path || 'build-hip-fused/almond-engine' }}" ]; then
+            ./build.sh
+          fi
+
+      - name: Package engine and generate runtime-manifest.json
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${{ inputs.engine_version }}"
+          if [ -z "$VER" ]; then
+            VER="${TAG#runtime-}"
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="runtime-${VER}"
+          fi
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          EXTRA_ARGS=()
+          if [ -x "build-qwen4/almond-engine" ]; then
+            EXTRA_ARGS+=(--engine-qwen4 build-qwen4/almond-engine)
+          fi
+          if [ -x "build-vision/build/bin/almond-vision" ]; then
+            EXTRA_ARGS+=(--vision build-vision/build/bin/almond-vision)
+          fi
+          if [ -x "build-vision-hy4/bin/almond-vision" ]; then
+            EXTRA_ARGS+=(--vision-hy4 build-vision-hy4/bin/almond-vision)
+          fi
+          EXTRA_ARGS+=(--configs-from .)
+          if [ "${{ inputs.include_extras }}" != "false" ]; then
+            if [ -x "third_party/whisper.cpp/build/bin/whisper-cli" ]; then
+              EXTRA_ARGS+=(--whisper)
+            fi
+            if [ -d "third_party/piper-venv/lib" ]; then
+              EXTRA_ARGS+=(--piper)
+            fi
+            if [ -x "build-llama-latest/build/bin/llama-server" ]; then
+              EXTRA_ARGS+=(--gui-agent)
+            fi
+          fi
+          python3 tools/gui/pack_runtime.py \
+            --engine "${{ inputs.engine_path || 'build-hip-fused/almond-engine' }}" \
+            --id "${{ inputs.runtime_id || 'rocm10-gfx1100' }}" \
+            --version "$VER" \
+            --label "${{ inputs.label || 'ROCm 10.2 · RX 7900 XTX (gfx1100)' }}" \
+            --gpu-arch "${{ inputs.gpu_arch || 'gfx1100' }}" \
+            --base-url "$BASE_URL" \
+            --out-dir dist/runtime \
+            "${EXTRA_ARGS[@]}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Upload runtime release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist/runtime/almond-engine-*.tar.gz
+            dist/runtime/almond-vision-*.tar.gz
+            dist/runtime/almond-configs-*.tar.gz
+            dist/runtime/almond-whisper-*.tar.gz
+            dist/runtime/almond-piper-*.tar.gz
+            dist/runtime/almond-gui-agent-*.tar.gz
+            dist/runtime/runtime-manifest.json

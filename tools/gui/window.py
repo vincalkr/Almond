@@ -14,7 +14,19 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-STATE_FILE = Path.home() / ".local" / "state" / "almond" / "gui-window.json"
+_STATE_BASE = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "almond"
+STATE_FILE = _STATE_BASE / "gui-window.json"
+PREFS_FILE = _STATE_BASE / "gui-prefs.json"
+
+
+def _load_theme_pref() -> str:
+    try:
+        data = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("theme") in ("dark", "light"):
+            return str(data["theme"])
+    except (OSError, ValueError):
+        pass
+    return "dark"
 
 
 def _load_geometry() -> dict:
@@ -75,9 +87,10 @@ def _run_window(url: str, icon_path: str = "", title: str = "Almond", devtools: 
     GLib.set_prgname("almond-gui")
     GLib.set_application_name("Almond")
 
+    theme = _load_theme_pref()
     settings_gtk = Gtk.Settings.get_default()
     if settings_gtk is not None:
-        settings_gtk.set_property("gtk-application-prefer-dark-theme", True)
+        settings_gtk.set_property("gtk-application-prefer-dark-theme", theme != "light")
 
     geom = _load_geometry()
     win = Gtk.Window(title=title)
@@ -99,7 +112,7 @@ def _run_window(url: str, icon_path: str = "", title: str = "Almond", devtools: 
 
     webview = WebKit2.WebView()
     rgba = Gdk.RGBA()
-    if rgba.parse("#0f1115"):
+    if rgba.parse("#f6f7f9" if theme == "light" else "#0f1115"):
         webview.set_background_color(rgba)
 
     wsettings = webview.get_settings()

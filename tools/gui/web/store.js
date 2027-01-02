@@ -17,7 +17,7 @@ export class AppStore extends EventTarget {
     inspectorTab: "monitor",
     sidebarOpen: true,
     inspectorOpen: false,
-    theme: localStorage.getItem("almond_theme") || "dark",
+    theme: localStorage.getItem("almond_theme") || document.documentElement.dataset.theme || "dark",
     metrics: null,
     metricsHistory: {
       tok_s: [],
@@ -26,12 +26,20 @@ export class AppStore extends EventTarget {
       cpu: [],
     },
     diff: null,
+    git: null,
+    gitDiffs: new Map(),       // "${scope}:${path}" -> { path, scope, binary, diff }
+    artifacts: null,
+    artifactFilter: "all",
+    artifactSearch: "",
+    viewer: null,              // active artifact viewer modal state
     history: null,
     historyRecalls: new Map(), // num -> "text" | "full"
     docs: null,
     jobLogs: new Map(),        // jobId -> { cmd, state, log }
     paletteOpen: false,
     autoScroll: true,
+    todoDockExpanded: false,
+    todoDockDismissedSig: "",
   };
 
   get snapshot() {

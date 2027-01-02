@@ -1,6 +1,6 @@
 // tools/gui/web/components.js — Pure HTML component builders for chat stream, gates, tools, and sparklines.
 
-import { escapeHtml, renderMarkdown, renderUnifiedDiff } from "./markdown.js";
+import { escapeHtml, renderMarkdown, renderUnifiedDiff, renderUserText } from "./markdown.js";
 import { fmtTok } from "./store.js";
 import { t } from "./i18n.js";
 
@@ -20,7 +20,77 @@ export function renderSparkline(values, color = "var(--accent)", maxHint = 0) {
   );
 }
 
-export function renderToolCard({ id, name, args, label, detail, is_gui, output, is_error, done = true, open = false }) {
+const _PREVIEWABLE_RE = /\.(html?|svg|png|jpe?g|webp|gif|bmp|ico|md|markdown|pdf|json|css|m?js|tsx?|jsx|py|sh|ya?ml|toml|xml|sql|csv|txt|log)$/i;
+
+export function todoStats(items) {
+  const list = Array.isArray(items) ? items : [];
+  const total = list.length;
+  const done = list.filter((x) => x?.status === "completed").length;
+  const active = list.find((x) => x?.status === "in_progress") || null;
+  const nextPending = list.find((x) => x?.status !== "completed") || null;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  const allDone = total > 0 && done === total;
+  return { list, total, done, active, nextPending, pct, allDone };
+}
+
+export function renderTodoListItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  return (
+    `<div class="todo-list">` +
+    list.map((it) => {
+      const st = it?.status === "completed" ? "completed" : it?.status === "in_progress" ? "in_progress" : "pending";
+      const ico = st === "completed"
+        ? `<span class="todo-ico done" aria-hidden="true">✓</span>`
+        : st === "in_progress"
+          ? `<span class="todo-ico active" aria-hidden="true"><span class="todo-pulse"></span></span>`
+          : `<span class="todo-ico pending" aria-hidden="true">○</span>`;
+      return `<div class="todo-item st-${st}">${ico}<span class="todo-item-text">${escapeHtml(it?.content || "")}</span></div>`;
+    }).join("") +
+    `</div>`
+  );
+}
+
+export function fmtDuration(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s < 0) return "";
+  if (s < 1) return `${Math.round(s * 1000)}ms`;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  return rem === 60 ? `${m + 1}m 0s` : `${m}m ${rem}s`;
+}
+
+export function renderToolCard({ id, name, args, label, detail, is_gui, output, is_error, done = true, open = false, elapsed = null }) {
+  const elapsedHtml = (done && elapsed != null && Number.isFinite(Number(elapsed)))
+    ? `<span class="tool-elapsed">${escapeHtml(fmtDuration(elapsed))}</span>`
+    : "";
+  let argsObj = args;
+  if (typeof args === "string") {
+    try { argsObj = JSON.parse(args); } catch { argsObj = null; }
+  }
+  if (name === "todo_write" && Array.isArray(argsObj?.items) && argsObj.items.length > 0) {
+    const st = todoStats(argsObj.items);
+    const summary = st.active ? st.active.content : st.allDone ? t("todo_all_done") : (st.nextPending?.content || "");
+    const cls = ["tool-card", "todo-card", is_error ? "error" : "", open ? "open" : ""].filter(Boolean).join(" ");
+    const pillCls = st.allDone ? "done" : st.active ? "active" : "";
+    const statusHtml = !done
+      ? `<span class="tool-status"><span class="spinner" style="display:inline-block;width:11px;height:11px;vertical-align:-2px"></span> ${escapeHtml(t("tool_running"))}</span>`
+      : is_error
+        ? `<span class="tool-status err">${escapeHtml(t("tool_error"))}</span>`
+        : `<span class="todo-chev" aria-hidden="true">▸</span>`;
+    return (
+      `<div class="${cls}" data-tool-id="${escapeHtml(id || "")}">` +
+      `<button class="tool-head" type="button" data-action="toggle-tool">` +
+      `<span class="tool-badge">${escapeHtml(t("todo_badge"))}</span>` +
+      `<span class="todo-pill ${pillCls}">${st.done}/${st.total}</span>` +
+      `<span class="tool-detail todo-card-summary">${escapeHtml(summary)}</span>` +
+      `<span class="todo-mini-bar" aria-hidden="true"><span class="todo-mini-fill ${st.allDone ? "done" : ""}" style="width:${st.pct}%"></span></span>` +
+      `${elapsedHtml}${statusHtml}` +
+      `</button>` +
+      `<div class="tool-body todo-card-body">${renderTodoListItems(argsObj.items)}</div>` +
+      `</div>`
+    );
+  }
   const cls = ["tool-card", is_gui ? "gui" : "", is_error ? "error" : "", open ? "open" : ""].filter(Boolean).join(" ");
   const badgeText = is_gui ? "🖥 computer use" : (label || name);
   const statusHtml = !done
@@ -28,6 +98,13 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     : is_error
       ? `<span class="tool-status err">${escapeHtml(t("tool_error"))}</span>`
       : `<span class="tool-status ok">${escapeHtml(t("tool_done"))}</span>`;
+  const rawPath = (argsObj && typeof argsObj.path === "string") ? argsObj.path.trim() : "";
+  const canPreview = done && !is_error && rawPath &&
+    ["write_file", "edit_file", "view_image", "read_file"].includes(name) &&
+    _PREVIEWABLE_RE.test(rawPath);
+  const previewBtn = canPreview
+    ? `<span class="tool-preview-btn" role="button" tabindex="0" data-preview-path="${escapeHtml(rawPath)}" title="${escapeHtml(t("tool_preview"))}">👁 ${escapeHtml(t("tool_preview"))}</span>`
+    : "";
   const argsStr = typeof args === "string" ? args : JSON.stringify(args ?? {}, null, 2);
   const outBlock = output != null
     ? `<div class="tool-section-label">${escapeHtml(t("tool_output"))}</div><div>${escapeHtml(output)}</div>`
@@ -37,7 +114,7 @@ export function renderToolCard({ id, name, args, label, detail, is_gui, output, 
     `<button class="tool-head" type="button" data-action="toggle-tool">` +
     `<span class="tool-badge">${escapeHtml(badgeText)}</span>` +
     `<span class="tool-detail">${escapeHtml(detail || name)}</span>` +
-    `${statusHtml}` +
+    `${previewBtn}${elapsedHtml}${statusHtml}` +
     `</button>` +
     `<div class="tool-body">` +
     `<div class="tool-section-label">${escapeHtml(t("tool_args", { name }))}</div>` +
@@ -65,17 +142,114 @@ export function renderThinkingBox(text, { open = false, streaming = false } = {}
   );
 }
 
-export function renderMessageList(messages, { showThinking = true, verbose = false, hasTts = false } = {}) {
+function _parseAskUserArgs(args) {
+  const q = String(args?.question || "").trim();
+  let rawOpts = args?.options;
+  if (typeof rawOpts === "string") {
+    try { rawOpts = JSON.parse(rawOpts); } catch { rawOpts = [rawOpts]; }
+  }
+  const opts = [];
+  const values = [];
+  for (const o of Array.isArray(rawOpts) ? rawOpts : []) {
+    if (o && typeof o === "object") {
+      const base = String(o.label || o.title || o.text || o.name || o.value || "").trim();
+      const desc = String(o.description || "").trim();
+      const val = String(o.value || "").trim();
+      const label = desc && desc !== base ? (base ? `${base} — ${desc}` : desc) : base;
+      if (!label) continue;
+      opts.push(label);
+      values.push(val && val !== label ? `${label} (${val})` : label);
+    } else {
+      const s = String(o || "").trim();
+      if (!s) continue;
+      opts.push(s);
+      values.push(s);
+    }
+    if (opts.length >= 9) break;
+  }
+  return { question: q, options: opts, values };
+}
+
+function _isUnansweredAskResult(res) {
+  if (res === null || res === undefined) return true;
+  const s = String(res).trim().toLowerCase();
+  return !s || s === "the user gave no answer" || s === "skipped: stopped" || s === "no answer";
+}
+
+function renderSavedAskCard(parsed) {
+  const opts = parsed.options.map((opt, i) => {
+    const val = parsed.values[i] || opt;
+    return `<button type="button" class="ask-opt-btn" data-saved-ask-val="${escapeHtml(val)}">` +
+      `<span class="mono" style="color:var(--accent);margin-right:8px">${i + 1}.</span>${escapeHtml(opt)}</button>`;
+  }).join("");
+  return (
+    `<div class="gate-card plan saved-ask-card">` +
+    `<div class="gate-title">${escapeHtml(t("gate_ask_title"))}</div>` +
+    `<div class="md">${renderMarkdown(parsed.question)}</div>` +
+    (opts ? `<div style="display:flex;flex-direction:column;gap:6px">${opts}</div>` : "") +
+    `<div class="gate-actions">` +
+    `<input class="gate-note-input" style="flex:1" placeholder="${escapeHtml(t("gate_ask_placeholder"))}" data-saved-ask-input="1">` +
+    `<button type="button" class="btn primary" data-saved-ask-submit="1">${escapeHtml(t("btn_send"))}</button>` +
+    `</div></div>`
+  );
+}
+
+function _renderSystemNote(text, images) {
+  const raw = String(text || "");
+  const imgsHtml = (images || []).length
+    ? `<div class="note-imgs">${images.map((u) => `<img src="${escapeHtml(u)}" data-action="lightbox" alt="tool image">`).join("")}</div>`
+    : "";
+  const m = raw.match(/^\s*\[Almond,\s*not the user\]\s*([\s\S]*)$/i);
+  if (!m) {
+    return `<div class="msg-system-note">${escapeHtml(raw)}${imgsHtml}</div>`;
+  }
+  const body = (m[1] || "").trim();
+  const badge = `<span class="note-badge">${escapeHtml(t("note_system_badge"))}</span>`;
+
+  const viewMatch = body.match(/^The picture\(s\)\s+view_image\s+read:\s*(.+)$/i);
+  if (viewMatch) {
+    const paths = viewMatch[1].split(/,\s*/).map((p) => p.trim()).filter(Boolean);
+    const chips = paths.map((p) => {
+      const base = p.split(/[\\/]/).pop() || p;
+      return `<span class="note-file-chip" title="${escapeHtml(p)}">${escapeHtml(base)}</span>`;
+    }).join("");
+    return (
+      `<div class="msg-system-note is-meta">` +
+      `<div class="note-head">${badge}<span>${escapeHtml(t("note_view_image"))}</span></div>` +
+      (chips ? `<div class="note-file-list">${chips}</div>` : "") +
+      `${imgsHtml}</div>`
+    );
+  }
+
+  if (/^The screen now:\s*an earlier screenshot,\s*removed to save context/i.test(body)) {
+    return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(t("note_screen_pruned"))}</span></div>${imgsHtml}</div>`;
+  }
+  if (/^The screen now\b/i.test(body)) {
+    return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(t("note_screen"))}</span></div>${imgsHtml}</div>`;
+  }
+  if (/^Earlier turns of this conversation\b/i.test(body)) {
+    return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(t("note_recalled"))}</span></div>${imgsHtml}</div>`;
+  }
+  return `<div class="msg-system-note is-meta"><div class="note-head">${badge}<span>${escapeHtml(body)}</span></div>${imgsHtml}</div>`;
+}
+
+export function renderMessageList(messages, { showThinking = false, verbose = false, hasTts = false, allowSavedAsk = true } = {}) {
   const toolResults = new Map();
+  const toolElapsed = new Map();
   for (const m of messages) {
     if (m.role === "tool" && m.tool_call_id) {
       toolResults.set(m.tool_call_id, m.text || "");
+      if (m.elapsed != null && Number.isFinite(Number(m.elapsed))) {
+        toolElapsed.set(m.tool_call_id, Number(m.elapsed));
+      }
     }
   }
 
   let lastUserIdx = -1;
   let lastAsstIdx = -1;
+  let lastNonToolIdx = -1;
   messages.forEach((m, idx) => {
+    if (m.role !== "tool") lastNonToolIdx = idx;
     if (m.role === "user" && !m.is_note && !m.is_compact) lastUserIdx = idx;
     if (m.role === "assistant" && (m.text || m.reasoning)) lastAsstIdx = idx;
   });
@@ -98,12 +272,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
     }
 
     if (m.is_note) {
-      const imgs = (m.images || []).map((u) =>
-        `<img src="${escapeHtml(u)}" data-action="lightbox" alt="tool image" style="max-width:260px;max-height:180px;border-radius:8px;border:1px solid var(--border);cursor:zoom-in">`
-      ).join("");
-      html.push(
-        `<div class="msg-system-note">${escapeHtml(m.text)}${imgs ? `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${imgs}</div>` : ""}</div>`
-      );
+      html.push(_renderSystemNote(m.text, m.images));
       return;
     }
 
@@ -118,10 +287,13 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
           `<button class="msg-action-btn" data-action="undo-last" title="${escapeHtml(t("act_undo_tip"))}">${escapeHtml(t("act_undo"))}</button>` +
           `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
           `</div>`
-        : `<div class="msg-actions"><button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button></div>`;
+        : `<div class="msg-actions">` +
+          `<button class="msg-action-btn" data-action="edit-at" data-msg-idx="${idx}" title="${escapeHtml(t("act_edit_from_tip"))}">${escapeHtml(t("act_edit"))}</button>` +
+          `<button class="msg-action-btn" data-action="copy-text" data-msg-idx="${idx}">${escapeHtml(t("act_copy"))}</button>` +
+          `</div>`;
       html.push(
         `<div class="msg msg-user">` +
-        `<div class="msg-bubble">${imgsHtml}${escapeHtml(m.text)}</div>` +
+        `<div class="msg-bubble">${imgsHtml}${renderUserText(m.text)}</div>` +
         `${actions}` +
         `</div>`
       );
@@ -134,6 +306,9 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
         `<div class="msg-head">` +
         `<span class="msg-model-tag">${escapeHtml(m.model || "assistant")}</span>` +
         (m.time ? `<span>${escapeHtml(m.time)}</span>` : "") +
+        (m.elapsed != null && Number.isFinite(Number(m.elapsed))
+          ? `<span class="msg-elapsed">· ${escapeHtml(fmtDuration(m.elapsed))}</span>`
+          : "") +
         `</div>`;
       const think = m.reasoning
         ? renderThinkingBox(m.reasoning, { open: showThinking && verbose })
@@ -141,6 +316,23 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
       const body = m.text ? `<div class="msg-body">${renderMarkdown(m.text)}</div>` : "";
       const tools = (m.tool_calls || []).map((tc) => {
         const res = toolResults.has(tc.id) ? toolResults.get(tc.id) : null;
+        const elapsed = toolElapsed.has(tc.id) ? toolElapsed.get(tc.id) : null;
+        if (tc.name === "ask_user") {
+          const parsed = _parseAskUserArgs(tc.args);
+          if (allowSavedAsk && idx === lastNonToolIdx && _isUnansweredAskResult(res) && parsed.question) {
+            return renderSavedAskCard(parsed);
+          }
+          const isErr = typeof res === "string" && (res.startsWith("error:") || res.startsWith("denied"));
+          return renderToolCard({
+            ...tc,
+            detail: parsed.question || tc.detail,
+            output: res,
+            is_error: isErr,
+            done: res !== null,
+            open: verbose,
+            elapsed,
+          });
+        }
         const isErr = typeof res === "string" && (res.startsWith("error:") || res.startsWith("denied"));
         return renderToolCard({
           ...tc,
@@ -148,6 +340,7 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
           is_error: isErr,
           done: res !== null,
           open: verbose,
+          elapsed,
         });
       }).join("");
 
@@ -170,23 +363,56 @@ export function renderMessageList(messages, { showThinking = true, verbose = fal
   return html.join("");
 }
 
-export function renderStreamingDraft(stream, liveTools, { showThinking = true } = {}) {
+export function formatStreamPhase(raw) {
+  if (!raw) return "";
+  if (raw === "compacting") return t("phase_compacting");
+  return raw;
+}
+
+export function renderBusyBanner(label, model = "") {
+  const keyMap = {
+    compacting: "busy_compacting",
+    loading: "busy_loading",
+    restarting: "busy_restarting",
+  };
+  const text = keyMap[label] ? t(keyMap[label]) : (label || t("stream_working"));
+  const badge = label === "compacting" ? t("phase_compacting") : "";
+  return (
+    `<div class="msg msg-assistant" id="busy-banner" data-busy-label="${escapeHtml(label || "")}">` +
+    `<div class="msg-head">` +
+    `<span class="spinner" style="width:11px;height:11px;color:var(--accent)"></span>` +
+    (model ? `<span class="msg-model-tag">${escapeHtml(model)}</span>` : "") +
+    (badge ? `<span class="msg-phase-tag">${escapeHtml(badge)}</span>` : "") +
+    `<span class="dim">${escapeHtml(text)}</span>` +
+    `</div></div>`
+  );
+}
+
+export function renderStreamingDraft(stream, liveTools, { showThinking = false } = {}) {
   if (!stream && !liveTools?.length) return "";
-  const phaseTag = stream?.orch_phase ? `<span class="msg-phase-tag">${escapeHtml(stream.orch_phase)}</span>` : "";
+  const phase = formatStreamPhase(stream?.orch_phase || "");
+  const reasoning = stream?.reasoning || "";
+  const content = stream?.content || "";
+  const toolNote = stream?.toolNote || (!reasoning && !content && !liveTools?.length
+    ? (stream?.is_compact ? t("busy_compacting") : t("stream_working"))
+    : "");
   const head =
     `<div class="msg-head">` +
     `<span class="spinner" style="width:11px;height:11px;color:var(--accent)"></span>` +
-    `<span class="msg-model-tag">${escapeHtml(stream?.model || "assistant")}</span>` +
-    `${phaseTag}` +
-    (stream?.toolNote ? `<span class="dim">${escapeHtml(stream.toolNote)}</span>` : "") +
+    `<span class="msg-model-tag" id="stream-model">${escapeHtml(stream?.model || "assistant")}</span>` +
+    `<span class="msg-phase-tag ${phase ? "" : "hidden"}" id="stream-phase">${escapeHtml(phase)}</span>` +
+    `<span class="dim ${toolNote ? "" : "hidden"}" id="stream-tool-note">${escapeHtml(toolNote)}</span>` +
     `</div>`;
-  const think = stream?.reasoning
-    ? renderThinkingBox(stream.reasoning, { open: showThinking, streaming: true })
-    : "";
-  const body = stream?.content
-    ? `<div class="msg-body">${renderMarkdown(stream.content)}</div>`
-    : "";
-  const tools = (liveTools || []).map((tItem) => renderToolCard(tItem)).join("");
+  const thinkLabel = reasoning ? t("thinking_stream", { tok: fmtTok(reasoning.length / 4) }) : "";
+  const think =
+    `<div class="think-box ${showThinking ? "open" : ""} ${reasoning ? "" : "hidden"}" id="stream-think-box">` +
+    `<button class="think-toggle" type="button" data-action="toggle-think">` +
+    `<span class="chev">▸</span><span id="stream-think-label">${escapeHtml(thinkLabel)}</span>` +
+    `</button>` +
+    `<div class="think-content" id="stream-think-content">${escapeHtml(reasoning.trimStart())}</div>` +
+    `</div>`;
+  const body = `<div class="msg-body ${content ? "" : "hidden"}" id="stream-body">${content ? renderMarkdown(content) : ""}</div>`;
+  const tools = `<div class="chat-slot" id="stream-live-tools">${(liveTools || []).map((tItem) => renderToolCard(tItem)).join("")}</div>`;
   return `<div class="msg msg-assistant" id="streaming-draft">${head}${think}${body}${tools}</div>`;
 }
 
@@ -201,8 +427,11 @@ export function renderGateCard(g) {
         : g.name === "free_gpu"
           ? t("gate_always_free_gpu")
           : t("gate_always_tool", { name: g.name });
-    const diffHtml = g.preview
-      ? `<div class="gate-preview">${renderUnifiedDiff(g.preview)}</div>`
+    const isDiff = g.preview && (g.name === "write_file" || g.name === "edit_file" || /^---\s/m.test(g.preview));
+    const previewHtml = g.preview
+      ? isDiff
+        ? `<div class="gate-preview">${renderUnifiedDiff(g.preview)}</div>`
+        : `<pre class="gate-preview gate-code">${escapeHtml(g.preview)}</pre>`
       : "";
     return (
       `<div class="gate-card ${g.outside ? "outside" : ""}" data-gate-id="${gid}">` +
@@ -211,7 +440,7 @@ export function renderGateCard(g) {
       (g.outside ? `<span class="tool-badge" style="color:var(--danger);background:var(--danger-soft)">${escapeHtml(t("gate_outside"))}</span>` : "") +
       `</div>` +
       `<div class="gate-what">${escapeHtml(g.what)}</div>` +
-      `${diffHtml}` +
+      `${previewHtml}` +
       `<div class="gate-actions">` +
       `<button class="btn ok" data-gate-act="y" data-gate-id="${gid}">${escapeHtml(t("gate_allow"))}</button>` +
       `<button class="btn" data-gate-act="a" data-gate-id="${gid}">${escapeHtml(scopeHint)}</button>` +

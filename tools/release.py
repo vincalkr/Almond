@@ -220,12 +220,26 @@ def main(argv: list[str] | None = None) -> int:
     pf.add_argument("--hotfix", action="store_true")
     pf.add_argument("--dry-run", action="store_true")
 
-    pr = sub.add_parser("release", help="run start and finish locally (never pushes)")
+    pr = sub.add_parser("cut", aliases=["release"], help="run start and finish locally (never pushes)")
     pr.add_argument("target", help="patch, minor, major, or explicit X.Y.Z")
     pr.add_argument("--hotfix", action="store_true")
     pr.add_argument("--dry-run", action="store_true")
 
-    args = ap.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Allow shorthand: `./almond release minor [--dry-run]` -> `./almond release cut minor [--dry-run]`
+    first_pos = next((a for a in raw_argv if not a.startswith("-")), None)
+    if first_pos is not None:
+        is_shorthand = first_pos.lower() in ("patch", "minor", "major")
+        if not is_shorthand:
+            try:
+                parse_semver(first_pos)
+                is_shorthand = True
+            except ValueError:
+                is_shorthand = False
+        if is_shorthand:
+            raw_argv = ["cut", *raw_argv]
+
+    args = ap.parse_args(raw_argv)
     if args.cmd in (None, "show"):
         return _cmd_show(args)
     if args.cmd == "bump":
@@ -234,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_start(args)
     if args.cmd == "finish":
         return _cmd_finish(args)
-    if args.cmd == "release":
+    if args.cmd in ("cut", "release"):
         return _cmd_release(args)
     return 1
 

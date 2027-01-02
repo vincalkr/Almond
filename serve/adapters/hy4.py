@@ -32,14 +32,33 @@ from serve import server as S  # noqa: E402
 def _hytk(default=":6124c78e"):
     """The special tokens' suffix: AngelSlim's GGUFs name them `<think:6124c78e>`, Tencent's release (Maya-S, the EXL3
     pack) `<think:opensource>`; the model's own chat template sets it (`{%- set HYTK = '...' %}`)."""
-    import json, re
+    import json
     try:
-        cfg = sys.argv[sys.argv.index("--config") + 1]
-        tok = Path(json.loads(Path(cfg).read_text(encoding="utf-8")).get("tokenizer") or "")
-        if not tok.is_absolute() and not tok.exists():
-            tok = ALMOND / tok
-        m = re.search(r"set HYTK = '([^']+)'", (tok / "chat_template.jinja").read_text(encoding="utf-8"))
-        return m.group(1) if m else default
+        cfg_raw = sys.argv[sys.argv.index("--config") + 1]
+        cfg_candidates = [Path(cfg_raw)]
+        if not Path(cfg_raw).is_absolute():
+            cfg_candidates.append(ALMOND / cfg_raw)
+        cfg_path = next((p for p in cfg_candidates if p.is_file()), None)
+        if cfg_path is None:
+            return default
+        tok_raw = str(json.loads(cfg_path.read_text(encoding="utf-8")).get("tokenizer") or "").strip()
+        if not tok_raw:
+            return default
+        tok = Path(tok_raw)
+        candidates = [tok]
+        if not tok.is_absolute():
+            candidates.append(ALMOND / tok)
+            candidates.append(cfg_path.resolve().parent.parent / tok)
+            models_dir = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+            if models_dir and tok.parts and tok.parts[0] == "models":
+                candidates.append(Path(models_dir) / Path(*tok.parts[1:]))
+        for cand in candidates:
+            jt = cand / "chat_template.jinja"
+            if jt.is_file():
+                m = re.search(r"set HYTK = '([^']+)'", jt.read_text(encoding="utf-8"))
+                if m:
+                    return m.group(1)
+        return default
     except (ValueError, IndexError, OSError):
         return default
 
@@ -67,6 +86,8 @@ S.VISION_START = "<｜hy_image▁start" + HYTK + "｜>"
 
 # ---- end of turn
 S.IM_END = END
+S.REASONING_CLOSE = f"\n</think{HYTK}>\n\n"
+S.REASONING_WRAP_UP = f"\n\nI have thought about this long enough; time to give my answer.\n</think{HYTK}>\n\n"
 _svc_init = S.Service.__init__
 
 
@@ -129,12 +150,24 @@ def _render_hy4(self, messages, tools=None, add_generation_prompt=True, **kwargs
 
 F.ChatTemplate.render = _render_hy4
 
-# ---- output: Hy4's tags -> the server's
-TAG_MAP = [("<think" + HYTK + ">", "<think>"), ("</think" + HYTK + ">", "</think>"),
-           ("<tool_calls" + HYTK + ">", ""), ("</tool_calls" + HYTK + ">", ""),
-           ("<tool_call" + HYTK + ">", "<tool_call>"), ("</tool_call" + HYTK + ">", "</tool_call>"),
-           ("<arg_key" + HYTK + ">", "<arg_key>"), ("</arg_key" + HYTK + ">", "</arg_key>"),
-           ("<arg_value" + HYTK + ">", "<arg_value>"), ("</arg_value" + HYTK + ">", "</arg_value>")]
+# ---- output: Hy4's tags -> the server's (support both known suffixes even if config lookup fell back)
+_KNOWN_HYTK = tuple(dict.fromkeys((HYTK, ":6124c78e", ":opensource")))
+TAG_MAP = [
+    pair
+    for sfx in _KNOWN_HYTK
+    for pair in (
+        ("<think" + sfx + ">", "<think>"),
+        ("</think" + sfx + ">", "</think>"),
+        ("<tool_calls" + sfx + ">", ""),
+        ("</tool_calls" + sfx + ">", ""),
+        ("<tool_call" + sfx + ">", "<tool_call>"),
+        ("</tool_call" + sfx + ">", "</tool_call>"),
+        ("<arg_key" + sfx + ">", "<arg_key>"),
+        ("</arg_key" + sfx + ">", "</arg_key>"),
+        ("<arg_value" + sfx + ">", "<arg_value>"),
+        ("</arg_value" + sfx + ">", "</arg_value>"),
+    )
+]
 CALL_OPEN, CALL_CLOSE = "<tool_call>", "</tool_call>"
 KEY_OPEN, KEY_CLOSE, VAL_OPEN, VAL_CLOSE = "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"
 _PAIR_RE = re.compile(re.escape(KEY_OPEN) + r"(.*?)" + re.escape(KEY_CLOSE) + r"\s*" + re.escape(VAL_OPEN) +

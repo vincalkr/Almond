@@ -51,7 +51,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _mp = Path(sys._MEIPASS)
+    for _p in (str(_mp / "tools" / "common"), str(_mp / "tools"), str(_mp)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+else:
+    _tc = str(Path(__file__).resolve().parents[1] / "common")
+    if _tc not in sys.path:
+        sys.path.insert(0, _tc)
+import client as _client  # noqa: E402
+
+ROOT = _client.resolve_root(__file__, parents=2)
 PT = "/usr/local/sbin/almond-power-tune"
 LOGO = r"""
     _    _     __  __  ___  _   _ ____
@@ -89,6 +100,8 @@ def fail(text: str):
 def server_python() -> str:
     """The server needs the standard library plus pillow, psutil, regex and jinja2: this repository's own venv, a
     venv/ next to it, or any python3 that has them; ALMOND_PY=/path/to/python forces one."""
+    if getattr(sys, "frozen", False):
+        return sys.executable
     import shutil
     for cand in (os.environ.get("ALMOND_PY", ""), str(ROOT / ".venv/bin/python"), shutil.which("python3") or "",
                  str(ROOT / "venv/bin/python")):
@@ -151,8 +164,21 @@ def _seed_expert_profile(prof: Path, model: str, args: list[str]) -> None:
             f.write(struct.pack(f"<{len(rank)}i", *rank))
 
 
+def _models_path(rel: str) -> Path:
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    if env_m:
+        p = Path(env_m)
+        if p.is_dir():
+            return p / rel
+    return ROOT / "models" / rel
+
+
 def _resolve_path(p: str) -> Path:
-    return Path(p) if os.path.isabs(p) else ROOT / p
+    if os.path.isabs(p):
+        return Path(p)
+    if p.startswith("models/"):
+        return _models_path(p[len("models/"):])
+    return ROOT / p
 
 
 def _ensure_lan_key() -> str:
@@ -209,18 +235,18 @@ def parse(argv: list) -> tuple:
         elif a == "--lan":
             o["lan"] = True
         elif a == "--embed":        # /v1/embeddings (serve/embed.py): EmbeddingGemma 2 on the CPU
-            os.environ["ALMOND_EMBED_MODEL"] = str(ROOT / "models" / "embedding" / "embeddinggemma-2-Q8_0.gguf")
+            os.environ["ALMOND_EMBED_MODEL"] = str(_models_path("embedding/embeddinggemma-2-Q8_0.gguf"))
         elif a == "--voice-replies":  # --whisper and --tts, and a chat request that brings audio is answered aloud
-            os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
-            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
+            os.environ["ALMOND_WHISPER_MODEL"] = str(_models_path("whisper/ggml-large-v3-turbo.bin"))
+            os.environ["ALMOND_TTS_VOICE"] = str(_models_path("piper/it_IT-paola-medium.onnx"))
             os.environ["ALMOND_AUDIO_REPLY"] = "auto"
         elif a == "--tts":          # text to speech (serve/speech.py): Piper's Italian voice, on the CPU
-            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")
+            os.environ["ALMOND_TTS_VOICE"] = str(_models_path("piper/it_IT-paola-medium.onnx"))
         elif a == "--voxtral":      # --tts with Voxtral 4B on the engine's first card, in memory it lends (Piper
-            os.environ["ALMOND_TTS_VOICE"] = str(ROOT / "models" / "piper" / "it_IT-paola-medium.onnx")   # backs it)
-            os.environ["ALMOND_TTS_VOXTRAL"] = str(ROOT / "models" / "voxtral" / "voxtral-4b-tts-q8_0.gguf")
+            os.environ["ALMOND_TTS_VOICE"] = str(_models_path("piper/it_IT-paola-medium.onnx"))   # backs it)
+            os.environ["ALMOND_TTS_VOXTRAL"] = str(_models_path("voxtral/voxtral-4b-tts-q8_0.gguf"))
         elif a == "--whisper":      # speech to text (serve/audio.py): the env reaches the router's children too
-            os.environ["ALMOND_WHISPER_MODEL"] = str(ROOT / "models" / "whisper" / "ggml-large-v3-turbo.bin")
+            os.environ["ALMOND_WHISPER_MODEL"] = str(_models_path("whisper/ggml-large-v3-turbo.bin"))
         else:
             rest.append(a)
         i += 1
@@ -275,13 +301,18 @@ def pick_config(o: dict) -> str:
     default_cfg = {"glimmer": "local/glimmer-local.json",
                    "mistral": "local/mistral-nano-local.json"}.get(m, "")
     cfg_path = _resolve_path(o["config"] or default_cfg) if (o.get("config") or default_cfg) else None
-    exe = (json.loads(cfg_path.read_text()).get("exe") or "") \
-        if cfg_path and cfg_path.is_file() else ""
-    if exe:
-        if not os.access(_resolve_path(exe), os.X_OK):
-            fail(f"{exe} is not built (./build.sh builds it)")
-    elif m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
-        fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
+    cfg_exe = (json.loads(cfg_path.read_text()).get("exe") or "") if cfg_path and cfg_path.is_file() else ""
+    exe_env_key = "ALMOND_QWEN4_ENGINE_BIN" if "build-qwen4" in cfg_exe else "ALMOND_ENGINE_BIN"
+    exe_override = os.environ.get(exe_env_key, "").strip()
+    if exe_override:
+        if not os.access(exe_override, os.X_OK):
+            fail(f"{exe_env_key} is not executable: {exe_override}")
+    else:
+        if cfg_exe:
+            if not os.access(_resolve_path(cfg_exe), os.X_OK):
+                fail(f"{cfg_exe} is not built (./build.sh builds it)")
+        elif m not in ("ds41", "glimmer", "mistral") and not os.access(ROOT / "build-hip-fused/almond-engine", os.X_OK):
+            fail("build-hip-fused/almond-engine is not built (./build.sh builds it)")
     if m not in ("ds41", "qwen27", "hy4", "glimmer", "mistral"):   # the dense 27B has no experts; Hy4 places its experts by layer
         # the expert profile the engine starts its VRAM pools from and saves what it learns into: its shipped one
         # until this machine has its own.  A configuration may name its own file; if its --pack has a different
@@ -294,23 +325,29 @@ def pick_config(o: dict) -> str:
         for prof in profs:
             if not (prof.is_file() and prof.stat().st_size):
                 _seed_expert_profile(prof, m, a)
+    def _has_vision(env_key: str, fallback: Path) -> bool:
+        ev = os.environ.get(env_key, "").strip()
+        if ev and os.access(ev, os.X_OK):
+            return True
+        return fallback.exists()
+
     if o["config"]:
         twin = str(o["config"])[:-5] + "-vision.json" if str(o["config"]).endswith(".json") else ""
-        hy4_vision = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
-            whole(ROOT / "models/hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf")
+        hy4_vision = _has_vision("ALMOND_VISION_HY4_BIN", ROOT / "build-vision-hy4/bin/almond-vision") and \
+            whole(_models_path("hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf"))
         if m == "hy4" and hy4_vision and twin and not twin.endswith("-vision-vision.json") and whole(twin):
             return twin
         return o["config"]
-    vision = (ROOT / "build-vision/build/bin/almond-vision").exists()
+    vision = _has_vision("ALMOND_VISION_BIN", ROOT / "build-vision/build/bin/almond-vision")
     if m == "glm":
         # with the image encoder (local/fetch.sh glm-vision) and almond-vision built: images on, loaded per picture
-        on = vision and whole(ROOT / "models/glm53-vision/mmproj-GLM-5.3-Flash-F16.gguf")
+        on = vision and whole(_models_path("glm53-vision/mmproj-GLM-5.3-Flash-F16.gguf"))
         return str(ROOT / ("local/glm-local-vision.json" if on else "local/glm-local.json"))
     if m == "hy4":
         # Hy4.1-flash on src/hy4 (--hy4): two cards, EXL3 3.0 bpw + DFly2.1 drafter, Engram from SSD
         # with its encoder (local/fetch.sh hy4-vision) and build-vision-hy4/bin/almond-vision (CPU)
-        on = (ROOT / "build-vision-hy4/bin/almond-vision").exists() and \
-            whole(ROOT / "models/hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf")
+        on = _has_vision("ALMOND_VISION_HY4_BIN", ROOT / "build-vision-hy4/bin/almond-vision") and \
+            whole(_models_path("hy41-exl3-3.0/mmproj-Hy4.1-flash-BF16.gguf"))
         return str(ROOT / ("local/hy41-local-vision.json" if on else "local/hy41-local.json"))
     if m == "glimmer":
         return str(ROOT / "local/glimmer-local.json")
@@ -319,7 +356,7 @@ def pick_config(o: dict) -> str:
     if m == "qwen27":
         # the dense Qwen3.8-27B on src/qwen35 (--qwen35), one card; with its encoder (the mmproj in
         # models/qwen38-27b) and almond-vision built: images on, read on the CPU
-        on = vision and whole(ROOT / "models/qwen38-27b/mmproj-Qwen3.8-27B-BF16.gguf")
+        on = vision and whole(_models_path("qwen38-27b/mmproj-Qwen3.8-27B-BF16.gguf"))
         return str(ROOT / ("local/qwen27-local-vision.json" if on else "local/qwen27-local.json"))
     if m == "qwen":
         # Unsloth's UD-Q4_K_XL on two cards, the only Qwen3.8-Flash configuration since 2026-11-25 (the IQ3_S one
@@ -332,7 +369,7 @@ def pick_config(o: dict) -> str:
     base = "ds41-local-1gpu" if cards == 1 else "ds41-local"
     # the vision configurations need the 1214 tower (local/fetch.sh deepseek-vision); the 1214 pack carries the image
     # routing bias (exp_probs_b_vl) itself
-    if whole(ROOT / "models/vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf") and \
+    if whole(_models_path("vision-1214/DeepSeek-V4.1-Flash-1214-Vision.gguf")) and \
             whole(ROOT / f"local/{base}-vision.json"):
         return str(ROOT / f"local/{base}-vision.json")
     say(f"no vision encoder + vision configuration for {base}: text only")
@@ -379,7 +416,7 @@ def with_ctx(cfg: str, ctx: str) -> str:
 
 
 def whole(p) -> bool:
-    q = Path(p) if os.path.isabs(p) else ROOT / p
+    q = _resolve_path(str(p))
     return q.exists() and not (q.is_file() and q.stat().st_size == 0)
 
 
@@ -400,7 +437,7 @@ def missing(cfg: str) -> list:
     # An --engram path this box does not have is not fatal when the pack's own Engram GGUF sits beside the pack: the
     # engine falls back to that and prints that it does (ds41_engram.cpp).  Everything else must be there.
     soft = [p for p in engram if not whole(p)]
-    sib = (ROOT / model).resolve().parent / "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" if model else None
+    sib = _resolve_path(model).resolve().parent / "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" if model else None
     fatal = [p for p in need if p not in soft and not whole(p)]
     if soft and not (sib and whole(sib)):
         fatal += soft
@@ -509,6 +546,9 @@ def serve(argv: list) -> int:
     py = server_python()
     if o["router"]:
         # the router starts each model through this module (power-tune with it), so it needs nothing else here
+        if getattr(sys, "frozen", False):
+            os.execv(py, [py, "--serve-router",
+                          *(["--port", o["port"]] if o["port"] else []), *rest])
         os.execv(py, [py, str(ROOT / "tools/router/almond_router.py"),
                       *(["--port", o["port"]] if o["port"] else []), *rest])
     if "--describe" in rest:        # the router's listing (the name and thinking levels, nothing loaded)
@@ -527,8 +567,12 @@ def serve(argv: list) -> int:
     if gone:
         fail(f"missing for {cfg}:\n" + "\n".join("  " + p for p in gone) +
              "\nfetch the model first - see the README, '1. Get the model files'.")
-    cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
-           *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
+    if getattr(sys, "frozen", False):
+        cmd = [py, "--serve-adapter", o["model"], "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
+               *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
+    else:
+        cmd = [py, str(ROOT / SHIMS[o["model"]]), "--engine", "almond", "--port", o["port"] or "8150", "--config", cfg,
+               *(["--gpu", o["gpu"]] if o["gpu"] else []), *rest]
 
     # local/power-tune.sh chosen automatically per model config (full / cpu / off):
     #   full: NVMe APST off + CPU C3 off + performance (SSD reads during decode)

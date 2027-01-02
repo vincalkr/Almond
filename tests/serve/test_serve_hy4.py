@@ -44,6 +44,21 @@ class Rewrite(unittest.TestCase):
     def test_plain_text_kept(self):
         self.assertEqual(run(["a < b and c > d", " <tool"]), "a < b and c > d <tool")
 
+    def test_opensource_and_hex_suffixes_both_rewritten(self):
+        for sfx in (":6124c78e", ":opensource"):
+            body = (
+                f"plan</think{sfx}>"
+                f"<tool_calls{sfx}><tool_call{sfx}>web_search"
+                f"<arg_key{sfx}>query</arg_key{sfx}><arg_value{sfx}>hf models</arg_value{sfx}>"
+                f"</tool_call{sfx}></tool_calls{sfx}>"
+            )
+            out = run([body[i:i + 5] for i in range(0, len(body), 5)])
+            self.assertEqual(
+                out,
+                "plan</think><tool_call>\n<function=web_search>\n<parameter=query>\nhf models\n</parameter>\n"
+                "</function>\n</tool_call>",
+            )
+
 
 class Effort(unittest.TestCase):
     def test_levels(self):

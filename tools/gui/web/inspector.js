@@ -1,8 +1,9 @@
 // tools/gui/web/inspector.js — Right Inspector tab renderers (Monitor, Agent, Orchestrator, Diff/History, Tasks/Docs/Settings).
 
 import { escapeHtml, renderUnifiedDiff } from "./markdown.js";
-import { renderSparkline } from "./components.js";
-import { fmtNum, fmtTok } from "./store.js";
+import { renderSparkline, renderTodoListItems, todoStats } from "./components.js";
+import { fmtBytes, fmtNum, fmtTok } from "./store.js";
+import { getToken } from "./api.js";
 import { t } from "./i18n.js";
 
 function toggleRow(label, sub, on, attr) {
@@ -22,10 +23,12 @@ export function renderMonitorTab(store) {
   const server = s.server;
 
   if (!m) {
-    const err = payload?.error ? ` (${escapeHtml(payload.error)})` : "";
+    const rawErr = String(payload?.error || "");
+    const noModel = !server?.model || /no model is loaded|\b503\b/i.test(rawErr);
+    const msg = t(noModel ? "mon_no_model" : "mon_waiting");
     return (
       `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("mon_title"))}</span></div>` +
-      `<div class="muted">${escapeHtml(t("mon_waiting"))}${err}</div></div>`
+      `<div class="muted" style="font-size:12px;line-height:1.45">${escapeHtml(msg)}</div></div>`
     );
   }
 
@@ -134,11 +137,37 @@ export function renderMonitorTab(store) {
     `<div class="panel-card">` +
     `<div class="panel-title"><span>${escapeHtml(t("mon_engine_live"))}</span>${liveBadge}</div>` +
     `<div class="mono" style="font-size:12.5px;font-weight:600">${escapeHtml(eng.model || server?.model || "-")}</div>` +
+    (state === "reading" && Number(live.prompt_total) > 0
+      ? (() => {
+          const pct = Math.min(100, (Number(live.prompt_read || 0) / Math.max(1, Number(live.prompt_total))) * 100);
+          const pp = Number(live.prefill_tok_s_mean);
+          const ppTxt = Number.isFinite(pp) && pp > 0 ? `${fmtNum(pp, 0)} tok/s` : "";
+          return (
+            `<div class="dim mono" style="font-size:11px;display:flex;justify-content:space-between;margin-top:4px">` +
+            `<span>${pct.toFixed(0)}%</span>` +
+            `<span style="color:var(--warn);font-weight:600">${escapeHtml(ppTxt)}</span>` +
+            `</div>` +
+            `<div class="progress-bar" style="margin:3px 0 6px"><div style="width:${pct.toFixed(1)}%;background:var(--warn)"></div></div>`
+          );
+        })()
+      : "") +
     renderSparkline(hist.tok_s, "var(--accent)") +
-    `<div class="stat-grid">` +
-    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_expert_cache"))}</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
-    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_conv_cache"))}</div><div class="stat-val">${cc.requests ? `${cc.requests_reused}/${cc.requests}` : "-"}</div></div>` +
-    `</div>` +
+    (() => {
+      const parallel = Number(live.parallel || eng.batch_slots || 0);
+      const totalSlots = parallel > 0 ? parallel : 1;
+      const activeSlots = parallel > 0
+        ? Number(live.running || 0)
+        : (state === "reading" || state === "generating" ? 1 : 0);
+      const queued = Number(live.queued || live.waiting || 0);
+      const slotTxt = `${activeSlots}/${totalSlots}${queued > 0 ? ` +${queued}` : ""}`;
+      return (
+        `<div class="stat-grid cols-3">` +
+        `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_expert_cache"))}</div><div class="stat-val">${eng.expert_slots != null ? fmtNum(eng.expert_slots) : "-"}</div></div>` +
+        `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_conv_cache"))}</div><div class="stat-val">${cc.requests ? `${cc.requests_reused}/${cc.requests}` : "-"}</div></div>` +
+        `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_slots"))}</div><div class="stat-val">${escapeHtml(slotTxt)}</div></div>` +
+        `</div>`
+      );
+    })() +
     `<div class="row-gap">` +
     `<button class="btn sm" data-action="forget-cache">${escapeHtml(t("mon_clear_kv"))}</button>` +
     (server?.routed ? `<button class="btn sm" data-action="open-free-gpu">${escapeHtml(t("mon_free_gpu"))}</button>` : "") +
@@ -182,6 +211,10 @@ export function renderAgentTab(store) {
     toggleRow(t("ag_long"), t("ag_long_sub"), s.long_task, `data-setting-toggle="long_task"`) +
     toggleRow(t("ag_web"), t("ag_web_sub"), s.web, `data-setting-toggle="web"`) +
     toggleRow(t("ag_think"), t("ag_think_sub"), s.show_thinking, `data-setting-toggle="show_thinking"`) +
+    `<div class="toggle-row">` +
+    `<div><div>${escapeHtml(t("ag_think_lines"))}</div><small>${escapeHtml(t("ag_think_lines_sub"))}</small></div>` +
+    `<input class="think-lines-input" type="number" min="0" max="100" step="1" data-setting-number="think_lines" value="${escapeHtml(String(s.think_lines ?? 12))}">` +
+    `</div>` +
     toggleRow(t("ag_verbose"), t("ag_verbose_sub"), s.verbose, `data-setting-toggle="verbose"`) +
     toggleRow(t("ag_voice"), t("ag_voice_sub"), s.voice, `data-setting-toggle="voice"`) +
     `</div>` +
@@ -346,12 +379,10 @@ export function renderTasksTab(store) {
   const docs = store.snapshot.docs;
   const jobLogs = store.snapshot.jobLogs;
 
-  const todoHtml = tasks.todo?.length
-    ? tasks.todo.map((it) => {
-        const icon = it.status === "completed" ? "✓" : it.status === "in_progress" ? "●" : "○";
-        const col = it.status === "completed" ? "var(--ok)" : it.status === "in_progress" ? "var(--accent)" : "var(--text-3)";
-        return `<div style="display:flex;gap:7px;font-size:12.5px"><span style="color:${col}">${icon}</span><span>${escapeHtml(it.content)}</span></div>`;
-      }).join("")
+  const todoSt = todoStats(tasks.todo);
+  const todoHtml = todoSt.total
+    ? `<div class="todo-bar" aria-hidden="true"><div class="todo-bar-fill ${todoSt.allDone ? "done" : ""}" style="width:${todoSt.pct}%"></div></div>` +
+      renderTodoListItems(tasks.todo)
     : `<div class="dim" style="font-size:12px">${escapeHtml(t("tasks_todo_none"))}</div>`;
 
   const jobsHtml = tasks.jobs?.length
@@ -410,7 +441,7 @@ export function renderTasksTab(store) {
 
   return (
     `<div class="panel-card">` +
-    `<div class="panel-title"><span>${escapeHtml(t("tasks_todo_title"))}</span>${tasks.todo?.length ? `<button class="btn sm" data-action="todo-clear">${escapeHtml(t("ag_goal_clear"))}</button>` : ""}</div>` +
+    `<div class="panel-title"><span class="row-gap" style="gap:6px">${escapeHtml(t("tasks_todo_title"))}${todoSt.total ? `<span class="todo-pill ${todoSt.allDone ? "done" : todoSt.active ? "active" : ""}">${todoSt.done}/${todoSt.total}</span>` : ""}</span>${todoSt.total ? `<button class="btn sm" data-action="todo-clear">${escapeHtml(t("ag_goal_clear"))}</button>` : ""}</div>` +
     todoHtml +
     `</div>` +
 
@@ -447,6 +478,154 @@ export function renderTasksTab(store) {
     `<div class="panel-title"><span>${escapeHtml(t("tasks_sys_title"))}</span></div>` +
     `<div class="field"><textarea id="system-prompt-input" rows="4" placeholder="${escapeHtml(t("tasks_sys_ph"))}">${escapeHtml(s.system || "")}</textarea></div>` +
     `<button class="btn sm primary" data-action="system-save">${escapeHtml(t("tasks_sys_save"))}</button>` +
+    `</div>`
+  );
+}
+
+export function renderGitTab(store) {
+  const s = store.snapshot;
+  const g = s.git;
+  const diffs = s.gitDiffs || new Map();
+
+  if (!g) {
+    return `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("git_title"))}</span></div><div class="dim">${escapeHtml(t("loading"))}</div></div>`;
+  }
+  if (!g.is_repo) {
+    return (
+      `<div class="panel-card">` +
+      `<div class="panel-title"><span>${escapeHtml(t("git_title"))}</span><button class="btn sm" data-action="git-refresh">${escapeHtml(t("art_refresh"))}</button></div>` +
+      `<div class="dim" style="font-size:12px">${escapeHtml(t("git_not_repo"))}</div>` +
+      `</div>`
+    );
+  }
+
+  const ab = (g.ahead || g.behind)
+    ? `<span class="dim mono" style="font-size:11px">${escapeHtml(t("git_ahead_behind", { ahead: g.ahead || 0, behind: g.behind || 0 }))}</span>`
+    : "";
+
+  const renderGroup = (title, items, scope) => {
+    if (!items?.length) return "";
+    const rows = items.map((it) => {
+      const key = `${scope}:${it.path}`;
+      const diffData = diffs.get(key);
+      const stCls = it.status === "?" ? "st-Q" : `st-${it.status}`;
+      const stats = (it.additions != null || it.deletions != null)
+        ? `<span class="mono" style="font-size:10.5px;flex-shrink:0"><span style="color:var(--ok)">+${it.additions ?? 0}</span> <span style="color:var(--danger)">-${it.deletions ?? 0}</span></span>`
+        : "";
+      const prevBtn = it.previewable && it.abs_path
+        ? `<button class="tool-preview-btn" type="button" style="margin:0" data-preview-path="${escapeHtml(it.abs_path)}" title="${escapeHtml(t("git_preview"))}">👁</button>`
+        : "";
+      let inlineDiff = "";
+      if (diffData) {
+        if (diffData.binary) {
+          inlineDiff = `<div class="git-diff-inline dim" style="padding:7px 9px;font-size:11.5px">${escapeHtml(t("git_binary"))}</div>`;
+        } else if (diffData.diff) {
+          inlineDiff = `<div class="git-diff-inline">${renderUnifiedDiff(diffData.diff)}</div>`;
+        }
+      }
+      return (
+        `<div class="git-file-block">` +
+        `<div class="git-file-row" data-git-diff-path="${escapeHtml(it.path)}" data-git-diff-scope="${scope}">` +
+        `<span class="git-badge ${stCls}">${escapeHtml(it.status)}</span>` +
+        `<span class="git-file-path" title="${escapeHtml(it.path)}">${escapeHtml(it.path)}</span>` +
+        `${stats}${prevBtn}` +
+        `</div>${inlineDiff}</div>`
+      );
+    }).join("");
+    return `<div class="git-section-label">${escapeHtml(title)} (${items.length})</div>${rows}`;
+  };
+
+  const anyChanges = (g.staged?.length || 0) + (g.unstaged?.length || 0) + (g.untracked?.length || 0) > 0;
+  const body = anyChanges
+    ? renderGroup(t("git_staged"), g.staged, "staged") +
+      renderGroup(t("git_unstaged"), g.unstaged, "unstaged") +
+      renderGroup(t("git_untracked"), g.untracked, "untracked")
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("git_clean"))}</div>`;
+
+  const commits = (g.recent_commits || []).map((c) =>
+    `<div class="git-commit-row"><span class="git-commit-hash">${escapeHtml(c.hash)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(c.subject)}</span></div>`
+  ).join("");
+
+  return (
+    `<div class="panel-card">` +
+    `<div class="panel-title"><span>${escapeHtml(t("git_title"))}</span><button class="btn sm" data-action="git-refresh">${escapeHtml(t("art_refresh"))}</button></div>` +
+    `<div class="git-branch-row"><span>⎇ ${escapeHtml(g.branch || "HEAD")}</span>${ab}</div>` +
+    body +
+    `</div>` +
+    (commits
+      ? `<div class="panel-card"><div class="panel-title"><span>${escapeHtml(t("git_recent"))}</span></div>${commits}</div>`
+      : "")
+  );
+}
+
+export function renderArtifactsTab(store) {
+  const s = store.snapshot;
+  const data = s.artifacts;
+  const filter = s.artifactFilter || "all";
+  const search = (s.artifactSearch || "").trim().toLowerCase();
+  const tok = encodeURIComponent(getToken());
+
+  const chips = [
+    ["all", t("art_filter_all")],
+    ["html", t("art_filter_html")],
+    ["images", t("art_filter_images")],
+    ["docs", t("art_filter_docs")],
+  ].map(([k, lbl]) =>
+    `<button type="button" class="art-chip ${filter === k ? "active" : ""}" data-art-filter="${k}">${escapeHtml(lbl)}</button>`
+  ).join("");
+
+  const items = (data?.items || []).filter((it) => {
+    if (filter === "html" && it.kind !== "html") return false;
+    if (filter === "images" && it.kind !== "image" && it.kind !== "svg") return false;
+    if (filter === "docs" && !["markdown", "pdf", "code", "text"].includes(it.kind)) return false;
+    if (search && !it.name.toLowerCase().includes(search) && !it.rel.toLowerCase().includes(search)) return false;
+    return true;
+  });
+
+  const rows = items.length
+    ? `<div class="art-list">` + items.map((it) => {
+        const isImg = it.kind === "image" || it.kind === "svg";
+        const thumb = isImg
+          ? `<div class="art-thumb"><img loading="lazy" alt="" src="/api/artifact/raw?path=${encodeURIComponent(it.path)}&token=${tok}"></div>`
+          : `<div class="art-thumb"><span class="art-kind-badge k-${it.kind}">${escapeHtml((it.ext || it.kind).replace(".", "").toUpperCase().slice(0, 4))}</span></div>`;
+        const refLabel = it.source_chat ? `${t("art_ref_badge")} · ${it.source_chat}` : t("art_ref_badge");
+        const refBadge = it.is_ref
+          ? `<span class="ref-art-src" title="${escapeHtml(it.source_chat ? `${t("art_ref_badge")} · ${it.source_chat}` : t("art_ref_badge"))}">${escapeHtml(refLabel)}</span>`
+          : "";
+        const delBtn = (it.is_ref && !it.in_cwd)
+          ? ""
+          : `<button type="button" class="art-del-btn" data-art-del="${escapeHtml(it.path)}" data-art-name="${escapeHtml(it.name)}" title="${escapeHtml(t("art_delete"))}" aria-label="${escapeHtml(t("art_delete"))}">` +
+            `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>` +
+            `</button>`;
+        return (
+          `<div class="art-item-row">` +
+          `<button type="button" class="art-item" data-preview-path="${escapeHtml(it.path)}" title="${escapeHtml(it.path)}">` +
+          `${thumb}` +
+          `<div class="art-meta">` +
+          `<div class="row-gap" style="gap:5px"><span class="art-name">${escapeHtml(it.name)}</span>${refBadge}</div>` +
+          `<div class="art-sub">${escapeHtml(it.rel)} · ${fmtBytes(it.size)}</div>` +
+          `</div></button>` +
+          `<button type="button" class="art-ref-btn" data-art-attach="${escapeHtml(it.path)}" data-art-name="${escapeHtml(it.name)}" data-art-kind="${escapeHtml(it.kind)}" data-art-size="${it.size}" title="${escapeHtml(t("art_attach"))}" aria-label="${escapeHtml(t("art_attach"))}">` +
+          `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>` +
+          `</button>` +
+          `${delBtn}</div>`
+        );
+      }).join("") + `</div>`
+    : `<div class="dim" style="font-size:12px">${escapeHtml(t("art_none"))}</div>`;
+
+  return (
+    `<div class="panel-card">` +
+    `<div class="panel-title"><span>${escapeHtml(t("art_title"))}</span>` +
+    `<button type="button" class="icon-btn art-refresh-btn" data-action="art-refresh" title="${escapeHtml(t("art_refresh"))}" aria-label="${escapeHtml(t("art_refresh"))}">` +
+    `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>` +
+    `</button></div>` +
+    `<div class="art-actions-row">` +
+    `<button type="button" class="btn sm" data-action="art-from-chats">${escapeHtml(t("art_from_chats"))}</button>` +
+    `<button type="button" class="btn sm" data-action="art-pick-file">${escapeHtml(t("art_open_file"))}</button>` +
+    `</div>` +
+    `<div class="field"><input type="text" id="art-search" value="${escapeHtml(s.artifactSearch || "")}" placeholder="${escapeHtml(t("art_search_ph"))}"></div>` +
+    `<div class="art-filters">${chips}</div>` +
+    `${rows}` +
     `</div>`
   );
 }

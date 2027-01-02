@@ -173,3 +173,9 @@ build-exl3-probe/
 local/expert-map-*.json
 local/expert-map-*.json.tmp
 local/h2d-*.counter
+
+# Tauri v2 desktop build outputs
+tools/gui/tauri/node_modules/
+tools/gui/tauri/src-tauri/target/
+tools/gui/tauri/src-tauri/binaries/
+tools/gui/tauri/src-tauri/gen/

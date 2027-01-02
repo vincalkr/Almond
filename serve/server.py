@@ -6628,6 +6628,17 @@ def main() -> int:
                          "without loading it: the router's listing (tools/router/almond_router.py)")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # Notepad adds a BOM
+    models_dir_env = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    if models_dir_env and os.path.isdir(models_dir_env):
+        def _rw_models(obj):
+            if isinstance(obj, str) and obj.startswith("models/"):
+                return os.path.join(models_dir_env, obj[len("models/"):])
+            if isinstance(obj, list):
+                return [_rw_models(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _rw_models(v) for k, v in obj.items()}
+            return obj
+        cfg = _rw_models(cfg)
     if a.describe:
         args = cfg.get("args") or []
         ctx = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("-c", "--ctx", "--max-context")), None)
@@ -6694,13 +6705,23 @@ def main() -> int:
             print(f"[almond] sampling defaults from the config: {pretty}", flush=True)
         lazy = a.lazy or cfg.get("lazy_load") is True
         if cfg.get("vision"):
-            print("loading the vision encoder ..." if not lazy else
-                  "vision encoder unloaded; it starts with the model ...", flush=True)
             # relative paths are the config's cwd's, as for the engine below
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                         if k in ("exe", "mmproj", "model", "cache_dir") and isinstance(v, str) and v
                         and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
+            v_raw_exe = str(cfg["vision"].get("exe") or "")
+            v_env_key = "ALMOND_VISION_HY4_BIN" if ("vision-hy4" in v_raw_exe or "hy4" in v_raw_exe) else "ALMOND_VISION_BIN"
+            v_env_exe = os.environ.get(v_env_key, "").strip()
+            if v_env_exe and os.access(v_env_exe, os.X_OK):
+                vcfg["exe"] = os.path.abspath(v_env_exe)
+            v_exe_check = str(vcfg.get("exe") or "")
+            if v_exe_check and not os.path.isfile(v_exe_check):
+                print(f"[almond] images: vision encoder missing ({v_exe_check}); continuing in text-only mode", flush=True)
+                cfg["vision"] = None
+        if cfg.get("vision"):
+            print("loading the vision encoder ..." if not lazy else
+                  "vision encoder unloaded; it starts with the model ...", flush=True)
             on_demand = vcfg.get("on_demand") is True
             if on_demand and not LENDERS & set(cfg.get("args") or []):   # the engines that answer VLEND / VRECLAIM
                 raise SystemExit("[almond] images: \"on_demand\" needs an engine that lends its memory (VLEND / VRECLAIM: "
@@ -6731,7 +6752,13 @@ def main() -> int:
                   flush=True)
         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/almond.exe" against nothing
         # it is told about (WinError 2), so it is made absolute here
-        exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+        raw_exe = str(cfg.get("exe") or "")
+        exe_env_key = "ALMOND_QWEN4_ENGINE_BIN" if "build-qwen4" in raw_exe else "ALMOND_ENGINE_BIN"
+        exe_env = os.environ.get(exe_env_key, "").strip()
+        if exe_env and os.access(exe_env, os.X_OK):
+            exe = exe_env
+        else:
+            exe = raw_exe if os.path.isabs(raw_exe) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", raw_exe))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         except ValueError as e:

@@ -31,6 +31,11 @@ class AudioError(Exception):
 
 
 def default_cli(root: Path) -> Path:
+    env = os.environ.get("ALMOND_WHISPER_CLI", "").strip()
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
     return root / "third_party" / "whisper.cpp" / "build" / "bin" / "whisper-cli"
 
 

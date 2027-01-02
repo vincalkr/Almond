@@ -181,8 +181,22 @@ from html.parser import HTMLParser
 from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlsplit, parse_qs
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _mp = Path(sys._MEIPASS)
+    for _p in (str(_mp / "tools"), str(_mp)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+else:
+    _repo_tools = str(Path(__file__).resolve().parents[1])
+    if _repo_tools not in sys.path:
+        sys.path.insert(0, _repo_tools)
+try:
+    from common import client as _root_client
+except ImportError:
+    import client as _root_client
+ROOT = _root_client.resolve_root(__file__, parents=2)
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(ROOT / "tools"))
 import version as _ver  # noqa: E402
 TTY = sys.stdout.isatty()
 DIM, BOLD, CYAN, RED, RESET = (("\x1b[2m", "\x1b[1m", "\x1b[36m", "\x1b[31m", "\x1b[0m") if TTY else ("",) * 5)
@@ -276,7 +290,7 @@ class Tail:
         self.w("\n")
 
 
-LOCAL_KEYS = ("model", "time")   # what a message keeps for /history only: never sent to the server
+LOCAL_KEYS = ("model", "time", "elapsed")   # what a message keeps for /history and UI only: never sent to the server
 
 
 ALMOND_NOTES = ("[Almond, not the user]", "[Almond] ", "[Almond, goal] ", "[Almond, orchestrator]", "[background job ")   # user turns the chat wrote, not the user
@@ -981,7 +995,9 @@ def transcribe(api, path: Path, language: str = "") -> tuple[str, str]:
     """(text, where it ran) of an audio file: whisper.cpp here when its model and build are in this folder (the CPU;
     no server, no model loaded for it), else the server's /v1/audio/transcriptions (./almond serve --whisper)."""
     data = path.read_bytes()
-    model = Path(os.environ.get("ALMOND_WHISPER_MODEL") or ROOT / "models/whisper/ggml-large-v3-turbo.bin")
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    mroot = Path(env_m) if (env_m and Path(env_m).is_dir()) else (ROOT / "models")
+    model = Path(os.environ.get("ALMOND_WHISPER_MODEL") or mroot / "whisper/ggml-large-v3-turbo.bin")
     sys.path.insert(0, str(ROOT))
     from serve import audio as audio_api
     if model.is_file() and audio_api.default_cli(ROOT).is_file():
@@ -998,7 +1014,9 @@ def speak(api, text: str, fmt: str = "opus") -> bytes:
     speaking (serve/speech.py)."""
     sys.path.insert(0, str(ROOT))
     from serve import speech as speech_api
-    voice = Path(os.environ.get("ALMOND_TTS_VOICE") or ROOT / "models/piper/it_IT-paola-medium.onnx")
+    env_m = os.environ.get("ALMOND_MODELS_DIR", "").strip()
+    mroot = Path(env_m) if (env_m and Path(env_m).is_dir()) else (ROOT / "models")
+    voice = Path(os.environ.get("ALMOND_TTS_VOICE") or mroot / "piper/it_IT-paola-medium.onnx")
     here = voice.is_file() and speech_api.default_python(ROOT).is_file()
     if here and launch.voxtral_conf() is not None:
         try:
@@ -1050,11 +1068,31 @@ def read_image(arg: str) -> tuple[str, str]:
 
 class Api:
     def __init__(self, url: str, api_key: str):
-        u = urlsplit(url)
-        self.host, self.port, self.key = u.hostname or "127.0.0.1", u.port or 80, api_key
+        raw = str(url or "").strip()
+        if "://" not in raw:
+            raw = "http://" + raw
+        u = urlsplit(raw)
+        self.scheme = (u.scheme or "http").lower()
+        if self.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported server scheme: {self.scheme!r} (use http or https)")
+        self.host = u.hostname or "127.0.0.1"
+        self.port = u.port or (443 if self.scheme == "https" else 80)
+        self.base_path = (u.path or "").rstrip("/")
+        if self.base_path.endswith("/v1"):
+            self.base_path = self.base_path[:-3].rstrip("/")
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        default_port = (self.scheme == "https" and self.port == 443) or (self.scheme == "http" and self.port == 80)
+        port_part = "" if default_port else f":{self.port}"
+        self.url = f"{self.scheme}://{host_fmt}{port_part}{self.base_path}"
+        self.key = api_key
+
+    def _full_path(self, path: str) -> str:
+        p = path if path.startswith("/") else "/" + path
+        return (self.base_path + p) if self.base_path else p
 
     def _conn(self, timeout=3600):
-        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+        return cls(self.host, self.port, timeout=timeout)
 
     def _headers(self):
         h = {"Content-Type": "application/json"}
@@ -1064,18 +1102,24 @@ class Api:
 
     def get(self, path: str, timeout=10) -> dict:
         c = self._conn(timeout)
-        c.request("GET", path, headers=self._headers())
-        r = c.getresponse()
-        body = r.read()
+        try:
+            c.request("GET", self._full_path(path), headers=self._headers())
+            r = c.getresponse()
+            body = r.read()
+        finally:
+            c.close()
         if r.status != 200:
             raise RuntimeError(f"GET {path}: {r.status} {body[:200]!r}")
         return json.loads(body)
 
     def post(self, path: str, obj: dict, timeout=3600) -> dict:
         c = self._conn(timeout)
-        c.request("POST", path, body=json.dumps(obj), headers=self._headers())
-        r = c.getresponse()
-        body = r.read()
+        try:
+            c.request("POST", self._full_path(path), body=json.dumps(obj), headers=self._headers())
+            r = c.getresponse()
+            body = r.read()
+        finally:
+            c.close()
         out = json.loads(body or b"{}")
         if r.status != 200:
             raise RuntimeError((out.get("error") or {}).get("message") if isinstance(out.get("error"), dict)
@@ -1090,10 +1134,13 @@ class Api:
         body += (f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
                  "Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{b}--\r\n".encode()
         c = self._conn(3600)
-        h = dict(self._headers(), **{"Content-Type": f"multipart/form-data; boundary={b}"})
-        c.request("POST", "/v1/audio/transcriptions", body=body, headers=h)
-        r = c.getresponse()
-        out = json.loads(r.read() or b"{}")
+        try:
+            h = dict(self._headers(), **{"Content-Type": f"multipart/form-data; boundary={b}"})
+            c.request("POST", self._full_path("/v1/audio/transcriptions"), body=body, headers=h)
+            r = c.getresponse()
+            out = json.loads(r.read() or b"{}")
+        finally:
+            c.close()
         if r.status != 200:
             raise RuntimeError((out.get("error") or {}).get("message") or f"{r.status}")
         return out.get("text", "")
@@ -1108,7 +1155,7 @@ class Api:
     def stream(self, body: dict):
         """Yields ("reasoning" | "content" | "tool" | "end", payload) as the answer streams."""
         c = self._conn()
-        c.request("POST", "/v1/chat/completions", body=json.dumps(body), headers=self._headers())
+        c.request("POST", self._full_path("/v1/chat/completions"), body=json.dumps(body), headers=self._headers())
         r = c.getresponse()
         if r.status != 200:
             data = r.read()
@@ -1854,6 +1901,28 @@ COMPACT_NO_TOOL = ("\n\n[Almond] Tools are not run now: a tool call here is drop
                    "Reply with the notes as plain text.")
 COMPACT_HEAD = "[Notes on the earlier part of this conversation, which was shortened]\n"
 COMPACT_TAIL = "\n[End of the notes; the latest messages follow as they were]"
+
+_CTX_OVERFLOW_RE = re.compile(r"prompt\s*\((\d+)\s*tokens?\).*?context\s*\((\d+)\)", re.IGNORECASE | re.DOTALL)
+
+
+def _is_ctx_overflow_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    if any(k in msg for k in (
+        "leaves no room", "exceeds context", "context length", "context window",
+        "prompt is too long", "maximum context",
+    )):
+        return True
+    return "400" in msg and "prompt" in msg and "context" in msg
+
+
+def _parse_overflow_tokens(msg: str) -> tuple[int, int] | None:
+    m = _CTX_OVERFLOW_RE.search(msg or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1)), int(m.group(2))
+    except ValueError:
+        return None
 
 
 def _tool(name, doc, /, **params):   # positional-only: a tool may have a parameter called name (symbols)
@@ -2637,7 +2706,7 @@ class Agent:
     (never the whole tool: it would open the whole disk); --auto-approve also covers /tmp, and /allow DIR adds a
     trusted directory for the session. Other paths outside always ask."""
 
-    def __init__(self, yes: bool = False, web: bool = False, extra=(), allow_tmp: bool = False, allowed_dirs=()):
+    def __init__(self, yes: bool = False, web: bool = False, extra=(), allow_tmp: bool = True, allowed_dirs=()):
         self.root, self.yes, self.always, self.allowed_paths, self.web = Path.cwd().resolve(), yes, set(), set(), web
         self.allow_tmp = bool(allow_tmp)
         self.allowed_dirs: set[Path] = {Path(d).expanduser().resolve() for d in allowed_dirs}
@@ -2804,7 +2873,8 @@ class Agent:
             if not isinstance(args, dict):
                 raise ValueError("not an object")
         except ValueError as e:
-            say(f"{CYAN}* {name}{RESET} {RED}bad arguments: {e}{RESET}")
+            if UI_HOOK[0] is None:
+                say(f"{CYAN}* {name}{RESET} {RED}bad arguments: {e}{RESET}")
             return f"error: the arguments are not a JSON object ({e})"
         fn = getattr(self, "t_" + name, None)
         if name in ("todo_write", "ask_user"):  # they show themselves
@@ -2828,20 +2898,22 @@ class Agent:
         ui_label, ui_detail = "", ""
         if name in GUI_NAMES:                   # computer use: its own entry, what it does in words, no JSON
             ui_label, ui_detail = "computer use", gui_what(name, args)
-            say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {ui_detail}")
+            if hook is None:
+                say(f"  {CYAN}{BOLD}🖥 computer use{RESET} {DIM}·{RESET} {ui_detail}")
         else:
             label, detail = format_tool_call(name, args)
             if name in ("read_file", "write_file", "edit_file", "view_image", "read_document", "list_dir") and detail:
                 detail = self._short(detail)
             ui_label, ui_detail = label, detail
-            room = max(12, term_width() - len(label) - 6)
-            detail_line = detail.splitlines()[0] if detail else ""
-            if len(detail_line) > room:
-                detail_line = detail_line[:max(8, room - 1)].rstrip() + "…"
-            if detail_line:
-                say(f"  {CYAN}{BOLD}● {label}{RESET} {DIM}{detail_line}{RESET}")
-            else:
-                say(f"  {CYAN}{BOLD}● {label}{RESET}")
+            if hook is None:
+                room = max(12, term_width() - len(label) - 6)
+                detail_line = detail.splitlines()[0] if detail else ""
+                if len(detail_line) > room:
+                    detail_line = detail_line[:max(8, room - 1)].rstrip() + "…"
+                if detail_line:
+                    say(f"  {CYAN}{BOLD}● {label}{RESET} {DIM}{detail_line}{RESET}")
+                else:
+                    say(f"  {CYAN}{BOLD}● {label}{RESET}")
         if hook is not None:
             hook.on_tool_start(call.get("id") or "", name, args, ui_label, ui_detail)
         if fn is None:
@@ -2850,13 +2922,15 @@ class Agent:
                 hook.on_tool_end(call.get("id") or "", name, text, True)
             return text
         if self.plan and name in PLAN_TOOLS_REFUSED:
-            say(f"    {DIM}refused: plan mode{RESET}")
+            if hook is None:
+                say(f"    {DIM}refused: plan mode{RESET}")
             text = f"error: plan mode, {name} is refused until the user approves the plan; finish the plan instead"
             if hook is not None:
                 hook.on_tool_end(call.get("id") or "", name, text, True)
             return text
         if self.plan and name == "run_command" and (flag(args.get("background")) or flag(args.get("free_gpu"))):
-            say(f"    {DIM}refused: plan mode{RESET}")
+            if hook is None:
+                say(f"    {DIM}refused: plan mode{RESET}")
             text = "error: plan mode, no background or free_gpu commands; run only short commands that change nothing"
             if hook is not None:
                 hook.on_tool_end(call.get("id") or "", name, text, True)
@@ -2875,7 +2949,7 @@ class Agent:
                     or (name == "run_command" and bool(last) and "exit code 0" not in last))
         is_notable = (text.startswith(("error:", "denied", "free_gpu:", "started as background job"))
                       or (name == "run_command" and bool(last) and "exit code 0" not in last))
-        if VERBOSE[0] or is_notable:
+        if hook is None and (VERBOSE[0] or is_notable):
             more = " …" if len(lines) > 1 else ""
             first = first[:max(10, term_width() - 8 - len(more) - len(tail))]
             say(f"    {GRAY}⎿{RESET} {DIM}{first}{more}{tail}{RESET}")
@@ -2894,9 +2968,10 @@ class Agent:
             clean.append({"content": str(it["content"]).strip(), "status": st})
         TODO[:] = clean
         _notify_tasks_changed()
-        gap()
-        say(todo_text(TODO))
-        gap()
+        if UI_HOOK[0] is None:
+            gap()
+            say(todo_text(TODO))
+            gap()
         done = sum(1 for x in TODO if x["status"] == "completed")
         return f"the list is updated ({done} of {len(TODO)} completed)"
 
@@ -3030,12 +3105,13 @@ class Agent:
     def t_write_file(self, path, content):
         p = self.path(path)
         old = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
-        if VERBOSE[0]:
-            say(diff_text(old or "", content, str(p)) if old is not None else
-                f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
-        elif self._will_ask("write_file", p):
-            say(f"  {DIM}({diff_summary(old, content)} · /diff){RESET}" if old is not None else
-                f"  {DIM}(new file, {len(content.splitlines())} lines){RESET}")
+        if UI_HOOK[0] is None:
+            if VERBOSE[0]:
+                say(diff_text(old or "", content, str(p)) if old is not None else
+                    f"{DIM}  a new file, {len(content.splitlines())} lines{RESET}")
+            elif self._will_ask("write_file", p):
+                say(f"  {DIM}({diff_summary(old, content)} · /diff){RESET}" if old is not None else
+                    f"  {DIM}(new file, {len(content.splitlines())} lines){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         preview = None
         if UI_HOOK[0] is not None and self._will_ask("write_file", p):
@@ -3049,22 +3125,20 @@ class Agent:
 
     def t_edit_file(self, path, old, new, all=False):
         p = self.path(path)
-        text = p.read_text(encoding="utf-8")
+        with p.open("r", encoding="utf-8", newline="") as f:
+            text = f.read()
         if not old:
             return "error: `old` is empty (write_file writes a whole file)"
-        n = text.count(old)
-        if n == 0:                              # read_file's line numbers copied into `old`: without them
-            bare = re.sub(r"(?m)^ *\d+\t", "", old)
-            if bare != old and text.count(bare) == 1:
-                old, n = bare, 1
-        if n == 0 or (n > 1 and not all):
+        every = flag(all)
+        after, n, note = _resolve_edit(text, old, new, every)
+        if after is None:
             return (f"error: `old` occurs {n} times in {p}; it must occur exactly once (or all: true)"
                     + (near_lines(text, old) if n == 0 else ""))
-        after = text.replace(old, new)
-        if VERBOSE[0]:
-            say(diff_text(text, after, str(p)))
-        elif self._will_ask("edit_file", p):
-            say(f"  {DIM}({diff_summary(text, after)} · /diff){RESET}")
+        if UI_HOOK[0] is None:
+            if VERBOSE[0]:
+                say(diff_text(text, after, str(p)))
+            elif self._will_ask("edit_file", p):
+                say(f"  {DIM}({diff_summary(text, after)} · /diff){RESET}")
         where = "" if self.inside(p) else f" (outside {self.root})"
         preview = None
         if UI_HOOK[0] is not None and self._will_ask("edit_file", p):
@@ -3072,8 +3146,10 @@ class Agent:
         if not self.allow("edit_file", f"edit {p}{where}", p, preview=preview):
             return "denied by the user"
         self.ckpt.note(p)
-        p.write_text(after, encoding="utf-8")
-        return f"edited {p}" + (f" ({n} places)" if n > 1 else "")
+        with p.open("w", encoding="utf-8", newline="") as f:
+            f.write(after)
+        parts = ([f"{n} places"] if n > 1 else []) + ([note] if note else [])
+        return f"edited {p}" + (f" ({', '.join(parts)})" if parts else "")
 
     # ---- the optional tools (--tools; agent_extra.py)
     def _readable(self, p: Path, name: str, what: str) -> bool:
@@ -3522,22 +3598,20 @@ class Agent:
             if p not in texts:
                 if not p.is_file():
                     return f"error: edit {i}: no file {p}; nothing written"
-                texts[p] = orig[p] = p.read_text(encoding="utf-8")
+                with p.open("r", encoding="utf-8", newline="") as f:
+                    texts[p] = orig[p] = f.read()
             old, new, every = e["old"], e.get("new", ""), flag(e.get("all"))
-            n = texts[p].count(old)
-            if n == 0:
-                bare = re.sub(r"(?m)^ *\d+\t", "", old)
-                if bare != old and texts[p].count(bare) == 1:
-                    old, n = bare, 1
-            if n == 0 or (n > 1 and not every):
+            after, n, _note = _resolve_edit(texts[p], old, new, every)
+            if after is None:
                 return (f"error: edit {i}: `old` occurs {n} times in {p}; it must occur exactly once (or all: true); "
                         "nothing written" + (near_lines(texts[p], old) if n == 0 else ""))
-            texts[p] = texts[p].replace(old, new) if every else texts[p].replace(old, new, 1)
-        for p, t in texts.items():
-            if VERBOSE[0]:
-                say(diff_text(orig[p], t, str(p)))
-            elif self._will_ask("edit_file", p):
-                say(f"  {DIM}{self._short(str(p))}: {diff_summary(orig[p], t)}{RESET}")
+            texts[p] = after
+        if UI_HOOK[0] is None:
+            for p, t in texts.items():
+                if VERBOSE[0]:
+                    say(diff_text(orig[p], t, str(p)))
+                elif self._will_ask("edit_file", p):
+                    say(f"  {DIM}{self._short(str(p))}: {diff_summary(orig[p], t)}{RESET}")
         out = [p for p in texts if not self.inside(p)]
         what = f"edit {len(texts)} file(s)" + (f" ({len(out)} outside {self.root})" if out else "")
         has_hook = UI_HOOK[0] is not None
@@ -3552,7 +3626,8 @@ class Agent:
                 return "denied by the user; nothing written"
         for p, t in texts.items():
             self.ckpt.note(p)
-            p.write_text(t, encoding="utf-8")
+            with p.open("w", encoding="utf-8", newline="") as f:
+                f.write(t)
         return f"edited {', '.join(str(p) for p in texts)} ({len(edits)} edits)"
 
     def t_symbols(self, action, name=None, path=".", max=100):
@@ -3576,13 +3651,14 @@ class Agent:
             plan = AX.plan_patch(self.path, str(patch or ""))
         except AX.PatchError as e:
             return f"error: {e}; nothing written"
-        for p, old, new, _ in plan:
-            if new is None:
-                say(f"    {RED}delete {self._short(str(p))}{RESET}")
-            elif VERBOSE[0]:
-                say(diff_text(old or "", new, str(p)))
-            elif self._will_ask("edit_file", p):
-                say(f"  {DIM}{self._short(str(p))}: {diff_summary(old or '', new)}{RESET}")
+        if UI_HOOK[0] is None:
+            for p, old, new, _ in plan:
+                if new is None:
+                    say(f"    {RED}delete {self._short(str(p))}{RESET}")
+                elif VERBOSE[0]:
+                    say(diff_text(old or "", new, str(p)))
+                elif self._will_ask("edit_file", p):
+                    say(f"  {DIM}{self._short(str(p))}: {diff_summary(old or '', new)}{RESET}")
         out = [p for p, _, _, _ in plan if not self.inside(p)]
         dels = sum(1 for x in plan if x[2] is None)
         what = f"patch {len(plan)} file(s)" + (f", deleting {dels}" if dels else "") + (
@@ -3612,11 +3688,16 @@ class Agent:
         return "\n".join(done)
 
     def t_python(self, code, timeout=None):
-        if TTY and code:
+        if UI_HOOK[0] is None and TTY and code:
             r = Render(lambda t: (sys.stdout.write(t), sys.stdout.flush()), margin="    ", base="\x1b[2m", md=False)
             r.write(code)
             r.end()
-        if not (self.allow("python", "run it") if not self.plan else self.allow("run_command", "run it (plan mode)")):
+        if UI_HOOK[0] is not None:
+            what = f"Run Python in {self.root}" + (" (plan mode)" if self.plan else "")
+            ok = self.allow("python" if not self.plan else "run_command", what, preview=str(code or ""))
+        else:
+            ok = self.allow("python", "run it") if not self.plan else self.allow("run_command", "run it (plan mode)")
+        if not ok:
             return "denied by the user"
         if self.py is None:
             self.py = AX.Python()
@@ -3638,11 +3719,13 @@ class Agent:
         a.root, a.always, a.allowed_paths, a.plan, a.ckpt = self.root, self.always, self.allowed_paths, self.plan, self.ckpt
         a.chat = sub
         sub.agent = a
-        say(f"    {MAGENTA}▶ subagent{RESET} {DIM}(a conversation of its own; only its last answer comes back){RESET}")
+        if UI_HOOK[0] is None:
+            say(f"    {MAGENTA}▶ subagent{RESET} {DIM}(a conversation of its own; only its last answer comes back){RESET}")
         ok = sub.ask_once("[Almond: you are a helper given one task by another agent, who sees only your final "
                           "answer. Do the task with your tools, then answer with everything the task asks for: "
                           "paths, line numbers, figures as the tools printed them.]\n\n" + str(task))
-        say(f"\n    {MAGENTA}◀ subagent done{RESET}")
+        if UI_HOOK[0] is None:
+            say(f"\n    {MAGENTA}◀ subagent done{RESET}")
         last = next((m for m in reversed(sub.messages) if m.get("role") == "assistant" and text_of(m.get("content"))),
                     None)
         for k, v in sub.usage.items():          # its tokens count for this conversation too
@@ -3709,11 +3792,18 @@ class Agent:
             r.end()
             if cut:
                 say(f"    {DIM}{cut}{RESET}")
-        elif not TTY:
+        elif not TTY and UI_HOOK[0] is None:
             say(f"  $ {command}")
-        if background:
+        if background and UI_HOOK[0] is None:
             say(f"    {DIM}(in the background){RESET}")
-        if not self.allow("run_command", "run it"):
+        if UI_HOOK[0] is not None:
+            what = (f"Run command in {self.root}"
+                    + (" (background)" if background else "")
+                    + (" (free GPU)" if free_gpu else ""))
+            ok = self.allow("run_command", what, preview=f"$ {command}")
+        else:
+            ok = self.allow("run_command", "run it")
+        if not ok:
             return "denied by the user"
         if free_gpu and not background:
             if FREE["run"] is None:
@@ -3790,9 +3880,10 @@ def agent_os() -> str:
     """The OS for the agent's prompt: the distribution's name and the kernel."""
     name = ""
     try:
-        for line in open("/etc/os-release", encoding="utf-8"):
-            if line.startswith("PRETTY_NAME="):
-                name = line.split("=", 1)[1].strip().strip('"')
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    name = line.split("=", 1)[1].strip().strip('"')
     except OSError:
         pass
     u = os.uname()
@@ -3812,15 +3903,186 @@ def seconds(timeout) -> float:
     return min(900.0, max(10.0, v))
 
 
+def _norm_inline_body(line: str) -> tuple[str, str]:
+    """Return (exact_leading_indent, normalized_body) preserving spaces between word characters."""
+    stripped = line.lstrip(" \t")
+    if not stripped:
+        return ("", "")
+    indent = line[:len(line) - len(stripped)]
+    body = stripped.rstrip(" \t")
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r" *([^\w\s]) *", r"\1", body)
+    return (indent, body)
+
+
+def _line_spans(text: str) -> list[tuple[int, int, int, str, str]]:
+    """Return (start, end_no_eol, end_with_eol, content_no_eol, eol) for each line in text."""
+    spans: list[tuple[int, int, int, str, str]] = []
+    pos = 0
+    for chunk in text.splitlines(keepends=True):
+        body = chunk.rstrip("\r\n")
+        eol = chunk[len(body):]
+        end_with_eol = pos + len(chunk)
+        end_no_eol = pos + len(body)
+        spans.append((pos, end_no_eol, end_with_eol, body, eol))
+        pos = end_with_eol
+    return spans
+
+
+def _apply_spans(text: str, spans: list[tuple[int, int, bool]], new: str) -> str:
+    """Replace non-overlapping (start, end, uses_crlf) spans in text, preserving CRLF when needed."""
+    out = text
+    for start, end, uses_crlf in reversed(spans):
+        rep = new.replace("\n", "\r\n") if (uses_crlf and "\r\n" not in new and "\n" in new) else new
+        out = out[:start] + rep + out[end:]
+    return out
+
+
+def _resolve_edit(text: str, old: str, new: str, every: bool) -> tuple[str | None, int, str | None]:
+    """Resolve an edit with safe tiered matching: exact, read_file line numbers, trailing/CRLF, inline punct-space."""
+    # Tier 0: exact match
+    n = text.count(old)
+    if n == 1 or (n > 1 and every):
+        return (text.replace(old, new) if every else text.replace(old, new, 1), n, None)
+    if n > 1:
+        return (None, n, None)
+
+    # Tier 1: strip read_file line-number prefixes
+    bare = re.sub(r"(?m)^ *\d+\t", "", old)
+    if bare != old:
+        n = text.count(bare)
+        if n == 1 or (n > 1 and every):
+            return (text.replace(bare, new) if every else text.replace(bare, new, 1), n, None)
+        if n > 1:
+            return (None, n, None)
+
+    # Prepare line-based Tiers 2 & 3
+    old_lines = [line.rstrip("\r\n") for line in old.splitlines(keepends=True)]
+    if not old_lines:
+        return (None, 0, None)
+    old_trail_nl = old.endswith(("\n", "\r"))
+    new_lines = [line.rstrip("\r\n") for line in new.splitlines(keepends=True)]
+    new_trail_nl = new.endswith(("\n", "\r"))
+    fspans = _line_spans(text)
+    k = len(old_lines)
+
+    # Tier 2: trailing whitespace & CRLF normalization (exact leading indent preserved)
+    old_rt = [line.rstrip(" \t") for line in old_lines]
+    new_rt = [line.rstrip(" \t") for line in new_lines]
+    if not (old_rt == new_rt and old_trail_nl == new_trail_nl):
+        spans: list[tuple[int, int, bool]] = []
+        i = 0
+        while i <= len(fspans) - k:
+            if all(fspans[i + j][3].rstrip(" \t") == old_rt[j] for j in range(k)):
+                start = fspans[i][0]
+                end = fspans[i + k - 1][2 if old_trail_nl else 1]
+                uses_crlf = any(fspans[i + j][4] == "\r\n" for j in range(k))
+                spans.append((start, end, uses_crlf))
+                i += k
+            else:
+                i += 1
+        if len(spans) == 1 or (len(spans) > 1 and every):
+            after = _apply_spans(text, spans, new)
+            if after != text:
+                return (after, len(spans), "matched ignoring trailing whitespace")
+        if len(spans) > 1:
+            return (None, len(spans), None)
+
+    # Tier 3: inline punctuation-whitespace normalization (safe unique fallback)
+    if not every and len(re.sub(r"\s+", "", old)) >= 6 and any(line.strip() for line in old_lines):
+        old_keys = [_norm_inline_body(line) for line in old_lines]
+        new_keys = [_norm_inline_body(line) for line in new_lines]
+        if not (old_keys == new_keys and old_trail_nl == new_trail_nl):
+            file_keys = [_norm_inline_body(s[3]) for s in fspans]
+            # Rule 3A: whole-line spans with exact leading indentation match
+            hits = [i for i in range(len(file_keys) - k + 1) if file_keys[i:i + k] == old_keys]
+            if len(hits) == 1:
+                i = hits[0]
+                start = fspans[i][0]
+                end = fspans[i + k - 1][2 if old_trail_nl else 1]
+                uses_crlf = any(fspans[i + j][4] == "\r\n" for j in range(k))
+                after = _apply_spans(text, [(start, end, uses_crlf)], new)
+                if after != text:
+                    return (after, 1, "matched ignoring inline spacing")
+            if len(hits) > 1:
+                return (None, len(hits), None)
+            # Rule 3B: single-line unindented old + single-line new preserving file's leading indent
+            if (k == 1 and not old_trail_nl and not old_lines[0].startswith((" ", "\t"))
+                    and "\n" not in new and "\r" not in new):
+                _, old_body = old_keys[0]
+                hits = [i for i, fk in enumerate(file_keys) if fk[1] == old_body]
+                if len(hits) == 1:
+                    i = hits[0]
+                    indent_len = len(fspans[i][3]) - len(fspans[i][3].lstrip(" \t"))
+                    start = fspans[i][0] + indent_len
+                    end = fspans[i][1]
+                    after = text[:start] + new + text[end:]
+                    if after != text:
+                        return (after, 1, "matched ignoring inline spacing")
+                if len(hits) > 1:
+                    return (None, len(hits), None)
+
+    return (None, 0, None)
+
+
+def _first_diff_hint(old_line: str, file_line: str, lineno: int) -> str:
+    """Point to the exact first differing column between old_line and file_line."""
+    limit = min(len(old_line), len(file_line))
+    col = next((i for i in range(limit) if old_line[i] != file_line[i]), limit)
+    lo = max(0, col - 18)
+    hi = col + 32
+
+    def _snip(s: str) -> str:
+        out = s[lo:hi]
+        if lo > 0:
+            out = "..." + out
+        if hi < len(s):
+            out = out + "..."
+        return repr(out)
+
+    return (f"\nFirst difference on line {lineno} col {col + 1}:\n"
+            f"  old : {_snip(old_line)}\n"
+            f"  file: {_snip(file_line)}")
+
+
 def near_lines(text: str, old: str) -> str:
-    """For an edit whose `old` is not in the file: the file's lines closest to its first line, as they are."""
-    first = next((x for x in old.splitlines() if x.strip()), "")
+    """For an edit whose `old` is not in the file: the closest lines as they are, plus the first diff."""
+    old_lines = old.splitlines()
+    first_idx, first = next(((i, x) for i, x in enumerate(old_lines) if x.strip()), (None, ""))
     lines = text.splitlines()
+    if first_idx is None or not lines:
+        return " (read_file shows the file as it is)"
+
+    # Multi-line divergence check: when the first non-empty line matches, pinpoint the first differing line.
+    if len(old_lines) > 1:
+        start_line = next((i for i, x in enumerate(lines) if x == first), None)
+        if start_line is None:
+            start_line = next((i for i, x in enumerate(lines) if x.strip() == first.strip()), None)
+        if start_line is not None:
+            for j in range(len(old_lines) - first_idx):
+                if start_line + j >= len(lines):
+                    break
+                ol = old_lines[first_idx + j]
+                fl = lines[start_line + j]
+                if ol != fl:
+                    lo = max(0, start_line + j - 1)
+                    hi = min(len(lines), lo + 3)
+                    rows = [f"{idx + 1:6}\t{lines[idx]}" for idx in range(lo, hi)]
+                    return (". The lines around the first mismatch, exactly as the file has them "
+                            "(without the number and tab):\n" + "\n".join(rows)
+                            + _first_diff_hint(ol, fl, start_line + j + 1))
+
     hits = difflib.get_close_matches(first, lines, n=3, cutoff=0.5)
     if not hits:
         return " (read_file shows the file as it is)"
-    rows = [f"{i + 1:6}\t{x}" for i, x in enumerate(lines) if x in hits][:3]
-    return ". The lines closest to its first line, exactly as the file has them (without the number and tab):\n" + "\n".join(rows)
+    hit_set = set(hits)
+    matches = [(i, x) for i, x in enumerate(lines) if x in hit_set]
+    matches.sort(key=lambda item: (-difflib.SequenceMatcher(None, first, item[1]).ratio(), item[0]))
+    top3 = matches[:3]
+    rows = [f"{i + 1:6}\t{x}" for i, x in top3]
+    hint = _first_diff_hint(first, top3[0][1], top3[0][0] + 1) if first != top3[0][1] else ""
+    return (". The lines closest to its first line, exactly as the file has them (without the number and tab):\n"
+            + "\n".join(rows) + hint)
 
 
 def diff_summary(old: str, new: str) -> str:
@@ -4014,7 +4276,7 @@ class Chat:
         self.instr = None                       # (the instruction files read for this conversation, once)
         self.yes, self.stopped = a.yes, False
         self._cancel_requested = False
-        self.allow_tmp = bool(getattr(a, "allow_tmp", False))
+        self.allow_tmp = bool(getattr(a, "allow_tmp", True))
         self.allowed_dirs: set[Path] = set()
         self.orch = ORCH.Orchestrator.from_args(a)
         self.agent = self.new_agent() if a.agent or self.gui or self.orch.active else None
@@ -4337,14 +4599,23 @@ class Chat:
         out = out or sys.stdout
         content = [{"type": "text", "text": text}] + [{"type": "image_url", "image_url": {"url": u}} for u in images] \
             if images else text
+        pre_compact_failed = False
         if self.messages and self.should_compact(self.est_tokens([{"role": "user", "content": content}])):
-            self.compact("the conversation fills the context, before a new user turn")
+            if not self.compact("the conversation fills the context, before a new user turn"):
+                pre_compact_failed = True
+        if pre_compact_failed and self.should_compact(self.est_tokens([{"role": "user", "content": content}]), hard=True):
+            return False
         self.messages.append({"role": "user", "content": content, "time": time.strftime("%Y-%m-%d %H:%M")})
         steps = (LONG_STEPS if self.long else AGENT_STEPS) if self.agent else 1
         if TTY:
             _OUT_NL[0] = 1                      # the user's submitted prompt line ended with a single newline
         for step in range(steps):
             calls = self.reply(out)
+            if (calls is None and getattr(self, "_last_err_ctx_overflow", False)
+                    and len(self.messages) >= 2 and not (step == 0 and pre_compact_failed)):
+                self._last_err_ctx_overflow = False
+                if self.compact("prompt exceeded context window"):
+                    calls = self.reply(out)
             if calls is None:
                 if step == 0:
                     self.messages.pop()
@@ -4366,7 +4637,11 @@ class Chat:
                         else f"tool {c['name']}: running",
                         right=_ctx_label(self.ctx_used, self.model.get("max_context")),
                         model=self.model["id"])
-                    results.append({"role": "tool", "tool_call_id": c["id"], "content": self.agent.run(c)})
+                    _t_tool = time.monotonic()
+                    _tool_out = self.agent.run(c)
+                    _tool_elapsed = round(max(0.0, time.monotonic() - _t_tool), 2)
+                    results.append({"role": "tool", "tool_call_id": c["id"], "content": _tool_out,
+                                    "elapsed": _tool_elapsed})
             except KeyboardInterrupt:
                 TYPEAHEAD.stop()
                 say(f"{RESET}\n{DIM}[stopped]{RESET}")
@@ -4383,7 +4658,9 @@ class Chat:
             if notes:
                 say(f"{DIM}  {notes.splitlines()[0]}{RESET}")
                 results[-1]["content"] += "\n\n" + notes
-            if self.should_compact(self.est_tokens(results), hard=True):
+            img_est = len(self.agent.images) * max(2200, int(IMAGE_CHARS * self.token_rate() + 1)) \
+                if self.agent.images else 0
+            if self.should_compact(self.est_tokens(results) + img_est, hard=True):
                 self.compact("a tool result does not leave room for the answer")
             self.messages += results
             if self.stopped:                    # e.g. orchestrator executor called hand_back
@@ -4423,6 +4700,7 @@ class Chat:
         reasoning, content, state, end, calls = [], [], None, None, {}
         self.stopped = False
         self._cancel_requested = False
+        self._last_err_ctx_overflow = False
         hook = UI_HOOK[0]
         emit_tty = hook is None or getattr(hook, "echo_stdout", False)
         # the thinking goes with the answer on a terminal; otherwise (-p into a pipe or a file) to stderr, so stdout
@@ -4518,7 +4796,9 @@ class Chat:
                 note = "stopping to send queued message" if TYPEAHEAD.take_now() else "stopped"
                 out.write(f"{RESET}\n{DIM}[{note}]{RESET}\n")
             end, self.stopped, calls = {"finish": "stopped"}, True, {}
-        except (RuntimeError, OSError, http.client.HTTPException) as e:
+        except (RuntimeError, OSError, http.client.HTTPException, AttributeError, ValueError) as e:
+            if isinstance(e, (AttributeError, ValueError)) and not self._cancel_requested:
+                raise
             TYPEAHEAD.stop()
             if emit_tty:
                 bar.done()
@@ -4530,6 +4810,7 @@ class Chat:
                     pass
                 end, self.stopped, calls = {"finish": "stopped"}, True, {}
             else:
+                self._last_err_ctx_overflow = _is_ctx_overflow_error(e)
                 say(f"{RESET}{RED}error: {e}{RESET}")
                 if isinstance(e, ConnectionRefusedError) and self.router_back():
                     say(f"{DIM}the router answers again: send the message again (↑ brings it back){RESET}")
@@ -4544,8 +4825,9 @@ class Chat:
                 if state == "reasoning" and self.show:
                     think.write(RESET if TTY else "\n")
                 out.write("\n")
+        elapsed_s = round(max(0.0, time.time() - t0), 2)
         msg = {"role": "assistant", "content": "".join(content), "model": self.model["id"],
-               "time": time.strftime("%Y-%m-%d %H:%M")}   # (/history's titles; not sent: wire())
+               "time": time.strftime("%Y-%m-%d %H:%M"), "elapsed": elapsed_s}   # (/history and UI only; not sent: wire())
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
         calls = [dict(c, id=c["id"] or f"call_{i}") for i, c in sorted(calls.items())]
@@ -4723,6 +5005,96 @@ class Chat:
         last = [i for i in range(n) if self.messages[i]["role"] == "assistant"]
         return last[-1] if last else n
 
+    @staticmethod
+    def _strip_images_for_compact(msgs: list) -> tuple[list, int]:
+        """Return a shallow copy of `msgs` with image_url parts replaced by short text placeholders."""
+        out, removed = [], 0
+        for m in msgs:
+            c = m.get("content")
+            if isinstance(c, list):
+                kept = [p for p in c if not (isinstance(p, dict) and p.get("type") == "image_url")]
+                n_img = len(c) - len(kept)
+                if n_img:
+                    removed += n_img
+                    txt = "\n".join(p.get("text", "") for p in kept if isinstance(p, dict) and p.get("type") == "text").strip()
+                    note = f"[{n_img} image{'s' if n_img != 1 else ''} omitted during compaction]"
+                    nm = dict(m, content=f"{txt}\n{note}" if txt else note)
+                    out.append(nm)
+                    continue
+            out.append(m)
+        return out, removed
+
+    @staticmethod
+    def _trim_tools_for_compact(msgs: list, max_chars: int = 1200) -> tuple[list, int]:
+        """Return a copy of `msgs` with oversized tool result texts shortened for compaction."""
+        out, trimmed = [], 0
+        keep_head = max(200, max_chars // 2)
+        keep_tail = max(120, max_chars // 3)
+        for m in msgs:
+            c = m.get("content")
+            if m.get("role") == "tool" and isinstance(c, str) and len(c) > max_chars:
+                trimmed += 1
+                out.append(dict(m, content=c[:keep_head] + "\n...[truncated for compaction]...\n" + c[-keep_tail:]))
+            else:
+                out.append(m)
+        return out, trimmed
+
+    def _drop_oldest_for_compact(self, msgs: list, target_tokens: int, rate: float) -> tuple[list, int]:
+        """Drop oldest non-system turn groups (keeping assistant+tool pairs intact) until under target_tokens."""
+        sys_prefix = msgs[:1] if msgs and msgs[0].get("role") == "system" else []
+        rest = list(msgs[len(sys_prefix):])
+        dropped = 0
+        while len(rest) > 2 and self.est_tokens(sys_prefix + rest, rate) > target_tokens:
+            # Drop one logical unit from the front without leaving orphaned tool results.
+            rest.pop(0)
+            dropped += 1
+            while len(rest) > 2 and rest[0].get("role") == "tool":
+                rest.pop(0)
+                dropped += 1
+        cur = sys_prefix + rest
+        # Last resort: if even the remaining <= 2 messages exceed target_tokens, shrink their text proportionally.
+        est = self.est_tokens(cur, rate)
+        if est > target_tokens and rest:
+            budget_chars = max(1000, int(max(512, target_tokens - self.est_tokens(sys_prefix, rate)) / max(rate, 0.1)))
+            per = max(400, budget_chars // len(rest))
+            shrunk = []
+            for m in rest:
+                c = m.get("content")
+                if isinstance(c, str) and len(c) > per:
+                    h = max(200, per // 2)
+                    t = max(100, per // 3)
+                    shrunk.append(dict(m, content=c[:h] + "\n...[truncated for compaction]...\n" + c[-t:]))
+                else:
+                    shrunk.append(m)
+            cur = sys_prefix + shrunk
+        return cur, dropped
+
+    def _fit_compact_hist(self, hist: list, target_tokens: int, rate: float,
+                          stage: int = 0) -> tuple[list, int, list[str]]:
+        """Progressively shrink `hist` for compaction without mutating self.messages:
+        stage 1 strips images, stage 2 trims oversized tool outputs, stage 3 drops oldest turns."""
+        cur = hist
+        notes: list[str] = []
+        if stage < 1:
+            cur, n_img = self._strip_images_for_compact(cur)
+            stage = 1
+            if n_img:
+                notes.append(f"omitted {n_img} image{'s' if n_img != 1 else ''}")
+            if self.est_tokens(cur, rate) <= target_tokens:
+                return cur, stage, notes
+        if stage < 2:
+            cur, n_tr = self._trim_tools_for_compact(cur, max_chars=1200)
+            stage = 2
+            if n_tr:
+                notes.append(f"trimmed {n_tr} large tool output{'s' if n_tr != 1 else ''}")
+            if self.est_tokens(cur, rate) <= target_tokens:
+                return cur, stage, notes
+        cur, n_drop = self._drop_oldest_for_compact(cur, target_tokens, rate)
+        stage = 3
+        if n_drop:
+            notes.append(f"skipped {n_drop} oldest message{'s' if n_drop != 1 else ''} in summary input")
+        return cur, stage, notes
+
     def compact(self, reason: str = "") -> bool:
         """The summary from the model at the end of the conversation it holds, then the conversation rebuilt as the
         summary plus the recent tail.  The full history is kept in local/chats/compacted/."""
@@ -4733,15 +5105,33 @@ class Chat:
             say(f"{RED}no model loaded{RESET}")
             return False
         say(f"\n{MAGENTA}COMPACTING{RESET} {DIM}({reason}){RESET}")
+        hook = UI_HOOK[0]
+        if hook is not None and hasattr(hook, "on_compact_start"):
+            hook.on_compact_start(self.model["id"], reason)
         before, used = len(self.messages), self.ctx_used
+        rate = self.token_rate()
         tail = self.tail_start()
         req = COMPACT_PROMPT + (f"\n\nWhy now: {reason}" if reason else "")
         hist = self.wire()
         if hist and hist[-1].get("tool_calls"):   # a call still waiting for its results: in the tail, not summarized
             hist = hist[:-1]
+        ctx = int(self.model.get("max_context") or 0)
+        need_room = min(COMPACT_SUMMARY_MAX + 1024, max(2048, ctx // 6)) if ctx > 0 else 0
+        req_est = self.est_tokens([{"role": "user", "content": req}], rate)
+        target_tokens = max(2048, ctx - need_room - req_est) if ctx > 0 else 0
+        shrink_stage = 0
+        # Only alter `hist` proactively when the full history does not leave safe room for the summary
+        # (in the normal 85% soft-compact case, `hist` stays untouched so the server's KV prefix stays warm).
+        if ctx > 0 and max(self.ctx_used, self.est_tokens(hist, rate)) + req_est > ctx - need_room:
+            hist, shrink_stage, notes = self._fit_compact_hist(hist, target_tokens, rate, stage=shrink_stage)
+            if notes:
+                note_s = ", ".join(notes)
+                say(f"{DIM}  compaction input adjusted to fit context ({note_s}){RESET}")
+                if hook is not None and hasattr(hook, "on_compact_status"):
+                    hook.on_compact_status(note_s)
         body = {"model": self.model["id"], "stream": True,
                 "messages": hist + [{"role": "user", "content": req}], "max_tokens": COMPACT_SUMMARY_MAX}
-        if self.agent:                          # the same tools: the system turn, and so the server's cache, unchanged
+        if self.agent and shrink_stage == 0:    # keep tools only when prefix is untouched so the server's KV cache holds
             body["tools"] = self.agent.tools()
         if self.level:
             body["reasoning_effort"] = self.level
@@ -4749,29 +5139,83 @@ class Chat:
         # cap thinking without changing reasoning_effort, so the server's KV prefix stays warm and never runs out of room
         cur_b = body.get("reasoning_budget_tokens")
         body["reasoning_budget_tokens"] = min(int(cur_b), COMPACT_THINK_MAX) if cur_b else COMPACT_THINK_MAX
+        emit_tty = hook is None or getattr(hook, "echo_stdout", False)
         summary, t0 = [], time.time()
         self.bar.run(self.model["id"], self.ctx_used, self.model.get("max_context"))
         try:
             # a model in the middle of agent work may answer the request with a tool call (seen: Qwen3.8 writing a
             # todo_write, the summary then empty): asked again with the call refused (same tools, so the cached
-            # prefix holds), then with no tools offered at all
-            for attempt in range(3):
+            # prefix holds), then with no tools offered at all.
+            # If the server rejects the compaction prompt for exceeding context (estimation error or tight budget),
+            # progressively shrink `hist` and retry instead of deadlocking the conversation.
+            tool_attempt = 0
+            overflow_retries = 0
+            cur_req = req
+            while tool_attempt < 3:
                 called = False
                 end_finish = None
-                # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply)
-                r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "")
-                for kind, v in self.api.stream(body):
-                    if kind == "content":
-                        summary.append(v)
-                        r.write(v)
-                    elif kind == "tool":        # a tool call while summarizing: the summary stops before it
-                        called = True
-                        break
-                    elif kind == "end":
-                        end_finish = v.get("finish") or v.get("finish_reason")
-                        if v.get("usage"):
-                            self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
-                r.end()
+                # the summary's Markdown drawn as an answer's is, dimmed (it is for the model, not a reply);
+                # skip stdout rendering when running under a non-TTY GUI hook (avoids BrokenPipeError on closed stdout).
+                r = Render(lambda t: self.bar.write(sys.stdout, t), base="\x1b[2m" if TTY else "") if emit_tty else None
+                try:
+                    for kind, v in self.api.stream(body):
+                        if kind == "reasoning":
+                            if hook is not None:
+                                hook.on_stream_delta("reasoning", v)
+                        elif kind == "content":
+                            summary.append(v)
+                            if r is not None:
+                                r.write(v)
+                            if hook is not None:
+                                hook.on_stream_delta("content", v)
+                        elif kind == "tool":        # a tool call while summarizing: the summary stops before it
+                            called = True
+                            break
+                        elif kind == "end":
+                            end_finish = v.get("finish") or v.get("finish_reason")
+                            if v.get("usage"):
+                                self.count(v["usage"], v.get("timings") or {})   # the summary is part of this conversation too
+                except RuntimeError as e:
+                    if r is not None:
+                        r.end()
+                    if _is_ctx_overflow_error(e) and overflow_retries < 4:
+                        overflow_retries += 1
+                        summary = []
+                        try:
+                            self.api.live.close()
+                        except Exception:
+                            pass
+                        parsed = _parse_overflow_tokens(str(e))
+                        if parsed and parsed[0] > 0 and parsed[1] > 0:
+                            actual_p, actual_ctx = parsed
+                            total_chars = max(1, self._chars(hist + [{"role": "user", "content": cur_req}]))
+                            rate = max(rate, actual_p / total_chars)
+                            eff_need = min(COMPACT_SUMMARY_MAX + 1024, max(2048, actual_ctx // 6))
+                            cur_req_est = self.est_tokens([{"role": "user", "content": cur_req}], rate)
+                            next_target = max(1024, actual_ctx - eff_need - cur_req_est)
+                            target_tokens = min(target_tokens, next_target) if target_tokens else next_target
+                        else:
+                            rate = max(rate, 1 / 3.5)
+                            cur_est = max(1, self.est_tokens(hist, rate))
+                            next_target = max(1024, int(cur_est * 0.72))
+                            target_tokens = min(target_tokens, next_target) if target_tokens else next_target
+                        # Advance at least one shrink stage (or drop oldest on stage 3) so the payload strictly shrinks.
+                        hist, shrink_stage, notes = self._fit_compact_hist(hist, target_tokens, rate, stage=shrink_stage)
+                        if not notes and shrink_stage == 3:
+                            cur_est = max(1, self.est_tokens(hist, rate))
+                            hist, _ = self._drop_oldest_for_compact(hist, max(512, int(cur_est * 0.7)), rate)
+                            notes = ["trimmed further to fit context"]
+                        if shrink_stage > 0:
+                            body.pop("tools", None)
+                        retry_note = f"retry {overflow_retries}: {', '.join(notes) or 'shortened payload'}"
+                        say(f"{RESET}{DIM}  compaction {retry_note}{RESET}")
+                        if hook is not None and hasattr(hook, "on_compact_status"):
+                            hook.on_compact_status(retry_note)
+                        body["messages"] = hist + [{"role": "user", "content": cur_req}]
+                        continue
+                    raise
+                if r is not None:
+                    r.end()
                 if not called or "".join(summary).strip():
                     break
                 try:
@@ -4779,30 +5223,41 @@ class Chat:
                 except Exception:
                     pass
                 summary = []
-                if attempt == 0:
-                    body["messages"] = body["messages"][:-1] + [{"role": "user", "content": req + COMPACT_NO_TOOL}]
+                if tool_attempt == 0:
+                    cur_req = req + COMPACT_NO_TOOL
+                    body["messages"] = hist + [{"role": "user", "content": cur_req}]
                 else:
                     body["tool_choice"] = "none"
+                tool_attempt += 1
         except KeyboardInterrupt:
             self.bar.done()
             try:
                 self.api.live.close()
             except Exception:
                 pass
+            if hook is not None and hasattr(hook, "on_compact_end"):
+                hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}\n{DIM}[compaction stopped: the conversation is as it was]{RESET}")
             return False
         except (RuntimeError, OSError, http.client.HTTPException) as e:
             self.bar.done()
+            try:
+                self.api.live.close()
+            except Exception:
+                pass
+            if hook is not None and hasattr(hook, "on_compact_end"):
+                hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}{RED}compaction failed: {e}; the conversation is as it was{RESET}")
             return False
         self.bar.done()
         text = "".join(summary).strip()
         if not text:
             why = " (reached max_tokens while thinking)" if end_finish == "length" else ""
+            if hook is not None and hasattr(hook, "on_compact_end"):
+                hook.on_compact_end(False, self.ctx_used, self.model.get("max_context"), dict(self.usage))
             say(f"{RESET}{RED}compaction: the summary was empty{why}; the conversation is as it was{RESET}")
             return False
         # the full history first, beside the chats (not one of them: --chats and /sessions list local/chats/*.json)
-        rate = self.token_rate()                # the history's own rate, before it is replaced
         name = self.save()
         keep = CHATS / "compacted"
         keep.mkdir(parents=True, exist_ok=True)
@@ -4819,6 +5274,8 @@ class Chat:
         self.messages = [{"role": "user", "content": COMPACT_HEAD + text + COMPACT_TAIL + jobs}] + self.messages[tail:]
         self.ctx_used = self.est_tokens(self.wire(), rate)
         self.save()
+        if hook is not None and hasattr(hook, "on_compact_end"):
+            hook.on_compact_end(True, self.ctx_used, self.model.get("max_context"), dict(self.usage))
         say(f"{RESET}\n{DIM}[compacted in {time.time() - t0:.0f} s: {before} messages, ~{used} tokens -> the summary + "
             f"{before - tail} recent messages, ~{self.ctx_used} tokens; the full history in {keep}]{RESET}")
         return True
@@ -5039,7 +5496,10 @@ class Chat:
                     + RESET)
                 return True
             text, imgs = text_of(self.messages[i]["content"]), images_of(self.messages[i]["content"])
+            old_rate = self.token_rate() if self.messages else (1 / 3.5)
             del self.messages[i:]
+            self.ctx_used = (min(self.ctx_used, self.est_tokens(self.wire(), old_rate))
+                             if self.messages and self.ctx_used else 0)
             if cmd == "retry":
                 self.ask(text, images=imgs)
             elif cmd == "edit":
@@ -5903,12 +6363,133 @@ class Chat:
         readline.set_completion_display_matches_hook(self.show_matches)
         self.readline = readline
 
+    def _mention_root(self) -> Path:
+        return (self.agent.root if self.agent else Path.cwd()).resolve()
+
+    def _mention_matches(self, query: str, limit: int = 20, max_scan: int = 15_000) -> list[str]:
+        """Workspace files matching `@query` for readline Tab completion."""
+        skip_dirs = {
+            ".git", "node_modules", ".venv", "venv", "__pycache__",
+            "models", "third_party", "dist", "target", ".next", ".cache",
+        }
+        skip_prefixes = ("build-hip", "build-llama", "build-vision", "build-gpu")
+        cwd = self._mention_root()
+        q = str(query or "").strip().lower().replace("\\", "/").lstrip("./")
+        hits: list[tuple[tuple[int, int, str], str]] = []
+        scanned = 0
+        for root, dirs, files in os.walk(cwd, topdown=True):
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in skip_dirs and not d.startswith(skip_prefixes) and d != "build"
+            )
+            rp = Path(root)
+            for fname in files:
+                scanned += 1
+                if scanned > max_scan:
+                    break
+                full = rp / fname
+                try:
+                    rel = full.relative_to(cwd).as_posix()
+                except ValueError:
+                    continue
+                rel_l, name_l = rel.lower(), fname.lower()
+                if q and q not in rel_l:
+                    continue
+                if not q or name_l == q:
+                    score = 0
+                elif name_l.startswith(q):
+                    score = 1
+                elif rel_l.startswith(q):
+                    score = 2
+                elif q in name_l:
+                    score = 3
+                else:
+                    score = 4
+                hits.append(((score, len(rel), rel_l), "@" + rel))
+            if scanned > max_scan:
+                break
+        hits.sort(key=lambda item: item[0])
+        return [m for _, m in hits[:limit]]
+
+    def expand_mentions(self, text: str) -> tuple[str, list[str]]:
+        """Attach contents of valid workspace `@path` tokens (text prefixed, images returned as data URLs)."""
+        if "@" not in text:
+            return text, []
+        cwd = self._mention_root()
+        img_mime = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+        }
+        max_text = 120_000
+        max_img = 8 * 1024 * 1024
+        seen: set[str] = set()
+        blocks: list[str] = []
+        images: list[str] = []
+        # Skip fenced code blocks so pasted code containing `@file` is not expanded.
+        parts = re.split(r"(```[\s\S]*?```)", text)
+        for i in range(0, len(parts), 2):
+            for m in re.finditer(r"(?:^|(?<=\s))@([^\s]+)", parts[i]):
+                raw = m.group(1).rstrip(".,;:!?)\"'")
+                if not raw or raw.startswith("/") or raw.startswith("\\"):
+                    continue
+                rel_p = Path(raw)
+                if ".." in rel_p.parts:
+                    continue
+                try:
+                    target = (cwd / rel_p).resolve()
+                except OSError:
+                    continue
+                if not (target == cwd or cwd in target.parents) or not target.is_file():
+                    continue
+                try:
+                    rel = target.relative_to(cwd).as_posix()
+                except ValueError:
+                    continue
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                ext = target.suffix.lower()
+                if ext in img_mime:
+                    if not self.takes_images():
+                        say(f"{DIM}  (@{rel}: current model does not accept images){RESET}")
+                        continue
+                    try:
+                        st_sz = target.stat().st_size
+                        if st_sz > max_img:
+                            say(f"{DIM}  (@{rel}: image too large, {st_sz} bytes){RESET}")
+                            continue
+                        b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+                        images.append(f"data:{img_mime[ext]};base64,{b64}")
+                        say(f"{DIM}  [attached image @{rel}]{RESET}")
+                    except OSError:
+                        continue
+                    continue
+                try:
+                    st_sz = target.stat().st_size
+                    raw_b = target.read_bytes()[: max_text * 4 + 1]
+                except OSError:
+                    continue
+                if b"\0" in raw_b[:4096]:
+                    say(f"{DIM}  (@{rel}: skipped binary file){RESET}")
+                    continue
+                body = raw_b.decode("utf-8", errors="replace")
+                truncated = st_sz > max_text * 4 or len(body) > max_text
+                if len(body) > max_text:
+                    body = body[:max_text]
+                if truncated:
+                    body += f"\n\n... [truncated; total size {int(st_sz)} bytes]"
+                blocks.append(f"{rel}:\n```\n{body}\n```")
+                say(f"{DIM}  [attached @{rel}]{RESET}")
+        if not blocks:
+            return text, images
+        return "\n\n".join(blocks) + "\n\n" + text, images
+
     def complete(self, text: str, state: int):
         if state == 0:
             buf = self.readline.get_line_buffer()
             head = buf[:self.readline.get_begidx()]
             if not buf.startswith("/"):
-                self.matches = []
+                self.matches = self._mention_matches(text[1:]) if text.startswith("@") else []
             elif not head.strip():
                 self.matches = ["/" + n for n, *_ in COMMANDS if ("/" + n).startswith(text)]
             else:
@@ -6159,6 +6740,8 @@ class Chat:
                 continue
             text, self.pending = self.pending + line, ""
             imgs, self.images = self.images + take_images(text), []
+            text, m_imgs = self.expand_mentions(text)
+            imgs += m_imgs
             self.ask(text, images=imgs)
 
     def router_back(self) -> bool:
@@ -7191,16 +7774,44 @@ def say(text: str):
         _note_out(text + "\n")
 
 
-def start_router(api: Api, port: int, ctx: int | None = None, session_log: str | None = None) -> subprocess.Popen:
-    log = ROOT / "local" / "router.log"
-    say(f"{DIM}nothing answers at {api.host}:{api.port}: "
-        f"starting the router (./almond serve --router, log {log}) ...{RESET}")
+def start_router(api: Api, port: int, ctx: int | None = None, session_log: str | None = None,
+                 mode: str = "auto") -> subprocess.Popen:
+    use_bundled = mode == "bundled" or (mode == "auto" and getattr(sys, "frozen", False))
     env = dict(os.environ)                               # (launch.py / the server: every model the router starts)
     if ctx:
         env["ALMOND_CTX"] = str(ctx)
     if session_log:
         env["ALMOND_SESSION_LOG"] = session_log
-    p = subprocess.Popen([sys.executable, str(ROOT / "tools/cli/launch.py"), "--router", "--port", str(port)], cwd=ROOT,
+    if use_bundled:
+        if not (ROOT / "local" / "router.json").is_file():
+            raise RuntimeError(
+                f"Router config not found at {ROOT / 'local' / 'router.json'}. "
+                "Set Data Folder in Settings to your Almond directory containing local/router.json and models."
+            )
+        env["ALMOND_HOME"] = str(ROOT)
+        cmd = [sys.executable, "--serve-launch", "--router", "--port", str(port)]
+    else:
+        launch_py = ROOT / "tools" / "cli" / "launch.py"
+        if not launch_py.is_file():
+            raise RuntimeError(
+                f"Local Almond server not found at {ROOT} (missing tools/cli/launch.py). "
+                "Set Data Folder in Settings to your Almond directory, switch to Bundled mode, or connect to a remote server."
+            )
+        if getattr(sys, "frozen", False):
+            py_exe = next(
+                (str(p) for p in (ROOT / ".venv" / "bin" / "python", ROOT / ".venv" / "Scripts" / "python.exe") if p.is_file()),
+                shutil.which("python3") or shutil.which("python") or "",
+            )
+            if not py_exe:
+                raise RuntimeError("Python interpreter not found to launch local router (expected .venv or python3 on PATH).")
+        else:
+            py_exe = sys.executable
+        cmd = [py_exe, str(launch_py), "--router", "--port", str(port)]
+    log = ROOT / "local" / "router.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    say(f"{DIM}nothing answers at {api.host}:{api.port}: "
+        f"starting the router (mode={mode}, log {log}) ...{RESET}")
+    p = subprocess.Popen(cmd, cwd=ROOT,
                          start_new_session=True,
                          stdout=open(log, "a"), stderr=subprocess.STDOUT, env=env)
     for _ in range(240):
@@ -7369,7 +7980,8 @@ def main() -> int:
                     help=f"with --agent: up to {LONG_STEPS} steps per turn instead of {AGENT_STEPS} (/long switches it; "
                          "env ALMOND_LONG_TASK=1)")
     g3.add_argument("--auto-approve", "--yes", dest="yes", action="store_true", help="with --agent (--yes: the old name): do not ask before a write, an edit, a command or /tmp (other paths outside still ask)")
-    g3.add_argument("--allow-tmp", dest="allow_tmp", action="store_true", help="with --agent: allow reads/writes inside /tmp without asking even without --auto-approve")
+    g3.add_argument("--allow-tmp", dest="allow_tmp", action="store_true", default=True, help="with --agent: allow reads/writes inside /tmp without asking (on by default)")
+    g3.add_argument("--no-allow-tmp", dest="allow_tmp", action="store_false", help="with --agent: ask before reads/writes inside /tmp")
     g_orch.add_argument("--orch", action="store_true",
                         help="enable the orchestrator using local/orchestrator.json (and any --planner/--executor overrides)")
     g_orch.add_argument("--planner", metavar="MODEL", default=None,

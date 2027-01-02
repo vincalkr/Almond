@@ -246,7 +246,13 @@ class Jobs:
     TAIL = 30
 
     def __init__(self, jobs_dir: Path | None = None, on_change=None, on_finish_notify=None):
-        self.DIR = jobs_dir or (Path(__file__).resolve().parents[2] / "local" / "jobs")
+        if jobs_dir is None:
+            try:
+                from common import client as _client
+            except ImportError:
+                import client as _client  # type: ignore[no-redef]
+            jobs_dir = _client.resolve_root(__file__, parents=2) / "local" / "jobs"
+        self.DIR = jobs_dir
         self.on_change = on_change or (lambda: None)
         if on_finish_notify is None:
             import almond_notify

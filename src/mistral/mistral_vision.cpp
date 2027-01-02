@@ -1,4 +1,5 @@
 #include "mistral_vision.hpp"
+#include "mistral_kernels.cuh"
 
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
@@ -468,6 +469,323 @@ bool VisionEncoder::encode(const Mmi1Picture& pic, VisionEncoded& out, std::stri
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "mistral-vision: encoded %dx%d -> %dx%d (%d patches -> %d tokens) in %.1f ms\n",
                  pic.width, pic.height, dst_w, dst_h, N, N_m, ms);
+    return true;
+}
+
+bool VisionEncoder::encode_gpu(const Mmi1Picture& pic, const VisionGpuCtx& g, VisionEncoded& out, std::string& err) {
+    if (!loaded_) { err = "vision encoder not loaded"; return false; }
+    if (!g.stream || !g.blas || !g.scratch_a || g.bytes_a == 0 ||
+        (head_dim_ != 128 && head_dim_ != 64) ||
+        patch_w_->type != GGML_TYPE_BF16 || pre_ln_->type != GGML_TYPE_F32 ||
+        mm1_w_->type != GGML_TYPE_BF16 || mm2_w_->type != GGML_TYPE_BF16 ||
+        (pre_proj_norm_ && pre_proj_norm_->type != GGML_TYPE_F32) ||
+        (patch_merger_ && patch_merger_->type != GGML_TYPE_BF16) ||
+        (mm1_b_ && mm1_b_->type != GGML_TYPE_F32) ||
+        (mm2_b_ && mm2_b_->type != GGML_TYPE_F32)) {
+        return encode(pic, out, err);
+    }
+    for (const Layer& l : layers_) {
+        if (l.ln1->type != GGML_TYPE_F32 || l.ln2->type != GGML_TYPE_F32 ||
+            l.wq->type != GGML_TYPE_BF16 || l.wk->type != GGML_TYPE_BF16 ||
+            l.wv->type != GGML_TYPE_BF16 || l.wo->type != GGML_TYPE_BF16 ||
+            l.w1->type != GGML_TYPE_BF16 || l.w2->type != GGML_TYPE_BF16 || l.w3->type != GGML_TYPE_BF16) {
+            return encode(pic, out, err);
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Target size matching Pixtral / Mistral v15 processor (identical to CPU encode)
+    const int factor = patch_size_ * merge_size_;
+    int w = pic.width, h = pic.height;
+    const double ratio = std::max((double) h / max_image_size_, (double) w / max_image_size_);
+    if (ratio > 1.0) {
+        w = std::max(1, round_half_even((double) w / ratio));
+        h = std::max(1, round_half_even((double) h / ratio));
+    }
+    const int nx = (w - 1) / factor + 1;
+    const int ny = (h - 1) / factor + 1;
+    const int dst_w = nx * factor;
+    const int dst_h = ny * factor;
+
+    const std::vector<float> resized = resize_area_f32(pic.rgb.data(), pic.width, pic.height, dst_w, dst_h);
+    const size_t plane = (size_t) dst_w * dst_h;
+    std::vector<float> chw(plane * 3u);
+    for (size_t i = 0; i < plane; ++i) {
+        chw[0 * plane + i] = (resized[3 * i + 0] / 255.0f - mean_[0]) / std_[0];
+        chw[1 * plane + i] = (resized[3 * i + 1] / 255.0f - mean_[1]) / std_[1];
+        chw[2 * plane + i] = (resized[3 * i + 2] / 255.0f - mean_[2]) / std_[2];
+    }
+
+    const int pw = dst_w / patch_size_;
+    const int ph = dst_h / patch_size_;
+    const int N = ph * pw;
+    const int N_m = ny * nx;
+    const int m2 = merge_size_ * merge_size_;
+    const int P = 3 * patch_size_ * patch_size_;
+
+    auto f32_to_bf16_host = [](float x) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (uint16_t) (u >> 16);
+    };
+
+    // Pack patches [N, 3 * ps * ps] BF16 matching ggml_conv_2d(patch_w_[ps, ps, 3, n_embd])
+    std::vector<uint16_t> patches_bf16((size_t) N * P);
+    for (int pr = 0; pr < ph; ++pr) {
+        for (int pc = 0; pc < pw; ++pc) {
+            uint16_t* dst = patches_bf16.data() + (size_t) (pr * pw + pc) * P;
+            for (int c = 0; c < 3; ++c) {
+                const float* ch = chw.data() + (size_t) c * plane;
+                for (int ky = 0; ky < patch_size_; ++ky) {
+                    const float* row = ch + (size_t) (pr * patch_size_ + ky) * dst_w + pc * patch_size_;
+                    for (int kx = 0; kx < patch_size_; ++kx) {
+                        dst[(c * patch_size_ + ky) * patch_size_ + kx] = f32_to_bf16_host(row[kx]);
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<int32_t> pos_h(N), pos_w(N);
+    for (int pr = 0; pr < ph; ++pr)
+        for (int pc = 0; pc < pw; ++pc) {
+            pos_h[pr * pw + pc] = pr;
+            pos_w[pr * pw + pc] = pc;
+        }
+    std::vector<int32_t> merge_idx((size_t) N_m * m2);
+    for (int rm = 0; rm < ny; ++rm)
+        for (int cm = 0; cm < nx; ++cm)
+            for (int dr = 0; dr < merge_size_; ++dr)
+                for (int dc = 0; dc < merge_size_; ++dc)
+                    merge_idx[(rm * nx + cm) * m2 + dr * merge_size_ + dc] =
+                        (rm * merge_size_ + dr) * pw + (cm * merge_size_ + dc);
+
+    // Two-pool bump allocator over Card 0's idle dc.streams + dc.sc.q8_deq (0 extra VRAM!)
+    struct TwoPoolBump {
+        uint8_t* p[2];
+        size_t cap[2];
+        size_t off[2] = {0, 0};
+        struct Mark { size_t a, b; };
+        Mark mark() const { return {off[0], off[1]}; }
+        void reset(Mark m) { off[0] = m.a; off[1] = m.b; }
+        void* alloc(size_t bytes) {
+            const size_t n = (bytes + 255u) & ~size_t(255u);
+            for (int i = 0; i < 2; ++i) {
+                if (p[i] && off[i] + n <= cap[i]) {
+                    void* r = p[i] + off[i];
+                    off[i] += n;
+                    return r;
+                }
+            }
+            return nullptr;
+        }
+    };
+    TwoPoolBump pool{{reinterpret_cast<uint8_t*>(g.scratch_a), reinterpret_cast<uint8_t*>(g.scratch_b)},
+                     {g.bytes_a, g.bytes_b}};
+
+    size_t max_w_bytes = std::max({ggml_nbytes(patch_w_), ggml_nbytes(mm1_w_), ggml_nbytes(mm2_w_),
+                                   patch_merger_ ? ggml_nbytes(patch_merger_) : size_t(0)});
+    for (const Layer& l : layers_) {
+        max_w_bytes = std::max({max_w_bytes, ggml_nbytes(l.wq), ggml_nbytes(l.w1), ggml_nbytes(l.w2)});
+    }
+    auto* d_x = static_cast<float*>(pool.alloc((size_t) N * n_embd_ * sizeof(float)));
+    auto* d_cur = static_cast<uint16_t*>(pool.alloc((size_t) N * n_embd_ * sizeof(uint16_t)));
+    auto* d_w = static_cast<uint16_t*>(pool.alloc(max_w_bytes));
+    auto* d_norm = static_cast<float*>(pool.alloc((size_t) std::max(n_embd_, n_out_) * sizeof(float)));
+    auto* d_ph = static_cast<int32_t*>(pool.alloc((size_t) N * sizeof(int32_t)));
+    auto* d_pw = static_cast<int32_t*>(pool.alloc((size_t) N * sizeof(int32_t)));
+    auto* d_midx = static_cast<int32_t*>(pool.alloc((size_t) N_m * m2 * sizeof(int32_t)));
+    if (!d_x || !d_cur || !d_w || !d_norm || !d_ph || !d_pw || !d_midx) {
+        std::fprintf(stderr, "mistral-vision: GPU scratch too small for %dx%d (%d patches), falling back to CPU\n",
+                     dst_w, dst_h, N);
+        return encode(pic, out, err);
+    }
+
+    const auto temp_mark = pool.mark();
+    // Dynamically size FFN chunk to max tokens that fit in remaining scratch (usually full N on Flash -> 1 H2D/weight!)
+    const size_t rem_a = (g.bytes_a > temp_mark.a) ? (g.bytes_a - temp_mark.a) : 0;
+    const size_t rem_b = (g.bytes_b > temp_mark.b) ? (g.bytes_b - temp_mark.b) : 0;
+    const size_t ff_per_tok = (size_t) (2 * n_ff_ + n_embd_) * sizeof(uint16_t);
+    int ff_chunk = N;
+    while (ff_chunk > 256) {
+        pool.reset(temp_mark);
+        if (pool.alloc((size_t) ff_chunk * n_ff_ * 2) &&
+            pool.alloc((size_t) ff_chunk * n_ff_ * 2) &&
+            pool.alloc((size_t) ff_chunk * n_embd_ * 2)) break;
+        ff_chunk = std::max(256, ff_chunk / 2);
+    }
+    (void) rem_a; (void) rem_b; (void) ff_per_tok;
+    // Pre-check that attention (4*[N,D] BF16), FFN chunk, and projector fit before touching the GPU
+    auto check_alloc = [&](std::initializer_list<size_t> sizes) -> bool {
+        pool.reset(temp_mark);
+        for (size_t sz : sizes) if (!pool.alloc(sz)) return false;
+        return true;
+    };
+    const size_t nd_bf = (size_t) N * n_embd_ * sizeof(uint16_t);
+    const size_t patch_in_bytes = (size_t) N * P * sizeof(uint16_t);
+    const size_t merged_bytes = (size_t) N_m * (size_t) n_embd_ * m2 * sizeof(uint16_t);
+    const size_t m1_bytes = (size_t) N_m * n_out_ * sizeof(uint16_t);
+    const size_t out_bytes = (size_t) N_m * n_out_ * sizeof(float);
+    if (!check_alloc({patch_in_bytes}) ||
+        !check_alloc({nd_bf, nd_bf, nd_bf, nd_bf}) ||
+        !check_alloc({(size_t) ff_chunk * n_ff_ * 2, (size_t) ff_chunk * n_ff_ * 2, (size_t) ff_chunk * n_embd_ * 2}) ||
+        !check_alloc({merged_bytes, m1_bytes, out_bytes})) {
+        std::fprintf(stderr, "mistral-vision: GPU phase scratch too small for %dx%d (%d patches), falling back to CPU\n",
+                     dst_w, dst_h, N);
+        return encode(pic, out, err);
+    }
+
+    if (hipSetDevice(g.hip_id) != hipSuccess) return encode(pic, out, err);
+    hipStream_t s = g.stream;
+    hipblasSetStream(g.blas, s);
+    const float alpha = 1.0f, beta = 0.0f;
+
+    auto h2d = [&](void* dst, const void* src, size_t bytes) -> bool {
+        return hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, s) == hipSuccess;
+    };
+    auto gemm_bf16 = [&](const uint16_t* W, const uint16_t* X, uint16_t* Y, int M, int N_tok, int K) -> bool {
+        return hipblasGemmEx(g.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N_tok, K, &alpha,
+                             W, HIP_R_16BF, K, X, HIP_R_16BF, K,
+                             &beta, Y, HIP_R_16BF, M, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+    };
+    auto gemm_bf16_to_f32 = [&](const uint16_t* W, const uint16_t* X, float* Y, int M, int N_tok, int K) -> bool {
+        return hipblasGemmEx(g.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, M, N_tok, K, &alpha,
+                             W, HIP_R_16BF, K, X, HIP_R_16BF, K,
+                             &beta, Y, HIP_R_32F, M, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS;
+    };
+
+    if (!h2d(d_ph, pos_h.data(), pos_h.size() * sizeof(int32_t)) ||
+        !h2d(d_pw, pos_w.data(), pos_w.size() * sizeof(int32_t)) ||
+        !h2d(d_midx, merge_idx.data(), merge_idx.size() * sizeof(int32_t))) {
+        return encode(pic, out, err);
+    }
+
+    // 1. Patch Conv2d -> d_x [N, n_embd] F32 + pre_ln RMSNorm
+    pool.reset(temp_mark);
+    auto* d_patches = static_cast<uint16_t*>(pool.alloc(patch_in_bytes));
+    if (!h2d(d_patches, patches_bf16.data(), patch_in_bytes) ||
+        !h2d(d_w, patch_w_->data, ggml_nbytes(patch_w_)) ||
+        !gemm_bf16_to_f32(d_w, d_patches, d_x, n_embd_, N, P) ||
+        !h2d(d_norm, pre_ln_->data, ggml_nbytes(pre_ln_))) {
+        return encode(pic, out, err);
+    }
+    launch_rms_norm(s, d_x, d_norm, N, n_embd_, eps_, d_x);
+
+    // 2. 30 ViT layers (stream 1 weight matrix at a time -> 0 extra VRAM)
+    const float attn_scale = 1.0f / std::sqrt((float) head_dim_);
+    for (int il = 0; il < n_layer_; ++il) {
+        const Layer& l = layers_[il];
+
+        // Attention block
+        pool.reset(temp_mark);
+        auto* d_q = static_cast<uint16_t*>(pool.alloc(nd_bf));
+        auto* d_k = static_cast<uint16_t*>(pool.alloc(nd_bf));
+        auto* d_v = static_cast<uint16_t*>(pool.alloc(nd_bf));
+        auto* d_o = static_cast<uint16_t*>(pool.alloc(nd_bf));
+
+        if (!h2d(d_norm, l.ln1->data, ggml_nbytes(l.ln1))) return encode(pic, out, err);
+        launch_rms_norm_f32_to_bf16(s, d_x, d_norm, N, n_embd_, eps_, d_cur);
+
+        if (!h2d(d_w, l.wq->data, ggml_nbytes(l.wq)) || !gemm_bf16(d_w, d_cur, d_q, n_embd_, N, n_embd_))
+            return encode(pic, out, err);
+        if (!h2d(d_w, l.wk->data, ggml_nbytes(l.wk)) || !gemm_bf16(d_w, d_cur, d_k, n_embd_, N, n_embd_))
+            return encode(pic, out, err);
+        if (!h2d(d_w, l.wv->data, ggml_nbytes(l.wv)) || !gemm_bf16(d_w, d_cur, d_v, n_embd_, N, n_embd_))
+            return encode(pic, out, err);
+
+        launch_pixtral_rope_2d_bf16(s, d_q, d_ph, d_pw, N, n_head_, head_dim_, rope_theta_);
+        launch_pixtral_rope_2d_bf16(s, d_k, d_ph, d_pw, N, n_head_, head_dim_, rope_theta_);
+        if (!launch_vit_flash_attn_bf16(s, d_q, d_k, d_v, d_o, N, n_head_, head_dim_, attn_scale))
+            return encode(pic, out, err);
+
+        if (!h2d(d_w, l.wo->data, ggml_nbytes(l.wo)) || !gemm_bf16(d_w, d_o, d_cur, n_embd_, N, n_embd_))
+            return encode(pic, out, err);
+        launch_add_bf16_to_f32_inplace(s, d_x, d_cur, N * n_embd_);
+
+        // SwiGLU FFN block (chunked to ff_chunk=2048 so h1/h3 stay <= 48 MiB!)
+        pool.reset(temp_mark);
+        auto* d_h1 = static_cast<uint16_t*>(pool.alloc((size_t) ff_chunk * n_ff_ * sizeof(uint16_t)));
+        auto* d_h3 = static_cast<uint16_t*>(pool.alloc((size_t) ff_chunk * n_ff_ * sizeof(uint16_t)));
+        auto* d_ffo = static_cast<uint16_t*>(pool.alloc((size_t) ff_chunk * n_embd_ * sizeof(uint16_t)));
+
+        if (!h2d(d_norm, l.ln2->data, ggml_nbytes(l.ln2))) return encode(pic, out, err);
+        launch_rms_norm_f32_to_bf16(s, d_x, d_norm, N, n_embd_, eps_, d_cur);
+
+        for (int off = 0; off < N; off += ff_chunk) {
+            const int cn = std::min(ff_chunk, N - off);
+            const uint16_t* cur_c = d_cur + (size_t) off * n_embd_;
+            if (!h2d(d_w, l.w1->data, ggml_nbytes(l.w1)) || !gemm_bf16(d_w, cur_c, d_h1, n_ff_, cn, n_embd_))
+                return encode(pic, out, err);
+            if (!h2d(d_w, l.w3->data, ggml_nbytes(l.w3)) || !gemm_bf16(d_w, cur_c, d_h3, n_ff_, cn, n_embd_))
+                return encode(pic, out, err);
+            launch_swiglu_bf16_inplace(s, d_h1, d_h3, cn * n_ff_);
+            if (!h2d(d_w, l.w2->data, ggml_nbytes(l.w2)) || !gemm_bf16(d_w, d_h1, d_ffo, n_embd_, cn, n_ff_))
+                return encode(pic, out, err);
+            launch_add_bf16_to_f32_inplace(s, d_x + (size_t) off * n_embd_, d_ffo, cn * n_embd_);
+        }
+    }
+
+    // 3. Pre-projector RMSNorm + 2x2 Patch Merger + 2-layer GELU adapter
+    if (pre_proj_norm_) {
+        if (!h2d(d_norm, pre_proj_norm_->data, ggml_nbytes(pre_proj_norm_))) return encode(pic, out, err);
+        launch_rms_norm(s, d_x, d_norm, N, n_embd_, eps_, d_x);
+    }
+
+    pool.reset(temp_mark);
+    auto* d_merged = static_cast<uint16_t*>(pool.alloc(merged_bytes));
+    auto* d_m1 = static_cast<uint16_t*>(pool.alloc(m1_bytes));
+    auto* d_out = static_cast<float*>(pool.alloc(out_bytes));
+
+    const uint16_t* mm1_in = nullptr;
+    int mm1_rows = N;
+    if (merge_size_ > 1 && patch_merger_) {
+        launch_vit_patch_merge_bf16(s, d_x, d_midx, d_merged, N_m, m2, n_embd_);
+        if (!h2d(d_w, patch_merger_->data, ggml_nbytes(patch_merger_)) ||
+            !gemm_bf16(d_w, d_merged, d_cur, n_embd_, N_m, n_embd_ * m2)) {
+            return encode(pic, out, err);
+        }
+        mm1_in = d_cur;
+        mm1_rows = N_m;
+    } else {
+        launch_f32_to_bf16(s, d_x, d_cur, N * n_embd_);
+        mm1_in = d_cur;
+        mm1_rows = N;
+    }
+
+    if (!h2d(d_w, mm1_w_->data, ggml_nbytes(mm1_w_)) ||
+        !gemm_bf16(d_w, mm1_in, d_m1, n_out_, mm1_rows, n_embd_)) {
+        return encode(pic, out, err);
+    }
+    const float* b1_ptr = nullptr;
+    if (mm1_b_) {
+        if (!h2d(d_norm, mm1_b_->data, ggml_nbytes(mm1_b_))) return encode(pic, out, err);
+        b1_ptr = d_norm;
+    }
+    launch_add_bias_gelu_bf16_inplace(s, d_m1, b1_ptr, mm1_rows, n_out_, gelu_tanh_);
+
+    if (!h2d(d_w, mm2_w_->data, ggml_nbytes(mm2_w_)) ||
+        !gemm_bf16_to_f32(d_w, d_m1, d_out, n_out_, mm1_rows, n_out_)) {
+        return encode(pic, out, err);
+    }
+    if (mm2_b_) {
+        if (!h2d(d_norm, mm2_b_->data, ggml_nbytes(mm2_b_))) return encode(pic, out, err);
+        launch_add_bias_f32_inplace(s, d_out, d_norm, mm1_rows, n_out_);
+    }
+
+    out.nx = nx;
+    out.ny = ny;
+    out.n_embd = n_out_;
+    out.embd.resize((size_t) mm1_rows * n_out_);
+    if (hipMemcpyAsync(out.embd.data(), d_out, out.embd.size() * sizeof(float), hipMemcpyDeviceToHost, s) != hipSuccess ||
+        hipStreamSynchronize(s) != hipSuccess) {
+        return encode(pic, out, err);
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "mistral-vision: GPU encoded %dx%d -> %dx%d (%d patches -> %d tokens) in %.1f ms\n",
+                 pic.width, pic.height, dst_w, dst_h, N, mm1_rows, ms);
     return true;
 }
 
