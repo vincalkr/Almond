@@ -484,7 +484,7 @@ class AlmondApp {
           }
         },
         bg_done: (d) => {
-          const title = d?.title || d?.name || t("new_chat_untitled");
+          const title = this.#formatSessionTitle(d?.title || d?.name || t("new_chat_untitled"));
           this.#toast(t("bg_chat_done", { title }), d?.stopped ? "" : "ok");
           this.#refreshSessions();
         },
@@ -2500,13 +2500,25 @@ class AlmondApp {
     }
   }
 
+  #formatSessionTitle(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    // Display only: strip auto-generated YYYYMMDD-HHMM- (or -HHMMSS-) prefix and humanize hyphens.
+    const m = s.match(/^\d{8}-\d{4}(?:\d{2})?-(.+)$/);
+    if (!m) return s;
+    return m[1].replace(/[-_]+/g, " ").trim() || s;
+  }
+
   #renderSessions() {
     const q = ($("#session-search").value || "").trim().toLowerCase();
     const bgList = (this.#store.get("server")?.bg_chats || []).filter(
       (b) => !b.name && (!q || (b.title || "").toLowerCase().includes(q) || (b.model || "").toLowerCase().includes(q))
     );
     const list = (this.#store.get("sessions") || []).filter(
-      (s) => !q || s.name.toLowerCase().includes(q) || (s.model || "").toLowerCase().includes(q)
+      (s) => !q
+        || s.name.toLowerCase().includes(q)
+        || this.#formatSessionTitle(s.name).toLowerCase().includes(q)
+        || (s.model || "").toLowerCase().includes(q)
     );
     const el = $("#session-list");
     if (!bgList.length && !list.length) {
@@ -2516,7 +2528,7 @@ class AlmondApp {
     const badgeHtml = (it) => {
       if (it.has_gate) return `<span class="session-badge-live gate" title="${escapeHtml(t("bg_chat_gate"))}">!</span>`;
       if (it.busy) return `<span class="session-badge-live" title="${escapeHtml(t("bg_chat_running"))}"></span>`;
-      if (it.done_unread) return `<span class="session-badge-live done" title="${escapeHtml(t("bg_chat_done", { title: it.title || it.name || "" }))}"></span>`;
+      if (it.done_unread) return `<span class="session-badge-live done" title="${escapeHtml(t("bg_chat_done", { title: this.#formatSessionTitle(it.title || it.name || "") }))}"></span>`;
       return "";
     };
     const bgHtml = bgList.map((b) =>
@@ -2525,15 +2537,18 @@ class AlmondApp {
       `<div class="session-item-meta"><span>${escapeHtml(b.model || "?")}</span><span>· ${b.turns || 0}t</span>` +
       `${b.busy ? `<span>· ${escapeHtml(t("bg_chat_running"))}</span>` : ""}</div></div>`
     ).join("");
-    const savedHtml = list.map((s) =>
-      `<div class="session-item ${s.active ? "active" : ""}" data-sess-name="${escapeHtml(s.name)}">` +
-      `<div class="session-item-title">${!s.active ? badgeHtml(s) : ""}<span class="title-txt">${escapeHtml(s.name)}</span></div>` +
-      `<div class="session-item-meta"><span>${escapeHtml(s.model || "?")}</span><span>· ${s.turns}t</span><span>· ${fmtRelTime(s.mtime)}</span></div>` +
-      `<div class="session-actions">` +
-      `<button type="button" data-sess-act="rename" title="${escapeHtml(t("rename"))}">✎</button>` +
-      `<button type="button" class="del" data-sess-act="delete" title="${escapeHtml(t("delete_to_trash"))}">×</button>` +
-      `</div></div>`
-    ).join("");
+    const savedHtml = list.map((s) => {
+      const displayTitle = this.#formatSessionTitle(s.name);
+      return (
+        `<div class="session-item ${s.active ? "active" : ""}" data-sess-name="${escapeHtml(s.name)}">` +
+        `<div class="session-item-title">${!s.active ? badgeHtml(s) : ""}<span class="title-txt" title="${escapeHtml(s.name)}">${escapeHtml(displayTitle)}</span></div>` +
+        `<div class="session-item-meta"><span>${escapeHtml(s.model || "?")}</span><span>· ${s.turns}t</span><span>· ${fmtRelTime(s.mtime)}</span></div>` +
+        `<div class="session-actions">` +
+        `<button type="button" data-sess-act="rename" title="${escapeHtml(t("rename"))}">✎</button>` +
+        `<button type="button" class="del" data-sess-act="delete" title="${escapeHtml(t("delete_to_trash"))}">×</button>` +
+        `</div></div>`
+      );
+    }).join("");
     el.innerHTML = bgHtml + savedHtml;
   }
 
