@@ -4,7 +4,7 @@ import { api, connectSSE, getToken } from "./api.js";
 import { AppStore, fmtBytes, fmtNum, fmtRelTime, fmtTok } from "./store.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 import { SUPPORTED_LANGS, applyI18n, getLang, setLang, t } from "./i18n.js";
-import { formatStreamPhase, renderBusyBanner, renderGateCard, renderMessageList, renderStreamingDraft, renderTodoListItems, renderToolCard, todoStats } from "./components.js";
+import { formatStreamPhase, renderArchivedSection, renderBusyBanner, renderGateCard, renderMessageList, renderStreamingDraft, renderTodoListItems, renderToolCard, todoStats } from "./components.js";
 import {
   renderAgentTab,
   renderArtifactsTab,
@@ -44,6 +44,8 @@ class AlmondApp {
   #lastGatesSig = "";
   #lastShowThinking = null;
   #lastThinkLines = null;
+  #archivedSeq = 0;
+  #lastArchivedFetchSig = "";
   #srvClearKey = false;
   #srvAutoStart = true;
   #srvMode = "repo";
@@ -337,6 +339,7 @@ class AlmondApp {
       this.#applyUiPrefs(st.ui_prefs);
       this.#store.set({ messages: msgs.messages || [], autoScroll: true }, "messages");
       this.#store.set({ sessions: sess.sessions || [] }, "sessions");
+      this.#syncArchivedMessages(st);
       this.#scrollToBottomDeferred();
     } catch (e) {
       this.#toast(t("toast_init_error", { err: e.message }), "err");
@@ -627,9 +630,11 @@ class AlmondApp {
       }
       const optsSig = `${sv?.show_thinking ?? !(sv?.agent)}|${sv?.verbose ?? false}|${sv?.has_tts ?? false}|${!(sv?.busy) && !(this.#store.get("pendingGates") || []).length}`;
       if (this.#lastMsgOptsSig && optsSig !== this.#lastMsgOptsSig) {
+        this.#renderArchived();
         this.#renderMessages();
       }
       this.#lastMsgOptsSig = optsSig;
+      this.#syncArchivedMessages(sv);
       this.#renderGates();
       this.#renderWelcome();
       if (this.#store.get("inspectorOpen") && this.#store.get("inspectorTab") !== "monitor") {
@@ -2640,6 +2645,71 @@ class AlmondApp {
       `</div></div>`;
   }
 
+  async #syncArchivedMessages(sv, { forceImages = false } = {}) {
+    const count = Number(sv?.compacted_count || 0);
+    const sig = String(sv?.compacted_sig || "");
+    const cur = this.#store.get("archived");
+    if (!count || !sig) {
+      if (cur || this.#store.get("archivedLoading")) {
+        this.#archivedSeq += 1;
+        this.#lastArchivedFetchSig = "";
+        this.#store.set({ archived: null, archivedLoading: false, archivedExpanded: true }, "archived");
+        this.#renderArchived();
+      }
+      return;
+    }
+    if (!forceImages && cur?.sig === sig) return;
+    if (!forceImages && this.#store.get("archivedLoading") && this.#lastArchivedFetchSig === sig) return;
+    this.#lastArchivedFetchSig = sig;
+    const seq = ++this.#archivedSeq;
+    const sameChat = Boolean(cur?.sig && cur.sig.split("|")[0] === sig.split("|")[0]);
+    this.#store.set({
+      archived: sameChat ? cur : null,
+      archivedLoading: true,
+      archivedExpanded: sameChat ? this.#store.get("archivedExpanded") : true,
+    }, "archived");
+    this.#renderArchived();
+    try {
+      const qs = forceImages ? "?images=1" : "";
+      const data = await api.get(`/api/chat/archived${qs}`);
+      if (seq !== this.#archivedSeq) return;
+      this.#store.set({ archived: data, archivedLoading: false }, "archived");
+      this.#renderArchived();
+    } catch {
+      if (seq !== this.#archivedSeq) return;
+      this.#lastArchivedFetchSig = "";
+      this.#store.set({ archivedLoading: false }, "archived");
+      this.#renderArchived();
+    }
+  }
+
+  #renderArchived() {
+    const el = $("#chat-archived");
+    if (!el) return;
+    const archived = this.#store.get("archived");
+    const loading = Boolean(this.#store.get("archivedLoading"));
+    const expanded = Boolean(this.#store.get("archivedExpanded"));
+    const opts = this.#msgOpts();
+    const sc = $("#chat-scroll");
+    const autoScroll = Boolean(this.#store.get("autoScroll"));
+    const prevH = sc ? sc.scrollHeight : 0;
+    const prevTop = sc ? sc.scrollTop : 0;
+    el.innerHTML = renderArchivedSection(archived, {
+      expanded,
+      loading,
+      showThinking: opts.showThinking,
+      verbose: opts.verbose,
+    });
+    if (sc) {
+      if (autoScroll) {
+        requestAnimationFrame(() => this.#scrollToBottom(false));
+      } else {
+        const delta = sc.scrollHeight - prevH;
+        if (delta !== 0) sc.scrollTop = Math.max(0, prevTop + delta);
+      }
+    }
+  }
+
   #renderMessages() {
     const el = $("#chat-messages");
     if (!el) return;
@@ -2820,6 +2890,7 @@ class AlmondApp {
   }
 
   #renderChat() {
+    this.#renderArchived();
     this.#renderMessages();
     this.#renderStream();
     this.#renderGates();
@@ -3063,18 +3134,29 @@ class AlmondApp {
       } else if (act === "undo-last") {
         await api.post("/api/chat/undo");
       } else if (act === "copy-text") {
-        const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
+        const list = actBtn.dataset.msgScope === "archived"
+          ? (this.#store.get("archived")?.messages || [])
+          : (this.#store.get("messages") || []);
+        const m = list[Number(actBtn.dataset.msgIdx)];
         if (m?.text) {
           await navigator.clipboard.writeText(m.text);
           this.#toast(t("toast_copied_msg"), "ok");
         }
       } else if (act === "copy-code") {
-        const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
+        const list = actBtn.dataset.msgScope === "archived"
+          ? (this.#store.get("archived")?.messages || [])
+          : (this.#store.get("messages") || []);
+        const m = list[Number(actBtn.dataset.msgIdx)];
         const matches = [...(m?.text || "").matchAll(/```[^\n]*\n([\s\S]*?)```/g)];
         if (matches.length) {
           await navigator.clipboard.writeText(matches.at(-1)[1].trimEnd());
           this.#toast(t("toast_copied_code"), "ok");
         }
+      } else if (act === "toggle-archived") {
+        this.#store.set({ archivedExpanded: !this.#store.get("archivedExpanded") }, "archived");
+        this.#renderArchived();
+      } else if (act === "load-archived-images") {
+        await this.#syncArchivedMessages(this.#store.get("server"), { forceImages: true });
       } else if (act === "speak-msg") {
         const m = this.#store.get("messages")[Number(actBtn.dataset.msgIdx)];
         if (m?.text) this.#playTts(m.text);
