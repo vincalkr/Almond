@@ -86,7 +86,10 @@ export const LOCALES = {
     preset_mon_sub: "VRAM, tok/s, expert cache & host metrics",
 
     // Composer & tasks strip
-    composer_placeholder: "Message Almond… (/ for commands, Ctrl+K palette, paste or drop images/files)",
+    composer_placeholder: "Message Almond… (/ commands, @ workspace files, Ctrl+K palette, paste/drop)",
+    mention_empty: "No matching files in workspace",
+    mention_truncated: "Attached {path} (truncated to fit context)",
+    mention_err: "Could not attach workspace file",
     hint_idle: "Enter send · Shift+Enter newline",
     hint_generating: "Enter queues · Ctrl+Enter sends now · Esc stops",
     btn_send: "Send",
@@ -689,7 +692,10 @@ export const LOCALES = {
     preset_mon_sub: "VRAM, tok/s, cache esperti e risorse di sistema",
 
     // Composer & tasks strip
-    composer_placeholder: "Scrivi ad Almond… (/ comandi, Ctrl+K palette, incolla o trascina file/immagini)",
+    composer_placeholder: "Scrivi ad Almond… (/ comandi, @ file workspace, Ctrl+K palette, incolla/trascina)",
+    mention_empty: "Nessun file trovato nel workspace",
+    mention_truncated: "Allegato {path} (troncato per limite contesto)",
+    mention_err: "Impossibile allegare il file del workspace",
     hint_idle: "Invio manda · Shift+Invio nuova riga",
     hint_generating: "Invio accoda · Ctrl+Invio subito · Esc ferma",
     btn_send: "Invia",
@@ -1292,7 +1298,10 @@ export const LOCALES = {
     preset_mon_sub: "VRAM, tok/s, cache experts et ressources hôte",
 
     // Composer & tasks strip
-    composer_placeholder: "Écrire à Almond… (/ commandes, Ctrl+K palette, coller ou déposer fichiers/images)",
+    composer_placeholder: "Écrire à Almond… (/ commandes, @ fichiers workspace, Ctrl+K palette, coller/déposer)",
+    mention_empty: "Aucun fichier correspondant dans le workspace",
+    mention_truncated: "Joint {path} (tronqué pour le contexte)",
+    mention_err: "Impossible de joindre le fichier du workspace",
     hint_idle: "Entrée envoie · Maj+Entrée nouvelle ligne",
     hint_generating: "Entrée met en file · Ctrl+Entrée immédiat · Échap arrête",
     btn_send: "Envoyer",
@@ -1895,7 +1904,10 @@ export const LOCALES = {
     preset_mon_sub: "VRAM, tok/s, Experten-Cache & Host-Metriken",
 
     // Composer & tasks strip
-    composer_placeholder: "Nachricht an Almond… (/ Befehle, Ctrl+K Palette, Dateien/Bilder einfügen oder ablegen)",
+    composer_placeholder: "Nachricht an Almond… (/ Befehle, @ Workspace-Dateien, Ctrl+K Palette, einfügen/ablegen)",
+    mention_empty: "Keine passenden Dateien im Workspace",
+    mention_truncated: "{path} angehängt (gekürzt für Kontext)",
+    mention_err: "Workspace-Datei konnte nicht angehängt werden",
     hint_idle: "Enter senden · Shift+Enter Zeilenumbruch",
     hint_generating: "Enter reiht ein · Ctrl+Enter sofort · Esc stoppt",
     btn_send: "Senden",
@@ -2498,7 +2510,10 @@ export const LOCALES = {
     preset_mon_sub: "VRAM, tok/s, caché de expertos y recursos del host",
 
     // Composer & tasks strip
-    composer_placeholder: "Escribe a Almond… (/ comandos, Ctrl+K paleta, pega o suelta archivos/imágenes)",
+    composer_placeholder: "Escribe a Almond… (/ comandos, @ archivos del workspace, Ctrl+K paleta, pegar/soltar)",
+    mention_empty: "No hay archivos coincidentes en el workspace",
+    mention_truncated: "Adjunto {path} (truncado por límite de contexto)",
+    mention_err: "No se pudo adjuntar el archivo del workspace",
     hint_idle: "Intro envía · Mayús+Intro nueva línea",
     hint_generating: "Intro pone en cola · Ctrl+Intro ahora · Esc detiene",
     btn_send: "Enviar",

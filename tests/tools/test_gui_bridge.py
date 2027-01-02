@@ -1607,6 +1607,50 @@ class GuiBridgeTest(unittest.TestCase):
         finally:
             self.session.bus.unsubscribe(q)
 
+    def test_workspace_files_mention_search_and_attachment_security(self):
+        """GET /api/files/list lists/ranks workspace files and POST /api/files/read enforces workspace bounds."""
+        sub = self.work_dir / "src"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (sub / "helper.py").write_text("def f(): return 1\n", encoding="utf-8")
+        (sub / "blob.bin").write_bytes(b"\x00\x01\x02\x03")
+        skip = self.work_dir / "node_modules"
+        skip.mkdir(parents=True, exist_ok=True)
+        (skip / "ignored.js").write_text("x", encoding="utf-8")
+        (self.work_dir / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+        st, res = self._req("GET", "/api/files/list?q=app&limit=10")
+        self.assertEqual(st, 200)
+        paths = [f["path"] for f in res["files"]]
+        self.assertIn("src/app.py", paths)
+        self.assertNotIn("node_modules/ignored.js", paths)
+
+        st, all_res = self._req("GET", "/api/files/list?q=&limit=20")
+        self.assertEqual(st, 200)
+        all_paths = [f["path"] for f in all_res["files"]]
+        self.assertNotIn("node_modules/ignored.js", all_paths)
+        pic = next(f for f in all_res["files"] if f["path"] == "pic.png")
+        self.assertTrue(pic["is_image"])
+
+        st, att = self._req("POST", "/api/files/read", {"path": "src/app.py"})
+        self.assertEqual(st, 200)
+        self.assertEqual(att["kind"], "file")
+        self.assertEqual(att["name"], "src/app.py")
+        self.assertEqual(att["text"], "print('hi')\n")
+
+        st, img_att = self._req("POST", "/api/files/read", {"path": "pic.png"})
+        self.assertEqual(st, 200)
+        self.assertEqual(img_att["kind"], "image")
+        self.assertTrue(img_att["dataUrl"].startswith("data:image/png;base64,"))
+
+        st, bin_err = self._req("POST", "/api/files/read", {"path": "src/blob.bin"})
+        self.assertEqual(st, 415)
+
+        st, esc = self._req("POST", "/api/files/read", {"path": "../outside.txt"})
+        self.assertEqual(st, 403)
+        st, abs_esc = self._req("POST", "/api/files/read", {"path": "/etc/passwd"})
+        self.assertEqual(st, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -350,6 +350,132 @@ _SKIP_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__",
     "models", "third_party", "dist", "target", ".next", ".cache",
 }
+_MENTION_SKIP_PREFIXES = ("build-hip", "build-llama", "build-vision", "build-gpu")
+_MENTION_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_MENTION_MAX_TEXT_CHARS = 120_000
+_MENTION_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def list_workspace_files(chat, query: str = "", limit: int = 20, max_scan: int = 15_000) -> dict[str, Any]:
+    """List files inside the active workspace matching `query` (case-insensitive substring/basename rank)."""
+    cwd = _workspace_root(chat)
+    q = str(query or "").strip().lower().replace("\\", "/").lstrip("./")
+    limit = max(1, min(int(limit or 20), 60))
+    matches: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+    scanned = 0
+    for root, dirs, files in os.walk(cwd, topdown=True):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in _SKIP_DIRS
+            and not d.startswith(_MENTION_SKIP_PREFIXES)
+            and d != "build"
+        )
+        root_p = Path(root)
+        for fname in files:
+            scanned += 1
+            if scanned > max_scan:
+                break
+            full = root_p / fname
+            try:
+                rel = full.relative_to(cwd).as_posix()
+            except ValueError:
+                continue
+            rel_l = rel.lower()
+            name_l = fname.lower()
+            if q and q not in rel_l:
+                continue
+            if not q:
+                score = 0
+            elif name_l == q:
+                score = 0
+            elif name_l.startswith(q):
+                score = 1
+            elif rel_l.startswith(q):
+                score = 2
+            elif q in name_l:
+                score = 3
+            else:
+                score = 4
+            try:
+                size = int(full.stat().st_size)
+            except OSError:
+                continue
+            ext = full.suffix.lower()
+            matches.append(((score, len(rel), rel_l), {
+                "path": rel,
+                "name": fname,
+                "size": size,
+                "is_image": ext in _MENTION_IMAGE_EXTS,
+            }))
+        if scanned > max_scan:
+            break
+    matches.sort(key=lambda item: item[0])
+    return {
+        "root": str(cwd),
+        "files": [m[1] for m in matches[:limit]],
+        "truncated": scanned > max_scan,
+    }
+
+
+def read_workspace_file_attachment(chat, rel_path: str) -> tuple[int, dict[str, Any]]:
+    """Read a workspace file safely for `@path` inclusion as a composer attachment."""
+    raw = str(rel_path or "").strip()
+    if not raw or raw.startswith("/") or raw.startswith("\\"):
+        return 403, {"error": "forbidden"}
+    rel_p = Path(raw)
+    if ".." in rel_p.parts:
+        return 403, {"error": "forbidden"}
+    cwd = _workspace_root(chat)
+    try:
+        target = (cwd / rel_p).resolve()
+    except OSError:
+        return 403, {"error": "forbidden"}
+    if not (target == cwd or cwd in target.parents):
+        return 403, {"error": "forbidden"}
+    if not target.is_file():
+        return 404, {"error": "file not found"}
+    try:
+        st_info = target.stat()
+        rel = target.relative_to(cwd).as_posix()
+    except (OSError, ValueError) as e:
+        return 500, {"error": str(e)}
+    ext = target.suffix.lower()
+    if ext in _MENTION_IMAGE_EXTS:
+        if st_info.st_size > _MENTION_MAX_IMAGE_BYTES:
+            return 413, {"error": f"image too large ({st_info.st_size} bytes; max {_MENTION_MAX_IMAGE_BYTES})"}
+        try:
+            data = target.read_bytes()
+        except OSError as e:
+            return 500, {"error": str(e)}
+        mime = _guess_mime(target)
+        b64 = base64.b64encode(data).decode("ascii")
+        return 200, {
+            "kind": "image",
+            "name": rel,
+            "path": rel,
+            "size": int(st_info.st_size),
+            "dataUrl": f"data:{mime};base64,{b64}",
+        }
+    try:
+        raw_bytes = target.read_bytes()[: _MENTION_MAX_TEXT_CHARS * 4 + 1]
+    except OSError as e:
+        return 500, {"error": str(e)}
+    if b"\0" in raw_bytes[:4096]:
+        return 415, {"error": "binary file cannot be attached as text"}
+    text = raw_bytes.decode("utf-8", errors="replace")
+    truncated = st_info.st_size > _MENTION_MAX_TEXT_CHARS * 4 or len(text) > _MENTION_MAX_TEXT_CHARS
+    if len(text) > _MENTION_MAX_TEXT_CHARS:
+        text = text[:_MENTION_MAX_TEXT_CHARS]
+    if truncated:
+        text += f"\n\n... [truncated; total size {int(st_info.st_size)} bytes]"
+    return 200, {
+        "kind": "file",
+        "name": rel,
+        "path": rel,
+        "size": int(st_info.st_size),
+        "truncated": truncated,
+        "text": text,
+    }
 
 
 def _workspace_root(chat) -> Path:
@@ -3549,6 +3675,14 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     "in_cwd": in_cwd,
                     "text": text_out,
                 })
+            if path == "/api/files/list":
+                q = (query.get("q") or [""])[0]
+                raw_lim = (query.get("limit") or ["20"])[0]
+                try:
+                    lim = int(raw_lim)
+                except ValueError:
+                    lim = 20
+                return self._send_json(list_workspace_files(session.chat, q, limit=lim))
             if path == "/api/history":
                 q = (query.get("q") or [""])[0]
                 return self._send_json(session.history_payload(q))
@@ -3842,6 +3976,11 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                         return self._send_json({"error": f"unsupported level {lvl!r}"}, 400)
                 session.emit_state()
                 return self._send_json({"ok": True, "level": chat.level, "level_text": chat.level_text()})
+
+            if path == "/api/files/read":
+                rel = str(body.get("path") or "").strip()
+                st_code, payload = read_workspace_file_attachment(session.chat, rel)
+                return self._send_json(payload, st_code)
 
             if path == "/api/models/free":
                 if session.busy:

@@ -1843,6 +1843,8 @@ body.resizing { cursor: col-resize; user-select: none; }
   font-size: 12.5px;
 }
 .slash-item:hover, .slash-item.active { background: var(--bg-hover); }
+.slash-item.is-empty { cursor: default; color: var(--text-3); }
+.slash-item.is-empty:hover { background: transparent; }
 .slash-item code { color: var(--accent); font-family: var(--font-mono); font-weight: 600; flex-shrink: 0; }
 .slash-item span { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
