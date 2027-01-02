@@ -1,6 +1,6 @@
 [package]
 name = "almond-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Almond Desktop GUI (cross-platform Tauri v2 wrapper)"
 edition = "2021"
 
