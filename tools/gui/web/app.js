@@ -48,6 +48,8 @@ class AlmondApp {
   #lastArchivedFetchSig = "";
   #pendingUnlock = null;
   #lockModalTarget = null;
+  #activeDraftKey = null;
+  #justSentNew = false;
   #srvClearKey = false;
   #srvAutoStart = true;
   #srvMode = "repo";
@@ -565,6 +567,7 @@ class AlmondApp {
           const ta = $("#composer-input");
           ta.value = d?.text || "";
           this.#autoGrow(ta);
+          this.#saveCurrentDraft();
           ta.focus();
           if (d?.images?.length) {
             this.#store.set({
@@ -636,6 +639,7 @@ class AlmondApp {
         this.#renderMessages();
       }
       this.#lastMsgOptsSig = optsSig;
+      this.#syncDraftForServer(sv);
       this.#syncArchivedMessages(sv);
       this.#renderGates();
       this.#renderWelcome();
@@ -822,6 +826,12 @@ class AlmondApp {
           if (!confirm(t("delete_chat_confirm", { name }))) return;
           try {
             await api.post("/api/sessions/delete", { name });
+            this.#deleteDraft(`s:${name}`);
+            if (this.#activeDraftKey === `s:${name}`) {
+              const ta = $("#composer-input");
+              if (ta) { ta.value = ""; this.#autoGrow(ta); }
+              this.#activeDraftKey = "__new__";
+            }
             this.#refreshSessions();
           } catch (err) {
             if (err.status === 423) {
@@ -836,7 +846,11 @@ class AlmondApp {
         } else if (act === "rename") {
           const next = prompt(t("rename_chat_prompt"), name);
           if (next && next.trim()) {
-            await api.post("/api/sessions/rename", { name: next.trim() });
+            const ren = await api.post("/api/sessions/rename", { name: next.trim() });
+            if (ren?.ok && ren.name && ren.name !== name) {
+              this.#renameDraft(`s:${name}`, `s:${ren.name}`);
+              if (this.#activeDraftKey === `s:${name}`) this.#activeDraftKey = `s:${ren.name}`;
+            }
             this.#refreshSessions();
           }
         }
@@ -989,8 +1003,11 @@ class AlmondApp {
     const ta = $("#composer-input");
     ta.addEventListener("input", () => {
       this.#autoGrow(ta);
+      this.#saveCurrentDraft();
       this.#updateSlashMenu();
     });
+    window.addEventListener("beforeunload", () => this.#saveCurrentDraft());
+    window.addEventListener("pagehide", () => this.#saveCurrentDraft());
     ta.addEventListener("keydown", (e) => this.#handleComposerKeydown(e));
     ta.addEventListener("paste", (e) => this.#handlePaste(e));
 
@@ -2629,6 +2646,7 @@ class AlmondApp {
         this.#scrollToBottomDeferred();
       } else if (p.kind === "delete") {
         await api.post("/api/sessions/delete", { name: p.name, password: pw });
+        this.#deleteDraft(`s:${p.name}`);
       } else {
         this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
         await api.post("/api/sessions/load", { name: p.name, background: true, password: pw });
@@ -2807,6 +2825,93 @@ class AlmondApp {
       `<button class="welcome-card" data-preset-tab="orch"><strong>${escapeHtml(t("preset_orch_title"))}</strong><span>${escapeHtml(t("preset_orch_sub"))}</span></button>` +
       `<button class="welcome-card" data-preset-tab="monitor"><strong>${escapeHtml(t("preset_mon_title"))}</strong><span>${escapeHtml(t("preset_mon_sub"))}</span></button>` +
       `</div></div>`;
+  }
+
+  #readDraftsMap() {
+    try {
+      const raw = localStorage.getItem("almond_drafts_v1");
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  #writeDraftsMap(map) {
+    try {
+      localStorage.setItem("almond_drafts_v1", JSON.stringify(map));
+    } catch {}
+  }
+
+  #draftKey(sv = this.#store.get("server")) {
+    return sv?.name ? `s:${sv.name}` : "__new__";
+  }
+
+  #loadDraft(key) {
+    if (!key) return "";
+    const map = this.#readDraftsMap();
+    return typeof map[key] === "string" ? map[key] : "";
+  }
+
+  #saveDraft(text, key = this.#activeDraftKey) {
+    if (!key) return;
+    const map = this.#readDraftsMap();
+    if (text && text.length > 0) map[key] = text;
+    else delete map[key];
+    this.#writeDraftsMap(map);
+  }
+
+  #saveCurrentDraft() {
+    const ta = $("#composer-input");
+    if (!ta || !this.#activeDraftKey) return;
+    this.#saveDraft(ta.value, this.#activeDraftKey);
+  }
+
+  #deleteDraft(key) {
+    if (!key) return;
+    const map = this.#readDraftsMap();
+    if (key in map) {
+      delete map[key];
+      this.#writeDraftsMap(map);
+    }
+  }
+
+  #renameDraft(oldKey, newKey) {
+    if (!oldKey || !newKey || oldKey === newKey) return;
+    const map = this.#readDraftsMap();
+    if (oldKey in map) {
+      map[newKey] = map[oldKey];
+      delete map[oldKey];
+      this.#writeDraftsMap(map);
+    }
+  }
+
+  #syncDraftForServer(sv) {
+    const ta = $("#composer-input");
+    if (!ta || !sv) return;
+    const nextKey = this.#draftKey(sv);
+    if (this.#activeDraftKey === null) {
+      this.#activeDraftKey = nextKey;
+      const saved = this.#loadDraft(nextKey);
+      if (saved && !ta.value) {
+        ta.value = saved;
+        this.#autoGrow(ta);
+      }
+      return;
+    }
+    if (nextKey === this.#activeDraftKey) return;
+    // Preserve any follow-up text typed while a newly sent chat receives its saved name.
+    if (this.#justSentNew && this.#activeDraftKey === "__new__" && nextKey.startsWith("s:")) {
+      this.#justSentNew = false;
+      this.#activeDraftKey = nextKey;
+      this.#saveDraft(ta.value, nextKey);
+      return;
+    }
+    this.#justSentNew = false;
+    this.#saveDraft(ta.value, this.#activeDraftKey);
+    this.#activeDraftKey = nextKey;
+    ta.value = this.#loadDraft(nextKey);
+    this.#autoGrow(ta);
   }
 
   async #syncArchivedMessages(sv, { forceImages = false } = {}) {
@@ -3278,6 +3383,7 @@ class AlmondApp {
             const ta = $("#composer-input");
             ta.value = r.text || "";
             this.#autoGrow(ta);
+            this.#saveCurrentDraft();
             ta.focus();
             if (r.images?.length) {
               this.#store.set({
@@ -3916,9 +4022,13 @@ class AlmondApp {
       return;
     }
 
+    const sentKey = this.#activeDraftKey;
+    const wasNew = sentKey === "__new__";
     this.#hideSlashMenu();
     ta.value = "";
     this.#autoGrow(ta);
+    this.#saveDraft("", sentKey);
+    if (wasNew) this.#justSentNew = true;
     this.#store.set({ attachments: [], autoScroll: true }, "attachments");
 
     try {
@@ -3930,9 +4040,11 @@ class AlmondApp {
         ...(modelOpts || {}),
       });
     } catch (err) {
+      this.#justSentNew = false;
       this.#toast(err.message, "err");
       ta.value = text;
       this.#autoGrow(ta);
+      this.#saveCurrentDraft();
     }
   }
 
