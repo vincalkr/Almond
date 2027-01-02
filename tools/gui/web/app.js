@@ -46,6 +46,8 @@ class AlmondApp {
   #lastThinkLines = null;
   #archivedSeq = 0;
   #lastArchivedFetchSig = "";
+  #pendingUnlock = null;
+  #lockModalTarget = null;
   #srvClearKey = false;
   #srvAutoStart = true;
   #srvMode = "repo";
@@ -818,8 +820,19 @@ class AlmondApp {
         const act = btn.dataset.sessAct;
         if (act === "delete") {
           if (!confirm(t("delete_chat_confirm", { name }))) return;
-          await api.post("/api/sessions/delete", { name });
-          this.#refreshSessions();
+          try {
+            await api.post("/api/sessions/delete", { name });
+            this.#refreshSessions();
+          } catch (err) {
+            if (err.status === 423) {
+              this.#openUnlockModal({ kind: "delete", name, title: this.#formatSessionTitle(name) });
+            } else {
+              this.#toast(err.message, "err");
+            }
+          }
+        } else if (act === "lock") {
+          const s = (this.#store.get("sessions") || []).find((x) => x.name === name);
+          this.#openChatLockModal(s || { name, locked: false, active: false, unlocked: false });
         } else if (act === "rename") {
           const next = prompt(t("rename_chat_prompt"), name);
           if (next && next.trim()) {
@@ -837,7 +850,12 @@ class AlmondApp {
           await this.#refreshSessions();
           this.#scrollToBottomDeferred();
         } catch (err) {
-          this.#toast(err.message, "err");
+          if (err.status === 423) {
+            const label = err.data?.name || name || bgCtxId;
+            this.#openUnlockModal({ kind: "switch-ctx", ctxId: bgCtxId, name: label, title: this.#formatSessionTitle(label) });
+          } else {
+            this.#toast(err.message, "err");
+          }
         }
         return;
       }
@@ -849,7 +867,11 @@ class AlmondApp {
         await this.#refreshSessions();
         this.#scrollToBottomDeferred();
       } catch (err) {
-        this.#toast(err.message, "err");
+        if (err.status === 423) {
+          this.#openUnlockModal({ kind: "load", name, title: this.#formatSessionTitle(name) });
+        } else {
+          this.#toast(err.message, "err");
+        }
       }
     });
 
@@ -1079,6 +1101,18 @@ class AlmondApp {
       } catch (err) {
         this.#toast(err.message, "err");
       }
+    });
+    $("#btn-unlock-chat-ok").addEventListener("click", () => this.#submitUnlockModal());
+    $("#unlock-chat-pw").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); this.#submitUnlockModal(); }
+    });
+    $("#btn-chat-lock-save").addEventListener("click", () => this.#submitChatLock("set"));
+    $("#btn-chat-lock-remove").addEventListener("click", () => this.#submitChatLock("remove"));
+    $("#btn-chat-lock-now").addEventListener("click", () => this.#submitChatLock("lock"));
+    ["#chat-lock-cur", "#chat-lock-new", "#chat-lock-confirm"].forEach((sel) => {
+      $(sel).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); this.#submitChatLock("set"); }
+      });
     });
     $("#btn-confirm-free-gpu").addEventListener("click", async () => {
       const cmd = $("#free-gpu-cmd").value.trim();
@@ -2544,17 +2578,147 @@ class AlmondApp {
     ).join("");
     const savedHtml = list.map((s) => {
       const displayTitle = this.#formatSessionTitle(s.name);
+      const lockIco = s.locked
+        ? `<span class="session-lock-ico" title="${escapeHtml(t("lock_locked_tip"))}" aria-label="locked">🔒</span>`
+        : "";
       return (
         `<div class="session-item ${s.active ? "active" : ""}" data-sess-name="${escapeHtml(s.name)}">` +
-        `<div class="session-item-title">${!s.active ? badgeHtml(s) : ""}<span class="title-txt" title="${escapeHtml(s.name)}">${escapeHtml(displayTitle)}</span></div>` +
+        `<div class="session-item-title">${!s.active ? badgeHtml(s) : ""}${lockIco}<span class="title-txt" title="${escapeHtml(s.name)}">${escapeHtml(displayTitle)}</span></div>` +
         `<div class="session-item-meta"><span>${escapeHtml(s.model || "?")}</span><span>· ${s.turns}t</span><span>· ${fmtRelTime(s.mtime)}</span></div>` +
         `<div class="session-actions">` +
+        `<button type="button" class="lock ${s.locked ? "is-locked" : ""}" data-sess-act="lock" title="${escapeHtml(t("lock_chat_tip"))}">${s.locked ? "🔒" : "🔓"}</button>` +
         `<button type="button" data-sess-act="rename" title="${escapeHtml(t("rename"))}">✎</button>` +
         `<button type="button" class="del" data-sess-act="delete" title="${escapeHtml(t("delete_to_trash"))}">×</button>` +
         `</div></div>`
       );
     }).join("");
     el.innerHTML = bgHtml + savedHtml;
+  }
+
+  #openUnlockModal(pending) {
+    this.#pendingUnlock = pending;
+    const sub = $("#unlock-chat-sub");
+    const err = $("#unlock-chat-err");
+    const inp = $("#unlock-chat-pw");
+    sub.textContent = t(pending.kind === "delete" ? "lock_unlock_delete_sub" : "lock_unlock_sub", {
+      name: pending.title || pending.name,
+    });
+    err.classList.add("hidden");
+    err.textContent = "";
+    inp.value = "";
+    $("#unlock-chat-modal").classList.remove("hidden");
+    requestAnimationFrame(() => inp.focus());
+  }
+
+  async #submitUnlockModal() {
+    const p = this.#pendingUnlock;
+    if (!p) return;
+    const inp = $("#unlock-chat-pw");
+    const errEl = $("#unlock-chat-err");
+    const pw = inp.value;
+    if (!pw) {
+      errEl.textContent = t("lock_err_empty");
+      errEl.classList.remove("hidden");
+      return;
+    }
+    errEl.classList.add("hidden");
+    try {
+      if (p.kind === "switch-ctx") {
+        this.#store.set({ todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
+        await api.post("/api/sessions/switch-ctx", { ctx_id: p.ctxId, password: pw });
+        this.#scrollToBottomDeferred();
+      } else if (p.kind === "delete") {
+        await api.post("/api/sessions/delete", { name: p.name, password: pw });
+      } else {
+        this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
+        await api.post("/api/sessions/load", { name: p.name, background: true, password: pw });
+        this.#scrollToBottomDeferred();
+      }
+      $("#unlock-chat-modal").classList.add("hidden");
+      this.#pendingUnlock = null;
+      await this.#refreshSessions();
+    } catch (err) {
+      errEl.textContent = err.status === 403 ? t("lock_err_wrong") : err.message;
+      errEl.classList.remove("hidden");
+      inp.select();
+    }
+  }
+
+  #openChatLockModal(sess) {
+    this.#lockModalTarget = {
+      name: sess.name,
+      title: this.#formatSessionTitle(sess.name),
+      locked: Boolean(sess.locked),
+      active: Boolean(sess.active),
+      unlocked: Boolean(sess.unlocked),
+    };
+    const isLocked = this.#lockModalTarget.locked;
+    $("#chat-lock-sub").textContent = t(isLocked ? "lock_manage_sub_edit" : "lock_manage_sub_set", {
+      name: this.#lockModalTarget.title,
+    });
+    $("#chat-lock-cur-wrap").classList.toggle("hidden", !isLocked);
+    $("#btn-chat-lock-remove").classList.toggle("hidden", !isLocked);
+    $("#btn-chat-lock-now").classList.toggle("hidden", !(isLocked && (this.#lockModalTarget.active || this.#lockModalTarget.unlocked)));
+    $("#btn-chat-lock-save").textContent = t(isLocked ? "lock_change_btn" : "lock_set_btn");
+    $("#chat-lock-cur").value = "";
+    $("#chat-lock-new").value = "";
+    $("#chat-lock-confirm").value = "";
+    const errEl = $("#chat-lock-err");
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+    $("#chat-lock-modal").classList.remove("hidden");
+    requestAnimationFrame(() => $(isLocked ? "#chat-lock-cur" : "#chat-lock-new").focus());
+  }
+
+  async #submitChatLock(action) {
+    const tgt = this.#lockModalTarget;
+    if (!tgt) return;
+    const errEl = $("#chat-lock-err");
+    errEl.classList.add("hidden");
+    const curPw = $("#chat-lock-cur").value;
+    const newPw = $("#chat-lock-new").value;
+    const confirmPw = $("#chat-lock-confirm").value;
+
+    const payload = { name: tgt.name, action };
+    if (action === "set") {
+      if (!newPw) {
+        errEl.textContent = t("lock_err_empty");
+        errEl.classList.remove("hidden");
+        return;
+      }
+      if (newPw !== confirmPw) {
+        errEl.textContent = t("lock_err_mismatch");
+        errEl.classList.remove("hidden");
+        return;
+      }
+      if (tgt.locked && !curPw) {
+        errEl.textContent = t("lock_err_wrong");
+        errEl.classList.remove("hidden");
+        return;
+      }
+      payload.password = newPw;
+      payload.current_password = curPw;
+    } else if (action === "remove") {
+      if (!curPw) {
+        errEl.textContent = t("lock_err_wrong");
+        errEl.classList.remove("hidden");
+        return;
+      }
+      payload.current_password = curPw;
+    }
+
+    try {
+      await api.post("/api/sessions/lock", payload);
+      $("#chat-lock-modal").classList.add("hidden");
+      this.#lockModalTarget = null;
+      await this.#refreshSessions();
+      if (action === "set") this.#toast(t("toast_lock_set"), "ok");
+      else if (action === "remove") this.#toast(t("toast_lock_removed"), "ok");
+      else if (action === "lock") this.#toast(t("toast_lock_closed"), "ok");
+    } catch (err) {
+      errEl.textContent = err.status === 403 ? t("lock_err_wrong") : err.message;
+      errEl.classList.remove("hidden");
+    }
   }
 
   #formatStreamToolNote(rawName, bytes = 0) {
