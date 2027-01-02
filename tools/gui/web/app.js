@@ -25,6 +25,11 @@ class AlmondApp {
   #metricsTimer = null;
   #slashActive = 0;
   #slashMatches = [];
+  #menuMode = ""; // "" | "slash" | "mention"
+  #mentionMatches = [];
+  #mentionRange = null;
+  #mentionTimer = null;
+  #mentionSeq = 0;
   #paletteActive = 0;
   #paletteMatches = [];
   #audioEl = null;
@@ -1002,6 +1007,11 @@ class AlmondApp {
     });
 
     $("#slash-menu").addEventListener("click", (e) => {
+      const mItem = e.target.closest("[data-mention-path]");
+      if (mItem) {
+        this.#pickMention(mItem.dataset.mentionPath);
+        return;
+      }
       const item = e.target.closest("[data-slash-cmd]");
       if (!item) return;
       const cmd = item.dataset.slashCmd;
@@ -3362,19 +3372,33 @@ class AlmondApp {
   #handleComposerKeydown(e) {
     const slashOpen = !$("#slash-menu").classList.contains("hidden");
     if (slashOpen) {
-      if (e.key === "ArrowDown") {
+      const items = this.#menuMode === "mention" ? this.#mentionMatches : this.#slashMatches;
+      if (e.key === "Escape") {
         e.preventDefault();
-        this.#slashActive = (this.#slashActive + 1) % this.#slashMatches.length;
-        this.#renderSlashMenu();
+        this.#hideSlashMenu();
         return;
       }
-      if (e.key === "ArrowUp") {
+      if (e.key === "ArrowDown" && items.length) {
         e.preventDefault();
-        this.#slashActive = (this.#slashActive - 1 + this.#slashMatches.length) % this.#slashMatches.length;
-        this.#renderSlashMenu();
+        this.#slashActive = (this.#slashActive + 1) % items.length;
+        if (this.#menuMode === "mention") this.#renderMentionMenu();
+        else this.#renderSlashMenu();
         return;
       }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && this.#slashMatches.length)) {
+      if (e.key === "ArrowUp" && items.length) {
+        e.preventDefault();
+        this.#slashActive = (this.#slashActive - 1 + items.length) % items.length;
+        if (this.#menuMode === "mention") this.#renderMentionMenu();
+        else this.#renderSlashMenu();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && items.length)) {
+        if (this.#menuMode === "mention" && items.length) {
+          e.preventDefault();
+          const pick = items[this.#slashActive];
+          if (pick) this.#pickMention(pick.path);
+          return;
+        }
         const cur = $("#composer-input").value;
         if (/^\/[^\s]*$/.test(cur)) {
           e.preventDefault();
@@ -3408,15 +3432,91 @@ class AlmondApp {
   }
 
   #updateSlashMenu() {
-    const val = $("#composer-input").value;
+    const ta = $("#composer-input");
+    const val = ta.value;
     const m = val.match(/^\/([^\s]*)$/);
-    if (!m) { this.#hideSlashMenu(); return; }
-    const q = m[1].toLowerCase();
-    const cmds = this.#store.get("server")?.commands || [];
-    this.#slashMatches = cmds.filter((c) => c.name.startsWith(q)).slice(0, 12);
-    this.#slashActive = 0;
-    if (!this.#slashMatches.length) { this.#hideSlashMenu(); return; }
-    this.#renderSlashMenu();
+    if (m) {
+      if (this.#mentionTimer) { clearTimeout(this.#mentionTimer); this.#mentionTimer = null; }
+      const q = m[1].toLowerCase();
+      const cmds = this.#store.get("server")?.commands || [];
+      this.#slashMatches = cmds.filter((c) => c.name.startsWith(q)).slice(0, 12);
+      this.#slashActive = 0;
+      if (!this.#slashMatches.length) { this.#hideSlashMenu(); return; }
+      this.#menuMode = "slash";
+      this.#renderSlashMenu();
+      return;
+    }
+    const caret = typeof ta.selectionStart === "number" ? ta.selectionStart : val.length;
+    const before = val.slice(0, caret);
+    const mm = before.match(/(^|\s)@([^\s]*)$/);
+    if (mm) {
+      const start = caret - mm[2].length - 1;
+      this.#mentionRange = { start, end: caret };
+      const q = mm[2];
+      if (this.#mentionTimer) clearTimeout(this.#mentionTimer);
+      const seq = ++this.#mentionSeq;
+      this.#mentionTimer = setTimeout(async () => {
+        try {
+          const r = await api.get(`/api/files/list?q=${encodeURIComponent(q)}&limit=20`);
+          if (seq !== this.#mentionSeq) return;
+          this.#mentionMatches = Array.isArray(r?.files) ? r.files : [];
+          this.#slashActive = 0;
+          this.#menuMode = "mention";
+          this.#renderMentionMenu();
+        } catch {
+          if (seq === this.#mentionSeq) this.#hideSlashMenu();
+        }
+      }, 80);
+      return;
+    }
+    this.#hideSlashMenu();
+  }
+
+  #renderMentionMenu() {
+    const menu = $("#slash-menu");
+    menu.classList.remove("hidden");
+    if (!this.#mentionMatches.length) {
+      menu.innerHTML = `<div class="slash-item is-empty"><span>${escapeHtml(t("mention_empty"))}</span></div>`;
+      return;
+    }
+    menu.innerHTML = this.#mentionMatches.map((f, i) => {
+      const icon = f.is_image ? "🖼" : "📄";
+      const sz = f.size ? fmtBytes(f.size) : "";
+      return (
+        `<div class="slash-item ${i === this.#slashActive ? "active" : ""}" data-mention-path="${escapeHtml(f.path)}">` +
+        `<code>${icon} @${escapeHtml(f.path)}</code>` +
+        `<span>${escapeHtml(sz)}</span></div>`
+      );
+    }).join("");
+  }
+
+  async #pickMention(relPath) {
+    const ta = $("#composer-input");
+    const range = this.#mentionRange;
+    this.#hideSlashMenu();
+    if (range) {
+      const val = ta.value;
+      const insert = `@${relPath} `;
+      ta.value = val.slice(0, range.start) + insert + val.slice(range.end);
+      const pos = range.start + insert.length;
+      if (ta.setSelectionRange) ta.setSelectionRange(pos, pos);
+      this.#autoGrow(ta);
+    }
+    ta.focus();
+    const cur = this.#store.get("attachments") || [];
+    if (cur.some((a) => a.path === relPath || a.name === relPath)) return;
+    try {
+      const att = await api.post("/api/files/read", { path: relPath });
+      if (!att || (!att.text && !att.dataUrl)) return;
+      const next = [...(this.#store.get("attachments") || [])];
+      if (!next.some((a) => a.path === relPath || a.name === relPath)) {
+        next.push(att);
+        this.#store.set({ attachments: next }, "attachments");
+      }
+      if (att.truncated) this.#toast(t("mention_truncated", { path: relPath }), "");
+    } catch (err) {
+      this.#toast(err.message || t("mention_err"), "err");
+    }
   }
 
   #renderSlashMenu() {
@@ -3430,6 +3530,10 @@ class AlmondApp {
   }
 
   #hideSlashMenu() {
+    if (this.#mentionTimer) { clearTimeout(this.#mentionTimer); this.#mentionTimer = null; }
+    this.#mentionSeq++;
+    this.#menuMode = "";
+    this.#mentionRange = null;
     $("#slash-menu").classList.add("hidden");
   }
 
