@@ -1727,6 +1727,22 @@ class GuiHook:
         else:
             self.session.emit_bg_sessions()
 
+    def on_sub_session_changed(self):
+        vs = self.session._viewing_sub
+        if vs and vs.get("sub_id") == "live":
+            ctx = self._ctx()
+            orch = getattr((ctx.chat if ctx else self.session.chat), "orch", None)
+            if orch is not None and getattr(orch, "active_sub", None) is None:
+                last_id = str(getattr(orch, "last_sub_id", "") or "")
+                if last_id and (self.session._sub_dir() / f"{last_id}.json").is_file():
+                    self.session._viewing_sub = {**vs, "sub_id": last_id, "live": False, "status": "completed"}
+                else:
+                    self.session._viewing_sub = None
+        if self.is_active():
+            self.session.emit_messages()
+            self.session.emit_state()
+        self.bus.publish("sessions_changed", {})
+
     def on_tool_end(self, call_id: str, name: str, output: str, is_error: bool):
         t0 = self._tool_t0.pop(call_id, None)
         elapsed = round(max(0.0, time.monotonic() - t0), 2) if t0 is not None else None
@@ -1743,6 +1759,8 @@ class GuiHook:
                 if item.get("id") == call_id:
                     item.update({"output": output, "is_error": bool(is_error), "done": True, "elapsed": elapsed})
                     break
+        if self.is_active() and self.session._viewing_sub and self.session._viewing_sub.get("sub_id") == "live":
+            self.session.emit_messages()
         if self.is_active():
             self.bus.publish("tool_end", payload)
 
@@ -1852,6 +1870,7 @@ class GuiSession:
         self._server_reachable: bool = False
         self._archived_cache: dict[tuple[str, str, bool], dict[str, Any]] = {}
         self._unlocked_chats: dict[str, str] = {}
+        self._viewing_sub: dict[str, Any] | None = None
 
         # Ensure attributes normally set inside Chat.loop() exist in GUI mode
         if not hasattr(chat, "pending"):
@@ -2194,6 +2213,7 @@ class GuiSession:
             target = self._bg_ctxs.get(ctx_id)
         if target is None:
             return {"ok": False, "error": "background chat not found"}
+        self._viewing_sub = None
         self._park_active_ctx()
         self._activate_ctx(target)
         return {"ok": True, "ctx_id": target.ctx_id, "name": target.chat.name or ""}
@@ -2433,6 +2453,7 @@ class GuiSession:
         c = self.cli
         ag = chat.agent
         orch = getattr(chat, "orch", None)
+        active_sub = self._active_sub_info(chat)
         compacted_meta = self._compacted_meta()
         model_id = (chat.model or {}).get("id") or ""
         max_ctx = (chat.model or {}).get("max_context") or 0
@@ -2513,6 +2534,8 @@ class GuiSession:
             "has_checkpoint": bool(ag and ag.ckpt.last()),
             "recalled_turns": list(self._recalled_turns),
             "chat_locked": bool(_chat_lock_record({"password_lock": getattr(chat, "password_lock", None)})),
+            "active_sub": active_sub,
+            "sub_view": dict(self._viewing_sub) if self._viewing_sub else None,
             "compacted_count": compacted_meta["count"],
             "compacted_sig": compacted_meta["sig"],
             "pending_bytes": len(chat.pending or ""),
@@ -2666,7 +2689,124 @@ class GuiSession:
         self._archived_cache[key] = payload
         return payload
 
+    def _sub_dir(self) -> Path:
+        return self.cli.CHATS / "sub"
+
+    def _sub_files_of(self, parent_name: str) -> list[Path]:
+        if not parent_name:
+            return []
+        sd = self._sub_dir()
+        if not sd.is_dir():
+            return []
+        out = []
+        for sf in sorted(sd.glob("*.json")):
+            try:
+                d = json.loads(sf.read_text(encoding="utf-8"))
+                if isinstance(d, dict) and d.get("parent") == parent_name:
+                    out.append(sf)
+            except (OSError, ValueError):
+                continue
+        return out
+
+    def _active_sub_info(self, chat_obj=None) -> dict[str, Any] | None:
+        ch = chat_obj if chat_obj is not None else self.chat
+        orch = getattr(ch, "orch", None)
+        sub = getattr(orch, "active_sub", None) if orch is not None else None
+        meta = getattr(orch, "active_sub_meta", None) if orch is not None else None
+        if sub is None or not isinstance(meta, dict):
+            return None
+        return {
+            "id": "live",
+            "parent": str(meta.get("parent") or getattr(ch, "name", "") or ""),
+            "title": str(meta.get("title") or f"Exec · {meta.get('model') or '?'}"),
+            "model": str(meta.get("model") or ""),
+            "sub_role": str(meta.get("sub_role") or "executor"),
+            "round": int(meta.get("round") or 1),
+            "status": "running",
+            "turns": len(getattr(sub, "messages", None) or []),
+            "busy": True,
+            "live": True,
+        }
+
+    def _sub_children_of(self, parent_name: str) -> list[dict[str, Any]]:
+        children: list[dict[str, Any]] = []
+        live_info = None
+        for ctx in [self._active_ctx, *list(self._bg_ctxs.values())]:
+            info = self._active_sub_info(ctx.chat)
+            if info and info["parent"] == parent_name:
+                live_info = info
+                break
+        if live_info is not None:
+            children.append({
+                **live_info,
+                "active": bool(
+                    self._viewing_sub
+                    and self._viewing_sub.get("parent") == parent_name
+                    and self._viewing_sub.get("sub_id") == "live"
+                ),
+            })
+        for sf in self._sub_files_of(parent_name):
+            try:
+                d = json.loads(sf.read_text(encoding="utf-8"))
+                st = sf.stat()
+            except (OSError, ValueError):
+                continue
+            children.append({
+                "id": sf.stem,
+                "parent": parent_name,
+                "title": str(d.get("title") or sf.stem),
+                "model": str(d.get("model") or ""),
+                "sub_role": str(d.get("sub_role") or "executor"),
+                "round": int(d.get("round") or 1),
+                "status": str(d.get("status") or "completed"),
+                "turns": len(d.get("messages") or []),
+                "mtime": int(st.st_mtime),
+                "busy": False,
+                "live": False,
+                "active": bool(
+                    self._viewing_sub
+                    and self._viewing_sub.get("parent") == parent_name
+                    and self._viewing_sub.get("sub_id") == sf.stem
+                ),
+            })
+        return children
+
+    def _sub_messages_for_view(self) -> list[dict[str, Any]] | None:
+        sv = self._viewing_sub
+        if not sv:
+            return None
+        sub_id = str(sv.get("sub_id") or "")
+        parent = str(sv.get("parent") or "")
+        if sub_id == "live":
+            for ctx in [self._active_ctx, *list(self._bg_ctxs.values())]:
+                orch = getattr(ctx.chat, "orch", None)
+                sub = getattr(orch, "active_sub", None) if orch is not None else None
+                meta = getattr(orch, "active_sub_meta", None) if orch is not None else None
+                if sub is not None and isinstance(meta, dict):
+                    mp = str(meta.get("parent") or getattr(ctx.chat, "name", "") or "")
+                    if not parent or mp == parent:
+                        return list(getattr(sub, "messages", None) or [])
+            return []
+        sf = self._sub_dir() / f"{sub_id}.json"
+        if not sf.is_file():
+            return []
+        try:
+            d = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if parent and d.get("parent") != parent:
+            return []
+        return list(d.get("messages") or [])
+
     def messages_snapshot(self) -> list[dict]:
+        sub_msgs = self._sub_messages_for_view()
+        if sub_msgs is not None:
+            out = []
+            for i, m in enumerate(sub_msgs):
+                nm = _normalize_message(m, i, self.cli)
+                nm["archived"] = True
+                out.append(nm)
+            return out
         return [_normalize_message(m, i, self.cli) for i, m in enumerate(self.chat.messages)]
 
     _BUSY_SAFE_SLASH_CMDS = frozenset({
@@ -2778,6 +2918,13 @@ class GuiSession:
     def stop(self, clear_queue: bool = False):
         self._stop_requested = True
         self.hook.cancel_all_gates()
+        orch = getattr(self.chat, "orch", None)
+        active_sub = getattr(orch, "active_sub", None) if orch is not None else None
+        if active_sub is not None:
+            try:
+                active_sub.cancel()
+            except Exception:
+                pass
         self.chat.cancel()
         if clear_queue:
             with self._lock:
@@ -2796,6 +2943,11 @@ class GuiSession:
             return not self._busy
 
     def _spawn_turn(self, item: dict[str, Any]):
+        if self._viewing_sub is not None:
+            self._viewing_sub = None
+            self.emit_messages()
+            self.emit_state()
+            self.bus.publish("sessions_changed", {})
         ctx = self._active_ctx
 
         def _run():
@@ -2935,6 +3087,12 @@ class GuiSession:
         if not self.chat.routed:
             self.hook.on_say("error: free GPU requires the router")
             return {"ok": False, "error": "free GPU requires the router"}
+        # Also skip locked-chat guard? No, keep normal send flow but always return to parent chat first.
+        if self._viewing_sub is not None:
+            self._viewing_sub = None
+            self.emit_messages()
+            self.emit_state()
+            self.bus.publish("sessions_changed", {})
         if not self.chat.model:
             self.hook.on_say("error: no model loaded")
             return {"ok": False, "error": "no model loaded"}
@@ -3322,6 +3480,7 @@ class GuiSession:
         prev_name = self.chat.name
         prev_locked = bool(getattr(self.chat, "password_lock", None))
         # Prevent Chat.load() from re-saving a clean browsed conversation with the currently active model.
+        self._viewing_sub = None
         self.chat.messages = []
         self.chat.load(f, keep_model=True)
         if prev_name and prev_locked and prev_name != f.stem:
@@ -3365,6 +3524,7 @@ class GuiSession:
             new_ctx = _ChatContext(new_id, new_chat, new_hook)
             self._activate_ctx(new_ctx)
             return {"saved": None, "backgrounded": True, "bg_ctx_id": old_id, "ctx_id": new_id}
+        self._viewing_sub = None
         saved = self.chat.save() if (self._chat_dirty and self.chat.messages) else None
         if self.chat.name and getattr(self.chat, "password_lock", None):
             self._unlocked_chats.pop(self.chat.name, None)
@@ -3515,13 +3675,14 @@ class GuiSession:
                 "turns": n,
                 "ctx_used": d.get("ctx_used", 0),
                 "mtime": int(f.stat().st_mtime),
-                "active": f.stem == self.chat.name,
+                "active": f.stem == self.chat.name and not self._viewing_sub,
                 "locked": lock is not None,
                 "unlocked": bool(lock is not None and (f.stem == self.chat.name or self._unlocked_chats.get(f.stem) == lock.get("hash"))),
                 "ctx_id": bg.ctx_id if bg is not None else (self._active_ctx.ctx_id if f.stem == self.chat.name else ""),
                 "busy": bool(bg.busy) if bg is not None else bool(f.stem == self.chat.name and self.busy),
                 "has_gate": bool(bg.hook.pending_gates()) if bg is not None else bool(f.stem == self.chat.name and self.hook.pending_gates()),
                 "done_unread": bool(bg.done_unread) if bg is not None else False,
+                "children": self._sub_children_of(f.stem),
             })
         return out
 
@@ -3598,11 +3759,20 @@ class GuiSession:
             }
 
         rows = [_row("Conversation", s)]
-        if orch and (orch.usage_by_role["planner"]["requests"] or orch.usage_by_role["executor"]["requests"]):
-            if orch.usage_by_role["planner"]["requests"]:
-                rows.append(_row("  planner", orch.usage_by_role["planner"]))
-            if orch.usage_by_role["executor"]["requests"]:
-                rows.append(_row("  executor", orch.usage_by_role["executor"]))
+        if orch:
+            p_u = dict(orch.usage_by_role["planner"])
+            e_u = dict(orch.usage_by_role["executor"])
+            live_sub = getattr(orch, "active_sub", None)
+            if live_sub is not None:
+                su = getattr(live_sub, "usage", None) or {}
+                for k, v in su.items():
+                    if isinstance(v, (int, float)):
+                        e_u[k] = (e_u.get(k) or 0) + v
+            if p_u.get("requests") or e_u.get("requests"):
+                if p_u.get("requests"):
+                    rows.append(_row("  planner", p_u))
+                if e_u.get("requests"):
+                    rows.append(_row("  executor", e_u))
         if last_req:
             pt = last_req.get("prompt_tokens") or 0
             ca = last_req.get("cache_n")
@@ -4034,6 +4204,164 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     item["text"], images=item.get("images"), attachments=item.get("attachments"), send_now=True
                 ))
 
+            if path == "/api/sessions/open-sub":
+                parent = str(body.get("parent") or "").strip()
+                sub_id = str(body.get("sub_id") or "").strip()
+                pw = str(body.get("password") or "")
+                if not sub_id:
+                    session._viewing_sub = None
+                    session.emit_messages()
+                    session.emit_state()
+                    session.bus.publish("sessions_changed", {})
+                    return self._send_json({"ok": True, "sub_view": None})
+                if parent:
+                    pf = chat.saved_one(parent)
+                    if pf is not None:
+                        try:
+                            pd = json.loads(pf.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            pd = {}
+                        lock = _chat_lock_record(pd)
+                        if lock is not None and pf.stem != chat.name and session._unlocked_chats.get(pf.stem) != lock.get("hash"):
+                            if not pw:
+                                return self._send_json({"error": "password_required", "locked": True, "name": pf.stem}, 423)
+                            if not _verify_chat_password(pw, lock):
+                                return self._send_json({"error": "invalid_password", "locked": True, "name": pf.stem}, 403)
+                            session._unlocked_chats[pf.stem] = str(lock["hash"])
+                        parent = pf.stem
+                if sub_id == "live":
+                    info = None
+                    for ctx in [session._active_ctx, *list(session._bg_ctxs.values())]:
+                        cand = session._active_sub_info(ctx.chat)
+                        if cand and (not parent or cand["parent"] == parent):
+                            info = cand
+                            break
+                    if info is None:
+                        return self._send_json({"error": "no active sub-session"}, 404)
+                    session._viewing_sub = {
+                        "parent": info["parent"],
+                        "sub_id": "live",
+                        "title": info["title"],
+                        "model": info["model"],
+                        "status": "running",
+                        "live": True,
+                    }
+                else:
+                    sf = session._sub_dir() / f"{sub_id}.json"
+                    if not sf.is_file():
+                        return self._send_json({"error": f"sub-session {sub_id!r} not found"}, 404)
+                    try:
+                        sd = json.loads(sf.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as e:
+                        return self._send_json({"error": str(e)}, 500)
+                    if parent and sd.get("parent") != parent:
+                        return self._send_json({"error": "sub-session does not belong to this parent chat"}, 404)
+                    session._viewing_sub = {
+                        "parent": str(sd.get("parent") or parent),
+                        "sub_id": sf.stem,
+                        "title": str(sd.get("title") or sf.stem),
+                        "model": str(sd.get("model") or ""),
+                        "status": str(sd.get("status") or "completed"),
+                        "live": False,
+                    }
+                session.emit_messages()
+                session.emit_state()
+                session.bus.publish("sessions_changed", {})
+                return self._send_json({"ok": True, "sub_view": dict(session._viewing_sub)})
+
+            if path == "/api/sessions/resume-sub":
+                if session.busy:
+                    return self._send_json({"error": "busy"}, 409)
+                parent = str(body.get("parent") or "").strip()
+                sub_id = str(body.get("sub_id") or "").strip()
+                note = str(body.get("note") or "").strip()
+                pw = str(body.get("password") or "")
+                if not sub_id:
+                    return self._send_json({"error": "missing sub_id"}, 400)
+                if parent:
+                    pf = chat.saved_one(parent)
+                    if pf is not None:
+                        try:
+                            pd = json.loads(pf.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            pd = {}
+                        lock = _chat_lock_record(pd)
+                        if lock is not None and pf.stem != chat.name and session._unlocked_chats.get(pf.stem) != lock.get("hash"):
+                            if not pw:
+                                return self._send_json({"error": "password_required", "locked": True, "name": pf.stem}, 423)
+                            if not _verify_chat_password(pw, lock):
+                                return self._send_json({"error": "invalid_password", "locked": True, "name": pf.stem}, 403)
+                            session._unlocked_chats[pf.stem] = str(lock["hash"])
+                        parent = pf.stem
+                sf = session._sub_dir() / f"{sub_id}.json"
+                if not sf.is_file():
+                    return self._send_json({"error": f"sub-session {sub_id!r} not found"}, 404)
+                try:
+                    sd = json.loads(sf.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    return self._send_json({"error": str(e)}, 500)
+                if parent and sd.get("parent") != parent:
+                    return self._send_json({"error": "sub-session does not belong to this parent chat"}, 404)
+                parent = str(sd.get("parent") or parent)
+                if parent and chat.name != parent:
+                    pf = chat.saved_one(parent)
+                    if pf is not None:
+                        session.load_session(pf, background=False)
+                if not chat.agent:
+                    return self._send_json({"error": "Enable Agent mode to resume an executor sub-session."}, 400)
+                if getattr(chat, "orch", None) is None:
+                    chat.orch = c.ORCH.Orchestrator()
+                session._viewing_sub = {
+                    "parent": parent,
+                    "sub_id": "live",
+                    "title": str(sd.get("title") or sf.stem),
+                    "model": str(sd.get("model") or ""),
+                    "status": "running",
+                    "live": True,
+                }
+                origin_ctx = session._active_ctx
+
+                def _do_resume():
+                    resumed_ok = False
+                    try:
+                        origin_ctx.chat.orch.resume_sub_session(origin_ctx.chat, sf, prompt=note)
+                        resumed_ok = True
+                        if origin_ctx.chat.messages:
+                            try:
+                                origin_ctx.chat.save()
+                                origin_ctx.chat_dirty = False
+                            except OSError:
+                                pass
+                    except Exception as e:
+                        if session._viewing_sub and session._viewing_sub.get("sub_id") == "live":
+                            session._viewing_sub = {
+                                "parent": parent,
+                                "sub_id": sf.stem,
+                                "title": str(sd.get("title") or sf.stem),
+                                "model": str(sd.get("model") or ""),
+                                "status": str(sd.get("status") or "error"),
+                                "live": False,
+                            }
+                        origin_ctx.hook.on_say(f"error resuming sub-session: {e}")
+                    finally:
+                        session._generating = False
+                        session.bus.publish("turn_done", {
+                            "ok": resumed_ok,
+                            "stopped": bool(session._stop_requested),
+                            "is_command": False,
+                        })
+                        session.emit_messages()
+                        session.emit_state()
+                        session.bus.publish("sessions_changed", {})
+
+                with session._lock:
+                    session._generating = True
+                    session._stop_requested = False
+                session.emit_messages()
+                session.emit_state()
+                session.run_bg_action("executing", _do_resume)
+                return self._send_json({"ok": True, "status": "resumed", "sub_id": sf.stem})
+
             if path == "/api/sessions/switch-ctx":
                 ctx_id = str(body.get("ctx_id") or "").strip()
                 pw = str(body.get("password") or "")
@@ -4186,6 +4514,15 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                         old_f.unlink()
                     for k in c.compacted_of(old):
                         k.rename(k.with_name(new + k.name[len(old):]))
+                    for sf in session._sub_files_of(old):
+                        try:
+                            sd = json.loads(sf.read_text(encoding="utf-8"))
+                            sd["parent"] = new
+                            sf.write_text(json.dumps(sd, ensure_ascii=False, indent=1), encoding="utf-8")
+                            if sf.stem.startswith(old + "-"):
+                                sf.rename(sf.with_name(new + sf.name[len(old):]))
+                        except (OSError, ValueError):
+                            pass
                     if old in session._unlocked_chats:
                         session._unlocked_chats[new] = session._unlocked_chats.pop(old)
                 session.emit_state()
@@ -4208,12 +4545,16 @@ def create_server(session: GuiSession, port: int = 0) -> ThreadingHTTPServer:
                     if not _verify_chat_password(pw, lock):
                         return self._send_json({"error": "invalid_password", "locked": True, "name": f.stem}, 403)
                 kept = c.compacted_of(f.stem)
+                sub_kept = session._sub_files_of(f.stem)
+                all_trash = [str(f), *map(str, kept), *map(str, sub_kept)]
                 if shutil.which("gio"):
-                    subprocess.run(["gio", "trash", str(f), *map(str, kept)], check=False)
+                    subprocess.run(["gio", "trash", *all_trash], check=False)
                 else:
                     f.unlink(missing_ok=True)
-                    for k in kept:
+                    for k in [*kept, *sub_kept]:
                         k.unlink(missing_ok=True)
+                if session._viewing_sub and session._viewing_sub.get("parent") == f.stem:
+                    session._viewing_sub = None
                 session._unlocked_chats.pop(f.stem, None)
                 if f.stem == chat.name:
                     chat.messages, chat.ctx_used, chat.name = [], 0, None
