@@ -1833,6 +1833,145 @@ class GuiBridgeTest(unittest.TestCase):
         self.assertEqual(st_code, 200)
         self.assertTrue(ok_open["ok"])
 
+    def test_sub_sessions_nested_under_parent(self):
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        parent_f = self.chats_dir / "parent-plan.json"
+        parent_f.write_text(json.dumps({
+            "model": "mistral-5-flash",
+            "messages": [{"role": "user", "content": "Make a plan"}, {"role": "assistant", "content": "Plan ready"}],
+            "ctx_used": 100,
+            "agent": True,
+        }), encoding="utf-8")
+        self.chat.load(parent_f, keep_model=True)
+
+        # Saved child executor session (use a model id known to FakeApi so resume succeeds)
+        exec_model = self.chat.model["id"]
+        sub_dir = self.chats_dir / "sub"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        saved_sub_f = sub_dir / "parent-plan-exec-r1-20270102-180000.json"
+        saved_sub_f.write_text(json.dumps({
+            "parent": "parent-plan",
+            "sub_role": "executor",
+            "title": f"Exec · {exec_model}",
+            "model": exec_model,
+            "round": 1,
+            "status": "stopped",
+            "messages": [
+                {"role": "user", "content": "Run step 1"},
+                {"role": "assistant", "content": "Done step 1", "tool_calls": [
+                    {"id": "tc1", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"a.py"}'}}
+                ]},
+                {"role": "tool", "tool_call_id": "tc1", "content": "ok"},
+            ],
+        }), encoding="utf-8")
+
+        # Attach a live running executor sub-chat on orch
+        class FakeSub:
+            def __init__(self):
+                self.messages = [{"role": "user", "content": "Live brief"}, {"role": "assistant", "content": "Working..."}]
+                self.usage = {"requests": 3, "prompt_tokens": 5000, "cached": 4000, "read": 1000, "output": 200, "prompt_ms": 500.0, "decode_ms": 2000.0}
+
+        from tools.cli import orchestrator as orch_mod
+        orch = orch_mod.Orchestrator()
+        orch.active_sub = FakeSub()
+        orch.active_sub_meta = {
+            "parent": "parent-plan",
+            "sub_role": "executor",
+            "title": "Exec · live-runner",
+            "model": "mistral-5-nano",
+            "round": 2,
+            "status": "running",
+        }
+        self.chat.orch = orch
+        try:
+            st_code, sess = self._req("GET", "/api/sessions")
+            self.assertEqual(st_code, 200)
+            parent_entry = next(s for s in sess["sessions"] if s["name"] == "parent-plan")
+            self.assertEqual(len(parent_entry["children"]), 2)
+            self.assertEqual(parent_entry["children"][0]["id"], "live")
+            self.assertTrue(parent_entry["children"][0]["busy"])
+            self.assertEqual(parent_entry["children"][1]["id"], "parent-plan-exec-r1-20270102-180000")
+
+            # Live metrics include executor usage without mutating orch.usage_by_role
+            mp = self.session.metrics_payload()
+            labels = [r["label"] for r in mp["tokens_rows"]]
+            self.assertIn("  executor", labels)
+            self.assertEqual(orch.usage_by_role["executor"]["requests"], 0)
+
+            # Open live sub-session read-only; parent chat.messages stays untouched
+            st_code, res = self._req("POST", "/api/sessions/open-sub", {"parent": "parent-plan", "sub_id": "live"})
+            self.assertEqual(st_code, 200)
+            self.assertTrue(res["sub_view"]["live"])
+            st_code, msgs = self._req("GET", "/api/messages")
+            self.assertEqual(st_code, 200)
+            self.assertEqual([m["text"] for m in msgs["messages"]], ["Live brief", "Working..."])
+            self.assertTrue(all(m.get("archived") for m in msgs["messages"]))
+            self.assertEqual(len(self.chat.messages), 2)
+            self.assertEqual(self.chat.messages[0]["content"], "Make a plan")
+
+            # Open saved sub-session
+            st_code, res = self._req("POST", "/api/sessions/open-sub", {
+                "parent": "parent-plan", "sub_id": "parent-plan-exec-r1-20270102-180000",
+            })
+            self.assertEqual(st_code, 200)
+            st_code, msgs = self._req("GET", "/api/messages")
+            self.assertEqual(len(msgs["messages"]), 3)
+            self.assertEqual(msgs["messages"][1]["text"], "Done step 1")
+
+            # stop() cancels the active executor sub-chat as well as the parent chat
+            stopped_flag = []
+            orch.active_sub.cancel = lambda: stopped_flag.append(True)
+            self.session.stop()
+            self.assertEqual(stopped_flag, [True])
+
+            # Return to parent
+            st_code, _ = self._req("POST", "/api/sessions/open-sub", {"sub_id": ""})
+            self.assertEqual(st_code, 200)
+            st_code, msgs = self._req("GET", "/api/messages")
+            self.assertEqual(msgs["messages"][0]["text"], "Make a plan")
+            self.assertFalse(msgs["messages"][0].get("archived"))
+        finally:
+            orch.active_sub = None
+            orch.active_sub_meta = None
+            self.chat.orch = None
+
+        # Resume saved sub-session in place (same JSON file)
+        self.api.script = [{"content": "Finished remaining steps"}]
+        st_code, res = self._req("POST", "/api/sessions/resume-sub", {
+            "parent": "parent-plan",
+            "sub_id": "parent-plan-exec-r1-20270102-180000",
+            "note": "Continue step 2",
+        })
+        self.assertEqual(st_code, 200)
+        self.assertEqual(res["status"], "resumed")
+        self.assertTrue(self._wait_idle())
+        resumed_disk = json.loads(saved_sub_f.read_text(encoding="utf-8"))
+        self.assertEqual(resumed_disk["status"], "completed")
+        self.assertTrue(any(m.get("content") == "Finished remaining steps" for m in resumed_disk["messages"]))
+        self.assertTrue(any("Continue step 2" in str(m.get("content", "")) for m in resumed_disk["messages"]))
+        self.assertEqual(len(list(sub_dir.glob("*.json"))), 1)
+
+        # Password-locked parent blocks opening its child sub-session
+        self._req("POST", "/api/sessions/lock", {"name": "parent-plan", "action": "set", "password": "pw", "lock_now": True})
+        st_code, _ = self._req("POST", "/api/sessions/open-sub", {
+            "parent": "parent-plan", "sub_id": "parent-plan-exec-r1-20270102-180000",
+        })
+        self.assertEqual(st_code, 423)
+        st_code, _ = self._req("POST", "/api/sessions/open-sub", {
+            "parent": "parent-plan", "sub_id": "parent-plan-exec-r1-20270102-180000", "password": "wrong",
+        })
+        self.assertEqual(st_code, 403)
+        st_code, _ = self._req("POST", "/api/sessions/open-sub", {
+            "parent": "parent-plan", "sub_id": "parent-plan-exec-r1-20270102-180000", "password": "pw",
+        })
+        self.assertEqual(st_code, 200)
+
+        # Deleting parent removes its child sub-session file too (mock gio absent so /tmp tmpfs unlinks cleanly).
+        with mock.patch("shutil.which", return_value=None):
+            st_code, _ = self._req("POST", "/api/sessions/delete", {"name": "parent-plan", "password": "pw"})
+        self.assertEqual(st_code, 200)
+        self.assertFalse(saved_sub_f.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

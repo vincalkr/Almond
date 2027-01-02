@@ -332,6 +332,9 @@ class Orchestrator:
         self.cfg = cfg if cfg is not None else OrchConfig()
         self.phase: str = ""  # "", "PLAN", "EXEC", "REVIEW"
         self.usage_by_role: dict[str, dict] = {"planner": _new_usage(), "executor": _new_usage()}
+        self.active_sub = None
+        self.active_sub_meta: dict | None = None
+        self.last_sub_id: str = ""
 
     @classmethod
     def from_args(cls, args, config_path: Path = CONFIG_PATH) -> "Orchestrator":
@@ -465,7 +468,145 @@ class Orchestrator:
         add_usage(self.usage_by_role["planner"], diff_usage(chat.usage, before))
         return ok
 
-    def _run_executor_once(self, chat, user_request: str, plan_text: str, executor_id: str, out=None) -> dict:
+    def _notify_sub_changed(self):
+        hook = getattr(cli, "UI_HOOK", [None])[0] if cli is not None else None
+        if hook is not None and hasattr(hook, "on_sub_session_changed"):
+            try:
+                hook.on_sub_session_changed()
+            except Exception:
+                pass
+
+    def _save_sub_session(self, parent_name: str, sub, meta: dict, status: str, existing_path: Path | None = None) -> Path | None:
+        if not parent_name or not sub or not getattr(sub, "messages", None):
+            return None
+        try:
+            sub_dir = cli.CHATS / "sub"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            round_num = int(meta.get("round") or 1)
+            if existing_path is not None:
+                path = existing_path
+            else:
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                path = sub_dir / f"{parent_name}-exec-r{round_num}-{stamp}.json"
+                idx = 1
+                while path.exists():
+                    path = sub_dir / f"{parent_name}-exec-r{round_num}-{stamp}-{idx}.json"
+                    idx += 1
+            data = {
+                "parent": parent_name,
+                "sub_role": str(meta.get("sub_role") or "executor"),
+                "title": str(meta.get("title") or f"Exec · {meta.get('model') or '?'}"),
+                "model": str(meta.get("model") or ""),
+                "level": getattr(sub, "level", None),
+                "round": round_num,
+                "status": str(status or "completed"),
+                "created": int(meta.get("created") or time.time()),
+                "usage": dict(getattr(sub, "usage", None) or {}),
+                "messages": list(sub.messages),
+            }
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            return path
+        except OSError:
+            return None
+
+    def resume_sub_session(self, chat, sub_path: Path, prompt: str = "", out=None) -> dict:
+        """Resume a saved executor sub-session in place (same JSON file and clean isolated context)."""
+        c = cli
+        if not chat.agent:
+            raise RuntimeError("orchestrator needs the agent (/agent on)")
+        d = json.loads(sub_path.read_text(encoding="utf-8"))
+        parent_name = str(d.get("parent") or getattr(chat, "name", "") or "")
+        executor_id = str(d.get("model") or self.cfg.executor or "")
+        if not executor_id:
+            raise RuntimeError("no executor model recorded for this sub-session")
+        round_num = int(d.get("round") or 1)
+        prev_plan = chat.agent.plan
+        self.phase = "EXEC"
+        self._notify_phase(executor_id)
+        try:
+            chat.refresh()
+            self.switch_role(chat, executor_id, d.get("level") or self.cfg.executor_think)
+            sub = c.Chat.__new__(c.Chat)
+            sub.__dict__.update({k: v for k, v in chat.__dict__.items()})
+            sub.messages = list(d.get("messages") or [])
+            sub.system = chat.system
+            sub.name = None
+            sub.goal = None
+            sub.prefill = ""
+            sub.plan = False
+            sub.stopped = False
+            before_usage = dict(d.get("usage") or c.usage_new())
+            sub.usage = dict(before_usage)
+            sub.ctx_used = 0
+            sub.orch = self
+
+            sub_agent = c.Agent(chat.agent.yes, chat.agent.web, chat.agent.on(), chat.agent.allow_tmp, chat.agent.allowed_dirs)
+            sub_agent.root = chat.agent.root
+            sub_agent.always = chat.agent.always
+            sub_agent.allowed_paths = chat.agent.allowed_paths
+            sub_agent.ckpt = chat.agent.ckpt
+            sub_agent.gui = bool(chat.agent.gui and sub.takes_images())
+            sub_agent.plan = False
+            sub_agent.extra_tools = [HAND_BACK_TOOL]
+            sub_agent.hand_back_data = None
+            sub_agent.chat = sub
+            sub.agent = sub_agent
+
+            meta = {
+                "parent": parent_name,
+                "sub_role": str(d.get("sub_role") or "executor"),
+                "title": str(d.get("title") or f"Exec · {executor_id}"),
+                "model": executor_id,
+                "round": round_num,
+                "status": "running",
+                "created": int(d.get("created") or time.time()),
+            }
+            self.active_sub = sub
+            self.active_sub_meta = meta
+            self._notify_sub_changed()
+
+            cont = (prompt or "").strip() or (
+                "[Almond, orchestrator] Continue where you left off and finish the remaining plan steps. "
+                "Do not repeat work already completed above."
+            )
+            status = "error"
+            try:
+                ok = sub.ask_once(cont, out=out)
+                delta = diff_usage(sub.usage, before_usage)
+                add_usage(chat.usage, delta)
+                add_usage(self.usage_by_role["executor"], delta)
+                hb = sub_agent.hand_back_data
+                if hb is not None:
+                    status = "hand_back"
+                elif sub.stopped:
+                    status = "stopped"
+                elif ok:
+                    status = "completed"
+                else:
+                    status = "error"
+                summary = _last_assistant_text(sub.messages)
+                report = collect_exec_report(
+                    chat.agent.ckpt, chat.agent.root,
+                    summary=summary, status=status, hand_back=hb,
+                )
+                self._record_exec_in_history(
+                    chat, executor_id, report,
+                    note=f"[Almond, orchestrator] Resumed executor ({executor_id}, status: {status}).",
+                )
+                return report
+            finally:
+                saved_sub = self._save_sub_session(parent_name, sub, meta, status, existing_path=sub_path)
+                if saved_sub is not None:
+                    self.last_sub_id = saved_sub.stem
+                self.active_sub = None
+                self.active_sub_meta = None
+                self._notify_sub_changed()
+        finally:
+            chat.agent.plan = prev_plan
+            self.phase = ""
+            self._notify_phase("")
+
+    def _run_executor_once(self, chat, user_request: str, plan_text: str, executor_id: str, out=None, round_num: int = 1) -> dict:
         self.phase = "EXEC"
         self._notify_phase(executor_id)
         self.switch_role(chat, executor_id, self.cfg.executor_think)
@@ -497,31 +638,55 @@ class Orchestrator:
         sub_agent.chat = sub
         sub.agent = sub_agent
 
+        parent_name = str(getattr(chat, "name", "") or "")
+        meta = {
+            "parent": parent_name,
+            "sub_role": "executor",
+            "title": f"Exec · {executor_id}" + (f" (r{round_num})" if round_num > 1 else ""),
+            "model": executor_id,
+            "round": int(round_num),
+            "status": "running",
+            "created": int(time.time()),
+        }
+        self.active_sub = sub
+        self.active_sub_meta = meta
+        self._notify_sub_changed()
+
         brief = ORCH_EXEC_BRIEF.format(
             user_request=user_request,
             plan=strip_marker(plan_text),
         )
-        ok = sub.ask_once(brief, out=out)
-        add_usage(chat.usage, sub.usage)
-        add_usage(self.usage_by_role["executor"], sub.usage)
+        status = "error"
+        ok = False
+        try:
+            ok = sub.ask_once(brief, out=out)
+            add_usage(chat.usage, sub.usage)
+            add_usage(self.usage_by_role["executor"], sub.usage)
 
-        hb = sub_agent.hand_back_data
-        if hb is not None:
-            status = "hand_back"
-        elif sub.stopped:
-            status = "stopped"
-        elif ok:
-            status = "completed"
-        else:
-            status = "error"
+            hb = sub_agent.hand_back_data
+            if hb is not None:
+                status = "hand_back"
+            elif sub.stopped:
+                status = "stopped"
+            elif ok:
+                status = "completed"
+            else:
+                status = "error"
 
-        summary = _last_assistant_text(sub.messages)
-        report = collect_exec_report(
-            chat.agent.ckpt, chat.agent.root,
-            summary=summary, status=status, hand_back=hb,
-        )
-        c.say(f"\n  {c.MAGENTA}◀ executor done ({status}){c.RESET}")
-        return report
+            summary = _last_assistant_text(sub.messages)
+            report = collect_exec_report(
+                chat.agent.ckpt, chat.agent.root,
+                summary=summary, status=status, hand_back=hb,
+            )
+            c.say(f"\n  {c.MAGENTA}◀ executor done ({status}){c.RESET}")
+            return report
+        finally:
+            saved_sub = self._save_sub_session(str(getattr(chat, "name", "") or parent_name), sub, meta, status)
+            if saved_sub is not None:
+                self.last_sub_id = saved_sub.stem
+            self.active_sub = None
+            self.active_sub_meta = None
+            self._notify_sub_changed()
 
     def _record_exec_in_history(self, chat, executor_id: str, report: dict, note: str = ""):
         ts = time.strftime("%Y-%m-%d %H:%M")
@@ -664,7 +829,7 @@ class Orchestrator:
                         c.say(f"{c.DIM}  y: execute with {executor_id} · s: same model · n: notes · o: stop · Enter: prompt{c.RESET}")
 
                 # Phase 2: EXECUTE
-                report = self._run_executor_once(chat, text, plan_text, executor_id, out=out)
+                report = self._run_executor_once(chat, text, plan_text, executor_id, out=out, round_num=round_num)
                 if report["status"] == "stopped":
                     self._record_exec_in_history(chat, executor_id, report)
                     return True

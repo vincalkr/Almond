@@ -640,6 +640,7 @@ class AlmondApp {
       }
       this.#lastMsgOptsSig = optsSig;
       this.#syncDraftForServer(sv);
+      this.#renderSubViewBanner();
       this.#syncArchivedMessages(sv);
       this.#renderGates();
       this.#renderWelcome();
@@ -814,7 +815,54 @@ class AlmondApp {
       }
     });
 
+    $("#sub-view-banner")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-sub-action]");
+      if (!btn) return;
+      const act = btn.dataset.subAction;
+      try {
+        if (act === "back") {
+          await api.post("/api/sessions/open-sub", { sub_id: "" });
+        } else if (act === "resume") {
+          const parent = btn.dataset.subParent || "";
+          const subId = btn.dataset.subId || "";
+          const ta = $("#composer-input");
+          const note = ta ? ta.value.trim() : "";
+          await api.post("/api/sessions/resume-sub", { parent, sub_id: subId, note });
+          if (note && ta) {
+            ta.value = "";
+            this.#autoGrow(ta);
+            this.#saveCurrentDraft();
+          }
+        } else if (act === "open-live") {
+          const parent = btn.dataset.subParent || "";
+          await api.post("/api/sessions/open-sub", { parent, sub_id: "live" });
+        }
+        await this.#refreshSessions();
+        this.#scrollToBottomDeferred();
+      } catch (err) {
+        this.#toast(err.message, "err");
+      }
+    });
+
     $("#session-list").addEventListener("click", async (e) => {
+      const subItem = e.target.closest("[data-sub-id]");
+      if (subItem) {
+        const parent = subItem.dataset.subParent || "";
+        const subId = subItem.dataset.subId || "";
+        try {
+          this.#store.set({ autoScroll: true }, "scroll-internal");
+          await api.post("/api/sessions/open-sub", { parent, sub_id: subId });
+          await this.#refreshSessions();
+          this.#scrollToBottomDeferred();
+        } catch (err) {
+          if (err.status === 423) {
+            this.#openUnlockModal({ kind: "open-sub", name: parent, subId, title: this.#formatSessionTitle(parent) });
+          } else {
+            this.#toast(err.message, "err");
+          }
+        }
+        return;
+      }
       const btn = e.target.closest("[data-sess-act]");
       const item = e.target.closest("[data-sess-name], [data-bg-ctx]");
       if (!item) return;
@@ -874,7 +922,18 @@ class AlmondApp {
         return;
       }
       const sv = this.#store.get("server");
-      if (sv?.name === name) return;
+      if (sv?.name === name) {
+        if (sv?.sub_view) {
+          try {
+            await api.post("/api/sessions/open-sub", { sub_id: "" });
+            await this.#refreshSessions();
+            this.#scrollToBottomDeferred();
+          } catch (err) {
+            this.#toast(err.message, "err");
+          }
+        }
+        return;
+      }
       try {
         this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
         await api.post("/api/sessions/load", { name, background: true });
@@ -2598,6 +2657,20 @@ class AlmondApp {
       const lockIco = s.locked
         ? `<span class="session-lock-ico" title="${escapeHtml(t("lock_locked_tip"))}" aria-label="locked">🔒</span>`
         : "";
+      const children = Array.isArray(s.children) ? s.children : [];
+      const childrenHtml = children.length
+        ? `<div class="session-children">` + children.map((ch) => {
+            const stKey = `sub_status_${ch.status || "completed"}`;
+            const stLabel = t(stKey) === stKey ? (ch.status || "") : t(stKey);
+            const dot = ch.busy ? `<span class="session-badge-live" title="${escapeHtml(stLabel)}"></span>` : "";
+            return (
+              `<div class="session-child ${ch.active ? "active" : ""}" data-sub-parent="${escapeHtml(s.name)}" data-sub-id="${escapeHtml(ch.id)}">` +
+              `<div class="session-child-title">${dot}<span class="title-txt" title="${escapeHtml(ch.title || ch.id)}">${escapeHtml(ch.title || ch.id)}</span></div>` +
+              `<div class="session-child-meta"><span>${escapeHtml(stLabel)}</span>${ch.turns ? `<span>· ${ch.turns}m</span>` : ""}</div>` +
+              `</div>`
+            );
+          }).join("") + `</div>`
+        : "";
       return (
         `<div class="session-item ${s.active ? "active" : ""}" data-sess-name="${escapeHtml(s.name)}">` +
         `<div class="session-item-title">${!s.active ? badgeHtml(s) : ""}${lockIco}<span class="title-txt" title="${escapeHtml(s.name)}">${escapeHtml(displayTitle)}</span></div>` +
@@ -2606,7 +2679,8 @@ class AlmondApp {
         `<button type="button" class="lock ${s.locked ? "is-locked" : ""}" data-sess-act="lock" title="${escapeHtml(t("lock_chat_tip"))}">${s.locked ? "🔒" : "🔓"}</button>` +
         `<button type="button" data-sess-act="rename" title="${escapeHtml(t("rename"))}">✎</button>` +
         `<button type="button" class="del" data-sess-act="delete" title="${escapeHtml(t("delete_to_trash"))}">×</button>` +
-        `</div></div>`
+        `</div></div>` +
+        childrenHtml
       );
     }).join("");
     el.innerHTML = bgHtml + savedHtml;
@@ -2647,6 +2721,10 @@ class AlmondApp {
       } else if (p.kind === "delete") {
         await api.post("/api/sessions/delete", { name: p.name, password: pw });
         this.#deleteDraft(`s:${p.name}`);
+      } else if (p.kind === "open-sub") {
+        this.#store.set({ autoScroll: true }, "scroll-internal");
+        await api.post("/api/sessions/open-sub", { parent: p.name, sub_id: p.subId, password: pw });
+        this.#scrollToBottomDeferred();
       } else {
         this.#store.set({ notices: [], todoDockExpanded: false, todoDockDismissedSig: "", autoScroll: true }, "notices");
         await api.post("/api/sessions/load", { name: p.name, background: true, password: pw });
@@ -2914,11 +2992,41 @@ class AlmondApp {
     this.#autoGrow(ta);
   }
 
+  #renderSubViewBanner() {
+    const el = $("#sub-view-banner");
+    if (!el) return;
+    const sv = this.#store.get("server");
+    const subView = sv?.sub_view;
+    const activeSub = sv?.active_sub;
+    if (subView) {
+      const stKey = `sub_status_${subView.status || "completed"}`;
+      const stLabel = t(stKey) === stKey ? (subView.status || "") : t(stKey);
+      const canResume = !subView.live && !sv?.busy;
+      const resumeBtn = canResume
+        ? `<button type="button" class="btn sm primary" data-sub-action="resume" data-sub-parent="${escapeHtml(subView.parent || "")}" data-sub-id="${escapeHtml(subView.sub_id || "")}">${escapeHtml(t("sub_view_resume"))}</button>`
+        : "";
+      el.className = `sub-view-banner${subView.live ? " is-live" : ""}`;
+      el.innerHTML =
+        `<span>└─ ${escapeHtml(t("sub_view_banner", { title: subView.title || subView.sub_id, status: stLabel }))}</span>` +
+        `<span class="row-gap">${resumeBtn}<button type="button" class="btn sm" data-sub-action="back">${escapeHtml(t("sub_view_back"))}</button></span>`;
+      return;
+    }
+    if (activeSub && activeSub.parent && (!sv?.name || activeSub.parent === sv.name)) {
+      el.className = "sub-view-banner is-live";
+      el.innerHTML =
+        `<span>${escapeHtml(t("sub_live_banner", { title: activeSub.title || "Exec", n: activeSub.turns || 0 }))}</span>` +
+        `<button type="button" class="btn sm primary" data-sub-action="open-live" data-sub-parent="${escapeHtml(activeSub.parent)}">${escapeHtml(t("sub_live_open"))}</button>`;
+      return;
+    }
+    el.className = "sub-view-banner hidden";
+    el.innerHTML = "";
+  }
+
   async #syncArchivedMessages(sv, { forceImages = false } = {}) {
     const count = Number(sv?.compacted_count || 0);
     const sig = String(sv?.compacted_sig || "");
     const cur = this.#store.get("archived");
-    if (!count || !sig) {
+    if (!count || !sig || sv?.sub_view) {
       if (cur || this.#store.get("archivedLoading")) {
         this.#archivedSeq += 1;
         this.#lastArchivedFetchSig = "";
@@ -3159,6 +3267,7 @@ class AlmondApp {
   }
 
   #renderChat() {
+    this.#renderSubViewBanner();
     this.#renderArchived();
     this.#renderMessages();
     this.#renderStream();
