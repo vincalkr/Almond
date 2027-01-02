@@ -64,13 +64,14 @@ export function renderMonitorTab(store) {
     }];
   }
 
+  const GIB = 1024 ** 3;
   const gpuCards = gpus.map((g, idx) => {
     const vramUsedGb = g.mem_used != null
-      ? g.mem_used / 1e9
-      : (g.vram_used_mib != null ? g.vram_used_mib / 1024 : (g.vram_used ? g.vram_used / 1e9 : 0));
+      ? g.mem_used / GIB
+      : (g.vram_used_mib != null ? g.vram_used_mib / 1024 : (g.vram_used ? g.vram_used / GIB : 0));
     const vramTotGb = g.mem_total != null
-      ? g.mem_total / 1e9
-      : (g.vram_total_mib != null ? g.vram_total_mib / 1024 : (g.vram_total ? g.vram_total / 1e9 : 1));
+      ? g.mem_total / GIB
+      : (g.vram_total_mib != null ? g.vram_total_mib / 1024 : (g.vram_total ? g.vram_total / GIB : 1));
     const vramPct = Math.min(100, (vramUsedGb / Math.max(0.1, vramTotGb)) * 100);
     const load = g.util ?? g.busy_pct ?? g.util_pct ?? 0;
     const temp = g.temp ?? g.temp_c;
@@ -82,7 +83,7 @@ export function renderMonitorTab(store) {
       `<div class="panel-card">` +
       `<div class="panel-title"><span>GPU ${idx} · ${escapeHtml(g.name || "RX 7900 XTX")}</span><span class="mono" style="${normStyle}">${fmtNum(load, 0)}%</span></div>` +
       `<div class="stat-grid">` +
-      `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_vram"))}</div><div class="stat-val">${vramUsedGb.toFixed(1)} / ${vramTotGb.toFixed(1)}G</div></div>` +
+      `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_vram"))}</div><div class="stat-val">${vramUsedGb.toFixed(1)} / ${vramTotGb.toFixed(1)} GiB</div></div>` +
       `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_temp_power"))}</div><div class="stat-val">${temp != null ? fmtNum(temp, 0) + "°C" : "-"} · ${power != null ? fmtNum(power, 0) + "W" : "-"}${pwrLim ? `<span class="dim" style="font-size:11px">/${fmtNum(pwrLim, 0)}</span>` : ""}</div></div>` +
       `</div>` +
       `<div class="progress-bar ${vramPct > 90 ? "" : "ok"}"><div style="width:${vramPct.toFixed(1)}%"></div></div>` +
@@ -178,7 +179,7 @@ export function renderMonitorTab(store) {
     `<div class="panel-title"><span>${escapeHtml(t("mon_host_sys"))}</span><span class="mono" style="${normStyle}">${hwErrs ? `<span style="color:var(--danger)">${hwBadge}</span>` : hwBadge}</span></div>` +
     `<div class="stat-grid">` +
     `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_cpu"))}</div><div class="stat-val">${cpuPct != null ? fmtNum(cpuPct, 1) + "%" : "-"}</div></div>` +
-    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_ram"))}</div><div class="stat-val">${ramUsed != null ? `${(ramUsed / 1e9).toFixed(1)}/${(ramTotal / 1e9).toFixed(0)}G` : "-"}</div></div>` +
+    `<div class="stat-box"><div class="stat-label">${escapeHtml(t("mon_ram"))}</div><div class="stat-val">${ramUsed != null ? `${(ramUsed / GIB).toFixed(1)}/${(ramTotal / GIB).toFixed(0)} GiB` : "-"}</div></div>` +
     `</div>` +
     ((diskRead != null || ptMode) ? `<div class="dim mono" style="font-size:11px;display:flex;justify-content:space-between"><span>${diskRead != null ? escapeHtml(t("mon_disk_rw", { r: fmtNum(diskRead, 0), w: fmtNum(diskWrite ?? 0, 0) })) : ""}</span><span>${ptMode ? escapeHtml(t("mon_power_mode", { mode: ptMode })) : ""}</span></div>` : "") +
     `</div>` +

@@ -6789,7 +6789,7 @@ def monitor_text(m: dict, model: dict | None = None) -> str:
     """GET /metrics (what the web app's Monitor drew) as text."""
     live, hw, st, eng = m.get("live") or {}, m.get("hardware") or {}, m.get("hardware_static") or {}, m.get("engine") or {}
     reqs, last = m.get("requests") or [], (m.get("requests") or [None])[0]
-    gb = lambda b: "-" if b is None else f"{b / 1e9:.1f}"
+    gb = lambda b: "-" if b is None else f"{b / (1024 ** 3):.1f}"
     lines = []
     state = live.get("state", "idle")
     if state == "reading":
@@ -6810,18 +6810,18 @@ def monitor_text(m: dict, model: dict | None = None) -> str:
     gpus = hw.get("gpus") or []
     if gpus:
         for g in gpus:
-            lines.append(f"GPU {g.get('index')}      {_f(g.get('util'))}%  VRAM {gb(g.get('mem_used'))} GB  "
+            lines.append(f"GPU {g.get('index')}      {_f(g.get('util'))}%  VRAM {gb(g.get('mem_used'))} GiB  "
                          f"{_f(g.get('temp'))} °C" + (f"  {_f(g.get('power'))} W" if g.get("power") is not None else "")
                          + (f"  {pcie_plain(g.get('pcie'))}" if g.get("pcie") else ""))
     elif hw.get("gpu_pcie"):
         lines.append(f"GPU        {pcie_plain(hw.get('gpu_pcie'))}")
-    lines.append(f"GPUs       {_f(hw.get('gpu_util'))}%  VRAM {gb(hw.get('gpu_mem_used'))} / {gb(hw.get('gpu_mem_total'))} GB  "
+    lines.append(f"GPUs       {_f(hw.get('gpu_util'))}%  VRAM {gb(hw.get('gpu_mem_used'))} / {gb(hw.get('gpu_mem_total'))} GiB  "
                  f"{_f(hw.get('gpu_temp'))} °C  {_f(hw.get('gpu_power'))} W"
                  + (f" of {_f(hw.get('gpu_power_limit'))}" if hw.get("gpu_power_limit") else "")
                  + (f"  PCIe Gen{hw.get('gpu_pcie_gen_max') or hw.get('gpu_pcie_gen')} x{hw.get('gpu_pcie_width')}"
                     f" {_f(hw.get('gpu_pcie_rx_mb'))} MB/s to the GPU" if hw.get("gpu_pcie_width") else ""))
     lines.append(f"CPU        {_f(hw.get('cpu'))}%" + (f" of {st.get('threads')} threads" if st.get("threads") else "")
-                 + f"   RAM {gb(hw.get('ram_used'))} / {gb(hw.get('ram_total'))} GB"
+                 + f"   RAM {gb(hw.get('ram_used'))} / {gb(hw.get('ram_total'))} GiB"
                  + f"   disk read {_f(hw.get('disk_read_mb'))} MB/s, write {_f(hw.get('disk_write_mb'), 1)} MB/s")
     if isinstance(hw.get("power_tune"), dict):
         pt = hw["power_tune"]
