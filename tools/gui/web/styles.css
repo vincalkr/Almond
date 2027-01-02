@@ -1152,7 +1152,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   max-width: 100%;
   font-size: 14.2px;
   line-height: 1.62;
-  word-break: break-word;
+  overflow-wrap: break-word;
 }
 .msg-footer {
   display: flex;
@@ -1923,8 +1923,12 @@ body.resizing { cursor: col-resize; user-select: none; }
   padding: 6px 10px;
   text-align: left;
   white-space: normal;
-  overflow-wrap: anywhere;
+  word-break: normal;
+  overflow-wrap: break-word;
   vertical-align: top;
+}
+.md th code, .md td code {
+  overflow-wrap: anywhere;
 }
 .md th { background: var(--bg-elev); font-weight: 600; }
 
@@ -2542,7 +2546,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .art-md-view.is-fit {
   max-width: 100%;
-  overflow-wrap: anywhere;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 .art-md-view.is-fit .code-block pre {
   white-space: pre-wrap;
