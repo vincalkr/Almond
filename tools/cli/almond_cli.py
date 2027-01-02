@@ -6363,12 +6363,133 @@ class Chat:
         readline.set_completion_display_matches_hook(self.show_matches)
         self.readline = readline
 
+    def _mention_root(self) -> Path:
+        return (self.agent.root if self.agent else Path.cwd()).resolve()
+
+    def _mention_matches(self, query: str, limit: int = 20, max_scan: int = 15_000) -> list[str]:
+        """Workspace files matching `@query` for readline Tab completion."""
+        skip_dirs = {
+            ".git", "node_modules", ".venv", "venv", "__pycache__",
+            "models", "third_party", "dist", "target", ".next", ".cache",
+        }
+        skip_prefixes = ("build-hip", "build-llama", "build-vision", "build-gpu")
+        cwd = self._mention_root()
+        q = str(query or "").strip().lower().replace("\\", "/").lstrip("./")
+        hits: list[tuple[tuple[int, int, str], str]] = []
+        scanned = 0
+        for root, dirs, files in os.walk(cwd, topdown=True):
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in skip_dirs and not d.startswith(skip_prefixes) and d != "build"
+            )
+            rp = Path(root)
+            for fname in files:
+                scanned += 1
+                if scanned > max_scan:
+                    break
+                full = rp / fname
+                try:
+                    rel = full.relative_to(cwd).as_posix()
+                except ValueError:
+                    continue
+                rel_l, name_l = rel.lower(), fname.lower()
+                if q and q not in rel_l:
+                    continue
+                if not q or name_l == q:
+                    score = 0
+                elif name_l.startswith(q):
+                    score = 1
+                elif rel_l.startswith(q):
+                    score = 2
+                elif q in name_l:
+                    score = 3
+                else:
+                    score = 4
+                hits.append(((score, len(rel), rel_l), "@" + rel))
+            if scanned > max_scan:
+                break
+        hits.sort(key=lambda item: item[0])
+        return [m for _, m in hits[:limit]]
+
+    def expand_mentions(self, text: str) -> tuple[str, list[str]]:
+        """Attach contents of valid workspace `@path` tokens (text prefixed, images returned as data URLs)."""
+        if "@" not in text:
+            return text, []
+        cwd = self._mention_root()
+        img_mime = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+        }
+        max_text = 120_000
+        max_img = 8 * 1024 * 1024
+        seen: set[str] = set()
+        blocks: list[str] = []
+        images: list[str] = []
+        # Skip fenced code blocks so pasted code containing `@file` is not expanded.
+        parts = re.split(r"(```[\s\S]*?```)", text)
+        for i in range(0, len(parts), 2):
+            for m in re.finditer(r"(?:^|(?<=\s))@([^\s]+)", parts[i]):
+                raw = m.group(1).rstrip(".,;:!?)\"'")
+                if not raw or raw.startswith("/") or raw.startswith("\\"):
+                    continue
+                rel_p = Path(raw)
+                if ".." in rel_p.parts:
+                    continue
+                try:
+                    target = (cwd / rel_p).resolve()
+                except OSError:
+                    continue
+                if not (target == cwd or cwd in target.parents) or not target.is_file():
+                    continue
+                try:
+                    rel = target.relative_to(cwd).as_posix()
+                except ValueError:
+                    continue
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                ext = target.suffix.lower()
+                if ext in img_mime:
+                    if not self.takes_images():
+                        say(f"{DIM}  (@{rel}: current model does not accept images){RESET}")
+                        continue
+                    try:
+                        st_sz = target.stat().st_size
+                        if st_sz > max_img:
+                            say(f"{DIM}  (@{rel}: image too large, {st_sz} bytes){RESET}")
+                            continue
+                        b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+                        images.append(f"data:{img_mime[ext]};base64,{b64}")
+                        say(f"{DIM}  [attached image @{rel}]{RESET}")
+                    except OSError:
+                        continue
+                    continue
+                try:
+                    st_sz = target.stat().st_size
+                    raw_b = target.read_bytes()[: max_text * 4 + 1]
+                except OSError:
+                    continue
+                if b"\0" in raw_b[:4096]:
+                    say(f"{DIM}  (@{rel}: skipped binary file){RESET}")
+                    continue
+                body = raw_b.decode("utf-8", errors="replace")
+                truncated = st_sz > max_text * 4 or len(body) > max_text
+                if len(body) > max_text:
+                    body = body[:max_text]
+                if truncated:
+                    body += f"\n\n... [truncated; total size {int(st_sz)} bytes]"
+                blocks.append(f"{rel}:\n```\n{body}\n```")
+                say(f"{DIM}  [attached @{rel}]{RESET}")
+        if not blocks:
+            return text, images
+        return "\n\n".join(blocks) + "\n\n" + text, images
+
     def complete(self, text: str, state: int):
         if state == 0:
             buf = self.readline.get_line_buffer()
             head = buf[:self.readline.get_begidx()]
             if not buf.startswith("/"):
-                self.matches = []
+                self.matches = self._mention_matches(text[1:]) if text.startswith("@") else []
             elif not head.strip():
                 self.matches = ["/" + n for n, *_ in COMMANDS if ("/" + n).startswith(text)]
             else:
@@ -6619,6 +6740,8 @@ class Chat:
                 continue
             text, self.pending = self.pending + line, ""
             imgs, self.images = self.images + take_images(text), []
+            text, m_imgs = self.expand_mentions(text)
+            imgs += m_imgs
             self.ask(text, images=imgs)
 
     def router_back(self) -> bool:
