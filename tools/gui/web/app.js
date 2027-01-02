@@ -1639,10 +1639,23 @@ class AlmondApp {
     if (md) md.style.zoom = z === 1 ? "" : `${zoom}%`;
     const img = body.querySelector(".art-img-stage img");
     if (img) {
+      const fit = v?.fit !== undefined ? Boolean(v.fit) : this.#isArtifactFit();
       img.style.zoom = z === 1 ? "" : `${zoom}%`;
-      img.style.maxWidth = z > 1 ? "none" : "";
-      img.style.maxHeight = z > 1 ? "none" : "";
+      img.style.maxWidth = (!fit || z > 1) ? "none" : "";
+      img.style.maxHeight = (!fit || z > 1) ? "none" : "";
     }
+  }
+
+  #isArtifactFit() {
+    try { return localStorage.getItem("almond_art_fit") !== "0"; } catch { return true; }
+  }
+
+  #setArtifactFit(on) {
+    try { localStorage.setItem("almond_art_fit", on ? "1" : "0"); } catch {}
+    const v = this.#store.get("viewer");
+    if (!v) return;
+    this.#store.set({ viewer: { ...v, fit: Boolean(on) } }, "change");
+    this.#renderArtifactViewer();
   }
 
   #isArtifactMaximized() {
@@ -1771,6 +1784,7 @@ class AlmondApp {
     }
     if (v.kind !== "pdf") {
       const z = v.zoom || 100;
+      const fitOn = v.fit !== undefined ? Boolean(v.fit) : this.#isArtifactFit();
       controls.push(
         `<div class="art-zoom-group">` +
         `<button class="btn sm art-zoom-btn" data-art-zoom="out" title="${escapeHtml(t("art_zoom_out"))}">−</button>` +
@@ -1778,6 +1792,11 @@ class AlmondApp {
         `<button class="btn sm art-zoom-btn" data-art-zoom="in" title="${escapeHtml(t("art_zoom_in"))}">+</button>` +
         `</div>`,
       );
+      if (v.kind !== "html" || v.mode === "source") {
+        controls.push(
+          `<button class="btn sm ${fitOn ? "primary" : ""}" data-art-act="toggle-fit" aria-pressed="${fitOn ? "true" : "false"}" title="${escapeHtml(t("art_fit_title"))}">${escapeHtml(t("art_fit"))}</button>`,
+        );
+      }
     }
     if (v.text != null) {
       controls.push(`<button class="btn sm" data-art-act="copy">${escapeHtml(t("act_copy"))}</button>`);
@@ -1792,8 +1811,10 @@ class AlmondApp {
 
     const body = $("#art-body");
     const tok = encodeURIComponent(getToken());
+    const fitOn = v.fit !== undefined ? Boolean(v.fit) : this.#isArtifactFit();
+    const fitCls = fitOn ? " is-fit" : "";
     if (v.mode === "source" || v.kind === "code" || v.kind === "text") {
-      body.innerHTML = `<pre class="art-code-view"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
+      body.innerHTML = `<pre class="art-code-view${fitCls}"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
     } else if (v.kind === "html") {
       const vpCls = `vp-${v.viewport || "desktop"}`;
       if (v.in_cwd) {
@@ -1808,13 +1829,13 @@ class AlmondApp {
         if (fr) fr.srcdoc = v.text || "";
       }
     } else if (v.kind === "image" || v.kind === "svg") {
-      body.innerHTML = `<div class="art-img-stage"><img alt="${escapeHtml(v.name)}" src="/api/artifact/raw?path=${encodeURIComponent(v.path)}&token=${tok}&v=${v.cacheBust}"></div>`;
+      body.innerHTML = `<div class="art-img-stage${fitCls}"><img alt="${escapeHtml(v.name)}" src="/api/artifact/raw?path=${encodeURIComponent(v.path)}&token=${tok}&v=${v.cacheBust}"></div>`;
     } else if (v.kind === "markdown") {
-      body.innerHTML = `<div class="art-md-view md">${renderMarkdown(v.text || "")}</div>`;
+      body.innerHTML = `<div class="art-md-view md${fitCls}">${renderMarkdown(v.text || "")}</div>`;
     } else if (v.kind === "pdf") {
       body.innerHTML = `<iframe class="art-pdf" src="/api/artifact/raw?path=${encodeURIComponent(v.path)}&token=${tok}&v=${v.cacheBust}"></iframe>`;
     } else {
-      body.innerHTML = `<pre class="art-code-view"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
+      body.innerHTML = `<pre class="art-code-view${fitCls}"><code>${escapeHtml(v.text ?? "")}</code></pre>`;
     }
     this.#applyArtifactZoom(v.zoom || 100);
   }
@@ -1845,6 +1866,11 @@ class AlmondApp {
     const actBtn = e.target.closest("[data-art-act]");
     if (!actBtn) return;
     const act = actBtn.dataset.artAct;
+    if (act === "toggle-fit") {
+      const curFit = v.fit !== undefined ? Boolean(v.fit) : this.#isArtifactFit();
+      this.#setArtifactFit(!curFit);
+      return;
+    }
     if (act === "refresh") {
       await this.#openArtifactViewer(v.path, true);
     } else if (act === "copy" && v.text != null) {
