@@ -975,6 +975,8 @@ body.resizing { cursor: col-resize; user-select: none; }
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   animation: fadeIn 140ms ease;
 }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
@@ -1146,6 +1148,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .msg-body {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   font-size: 14.2px;
   line-height: 1.62;
   word-break: break-word;
@@ -1903,18 +1907,24 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .code-block code { font-family: inherit; background: none; border: none; padding: 0; }
 
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 10px 0;
+}
 .md table {
   border-collapse: collapse;
-  margin: 10px 0;
   width: 100%;
   font-size: 13px;
-  overflow-x: auto;
 }
 .md th, .md td {
   border: 1px solid var(--border);
-  padding: 6px 12px;
+  padding: 6px 10px;
   text-align: left;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
 }
 .md th { background: var(--bg-elev); font-weight: 600; }
 

@@ -266,8 +266,8 @@ export function renderMarkdown(md) {
         i++;
       }
       out.push(
-        `<table><thead><tr>${head.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead>` +
-        `<tbody>${rows.map((r) => `<tr>${head.map((_, ci) => `<td>${renderInline(r[ci] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table>`
+        `<div class="md-table-wrap"><table><thead><tr>${head.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead>` +
+        `<tbody>${rows.map((r) => `<tr>${head.map((_, ci) => `<td>${renderInline(r[ci] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
       );
       continue;
     }
