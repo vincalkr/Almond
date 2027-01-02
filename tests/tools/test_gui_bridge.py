@@ -1651,6 +1651,188 @@ class GuiBridgeTest(unittest.TestCase):
         st, abs_esc = self._req("POST", "/api/files/read", {"path": "/etc/passwd"})
         self.assertEqual(st, 403)
 
+    def test_archived_messages_before_compaction(self):
+        self.chat.name = "compacted-demo"
+        keep = self.chats_dir / "compacted"
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / "compacted-demo-20270101-125153.json").write_text(json.dumps({
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Old question with screenshot"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "Old reply",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                    }],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "x" * 9000},
+            ],
+        }), encoding="utf-8")
+        self.chat.messages = [
+            {"role": "user", "content": cli.COMPACT_HEAD + "Summary text" + cli.COMPACT_TAIL},
+            {"role": "assistant", "content": "Active reply"},
+        ]
+
+        st_code, state = self._req("GET", "/api/state")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(state["compacted_count"], 1)
+        self.assertTrue(state["compacted_sig"].startswith("compacted-demo|"))
+
+        # Live /api/messages MUST stay strictly untouched (no archived messages leaked into context).
+        st_code, live = self._req("GET", "/api/messages")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(len(live["messages"]), 2)
+        self.assertTrue(all(not m.get("archived") for m in live["messages"]))
+
+        # Archived payload omits base64 images by default and truncates huge tool outputs.
+        st_code, arch = self._req("GET", "/api/chat/archived")
+        self.assertEqual(st_code, 200)
+        self.assertEqual(arch["compacted_count"], 1)
+        self.assertFalse(arch["include_images"])
+        self.assertEqual(arch["image_count"], 1)
+        msgs = arch["messages"]
+        self.assertEqual(len(msgs), 4)  # 3 archived messages + 1 _compacted divider
+        self.assertTrue(all(m.get("archived") for m in msgs))
+        self.assertEqual(msgs[0]["text"], "Old question with screenshot")
+        self.assertEqual(msgs[0]["images"], [])
+        self.assertEqual(msgs[0]["archived_image_count"], 1)
+        self.assertIn("truncated in archive view", msgs[2]["text"])
+        self.assertLess(len(msgs[2]["text"]), 8100)
+        self.assertEqual(msgs[3]["role"], "_compacted")
+        self.assertEqual(msgs[3]["when"], "2027-01-01 12:51")
+
+        # On-demand ?images=1 restores inline images.
+        st_code, arch_img = self._req("GET", "/api/chat/archived?images=1")
+        self.assertEqual(st_code, 200)
+        self.assertTrue(arch_img["include_images"])
+        self.assertEqual(arch_img["image_count"], 0)
+        self.assertEqual(arch_img["messages"][0]["images"], ["data:image/png;base64,AAAA"])
+
+        # Cache hit check
+        cached_a = self.session.archived_messages_payload(include_images=False)
+        cached_b = self.session.archived_messages_payload(include_images=False)
+        self.assertIs(cached_a, cached_b)
+
+    def test_chat_password_lock(self):
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        secret_file = self.chats_dir / "secret-chat.json"
+        secret_file.write_text(json.dumps({
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {"role": "user", "content": "top secret note"},
+                {"role": "assistant", "content": "wrote notes.md"},
+            ],
+            "ctx_used": 100,
+            "agent": True,
+        }), encoding="utf-8")
+
+        # 1) Set password on saved chat
+        st_code, res = self._req("POST", "/api/sessions/lock", {
+            "name": "secret-chat",
+            "action": "set",
+            "password": "my secret 123",
+        })
+        self.assertEqual(st_code, 200)
+        self.assertTrue(res["locked"])
+
+        # Never leak salt/hash in /api/sessions
+        st_code, sess = self._req("GET", "/api/sessions")
+        self.assertEqual(st_code, 200)
+        entry = next(s for s in sess["sessions"] if s["name"] == "secret-chat")
+        self.assertTrue(entry["locked"])
+        self.assertFalse(entry["unlocked"])
+        self.assertNotIn("password_lock", entry)
+        self.assertNotIn("hash", entry)
+        self.assertNotIn("salt", entry)
+
+        # Locked chat is skipped from cross-session artifact listing
+        st_code, all_art = self._req("GET", "/api/artifacts/all")
+        self.assertEqual(st_code, 200)
+        self.assertFalse(any(a["source_chat"] == "secret-chat" for a in all_art["items"]))
+
+        # 2) Loading without password -> 423; wrong password -> 403; correct -> 200
+        st_code, err_req = self._req("POST", "/api/sessions/load", {"name": "secret-chat"})
+        self.assertEqual(st_code, 423)
+        self.assertEqual(err_req["error"], "password_required")
+        self.assertNotEqual(self.chat.name, "secret-chat")
+
+        st_code, err_bad = self._req("POST", "/api/sessions/load", {"name": "secret-chat", "password": "wrong"})
+        self.assertEqual(st_code, 403)
+        self.assertEqual(err_bad["error"], "invalid_password")
+        self.assertNotEqual(self.chat.name, "secret-chat")
+
+        st_code, ok_load = self._req("POST", "/api/sessions/load", {"name": "secret-chat", "password": "my secret 123"})
+        self.assertEqual(st_code, 200)
+        self.assertTrue(ok_load["ok"])
+        self.assertEqual(self.chat.name, "secret-chat")
+
+        # 3) Saving unlocked chat preserves password_lock
+        self.chat.messages.append({"role": "user", "content": "follow up"})
+        self.chat.save()
+        saved_disk = json.loads(secret_file.read_text(encoding="utf-8"))
+        self.assertIn("password_lock", saved_disk)
+        self.assertEqual(saved_disk["password_lock"]["alg"], "scrypt")
+
+        # 4) Explicit lock closes the active chat and re-locks it
+        st_code, lock_res = self._req("POST", "/api/sessions/lock", {"name": "secret-chat", "action": "lock"})
+        self.assertEqual(st_code, 200)
+        self.assertTrue(lock_res["closed"])
+        self.assertIsNone(self.chat.name)
+        self.assertEqual(self.chat.messages, [])
+
+        # Re-open now requires password again
+        st_code, _ = self._req("POST", "/api/sessions/load", {"name": "secret-chat"})
+        self.assertEqual(st_code, 423)
+
+        # 5) Delete locked chat requires password
+        st_code, _ = self._req("POST", "/api/sessions/delete", {"name": "secret-chat"})
+        self.assertEqual(st_code, 423)
+        st_code, _ = self._req("POST", "/api/sessions/delete", {"name": "secret-chat", "password": "nope"})
+        self.assertEqual(st_code, 403)
+        self.assertTrue(secret_file.exists())
+
+        # 6) Change password requires current_password
+        st_code, _ = self._req("POST", "/api/sessions/lock", {
+            "name": "secret-chat", "action": "set", "password": "newpw", "current_password": "wrong",
+        })
+        self.assertEqual(st_code, 403)
+        st_code, _ = self._req("POST", "/api/sessions/lock", {
+            "name": "secret-chat", "action": "set", "password": "newpw", "current_password": "my secret 123",
+        })
+        self.assertEqual(st_code, 200)
+        st_code, _ = self._req("POST", "/api/sessions/load", {"name": "secret-chat", "password": "my secret 123"})
+        self.assertEqual(st_code, 403)
+        st_code, _ = self._req("POST", "/api/sessions/load", {"name": "secret-chat", "password": "newpw"})
+        self.assertEqual(st_code, 200)
+
+        # 7) Switching away via new_chat re-locks it
+        self._req("POST", "/api/chat/new", {})
+        st_code, _ = self._req("POST", "/api/sessions/load", {"name": "secret-chat"})
+        self.assertEqual(st_code, 423)
+
+        # 8) Remove password requires current_password, then opens freely
+        st_code, _ = self._req("POST", "/api/sessions/lock", {
+            "name": "secret-chat", "action": "remove", "current_password": "wrong",
+        })
+        self.assertEqual(st_code, 403)
+        st_code, rm = self._req("POST", "/api/sessions/lock", {
+            "name": "secret-chat", "action": "remove", "current_password": "newpw",
+        })
+        self.assertEqual(st_code, 200)
+        self.assertFalse(rm["locked"])
+        st_code, ok_open = self._req("POST", "/api/sessions/load", {"name": "secret-chat"})
+        self.assertEqual(st_code, 200)
+        self.assertTrue(ok_open["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

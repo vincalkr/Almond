@@ -3,7 +3,7 @@
 <h1 align="center">Almond - MoE and dense models on RX 7900 XTX</h1>
 
 <p align="center"><b>DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Hy4-flash, Mistral 5 Nano and Muse Glimmer 1.5 on one or two RX 7900 XTX, their experts across VRAM, pinned RAM and NVMe; the dense Qwen3.8-27B on one card</b><br>
-Linux - ROCm/HIP - MIT - [<!-- version -->v0.2.0<!-- /version -->](CHANGELOG.md)</p>
+Linux - ROCm/HIP - MIT - [<!-- version -->v0.3.0<!-- /version -->](CHANGELOG.md)</p>
 
 A C++/HIP inference engine for large MoE models and dense ones, an OpenAI- and Anthropic-compatible server, a router
 that serves every model at one address, and a terminal chat with an agent mode (also on Telegram). One executable,

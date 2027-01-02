@@ -8,6 +8,22 @@ managed with Git Flow (`main`, `develop`, `feature/*`, `release/*`, `hotfix/*`, 
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **Read-only pre-compaction chat history in Desktop GUI (`tools/gui/`)**:
+  - New cached `GET /api/chat/archived` endpoint (`?images=1` on demand) plus lightweight `compacted_count` / `compacted_sig` fields in `state_snapshot()` so live `/api/messages`, indices, and model context stay completely untouched.
+  - Displays messages from `local/chats/compacted/` inline above the summary divider with read-only actions (Copy / Copy code only), Show/Hide toggle, scroll anchoring, base64 image omission by default (`Load images (N)` on demand), tool output truncation at `8,000` chars, and 5-locale translations.
+- **GUI-only password lock for saved chats (`tools/gui/`, `tools/cli/almond_cli.py`)**:
+  - Per-chat `scrypt` + random 16-byte salt lock stored as `password_lock` in the session JSON (zero new dependencies; `salt` and `hash` never exposed by APIs).
+  - Enforced across `load`, `switch-ctx`, `delete`, and `rename` (`423 password_required` / `403 invalid_password`), excluded from cross-session artifact listings, auto-relocked when switching away, and preserved across `Chat.save()` / `Chat.load()`.
+  - Sidebar padlock indicator and lock management / unlock modals translated in 5 locales.
+- **Persistent per-chat composer drafts (`tools/gui/web/app.js`)**:
+  - Automatically saves unsent prompt text per chat in `localStorage` (`almond_drafts_v1`), surviving chat switches and app restarts, clearing on send, moving on rename, and removing on delete.
+
+### Fixed
+- **Markdown table word wrapping (`tools/gui/web/styles.css`)**: switched narrow table cells and `.art-md-view.is-fit` to `word-break: normal; overflow-wrap: break-word;` (keeping `overflow-wrap: anywhere` on inline `code` only) so short labels no longer split mid-word.
+
 ## [0.2.0] - 2027-01-02
 
 ### Added

@@ -6115,6 +6115,9 @@ class Chat:
                 "usage": self.usage,
                 "agent": bool(self.agent), "web": bool(self.agent and self.agent.web), "date": self.date,
                 "messages": self.messages}
+        lock = getattr(self, "password_lock", None)
+        if isinstance(lock, dict) and lock.get("hash"):
+            data["password_lock"] = lock
         (CHATS / f"{self.name}.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         return self.name
 
@@ -6165,6 +6168,7 @@ class Chat:
             say(f"{DIM}an agent conversation: the agent is on (tools{' and web' if web else ''}, in {self.agent.root}); "
                 f"/agent off turns it off{RESET}")
         self.ctx_used, self.name = d.get("ctx_used", 0), f.stem
+        self.password_lock = d.get("password_lock") if isinstance(d.get("password_lock"), dict) else None
         self.usage = dict(usage_new(), **(d.get("usage") or {}))    # an older file has none: the counts start over
         self.sampling = d.get("sampling") or self.sampling
         if d.get("level") in self.values():

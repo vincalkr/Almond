@@ -28,7 +28,10 @@ async function request(method, path, body = undefined, extraHeaders = {}) {
   const data = ct.includes("application/json") ? await resp.json() : await resp.text();
   if (!resp.ok) {
     const msg = (data && typeof data === "object" && data.error) ? data.error : `HTTP ${resp.status}`;
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }

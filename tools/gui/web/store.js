@@ -7,6 +7,9 @@ export class AppStore extends EventTarget {
     conn: "connecting",
     server: null,          // snapshot from /api/state
     messages: [],          // normalized messages from /api/messages
+    archived: null,        // read-only pre-compaction messages from /api/chat/archived
+    archivedExpanded: true,
+    archivedLoading: false,
     sessions: [],          // list from /api/sessions
     notices: [],           // transient system say() notices
     loadProgress: null,    // { model, phase, elapsed, done, error } | null
